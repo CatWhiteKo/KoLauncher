@@ -1,0 +1,9 @@
+/build*/
+/out/
+/dist/
+.cache/
+.idea/
+.vscode/
+*.user
+*.user.*
+.DS_Store

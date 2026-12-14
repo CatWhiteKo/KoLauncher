@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=KoLauncher
+Comment=Minecraft Java Edition launcher
+Comment[zh_CN]=Minecraft Java 版启动器
+Exec=kolauncher
+Icon=kolauncher
+Categories=Game;
+Terminal=false
+StartupNotify=true

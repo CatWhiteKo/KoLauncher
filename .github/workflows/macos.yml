@@ -1,0 +1,26 @@
+name: macOS 原生构建
+
+# 只允许手动触发，避免在每次编辑或创建分支时上传构建产物。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 CMake 和 Qt 构建工具
+        run: brew install cmake ninja qtbase qtsvg qtkeychain
+      - name: 生成应用包并校验临时签名
+        env:
+          KO_CLIENT_ID: ${{ vars.KO_CLIENT_ID }}
+        run: bash packaging/macos.sh
+      - name: 保留可下载的应用包
+        uses: actions/upload-artifact@v4
+        with:
+          name: KoLauncher-macOS
+          path: dist/KoLauncher-macOS-*.zip
+          if-no-files-found: error
