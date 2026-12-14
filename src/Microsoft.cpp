@@ -1,5 +1,7 @@
 #include "Microsoft.h"
+#include "LoginCallback.h"
 
+#include <QCryptographicHash>
 #include <QDeadlineTimer>
 #include <QDebug>
 #include <QJsonArray>
@@ -8,6 +10,7 @@
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QRandomGenerator>
 #include <QRegularExpression>
 #include <QTimer>
 #include <QUuid>
@@ -17,6 +20,23 @@ namespace {
 // 登录只请求 Xbox 身份和刷新权限。所有请求均直接发往相应官方服务。
 constexpr auto oauthBase = "https://login.microsoftonline.com/consumers/oauth2/v2.0/";
 constexpr auto minecraftBase = "https://api.minecraftservices.com";
+constexpr auto scopes = "&scope=XboxLive.signin%20offline_access";
+
+// PKCE 验证串与防串号的 state 各自独立取 256 位系统随机数，去掉 Base64URL 填充后为 43 字符。
+QByteArray randomValue()
+{
+    quint32 bytes[8];
+    QRandomGenerator::system()->fillRange(bytes);
+    return QByteArray(reinterpret_cast<const char *>(bytes),sizeof(bytes))
+        .toBase64(QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals);
+}
+
+// 设备验证页由微软返回。自动打开之前限制协议、端口和主机，拒绝带用户名或密码的地址。
+bool verificationPage(const QUrl &url)
+{
+    return url.isValid() && url.scheme()=="https" && url.port(443)==443 && url.userInfo().isEmpty()
+        && (url.host()=="www.microsoft.com" || url.host()=="microsoft.com" || url.host()=="login.microsoftonline.com");
+}
 
 // 交给 Qt 处理字符串转义，避免直接将票据拼接到 JSON 源码中。
 QByteArray json(const QJsonObject &object)
@@ -28,6 +48,24 @@ QByteArray json(const QJsonObject &object)
 QJsonObject xboxClaims(const QJsonObject &response)
 {
     return response.value("DisplayClaims").toObject().value("xui").toArray().at(0).toObject();
+}
+
+// 这里只处理 /launcher/login 的 HTTP 403。此时已取得 Xbox 票据，尚未查询游戏许可。
+QString minecraftLoginForbidden(const QJsonDocument &document)
+{
+    // 空响应或 HTML 错误页没有可用的服务错误字段，不能据此推断应用的审核状态。
+    if (!document.isObject())
+        return "Minecraft 登录返回 HTTP 403，未收到有效的错误信息。请检查网络或代理。";
+
+    // 仅识别服务明确给出的账户限制或应用注册错误，不把服务原文和票据写入界面及日志。
+    const auto response = document.object();
+    if (response.value("details").toObject().value("reason").toString() == "ACCOUNT_SUSPENDED")
+        return "Minecraft 账户已被暂停使用（HTTP 403），请查看账户状态。";
+    if (response.value("errorMessage").toString().startsWith("Invalid app registration", Qt::CaseInsensitive))
+        return "Minecraft 未接受此应用的注册（HTTP 403）。请联系启动器维护者核对游戏服务 API 授权。";
+
+    // 其他拒绝原因无法从状态码判断，保留失败阶段，方便区分微软登录和游戏许可错误。
+    return "Minecraft 拒绝登录（HTTP 403），服务未提供可识别的原因。";
 }
 
 // 不向用户或日志输出可能包含凭据、个人信息的服务端错误原文。
@@ -43,6 +81,8 @@ QString loginError(const QJsonObject &response)
     // 微软个人账户目录未识别应用时，提示维护者先核对注册，不让玩家自己输入 ID。
     if (response.value("error_codes").toArray().contains(700016))
         return "微软个人账户未识别此应用（AADSTS700016），请联系启动器维护者检查应用 ID 和账户类型。";
+    if (response.value("error_codes").toArray().contains(50011))
+        return "微软未接受桌面回调地址，请改用设备码登录，或检查应用注册中的 http://localhost。";
     if (error == "invalid_client" || error == "unauthorized_client" || error == "invalid_request")
         return "微软未允许此应用登录，请联系维护者检查公共客户端流设置。";
     if (error == "invalid_scope")
@@ -69,12 +109,14 @@ class Microsoft::Session final : public QObject
 public:
     explicit Session(Microsoft *owner) : QObject(owner), owner_(owner) {}
 
-    void start(const QString &refreshToken)
+    void start(Method method, const QString &refreshToken)
     {
-        // 采用公共客户端设备流，程序无需内置密钥，也不收集用户密码。
+        // 两种交互登录均使用桌面公共客户端，无需分发客户端密钥。续期不弹浏览器。
         clientForm_ = "client_id=" + Microsoft::clientId().toLatin1();
-        const QByteArray form = clientForm_ + "&scope=XboxLive.signin%20offline_access";
+        const QByteArray form = clientForm_ + scopes;
         if (refreshToken.isEmpty()) {
+            if (method == Method::Browser)
+                return startBrowser();
             send(Step::Device, "申请设备代码", QString(oauthBase) + "devicecode", form);
             return;
         }
@@ -98,6 +140,10 @@ public:
 
     void stop()
     {
+        // 切换登录方式或用户取消时立即释放本机端口，旧网页无法完成新会话。
+        if (callback_)
+            callback_->stop();
+        verifier_.clear();
         // abort() 会触发 finished，先断开连接以防旧请求重新进入登录逻辑。
         if (reply_) {
             reply_->disconnect(this);
@@ -109,6 +155,47 @@ public:
 
 private:
     enum class Step { Device, Token, XboxUser, XboxId, MinecraftXsts, Minecraft, License, Profile };
+
+    void startBrowser()
+    {
+        // 先取得只在本机关联的随机端口，确保浏览器返回时监听器已经就绪。
+        const auto state = randomValue();
+        callback_ = new LoginCallback(this);
+        if (!callback_->listen(state))
+            return fail("无法启动本机登录回调，请使用设备码登录。");
+        const auto redirect = QUrl::toPercentEncoding(callback_->redirectUri());
+
+        // 浏览器只得到 S256 挑战值，原始验证串只在换取授权令牌时发给微软。
+        verifier_ = randomValue();
+        const auto challenge = QCryptographicHash::hash(verifier_,QCryptographicHash::Sha256)
+            .toBase64(QByteArray::Base64UrlEncoding | QByteArray::OmitTrailingEquals);
+        const auto url = QUrl::fromEncoded(QByteArray(oauthBase) + "authorize?" + clientForm_ + scopes
+            + "&response_type=code&response_mode=query&prompt=select_account&redirect_uri=" + redirect
+            + "&state=" + state + "&code_challenge_method=S256&code_challenge=" + challenge,QUrl::StrictMode);
+
+        // 只处理与本次 state 匹配的一次回调，地址与最初的授权请求完全一致。
+        connect(callback_,&LoginCallback::received,this,[this,redirect](const QString &code,const QString &error) {
+            if (owner_->session_!=this || verifier_.isEmpty())
+                return;
+            if (error=="access_denied" || error=="authorization_declined")
+                return fail("已取消微软授权。");
+            if (!error.isEmpty() || code.isEmpty())
+                return fail("微软浏览器授权未完成，请重试或使用设备码登录。");
+            const auto verifier = std::exchange(verifier_,QByteArray{});
+            emit owner_->verificationFinished();
+            if (owner_->session_!=this)
+                return;
+            send(Step::Token,"兑换微软授权码",QString(oauthBase)+"token",
+                 clientForm_ + scopes + "&grant_type=authorization_code&code=" + QUrl::toPercentEncoding(code)
+                 + "&redirect_uri=" + redirect + "&code_verifier=" + verifier);
+        });
+        // 等待网页时限制本地监听时长。收到回调后验证串即被移走，不影响后续许可检查。
+        QTimer::singleShot(10*60*1000,this,[this] {
+            if (owner_->session_==this && !verifier_.isEmpty())
+                fail("浏览器登录等待超时，请重新登录或使用设备码。");
+        });
+        emit owner_->verificationReady(url,{});
+    }
 
     void fail(const QString &reason)
     {
@@ -167,11 +254,12 @@ private:
                     emit owner_->sessionExpired();
                     return;
                 }
+                // 游戏服务的错误字段和微软 OAuth 不同，先按实际失败的接口识别。
+                if (status == 403 && step == Step::Minecraft)
+                    return fail(minecraftLoginForbidden(document));
                 const QString reason = loginError(response);
                 if (!reason.isEmpty())
                     return fail(reason);
-                if (status == 403 && step == Step::Minecraft)
-                    return fail("Minecraft 拒绝登录，请确认该应用 ID 已通过 Java 版游戏服务 API 审核。");
                 if (status == 404 && step == Step::Profile)
                     return fail("请先在 minecraft.net 创建 Java 版角色。");
                 if (status == 429)
@@ -219,10 +307,9 @@ private:
             device_ = data.value("device_code").toString();
             const int lifetime = data.value("expires_in").toVariant().toInt();
             const int interval = data.value("interval").toVariant().toInt();
-            if (!url.isValid() || url.scheme() != "https" || !url.userInfo().isEmpty()
-                || (url.host() != "www.microsoft.com" && url.host() != "microsoft.com"
-                    && url.host() != "login.microsoftonline.com")
-                || code.isEmpty() || device_.isEmpty() || lifetime <= 0 || lifetime > 86400
+            if (!verificationPage(url) || code.isEmpty() || device_.isEmpty()
+                || code==device_ || QUrl::fromPercentEncoding(url.toEncoded()).contains(device_)
+                || lifetime <= 0 || lifetime > 86400
                 || interval <= 0 || interval >= lifetime)
                 return fail("微软返回的设备代码或验证地址无效。");
 
@@ -230,18 +317,27 @@ private:
             intervalMs_ = interval * 1000;
             deadline_.setRemainingTime(lifetime * 1000, Qt::PreciseTimer);
             schedulePoll();
-            emit owner_->codeReady(url, code);
+            // 仅采用微软明确提供的同源预填地址，绝不自行把设备令牌拼入网址。
+            const QUrl complete(data.value("verification_uri_complete").toString(),QUrl::StrictMode);
+            const bool prefilled = verificationPage(complete) && complete.host()==url.host()
+                && !QUrl::fromPercentEncoding(complete.toEncoded()).contains(device_);
+            emit owner_->verificationReady(prefilled ? complete : url,code);
             return;
         }
         case Step::Token: {
             // 首次登录与刷新共用后续流程。若微软轮换了刷新令牌，后续仅返回新值。
-            device_.clear();
             const QString token = data.value("access_token").toString();
             const QString rotated = data.value("refresh_token").toString();
             if (!rotated.isEmpty())
                 refresh_ = rotated;
             if (token.isEmpty() || refresh_.isEmpty())
                 return fail("微软未返回完整授权，请重新登录。");
+
+            // 仅交互式登录有设备码，静默续期不操作浏览器。完成后立即停用原来的短码。
+            if (!device_.isEmpty()) {
+                device_.clear();
+                emit owner_->verificationFinished();
+            }
 
             // Xbox 需要 RPS 格式的微软票据。RelyingParty 是协议字段，网络仍使用 HTTPS。
             const QJsonObject properties{{"AuthMethod", "RPS"}, {"SiteName", "user.auth.xboxlive.com"},
@@ -322,6 +418,8 @@ private:
     Microsoft *owner_;
     QNetworkAccessManager network_;
     QNetworkReply *reply_ = nullptr;
+    LoginCallback *callback_ = nullptr;
+    QByteArray verifier_;
     QDeadlineTimer deadline_;
     bool licenseOnly_ = false;
     qint64 intervalMs_ = 0;
@@ -337,12 +435,12 @@ QString Microsoft::clientId()
     return QStringLiteral(KO_CLIENT_ID);
 }
 
-void Microsoft::login(const QString &refreshToken)
+void Microsoft::login(Method method, const QString &refreshToken)
 {
     // 新请求会终止之前的授权，保证只消费当前登录的回调。
     cancel();
     session_ = new Session(this);
-    session_->start(refreshToken);
+    session_->start(method,refreshToken);
 }
 
 void Microsoft::verifyLicense(const QString &accessToken)

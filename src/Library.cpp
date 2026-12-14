@@ -84,11 +84,11 @@ void Library::scan()
     const auto folders = QDir(root + "/instances").entryInfoList(
         QDir::Dirs | QDir::NoDotAndDotDot | QDir::NoSymLinks, QDir::Name);
     for (const auto &folder : folders) {
-        // 仅识别原版实例，不把含模组加载器的整合包误当成原版启动。
+        // 只接受本启动器支持的单个游戏组件和可选的一个加载器组件。
         const auto path = folder.absoluteFilePath();
         auto pack = readObject(path + "/mmc-pack.json");
         const auto parts = pack.value("components").toArray();
-        if (pack.value("formatVersion").toInt() != 1 || parts.size() != 1)
+        if (pack.value("formatVersion").toInt() != 1 || parts.isEmpty() || parts.size() > 2)
             continue;
         const auto part = parts.first().toObject();
         const auto version = part.value("version").toString();
@@ -100,11 +100,19 @@ void Library::scan()
         const QFileInfo config(path + "/instance.cfg");
         if (config.isSymLink() || config.size() > 256 * 1024 || !cfg.loadFile(config.filePath()))
             continue;
-        instances << Instance{path, cfg.get("name", version).toString(), version};
+        Instance instance{path, cfg.get("name", version).toString(), version, {}, {}};
+        if (parts.size() == 2) {
+            const auto extra = parts.last().toObject();
+            instance.loader = extra.value("koLoader").toString();
+            instance.loaderVersion = extra.value("version").toString();
+            if (instance.loader.isEmpty() || instance.loaderVersion.isEmpty() || extra.value("disabled").toBool())
+                continue;
+        }
+        instances << instance;
     }
 }
 
-bool Library::publish(const QJsonObject &version, QString path)
+bool Library::publish(const QJsonObject &version, QString path, const QString &packName)
 {
     // 必须下载并验证完全部资源才能发布实例。修复已有实例时沿用其名字及存档。
     const auto id = version.value("id").toString();
@@ -114,15 +122,13 @@ bool Library::publish(const QJsonObject &version, QString path)
     if (id.isEmpty() || !QDir().mkpath(path + "/.minecraft") || !writeObject(path + "/version.json", version))
         return false;
 
-    if (fresh) {
+    if (fresh || !packName.isEmpty()) {
         // 使用 MMC 的 OneSix 实例格式，mmc-pack.json 最后提交，避免列表出现半成品。
         INIFile cfg;
         cfg.set("InstanceType", "OneSix");
-        cfg.set("name", "Minecraft " + id);
+        cfg.set("name", packName.isEmpty() ? "Minecraft " + id : packName);
         cfg.set("iconKey", "grass");
-        const QJsonObject part{{"uid", "net.minecraft"}, {"version", id}, {"important", true}};
-        if (!cfg.saveFile(path + "/instance.cfg") ||
-            !writeObject(path + "/mmc-pack.json", {{"formatVersion", 1}, {"components", QJsonArray{part}}}))
+        if (!cfg.saveFile(path + "/instance.cfg") || !recordLoader(path))
             return false;
     }
     lastInstance = QFileInfo(path).fileName();
@@ -130,11 +136,40 @@ bool Library::publish(const QJsonObject &version, QString path)
     return save();
 }
 
+bool Library::recordLoader(const QString &path)
+{
+    // 只在准备好的实例目录中写入组件清单，未写入清单的中断任务不会出现在实例库。
+    const auto id = readObject(path + "/version.json").value("id").toString();
+    if (id.isEmpty())
+        return false;
+    QJsonArray parts{QJsonObject{{"uid","net.minecraft"},{"version",id},{"important",true}}};
+    if (QFileInfo::exists(path + "/loader.json")) {
+        const auto info = readObject(path + "/loader.json");
+        const auto loader = info.value("loader").toString();
+        const auto version = info.value("version").toString();
+        const QHash<QString,QString> ids{{"fabric","net.fabricmc.fabric-loader"},{"quilt","org.quiltmc.quilt-loader"},
+                                         {"forge","net.minecraftforge"},{"neoforge","net.neoforged"}};
+        if (!ids.contains(loader) || version.isEmpty() || info.value("minecraft").toString() != id)
+            return false;
+        parts.append(QJsonObject{{"uid",ids.value(loader)},{"version",version},{"koLoader",loader},{"important",true}});
+    }
+    return writeObject(path + "/mmc-pack.json",{{"formatVersion",1},{"components",parts}});
+}
+
 QJsonObject Instance::metadata() const
 {
     // 本地只读取安装清单，启动权限由本次在线验证决定。
-    const auto object = readObject(path + "/version.json");
-    return object.value("id") == version ? object : QJsonObject{};
+    auto object = readObject(path + "/version.json");
+    if (object.value("id") != version)
+        return {};
+    // 加载器清单与实例索引必须一致，防止丢失加载器后静默改用原版打开模组存档。
+    if (QFileInfo::exists(path + "/loader.json") != !loader.isEmpty())
+        return {};
+    if (!loader.isEmpty()) {
+        object.insert("koLoader",loader);
+        object.insert("koLoaderVersion",loaderVersion);
+    }
+    return object;
 }
 
 bool Instance::rename(const QString &title) const

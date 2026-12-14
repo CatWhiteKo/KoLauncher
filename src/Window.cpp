@@ -1,11 +1,15 @@
 #include "Window.h"
+#include "WindowFrame.h"
 #include "Design.h"
 #include "SignIn.h"
+#include "CursePage.h"
 
 #include <QApplication>
 #include <QCloseEvent>
 #include <QDate>
 #include <QDesktopServices>
+#include <QDragEnterEvent>
+#include <QDropEvent>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QGridLayout>
@@ -13,52 +17,79 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
-#include <QMessageBox>
+#include <QMimeData>
+#include <QPainter>
 #include <QProgressBar>
 #include <QShortcut>
 #include <QStackedLayout>
 #include <QTimer>
+#include <utility>
 
 using namespace Design;
+
+namespace {
+// 底栏文字按布局实际分配的宽度绘制，文件总数变长或取消按钮隐藏时也能即时适配。
+class TransferLabel final : public QLabel {
+public:
+    TransferLabel()
+    {
+        setTextFormat(Qt::PlainText);
+        auto face = font();
+        face.setPixelSize(13);
+        face.setWeight(QFont::DemiBold);
+        setFont(face);
+        setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+    }
+protected:
+    void paintEvent(QPaintEvent *) override
+    {
+        // 同时保留任务名的开头和文件名的末尾，完整纯文本仍供辅助功能读取。
+        QPainter painter(this);
+        painter.setPen(palette().windowText().color());
+        painter.drawText(contentsRect(),Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine,
+                         fontMetrics().elidedText(text(),Qt::ElideMiddle,contentsRect().width()));
+    }
+};
+}
 
 Window::Window(Library &libraryData) : lib(libraryData)
 {
     setWindowTitle("KoLauncher");
     setObjectName("base");
     setMinimumSize(790,560);
+    // 拖入单个 CurseForge ZIP 时先预览，只有用户确认才会写入新实例。
+    setAcceptDrops(true);
     stack = new QStackedLayout(this);
     stack->setContentsMargins(0,0,0,0);
+    createMast();
 
-    // 下载活动独立于选择框。操作结束后才开放切换，避免把结果写到另一个实例。
-    connect(&installer,&Installer::versionsReady,this,[this](const QJsonArray &entries) {
+    // 刷新、切源和离开页面只影响版本目录请求，不会取消另一个线程中的实例安装。
+    connect(&catalogReader,&Installer::versionsReady,this,[this](const QJsonArray &entries) {
         versions = entries;
         state = State::Idle;
         rebuild();
     });
-    connect(&installer,&Installer::progress,this,[this](const QString &step, int done, int total) {
-        if (state != State::Installing)
-            return;
-        phase->setText(total ? QString("%1    %2 / %3").arg(step).arg(done).arg(total) : step);
-        progress->setRange(0,total);
-        progress->setValue(done);
-    });
-    connect(&installer,&Installer::installed,this,[this](const QJsonObject &version) {
-        if (!lib.publish(version,target)) {
-            reset();
-            warn("无法写入实例配置，请检查数据目录权限。");
-            return;
-        }
-        state = State::Idle;
-        showPage(false);
-    });
-    connect(&installer,&Installer::cancelled,this,&Window::reset);
-    connect(&installer,&Installer::failed,this,[this](const QString &error) {
-        const bool loading = state == State::Fetching;
+    connect(&catalogReader,&Installer::cancelled,this,&Window::reset);
+    connect(&catalogReader,&Installer::failed,this,[this](const QString &error) {
         reset();
-        if (loading && versions.isEmpty())
+        if (versions.isEmpty())
             empty->setText(error);
         else
             warn(error);
+    });
+
+    // 下载结果只写入开始时记录的路径。此时用户可能已经启动另一实例。
+    connect(&installer,&Installer::progress,this,&Window::updateTransfer);
+    connect(&installer,&Installer::installed,this,[this](const QJsonObject &version) {
+        const bool published = lib.publish(version,target);
+        finishTransfer(published);
+        if (!published)
+            warn("无法写入实例配置，请检查数据目录权限。");
+    });
+    connect(&installer,&Installer::cancelled,this,[this] { finishTransfer(false); });
+    connect(&installer,&Installer::failed,this,[this](const QString &error) {
+        finishTransfer(false);
+        warn(error);
     });
 
     // 对内存中的微软会话重新验权。只有本次请求成功才能使用当前玩家启动。
@@ -95,6 +126,57 @@ Window::Window(Library &libraryData) : lib(libraryData)
         showLogin();
     else
         home();
+
+    // 初始焦点留在窗口，避免首个标题按钮带焦点框或被空格键意外触发。
+    setFocusPolicy(Qt::StrongFocus);
+    setFocus(Qt::OtherFocusReason);
+}
+
+void Window::createMast()
+{
+    // 同一组窗口按钮覆盖登录页及所有内容页。状态由实际窗口回传，兼容系统快捷键。
+    auto *frame = new WindowFrame(this);
+    mast = new QWidget(this);
+    mast->setObjectName("mast");
+    mast->setGeometry(0,0,width(),64);
+    auto *top = new QHBoxLayout(mast);
+    top->setContentsMargins(25,0,12,0);
+    top->setSpacing(0);
+    top->addWidget(brand(),0,Qt::AlignVCenter);
+    top->addStretch();
+
+    // 导航和账号操作在用户添加身份之后才创建。两块可伸缩的留白都可直接拖动。
+    navigation = new QWidget;
+    top->addWidget(navigation,1);
+    auto *rail = new QHBoxLayout(navigation);
+    rail->setContentsMargins(0,0,0,0);
+    rail->setSpacing(5);
+    navigation->hide();
+
+    auto control = [top](const QString &glyph,const QString &hint) {
+        auto *key = button({},glyph,hint,glyph == "exit" ? "exit" : "caption");
+        key->setFixedSize(38,34);
+        key->setIconSize(QSize(17,17));
+        key->setCursor(Qt::ArrowCursor);
+        top->addWidget(key);
+        return key;
+    };
+    auto *minimize = control("minimize","最小化");
+    auto *maximize = control("maximize","最大化");
+    auto *quit = control("exit","关闭");
+    connect(minimize,&QPushButton::clicked,this,&QWidget::showMinimized);
+    connect(maximize,&QPushButton::clicked,frame,&WindowFrame::toggleMaximized);
+    connect(quit,&QPushButton::clicked,this,&QWidget::close);
+    connect(frame,&WindowFrame::maximizedChanged,this,[maximize](bool large) {
+        maximize->setIcon(icon(large ? "restore" : "maximize","#edf4f5"));
+        maximize->setToolTip(large ? "还原" : "最大化");
+        maximize->setAccessibleName(maximize->toolTip());
+    });
+    // 页面切换后把共用顶栏提到最上层，不让页面遮住鼠标命中区。
+    connect(stack,&QStackedLayout::currentChanged,this,[this] {
+        navigation->setVisible(main && stack->currentWidget()==main);
+        mast->raise();
+    });
 }
 
 void Window::showLogin(bool launching)
@@ -102,7 +184,7 @@ void Window::showLogin(bool launching)
     auto *screen = new SignIn(lib.accounts, launching);
     stack->addWidget(screen);
     stack->setCurrentWidget(screen);
-    // 退出表单时释放大图及短期设备码，页面不会在后台继续轮询。
+    // 退出表单时释放控件及短期设备码，页面不会在后台继续轮询。
     auto dismiss = [this,screen] {
         stack->removeWidget(screen);
         screen->deleteLater();
@@ -129,8 +211,7 @@ void Window::showLogin(bool launching)
         }
         session = {};
         dismiss();
-        profile->setText(" " + account.name);
-        profile->setIcon(portrait(account.uuid));
+        updateProfile();
         selection();
         return true;
     };
@@ -155,54 +236,63 @@ void Window::home()
     body->setContentsMargins(0,0,0,0);
     body->setSpacing(0);
 
-    // 两侧使用等宽伸缩列，保证账号名长短不改变中央导航的位置。
-    auto *mast = new QWidget;
-    mast->setObjectName("mast");
-    mast->setFixedHeight(74);
-    auto *top = new QGridLayout(mast);
-    top->setContentsMargins(31,0,30,0);
-    top->setHorizontalSpacing(6);
-    top->setColumnStretch(0,1);
-    top->setColumnStretch(3,1);
-    top->addWidget(brand(),0,0,Qt::AlignLeft);
-    library = button(" 实例库","cube","我的实例");
-    install = button(" 版本下载","download","浏览原版游戏版本");
-    for (auto *nav : {library,install}) {
+    // 导航浮在插画上。账号、应用设置与独立的窗口控制之间以一条短线划开。
+    auto *rail = static_cast<QHBoxLayout *>(navigation->layout());
+    // 宽屏时给右侧账号区预留视觉平衡，窄屏时先收缩空隙，避免压住操作按钮。
+    rail->addStretch(2);
+    library = button(" 实例库","grid","我的实例","nav");
+    install = button(" 版本下载","download","浏览游戏版本","nav");
+    resources = button(" CurseForge","package","搜索资源或导入整合包","nav");
+    for (auto *nav : {library,install,resources}) {
         nav->setCheckable(true);
-        nav->setFixedHeight(40);
+        nav->setAutoExclusive(true);
+        nav->setFixedHeight(48);
+        nav->setIconSize(QSize(18,18));
+        rail->addWidget(nav);
     }
-    top->addWidget(library,0,1);
-    top->addWidget(install,0,2);
-    auto *account = new QHBoxLayout;
-    const auto &first = lib.accounts.first();
-    profile = button(" " + first.name,{},"切换或添加账号","profile");
-    profile->setIconSize(QSize(30,30));
-    profile->setIcon(portrait(first.uuid));
-    options = button({},"settings","启动器设置","tool");
-    account->addWidget(profile);
-    account->addSpacing(5);
-    account->addWidget(options);
-    top->addLayout(account,0,3,Qt::AlignRight);
-    body->addWidget(mast);
+    rail->addSpacing(10);
+    rail->addStretch(1);
+    profile = button(" " + lib.accounts.first().name,{},"切换或添加账号","profile");
+    profile->setIconSize(QSize(29,29));
+    options = button({},"gear","启动器设置","tool");
+    rail->addWidget(profile);
+    rail->addWidget(options);
+    auto *divider = new QFrame;
+    divider->setObjectName("rule");
+    divider->setFixedSize(1,19);
+    rail->addSpacing(5);
+    rail->addWidget(divider);
+    rail->addSpacing(8);
+    updateProfile();
+    navigation->show();
+    mast->raise();
 
     // 插画是当前选择的操作区，版本切换仅更新文字和操作状态。
-    auto *content = new QVBoxLayout;
-    content->setContentsMargins(32,22,32,26);
+    // 资源页与原版列表共享顶部导航，切换时保留实例选择和搜索条件。
+    pages = new QStackedLayout;
+    body->addLayout(pages,1);
+    auto *vanilla = new QWidget;
+    pages->addWidget(vanilla);
+    auto *content = new QVBoxLayout(vanilla);
+    content->setContentsMargins(0,0,0,0);
     content->setSpacing(0);
-    body->addLayout(content,1);
-    hero = new Valley(false);
-    hero->setMinimumHeight(184);
-    hero->setMaximumHeight(282);
-    content->addWidget(hero,9);
+    hero = new Panorama(false);
+    hero->setMinimumHeight(247);
+    hero->setProperty("dragArea",true);
+    content->addWidget(hero,10);
     auto *scene = new QVBoxLayout(hero);
-    scene->setContentsMargins(34,17,28,17);
+    scene->setContentsMargins(44,77,36,28);
     scene->setSpacing(0);
     scene->addStretch();
     subtitle = label({},14,true);
+    subtitle->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
     subtitle->setObjectName("soft");
     scene->addWidget(subtitle);
     scene->addSpacing(4);
-    title = label({},32,true);
+    title = label({},38,true);
+    auto titleFont = title->font();
+    titleFont.setLetterSpacing(QFont::AbsoluteSpacing,-1.0);
+    title->setFont(titleFont);
     title->setObjectName("white");
     title->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
     scene->addWidget(title);
@@ -211,38 +301,61 @@ void Window::home()
     auto *controls = new QHBoxLayout;
     controls->setSpacing(9);
     action = button("启动游戏","play",{},"glow");
-    action->setFixedHeight(46);
-    action->setMinimumWidth(152);
+    action->setFixedHeight(49);
+    action->setIconSize(QSize(21,21));
+    action->setMinimumWidth(158);
     controls->addWidget(action);
     folder = button({},"folder","打开游戏目录","glass");
     edit = button({},"edit","重命名实例","glass");
     repair = button({},"repair","校验并修复缺失或损坏的文件","glass");
     for (auto *tool : {folder,edit,repair}) {
-        tool->setFixedSize(44,44);
+        tool->setFixedSize(47,47);
         controls->addWidget(tool);
     }
     controls->addStretch();
     scene->addLayout(controls);
 
-    // 安装中原位显示进度和取消图标，不叠加阻塞窗口。
-    bar = new QWidget;
-    auto *loader = new QGridLayout(bar);
-    loader->setContentsMargins(0,0,0,0);
-    loader->setHorizontalSpacing(14);
-    phase = label({},13,true);
-    phase->setObjectName("white");
-    progress = new QProgressBar;
-    progress->setFixedHeight(6);
-    progress->setTextVisible(false);
-    stop = button({},"close","取消安装","glass");
-    loader->addWidget(phase,0,0);
-    loader->addWidget(progress,1,0);
-    loader->addWidget(stop,0,1,2,1);
-    bar->setFixedSize(356,44);
-    scene->addWidget(bar);
     scene->addStretch();
 
+    // 底栏与内容页平级，切换实例库、版本下载、CurseForge 时都能查看或取消同一任务。
+    bar = new QWidget;
+    bar->setObjectName("transfer");
+    // 区分任务栏与可滚动的列表内容，保留当前主题的进度色。
+    bar->setStyleSheet("QWidget#transfer { background:#172c38; border-top:1px solid #2c4552; }");
+    bar->setFixedHeight(56);
+    auto *loader = new QHBoxLayout(bar);
+    loader->setContentsMargins(30,8,30,8);
+    loader->setSpacing(14);
+    transferIcon = label({});
+    transferIcon->setFixedSize(22,22);
+    loader->addWidget(transferIcon);
+    phase = new TransferLabel;
+    // 只省略过长的文件名，进度数字和取消按钮始终保留完整空间。
+    loader->addWidget(phase,5);
+    progress = new QProgressBar;
+    progress->setFixedHeight(6);
+    progress->setMinimumWidth(112);
+    progress->setTextVisible(false);
+    loader->addWidget(progress,3);
+    count = label({},13);
+    count->setObjectName("muted");
+    loader->addWidget(count);
+    stop = button({},"close","取消当前下载","tool");
+    loader->addWidget(stop);
+    body->addWidget(bar);
+    bar->hide();
+    // 用户已切到其他页面时就地提示完成，不把页面拉回实例库。
+    dismissNotice = new QTimer(this);
+    dismissNotice->setSingleShot(true);
+    connect(dismissNotice,&QTimer::timeout,bar,&QWidget::hide);
+
     // 正式版和快照版采用互斥筛选，搜索输入即时过滤，不需要额外确认。
+    // 把列表、工具栏和快捷目录放在同一条对齐线上。插画单独占满窗口宽度。
+    auto *lower = new QWidget;
+    auto *tray = new QVBoxLayout(lower);
+    tray->setContentsMargins(32,6,32,20);
+    tray->setSpacing(10);
+    content->addWidget(lower,10);
     auto *filters = new QHBoxLayout;
     filters->setSpacing(10);
     heading = label("我的实例",20,true);
@@ -260,6 +373,7 @@ void Window::home()
         b->setFixedHeight(32);
         tabs->addWidget(b);
         connect(b,&QPushButton::clicked,this,[this] {
+            followTransfer = false;
             picked.clear();
             rebuild();
         });
@@ -271,16 +385,14 @@ void Window::home()
     search->setMinimumWidth(154);
     search->setMaximumWidth(225);
     search->setFixedHeight(38);
-    search->addAction(icon("search","#658075"),QLineEdit::LeadingPosition);
+    search->addAction(icon("search","#aac2cc"),QLineEdit::LeadingPosition);
     search->setClearButtonEnabled(true);
     filters->addWidget(search);
     source = button(" BMCLAPI","server","下载源","outline");
     filters->addWidget(source);
     refresh = button({},"refresh","刷新列表","outline");
     filters->addWidget(refresh);
-    content->addSpacing(20);
-    content->addLayout(filters);
-    content->addSpacing(12);
+    tray->addLayout(filters);
 
     list = new QListWidget;
     list->setItemDelegate(new Row(list));
@@ -290,22 +402,29 @@ void Window::home()
     list->setMouseTracking(true);
     list->setMinimumHeight(110);
     list->setCursor(Qt::PointingHandCursor);
-    content->addWidget(list,11);
+    tray->addWidget(list,1);
     empty = label({},15);
     empty->setWordWrap(true);
     empty->setAlignment(Qt::AlignCenter);
     empty->setObjectName("muted");
-    content->addWidget(empty,11);
+    tray->addWidget(empty,1);
 
     // 只有一个实例时不再重复它的名称和列表。下方直接进入该实例最常用的目录。
     shortcuts = new QWidget;
     auto *links = new QHBoxLayout(shortcuts);
-    links->setSpacing(14);
+    links->setSpacing(6);
     links->setContentsMargins(0,0,0,0);
     auto shortcut = [&](const QString &caption, const QString &glyph, const QString &dir) {
-        auto *link = button("  " + caption, glyph, "打开" + caption + "目录", "outline");
-        link->setIconSize(QSize(24,24));
-        link->setFixedHeight(70);
+        // 像素物件与实际目录一一对应，悬停才显示底色，整行不再切成四张白卡片。
+        if (links->count()) {
+            auto *rule = new QFrame;
+            rule->setObjectName("rule");
+            rule->setFixedSize(1,29);
+            links->addWidget(rule);
+        }
+        auto *link = button("   " + caption, glyph, "打开" + caption + "目录", "shortcut");
+        link->setIconSize(QSize(37,37));
+        link->setFixedHeight(66);
         links->addWidget(link,1);
         connect(link,&QPushButton::clicked,this,[this,dir] {
             const auto path = current().gameDir() + "/" + dir;
@@ -315,19 +434,21 @@ void Window::home()
                 warn("无法访问此实例目录。");
         });
     };
-    shortcut("存档","mountain","saves");
-    shortcut("资源包","cube","resourcepacks");
-    shortcut("截图","photo","screenshots");
-    shortcut("日志","log","logs");
-    content->addWidget(shortcuts);
+    shortcut("存档","world","saves");
+    shortcut("资源包","chest","resourcepacks");
+    shortcut("截图","camera","screenshots");
+    shortcut("日志","book","logs");
+    tray->addWidget(shortcuts);
 
     // 鼠标双击与键盘回车统一走当前主操作。快捷键在表单遮盖主窗口时停用。
     connect(library,&QPushButton::clicked,this,[this]{ showPage(false); });
     connect(install,&QPushButton::clicked,this,[this]{ showPage(true); });
+    connect(resources,&QPushButton::clicked,this,&Window::showCurseForge);
     connect(options,&QPushButton::clicked,this,&Window::settings);
     connect(profile,&QPushButton::clicked,this,&Window::accountMenu);
     connect(source,&QPushButton::clicked,this,&Window::sourceMenu);
     connect(refresh,&QPushButton::clicked,this,[this] {
+        followTransfer = false;
         if (catalog)
             fetch();
         else {
@@ -335,25 +456,43 @@ void Window::home()
             rebuild();
         }
     });
-    connect(search,&QLineEdit::textEdited,this,&Window::rebuild);
-    connect(list,&QListWidget::currentRowChanged,this,&Window::selection);
+    connect(search,&QLineEdit::textEdited,this,[this] {
+        followTransfer = false;
+        rebuild();
+    });
+    connect(list,&QListWidget::currentRowChanged,this,[this] {
+        followTransfer = false;
+        selection();
+    });
     connect(list,&QListWidget::itemActivated,this,&Window::perform);
     connect(action,&QPushButton::clicked,this,&Window::perform);
-    connect(stop,&QPushButton::clicked,&installer,&Installer::cancel);
+    connect(stop,&QPushButton::clicked,this,&Window::cancelTransfer);
     connect(folder,&QPushButton::clicked,this,[this] { open(current().gameDir()); });
     connect(edit,&QPushButton::clicked,this,&Window::renameInstance);
     connect(repair,&QPushButton::clicked,this,[this] { download(true); });
     auto *focusSearch = new QShortcut(QKeySequence::Find,main);
     focusSearch->setContext(Qt::WidgetWithChildrenShortcut);
-    connect(focusSearch,&QShortcut::activated,search,[this]{ search->setFocus(); search->selectAll(); });
+    connect(focusSearch,&QShortcut::activated,search,[this]{
+        // Ctrl+F 始终定位到当前页面的可见搜索框。
+        if (curse && pages->currentWidget()==curse)
+            return curse->focusSearch();
+        search->setFocus();
+        search->selectAll();
+    });
     showPage(lib.instances.isEmpty());
 }
 
 void Window::showPage(bool browse)
 {
+    followTransfer = false;
+    if (curse && pages->currentWidget()==curse) {
+        curse->leave();
+        pages->setCurrentIndex(0);
+    }
     if (state == State::Fetching && !browse)
-        installer.cancel();
+        catalogReader.cancel();
     catalog = browse;
+    hero->setScene(catalog ? Panorama::Scene::Sky : Panorama::Scene::Valley);
     picked.clear();
     library->setChecked(!catalog);
     install->setChecked(catalog);
@@ -371,12 +510,68 @@ void Window::showPage(bool browse)
         rebuild();
 }
 
+void Window::showCurseForge()
+{
+    // 离开原版目录时仅中止列表请求。安装和修复继续在原来的目标路径上执行。
+    if (state==State::Fetching)
+        catalogReader.cancel();
+    if (state!=State::Idle || (curse && pages->currentWidget()==curse))
+        return;
+    followTransfer = false;
+    if (!curse) {
+        curse = new CursePage(lib);
+        pages->addWidget(curse);
+        // 资源查询独立运行，只有实际安装和导入占用写入名额。
+        connect(curse,&CursePage::started,this,[this](const QString &name,const QString &path) {
+            beginTransfer(Transfer::Curse,name,path);
+        });
+        connect(curse,&CursePage::progress,this,&Window::updateTransfer);
+        connect(curse,&CursePage::committing,stop,&QWidget::hide);
+        connect(curse,&CursePage::finished,this,&Window::finishTransfer);
+    }
+    curse->setInstallEnabled(transfer==Transfer::None);
+    resources->setChecked(true);
+    resources->setFocus(Qt::OtherFocusReason);
+    pages->setCurrentWidget(curse);
+    const auto selected=current();
+    curse->enter(selected.path.isEmpty() ? lib.root+"/instances/"+lib.lastInstance : selected.path);
+}
+
+bool Window::canImport() const
+{
+    // 登录页、安装、启动验证和游戏运行期间均不受理拖入操作。
+    return main && stack->currentWidget()==main && (state==State::Idle || state==State::Fetching)
+        && transfer==Transfer::None;
+}
+
+void Window::dragEnterEvent(QDragEnterEvent *event)
+{
+    const auto urls=event->mimeData()->urls();
+    if (canImport() && urls.size()==1 && urls.first().isLocalFile()
+        && urls.first().toLocalFile().endsWith(".zip",Qt::CaseInsensitive))
+        event->acceptProposedAction();
+}
+
+void Window::dropEvent(QDropEvent *event)
+{
+    // 拖入和文件选择走同一套 ZIP 校验及确认流程，不接受网络 URL。
+    const auto urls=event->mimeData()->urls();
+    if (!canImport() || urls.size()!=1 || !urls.first().isLocalFile())
+        return;
+    const auto path=urls.first().toLocalFile();
+    if (!path.endsWith(".zip",Qt::CaseInsensitive) || !QFileInfo(path).isFile())
+        return;
+    showCurseForge();
+    curse->importZip(path);
+    event->acceptProposedAction();
+}
+
 void Window::fetch()
 {
     // 进入安装页才下载版本清单。启动已安装实例时仍需联网验证账号及许可。
     state = State::Fetching;
     rebuild();
-    installer.fetchVersions(lib.mirror);
+    catalogReader.fetchVersions(lib.mirror);
 }
 
 void Window::rebuild()
@@ -427,9 +622,11 @@ void Window::rebuild()
                 if (QFileInfo(inst.path).fileName() == lib.lastInstance)
                     chosen = list->count();
                 auto *row = new QListWidgetItem(inst.name,list);
-                row->setData(Qt::UserRole,i);
+                // 后台添加整合包会改变排序，列表按实例路径定位，不保存易失效的行号。
+                row->setData(Qt::UserRole,inst.path);
                 row->setData(Row::Version,inst.version);
-                row->setData(Row::Detail,inst.name.contains(inst.version) ? QString("原版") : inst.version);
+                const QString loader = CurseForge::loaderName(inst.loader);
+                row->setData(Row::Detail,inst.name.contains(inst.version) ? loader : inst.version+"  ·  "+loader);
             }
         }
         if (list->count())
@@ -437,8 +634,13 @@ void Window::rebuild()
     }
     // 单实例首屏将空间留给游戏插画和快捷目录，多实例才展示筛选工具。
     const bool single = !catalog && lib.instances.size() == 1;
+    const bool fresh = !catalog && lib.instances.isEmpty();
+    // 单实例模式只给底部目录留出一行高度，无实例时用完整画面引导选择版本。
+    auto *tray = shortcuts->parentWidget();
+    tray->setVisible(!fresh);
+    tray->setMaximumHeight(single ? 100 : QWIDGETSIZE_MAX);
+    // 多实例和版本列表平分可用高度，最大化时按窗口比例展开插画。
     shortcuts->setVisible(single);
-    hero->setMaximumHeight(single ? QWIDGETSIZE_MAX : 282);
     heading->setVisible(!catalog && !single);
     search->setVisible(!single);
     refresh->setVisible(!single);
@@ -453,7 +655,11 @@ Instance Window::current() const
 {
     if (catalog || !list->currentItem())
         return {};
-    return lib.instances.value(list->currentItem()->data(Qt::UserRole).toInt());
+    const auto path = list->currentItem()->data(Qt::UserRole).toString();
+    for (const auto &instance : std::as_const(lib.instances))
+        if (instance.path == path)
+            return instance;
+    return {};
 }
 
 void Window::selection()
@@ -463,34 +669,44 @@ void Window::selection()
     auto *row = list->currentItem();
     const bool fresh = !catalog && lib.instances.isEmpty();
 
-    // 下载和启动期间固定实例，进度取代主动作。加载列表时仍可切源或返回。
-    for (auto *b : {library,install,options,profile,source})
+    // 启动验证沿用原有保护。安装期间只限制第二个写入任务和启动正在修改的实例。
+    for (auto *b : {library,install,resources,options,profile,source})
         b->setEnabled(!locked);
     refresh->setEnabled(idle);
     list->setEnabled(!locked);
     types->setEnabled(!locked);
     search->setEnabled(!locked);
-    for (auto *b : {folder,edit,repair}) {
+    for (auto *b : {folder,edit,repair})
         b->setVisible(!catalog && row && idle);
-        b->setEnabled(idle);
-    }
-    bar->setVisible(state == State::Installing);
-    action->setVisible(state != State::Installing);
-    action->setEnabled(idle && (row || fresh));
+    const auto instance = current();
+    const bool writing = transfer!=Transfer::None;
+    repair->setEnabled(!writing && idle);
+    repair->setToolTip(writing ? "当前任务完成后可修复" : "校验并修复缺失或损坏的文件");
+    // 空实例库的主按钮只负责打开版本列表，等待后台任务时也可正常使用。
+    const bool conflict = catalog ? writing : (!fresh && row && !canLaunch(instance));
+    action->setEnabled(idle && (row || fresh) && !conflict);
+    action->setToolTip(!conflict ? QString{} : catalog ? "当前任务完成后可安装其他版本" : "此实例正在更新，完成后可启动");
     QString heroTitle = "Minecraft";
     QString detail = "Java 版";
     QString command = catalog || fresh ? "安装游戏" : "启动游戏";
+    if (fresh) {
+        heroTitle = "创建第一个实例";
+        detail = "Minecraft Java 版";
+        command = "选择版本";
+    }
     if (row && catalog) {
         picked = row->data(Row::Version).toString();
-        heroTitle += " " + picked;
-        detail += release->isChecked() ? "   /   正式版" : "   /   快照版";
+        detail = "Minecraft Java 版";
+        heroTitle = picked;
     } else if (row) {
         // 本地账号可以管理实例，启动按钮明确告知下一步需要登录。
         if (lib.accounts.first().offline())
             command = "登录微软并启动";
-        const auto inst = current();
+        const auto &inst = instance;
         heroTitle = inst.name;
         detail = inst.name.contains(inst.version) ? "Java 版" : "Minecraft   /   " + inst.version;
+        if (!inst.loader.isEmpty())
+            detail += "   /   " + CurseForge::loaderName(inst.loader) + " " + inst.loaderVersion;
         const auto key = QFileInfo(inst.path).fileName();
         if (lib.lastInstance != key && search->text().isEmpty()) {
             lib.lastInstance = key;
@@ -503,17 +719,18 @@ void Window::selection()
         command = "正在启动…";
     if (state == State::Playing)
         command = "游戏运行中";
-    title->setText(title->fontMetrics().elidedText(heroTitle,Qt::ElideRight,qBound(360, width() / 2, 660)));
-    title->setToolTip(heroTitle == title->text() ? QString{} : heroTitle);
-    subtitle->setText(detail);
-    action->setIcon(icon(catalog || fresh ? "download" : "play","#093e32"));
+    fullTitle = heroTitle;
+    fullDetail = detail;
+    fitTitle();
+    action->setIcon(icon(catalog || fresh ? "download" : "play","#282117"));
     action->setText(" " + command);
     action->setAccessibleName(command);
 }
 
 void Window::perform()
 {
-    if (state != State::Idle)
+    // 双击和回车也要遵守与按钮相同的写入冲突检查。
+    if (state != State::Idle || !action->isEnabled())
         return;
     if (!catalog && lib.instances.isEmpty())
         return showPage(true);
@@ -527,20 +744,130 @@ void Window::perform()
 
 void Window::download(bool repairing)
 {
+    // 点击前再检查一次，防止快速双击覆盖上一个任务的目标。
+    if (state!=State::Idle || transfer!=Transfer::None || !list->currentItem())
+        return;
     const auto inst = current();
-    target = repairing ? inst.path : QString{};
+    if (repairing && inst.path.isEmpty())
+        return;
     const auto entry = repairing ? QJsonObject{{"id",inst.version}}
                                  : versions.at(list->currentItem()->data(Qt::UserRole).toInt()).toObject();
-    state = State::Installing;
-    phase->setText("准备下载…");
-    progress->setRange(0,0);
-    selection();
+    const auto name = repairing ? "修复 " + inst.name : "Minecraft " + entry.value("id").toString();
+    beginTransfer(Transfer::Vanilla,name,repairing ? inst.path : QString{});
     installer.install(entry,lib.root,lib.mirror);
+}
+
+void Window::beginTransfer(Transfer kind, const QString &name, const QString &path)
+{
+    // 只记任务自己的目标。此后用户改变当前行、筛选项或下载源都不会重定向本次写入。
+    transfer = kind;
+    target = path;
+    transferName = name;
+    followTransfer = kind == Transfer::Vanilla;
+    if (curse)
+        curse->setInstallEnabled(false);
+    dismissNotice->stop();
+    transferIcon->setPixmap(icon("download","#83d9c6").pixmap(22,22));
+    progress->show();
+    stop->show();
+    bar->show();
+    updateTransfer("准备下载…",0,0);
+    selection();
+}
+
+void Window::updateTransfer(const QString &step, int done, int total)
+{
+    if (transfer == Transfer::None)
+        return;
+    // 当前阶段没有总数时使用不定进度，准备好文件清单后再显示完成数。
+    progress->setRange(0,qMax(0,total));
+    progress->setValue(done);
+    count->setVisible(total>0);
+    count->setText(total>0 ? QString("%1 / %2").arg(done).arg(total) : QString{});
+    const auto text = transferName + "   ·   " + step;
+    if (text!=phase->text()) {
+        phase->setText(text);
+        phase->setToolTip(Qt::convertFromPlainText(text));
+    }
+}
+
+void Window::finishTransfer(bool published)
+{
+    // 清除任务状态，不重置正在进行的账号验证、游戏进程或目录刷新。
+    const bool follow = published && followTransfer && state==State::Idle && stack->currentWidget()==main;
+    transfer = Transfer::None;
+    target.clear();
+    followTransfer = false;
+    if (curse) {
+        curse->setInstallEnabled(true);
+        if (published)
+            curse->refreshTargets();
+    }
+    if (!published || follow) {
+        bar->hide();
+        if (follow)
+            showPage(false);
+        else
+            selection();
+        return;
+    }
+
+    // 后台完成时保留玩家已经切换到的实例和搜索条件，避免抢走当前页面或登录流程。
+    const bool browsingResources = curse && pages->currentWidget()==curse;
+    const auto selected = browsingResources ? Instance{} : current();
+    const auto selectedId = QFileInfo(selected.path).fileName();
+    const bool restore = !selectedId.isEmpty() && selectedId!=lib.lastInstance;
+    if (restore)
+        lib.lastInstance = selectedId;
+    if (!catalog)
+        rebuild();
+    else
+        selection();
+    if (restore)
+        save();
+
+    // 已完成任务只显示短暂的成功提示，启动新任务时会先停止隐藏计时器。
+    transferIcon->setPixmap(icon("check","#83d9c6").pixmap(22,22));
+    phase->setText(transferName + "   ·   已完成");
+    phase->setToolTip(Qt::convertFromPlainText(phase->text()));
+    progress->hide();
+    count->hide();
+    stop->hide();
+    dismissNotice->start(3000);
+}
+
+void Window::cancelTransfer()
+{
+    // 根据任务来源取消，不能按当前可见页面选择下载器。
+    if (transfer==Transfer::Vanilla)
+        installer.cancel();
+    else if (transfer==Transfer::Curse && curse)
+        curse->cancel();
+}
+
+bool Window::canLaunch(const Instance &instance) const
+{
+    // 新建实例不影响现有实例。修复共享游戏版本时，同版本实例需等客户端文件写完。
+    if (instance.path.isEmpty())
+        return false;
+    if (target.isEmpty())
+        return true;
+    if (instance.path==target)
+        return false;
+    if (transfer==Transfer::Vanilla)
+        for (const auto &item : std::as_const(lib.instances))
+            if (item.path==target && item.version==instance.version)
+                return false;
+    return true;
 }
 
 void Window::play()
 {
-    // 按钮、双击及回车均从这里进入。验证期间锁定账号与实例，防止重复请求。
+    // 固定启动目标。下载完成引起的后台重扫不能改变这次微软验证对应的实例。
+    launchTarget = current();
+    if (!canLaunch(launchTarget))
+        return;
+    followTransfer = false;
     state = State::Verifying;
     selection();
     const auto &account = lib.accounts.first();
@@ -561,7 +888,8 @@ void Window::launchVerified()
         reset();
         return warn("当前玩家与已验证账号不一致，请重新登录。");
     }
-    const auto inst = current();
+    // 核验期间后台可能重扫实例库，只使用点击启动那一刻选定的实例。
+    const auto &inst = launchTarget;
     auto metadata = inst.metadata();
     if (metadata.isEmpty()) {
         reset();
@@ -587,7 +915,7 @@ void Window::sourceMenu()
     QMenu menu(this);
     auto *autoSource = menu.addAction("BMCLAPI 优先，失败回退官方");
     auto *official = menu.addAction("仅使用官方源");
-    (lib.mirror ? autoSource : official)->setIcon(icon("check","#117b5a"));
+    (lib.mirror ? autoSource : official)->setIcon(icon("check","#8fe3ce"));
     const auto chosen = menu.exec(source->mapToGlobal(QPoint(0,source->height()+4)));
     if (!chosen || (chosen == autoSource) == lib.mirror)
         return;
@@ -597,21 +925,57 @@ void Window::sourceMenu()
     showPage(true);
 }
 
+void Window::resizeEvent(QResizeEvent *event)
+{
+    QWidget::resizeEvent(event);
+    mast->setGeometry(0,0,width(),64);
+    if (profile) {
+        updateProfile();
+        fitTitle();
+    }
+}
+
+void Window::fitTitle()
+{
+    // 窗口放大后恢复完整名称。加载器版本单独测量，不把超长名称挤到小屋上。
+    const int span = qBound(340,int(width()*0.535),880);
+    auto fit = [span](QLabel *field, const QString &value) {
+        const auto visible = field->fontMetrics().elidedText(value,Qt::ElideRight,span);
+        field->setText(visible);
+        field->setToolTip(value == visible ? QString{} : value);
+    };
+    fit(title,fullTitle);
+    fit(subtitle,fullDetail);
+}
+
+void Window::updateProfile()
+{
+    // 优先给窗口按钮与三个导航项留出独立点击范围。头像在窄屏仍可打开账号菜单。
+    const auto &account = lib.accounts.first();
+    const int available = qMin(136,width()-952);
+    const auto name = available < 65 ? QString{} : " " + profile->fontMetrics().elidedText(account.name,Qt::ElideRight,available);
+    profile->setText(name);
+    profile->setToolTip(account.name+" · 切换或添加账号");
+    if (profile->property("uuid").toString() != account.uuid) {
+        profile->setProperty("uuid",account.uuid);
+        profile->setIcon(portrait(account.uuid));
+    }
+}
+
 void Window::accountMenu()
 {
+    followTransfer = false;
     QMenu menu(this);
     for (int i = 0; i < lib.accounts.size(); ++i) {
         const auto &a = lib.accounts.at(i);
         const auto text = a.name + (a.offline() ? "    本地" : "    微软");
-        auto *item = menu.addAction(i == 0 ? icon("check","#117b5a") : portrait(a.uuid),text);
+        auto *item = menu.addAction(i == 0 ? icon("check","#8fe3ce") : portrait(a.uuid),text);
         connect(item,&QAction::triggered,this,[this,i] {
             if (!i)
                 return;
             lib.accounts.move(i,0);
-            const auto &a = lib.accounts.first();
             session = {};
-            profile->setText(" " + a.name);
-            profile->setIcon(portrait(a.uuid));
+            updateProfile();
             selection();
             save();
         });
@@ -627,6 +991,7 @@ void Window::renameInstance()
     // 用名称直接修改实例配置，目录和存档位置保持不变。
     const auto inst = current();
     QInputDialog dialog(this);
+    styleDialog(dialog);
     dialog.setWindowTitle("重命名实例");
     dialog.setLabelText("实例名称");
     dialog.setTextValue(inst.name);
@@ -646,7 +1011,9 @@ void Window::renameInstance()
 
 void Window::settings()
 {
+    followTransfer = false;
     QDialog dialog(this);
+    styleDialog(dialog);
     dialog.setWindowTitle("启动器设置");
     dialog.setMinimumWidth(478);
     auto *body = new QVBoxLayout(&dialog);
@@ -725,22 +1092,25 @@ void Window::save()
 
 void Window::warn(const QString &message)
 {
-    // 文件名或远端错误都只作纯文本显示，防止被解析成 HTML。
-    QMessageBox box(QMessageBox::Warning,"KoLauncher",{},QMessageBox::Ok,this);
-    box.setTextFormat(Qt::PlainText);
-    box.setText(message);
-    box.exec();
+    notice(this,"KoLauncher",message);
 }
 
 void Window::closeEvent(QCloseEvent *event)
 {
+    // 游戏仍在运行时关闭窗口只是最小化，不中断后台任务。
     if (state == State::Playing || state == State::Starting) {
         event->ignore();
         showMinimized();
         return;
     }
-    if (state == State::Installing || state == State::Fetching)
-        installer.cancel();
+    cancelTransfer();
+    if (transfer!=Transfer::None) {
+        // 整合包已进入不可中断的提交阶段，等待实例索引写完。
+        event->ignore();
+        return;
+    }
+    if (state == State::Fetching)
+        catalogReader.cancel();
     if (state == State::Verifying)
         license.cancel();
     event->accept();

@@ -19,7 +19,7 @@ target.mkdir(parents=True, exist_ok=True)
 
 # 复制用户真正需要的 Qt 插件。使用系统自带的 Schannel 证书和 TLS 实现。
 jobs = [(args.binary.resolve(), pathlib.Path("KoLauncher.exe"))]
-for plugin in ("platforms/qwindows.dll", "tls/qschannelbackend.dll",
+for plugin in ("platforms/qwindows.dll", "tls/qschannelbackend.dll", "imageformats/qjpeg.dll",
                "networkinformation/qnetworklistmanager.dll"):
     jobs.append((sdk / "share/qt6/plugins" / plugin, pathlib.Path(plugin)))
 

@@ -25,6 +25,9 @@ struct GamePlan {
 // 解析原版清单，安装和启动都调用此函数，保证 classpath 与实际下载的平台依赖一致。
 bool makePlan(const QJsonObject &version, GamePlan &plan, QString &error);
 
+// 安装需要 Java 的加载器时，沿用启动游戏时配置的路径及平台自动探测顺序。
+QStringList loaderJavaCandidates(const QString &configured);
+
 // 只有完成正版授权的玩家才会取得游戏会话。令牌不应写入日志、实例配置或调试输出。
 struct Player {
     QString name, uuid, accessToken, xuid, clientId;

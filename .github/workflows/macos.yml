@@ -13,7 +13,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: 安装 CMake 和 Qt 构建工具
-        run: brew install cmake ninja qtbase qtsvg qtkeychain
+        run: brew install cmake ninja qtbase qtsvg qtkeychain libarchive
       - name: 生成应用包并校验临时签名
         env:
           KO_CLIENT_ID: ${{ vars.KO_CLIENT_ID }}

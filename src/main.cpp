@@ -6,7 +6,6 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QLockFile>
-#include <QMessageBox>
 #include <QScreen>
 #include <QTimer>
 #include <QStandardPaths>
@@ -31,6 +30,12 @@ private:
     bool reported = false;
 };
 
+// 数据目录或进程锁异常时主窗口还没创建，单独给出可关闭的无边框提示。
+static void startupError(const QString &message)
+{
+    Design::notice(nullptr,"KoLauncher",message);
+}
+
 int main(int argc, char **argv)
 {
     QElapsedTimer clock;
@@ -51,19 +56,19 @@ int main(int argc, char **argv)
     // 使用平台标准本地数据目录，避免把游戏文件写进只读的程序包或同步漫游目录。
     const auto root = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
     if (root.isEmpty() || !QDir().mkpath(root)) {
-        QMessageBox::critical(nullptr,"KoLauncher","无法创建启动器数据目录。");
+        startupError("无法创建启动器数据目录。");
         return 1;
     }
     // 同一数据目录只允许一个写入者，避免两个启动进程覆盖账号与共享资源。
     QLockFile lock(root + "/launcher.lock");
     lock.setStaleLockTime(0);
     if (!lock.tryLock()) {
-        QMessageBox::warning(nullptr,"KoLauncher","数据目录被占用或不可写，请检查是否已启动 KoLauncher。");
+        startupError("数据目录被占用或不可写，请检查是否已启动 KoLauncher。");
         return 1;
     }
     Library library(root);
     if (!library.error.isEmpty()) {
-        QMessageBox::critical(nullptr,"KoLauncher",library.error);
+        startupError(library.error);
         return 1;
     }
 

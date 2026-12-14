@@ -11,9 +11,9 @@ struct Account {
     static Account local(const QString &name);
 };
 
-// MMC 实例文件夹与显示名独立，同一版本可创建多个存档互不干扰的实例。
+// 每个实例可绑定一套已安装的加载器，版本来自本地安装结果，不从整合包直接读取启动参数。
 struct Instance {
-    QString path, name, version;
+    QString path, name, version, loader, loaderVersion;
     QString gameDir() const { return path + "/.minecraft"; }
     QJsonObject metadata() const;
     bool rename(const QString &title) const;
@@ -33,5 +33,6 @@ public:
     // 列表的首项始终是当前选择。配置只在用户真正修改内容时同步。
     bool save() const;
     void scan();
-    bool publish(const QJsonObject &version, QString path);
+    bool publish(const QJsonObject &version, QString path, const QString &packName = {});
+    bool recordLoader(const QString &path);
 };

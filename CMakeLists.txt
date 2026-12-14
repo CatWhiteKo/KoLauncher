@@ -10,14 +10,17 @@ if(MSVC)
 endif()
 find_package(Qt6 6.4 REQUIRED COMPONENTS Core Widgets Network Svg)
 find_package(Qt6Keychain QUIET)
+# 通过受维护的 libarchive 解析整合包 ZIP 和加载器安装包，不调用外部解压程序。
+find_package(LibArchive REQUIRED)
 
 # 将下载、账号和启动逻辑与界面解耦；上游代码直接参与编译。
 add_library(ko_core STATIC
-    src/Installer.cpp src/Microsoft.cpp src/Vanilla.cpp
+    src/Installer.cpp src/Microsoft.cpp src/LoginCallback.cpp src/Vanilla.cpp src/CursePack.cpp
+    src/ModLoader.cpp src/ForgeLoader.cpp
     third_party/mmc/settings/INIFile.cpp
     third_party/mmc/minecraft/Rule.cpp third_party/mmc/minecraft/OpSys.cpp)
 target_include_directories(ko_core PUBLIC src third_party/mmc)
-target_link_libraries(ko_core PUBLIC Qt6::Core Qt6::Network)
+target_link_libraries(ko_core PUBLIC Qt6::Core Qt6::Network PRIVATE LibArchive::LibArchive)
 
 # KoLauncher 的公共客户端 ID 可随桌面程序发布。独立构建可用 -DKO_CLIENT_ID 指定自己的注册。
 # 空的缓存值或未设置的 CI 变量均使用项目注册，避免各平台构建出无法登录的空 ID。
@@ -34,9 +37,11 @@ endif()
 target_compile_definitions(ko_core PRIVATE KO_CLIENT_ID="${KO_CLIENT_ID}")
 
 qt_add_executable(kolauncher WIN32 MACOSX_BUNDLE
-    src/main.cpp src/Window.cpp src/Design.cpp src/Library.cpp src/SignIn.cpp)
+    src/main.cpp src/Window.cpp src/WindowFrame.cpp src/Design.cpp src/Library.cpp src/SignIn.cpp
+    src/CurseForge.cpp src/CurseKey.cpp src/CursePage.cpp)
 qt_add_resources(kolauncher "scenery" PREFIX "/"
-    FILES assets/ko.svg assets/valley.png assets/launcher.qss)
+    FILES assets/ko.svg assets/valley.png assets/sky.png assets/forge.png assets/launcher.qss
+          assets/fox.svg assets/world.svg assets/chest.svg assets/camera.svg assets/book.svg)
 target_link_libraries(kolauncher PRIVATE ko_core Qt6::Widgets Qt6::Svg)
 target_compile_definitions(kolauncher PRIVATE KO_VERSION="${PROJECT_VERSION}")
 if(TARGET Qt6Keychain::Qt6Keychain)

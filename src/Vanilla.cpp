@@ -1,5 +1,6 @@
 #include "Vanilla.h"
 #include "Microsoft.h"
+#include "ModLoader.h"
 #include "../third_party/mmc/minecraft/GradleSpecifier.h"
 #include "../third_party/mmc/minecraft/Rule.h"
 
@@ -86,7 +87,7 @@ QStringList selectArguments(const QJsonArray &entries)
 
 bool makePlan(const QJsonObject &version, GamePlan &plan, QString &error)
 {
-    // 只处理现代原版的客户端入口与内嵌原生库，不执行自定义主类或加载器。
+    // 原版基础清单只允许官方客户端入口。额外加载器由独立的锁定文件验证。
     error.clear();
     plan = {};
     const auto id = version.value("id").toString();
@@ -242,6 +243,12 @@ bool buildArguments(const QJsonObject &version, const GamePlan &plan, const QStr
         }
     }
 
+    // 先验证加载器的版本、依赖和参数，随后将合并的类路径代入官方 JVM 模板。
+    QString mainClass = QStringLiteral("net.minecraft.client.main.Main");
+    QStringList loaderJvm, loaderGame;
+    if (!ModLoader::apply(root, gameDir, version, classPath, mainClass, loaderJvm, loaderGame, error))
+        return false;
+
     // 采用 JVM 自身的按需分配策略，不强制套用可选 default-user-jvm 的大额预分配。
     const auto arguments = version.value("arguments").toObject();
     const auto jvm = selectArguments(arguments.value("jvm").toArray());
@@ -251,7 +258,8 @@ bool buildArguments(const QJsonObject &version, const GamePlan &plan, const QStr
     }
     if (!logging.isEmpty())
         result << "-Dlog4j.configurationFile=" + QUrl::fromLocalFile(logging).toString(QUrl::FullyEncoded);
-    result << "net.minecraft.client.main.Main";
+    // 所有加载器 JVM 参数必须放在客户端入口前，不能混入包含访问令牌的游戏参数。
+    result << loaderJvm << mainClass;
 
     // 绑定每一个名称和占位符，防止清单把访问令牌替换到其他可见参数或路径。
     const QHash<QString, QPair<QString, QString>> values = {
@@ -289,6 +297,8 @@ bool buildArguments(const QJsonObject &version, const GamePlan &plan, const QStr
             return false;
         }
     }
+    // 追加加载器定义的游戏参数，账号与资产目录仍使用上面逐项校验的原版参数。
+    result << loaderGame;
     return true;
 }
 
@@ -370,12 +380,19 @@ bool compatibleJava(const QByteArray &properties, int major)
 QProcessEnvironment javaEnvironment()
 {
     auto environment = QProcessEnvironment::systemEnvironment();
-    for (const auto *key : {"JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "CLASSPATH"})
+    // 模组和加载器在游戏进程内运行，不得继承仅由启动器使用的下载凭据。
+    for (const auto *key : {"JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "CLASSPATH", "CURSEFORGE_API_KEY"})
         environment.remove(key);
     return environment;
 }
 
 } // namespace
+
+QStringList loaderJavaCandidates(const QString &configured)
+{
+    // Forge 安装器与启动流程共用 Java 路径探测规则，避免忽略用户对运行时的选择。
+    return javaCandidates(configured);
+}
 
 GameProcess::GameProcess(QObject *parent) : QObject(parent) {}
 

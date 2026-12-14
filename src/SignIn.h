@@ -6,6 +6,7 @@
 #include <QWidget>
 
 class QLabel;
+class QVBoxLayout;
 class QLineEdit;
 class QPushButton;
 
@@ -22,7 +23,10 @@ signals:
 private:
     void changeKind(bool offline);
     void submit();
-    void beginLogin(const QString &refreshToken = {});
+    void beginLogin(Microsoft::Method method, const QString &refreshToken = {});
+    void copyDeviceCode();
+    void openVerification();
+    void clearVerification();
     void renewToken();
     void issue(const QString &text);
 
@@ -32,7 +36,9 @@ private:
     enum class Phase { Idle, Keychain, Authorizing };
     Phase phase = Phase::Idle;
     QLineEdit *input;
-    QLabel *caption, *error;
-    QPushButton *local, *online, *proceed, *device;
+    QVBoxLayout *actions;
+    bool verifyOnly, localMode = false;
+    QLabel *heading, *caption, *error;
+    QPushButton *local, *online, *proceed, *device, *browser, *deviceLogin;
     QUrl verification;
 };

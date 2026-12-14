@@ -4,11 +4,13 @@ set -euo pipefail
 qt="$(brew --prefix qtbase)"
 svg="$(brew --prefix qtsvg)"
 keychain="$(brew --prefix qtkeychain)"
+# Homebrew 的 libarchive 使用独立前缀，从该目录读取配套头文件和动态库。
+archive="$(brew --prefix libarchive)"
 build="${1:-build-macos}"
 bundle="$build/KoLauncher.app"
 exe="$bundle/Contents/MacOS/KoLauncher"
 cmake -S . -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_PREFIX_PATH="$qt;$svg;$keychain" -DKO_CLIENT_ID="${KO_CLIENT_ID:-}"
+    -DCMAKE_PREFIX_PATH="$qt;$svg;$keychain;$archive" -DKO_CLIENT_ID="${KO_CLIENT_ID:-}"
 cmake --build "$build" --parallel
 
 # 先把系统密钥环桥接库放进应用，再交给 macdeployqt 处理 Qt Framework 和平台插件。
@@ -29,7 +31,7 @@ if [[ -n "$linked" ]]; then
 fi
 
 # 本地开发包使用临时签名，不包含 Apple 开发者证书和公证信息。
-"$qt/bin/macdeployqt" "$bundle" -always-overwrite -no-translations -libpath="$keychain/lib"
+"$qt/bin/macdeployqt" "$bundle" -always-overwrite -no-translations -libpath="$keychain/lib" -libpath="$archive/lib"
 codesign --force --deep --sign - "$bundle"
 codesign --verify --deep --strict "$bundle"
 ditto -c -k --keepParent "$bundle" "dist/KoLauncher-macOS-$(uname -m).zip"
