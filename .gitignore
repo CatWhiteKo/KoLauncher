@@ -1,3 +1,18 @@
+# 本机预览说明和插画制作笔记，保留实际参与构建的图片和图标。
+/AGENTS.md
+/assets/ARTWORK.md
+
+# 本地构建、打包与工具缓存。
+/CMakeCache.txt
+/CMakeFiles/
+/cmake_install.cmake
+/CMakeUserPresets.json
+/.ninja_deps
+/.ninja_log
+/build.ninja
+__pycache__/
+*.pyc
+.vs/
 /build*/
 /out/
 /dist/
