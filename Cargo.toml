@@ -1,0 +1,67 @@
+[package]
+name = "kolauncher"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "KoLauncher 原生桌面启动器"
+
+# 桌面和 Worker 使用不同的目标平台及构建目录，服务端依赖不进入客户端。
+[dependencies]
+anyhow = "1"
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
+base64 = "0.22"
+crc32fast = "1"
+dirs = "6"
+eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "wgpu", "x11", "wayland"] }
+flate2 = "1"
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "ico", "gif"] }
+# 两个平台均以 RFC 3339 返回发布时间，解析到同一时间轴后再判断是否有新版。
+jiff = { version = "1", default-features = false, features = ["std"] }
+keyring = { version = "3.6", features = ["windows-native", "apple-native", "sync-secret-service", "crypto-rust"] }
+md-5 = "0.10"
+open = "5"
+percent-encoding = "2"
+# 项目正文统一解析成静态段落、图片与链接，桌面端不嵌入浏览器，也不执行上游脚本。
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
+scraper = { version = "0.29", default-features = false }
+ego-tree = "0.11"
+rand = "0.8"
+rayon = "1"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots", "gzip", "system-proxy"] }
+resvg = { version = "0.45", default-features = false }
+rfd = "0.16"
+# Fabric 和 Quilt 的构建按语义版本比较，不能按字符串顺序排列 beta.9 和 beta.10。
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
+tokio = { version = "1", features = ["rt", "time", "macros"] }
+futures-util = "0.3"
+quick-xml = "0.38"
+tempfile = "3"
+# Forge 与 NeoForge 的模组描述使用 TOML。只启用读取和反序列化，复用构建工具已经锁定的版本。
+toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde"] }
+trash = "5.4.2"
+unicode-normalization = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+walkdir = "2"
+# 显式启用本机图形后端。eframe 关闭默认功能后只引入 wgpu 接口。
+wgpu = "27"
+zip = { version = "2.4", default-features = false, features = ["deflate"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_WindowsProgramming"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+strip = "debuginfo"

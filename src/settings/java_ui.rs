@@ -1,0 +1,713 @@
+//! 本机 Java 列表、手动路径、补选以及精确版本下载。浏览和选择分开，任何列表刷新都不触发自动改选。
+
+use super::{Dialog, Settings, rows, widgets};
+use crate::{
+    design::{
+        self, BG, ERROR, MINT, MUTED, OUTLINE, SELECTED, TEXT, Tone, btn, centered, face, glyph,
+        line, rect,
+    },
+    game, java,
+    job::Task,
+    library::Library,
+};
+use anyhow::{Context as _, Result};
+use eframe::egui::*;
+use std::path::PathBuf;
+
+enum Action {
+    Automatic,
+    Choose(usize),
+    Remove(usize),
+}
+
+impl Settings {
+    pub(super) fn java_page(
+        &mut self,
+        ui: &mut Ui,
+        mut area: Rect,
+        lib: &mut Library,
+        dialog: &mut Dialog,
+        busy: bool,
+    ) -> Result<()> {
+        if !dialog.metadata_error.is_empty() {
+            // 清单缺失时禁止按猜测的主版本安装、选择或执行 Java。修复实例后原窗口可直接重试。
+            let mut panel = widgets::pane(ui, area, "java-repair");
+            let mut retry = false;
+            ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(&mut panel, |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(((area.height() - 168.0) * 0.5).max(8.0));
+                        let row = widgets::slot(ui, 36.0);
+                        glyph(ui, "notice", centered(row.center(), 30.0), ERROR);
+                        ui.label(
+                            RichText::new("无法确认此实例所需的 Java 版本")
+                                .font(face(16.0, true))
+                                .color(TEXT),
+                        );
+                        ui.add(
+                            Label::new(
+                                RichText::new(&dialog.metadata_error)
+                                    .font(face(13.0, false))
+                                    .color(MUTED),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(8.0);
+                        retry = design::button(ui, "refresh", "修复后重新检查", false).clicked();
+                    });
+                });
+            if retry {
+                let instance = lib.instance(&dialog.scope).context("原实例已不存在。")?;
+                match instance
+                    .metadata()
+                    .and_then(|data| game::required_java(&data))
+                {
+                    Ok(required) => {
+                        dialog.required = required;
+                        dialog.major = required;
+                        dialog.metadata_error.clear();
+                        self.start_search(ui.ctx(), lib, true);
+                    }
+                    Err(error) => dialog.metadata_error = format!("{error:#}"),
+                }
+                ui.ctx().request_repaint();
+            }
+            return Ok(());
+        }
+        let request = dialog.request.is_some();
+        let header = rect(
+            area.left(),
+            area.top(),
+            area.width(),
+            if request { 62.0 } else { 68.0 },
+        );
+        self.java_header(ui, header, lib, dialog)?;
+        area.min.y = header.bottom();
+        if dialog.downloads {
+            return self.downloads(ui, area, lib, dialog);
+        }
+
+        // 搜索期间保留进度位置，列表行不会因查找结束而改变点击位置。
+        if (self.scanning() || dialog.verify.is_some() || self.removing())
+            && self.download.is_none()
+        {
+            widgets::progress(ui, rect(area.left(), area.top(), area.width(), 3.0), None);
+        }
+        area.min.y += 7.0;
+        // 设置页的手动路径在列表上方，补选页始终保留路径入口并放在底部。
+        if dialog.manual {
+            let y = if request {
+                area.bottom() - 42.0
+            } else {
+                area.top()
+            };
+            self.manual_path(ui, rect(area.left(), y, area.width(), 42.0), dialog);
+            if request {
+                area.max.y -= 50.0;
+            } else {
+                area.min.y += 50.0;
+            }
+        }
+        let footer = rect(area.left(), area.bottom() - 42.0, area.width(), 42.0);
+        if self.download.is_some() {
+            self.transfer(ui, footer);
+            area.max.y -= 50.0;
+        } else if request {
+            let text = format!("Java {}", dialog.required);
+            let mut button = widgets::pane(ui, footer, "request-download");
+            if self.removing() {
+                button.disable();
+            }
+            if btn(
+                &button,
+                footer,
+                "download",
+                &text,
+                "选择要安装的 Java 小版本",
+                Tone::Primary,
+            )
+            .clicked()
+            {
+                dialog.verify = None;
+                dialog.error.clear();
+                dialog.downloads = true;
+            }
+            area.max.y -= 50.0;
+        }
+        if area.height() < 40.0 {
+            return Ok(());
+        }
+        // 先按当前快照绘制，之后再修改列表。这样新增、移除和手动验证不会在迭代中改变下标。
+        let action = self.local_list(ui, area, lib, dialog, busy);
+        match action {
+            Some(Action::Automatic) => self.choose(dialog, lib, None)?,
+            Some(Action::Choose(index)) => {
+                let runtime = self.choices[index].runtime.clone();
+                if runtime.portable {
+                    self.verify(ui.ctx(), dialog, runtime.path, runtime.major);
+                } else {
+                    self.choose(dialog, lib, Some(&runtime.path))?;
+                }
+            }
+            Some(Action::Remove(index)) if !busy && !self.active() => {
+                // 先处理上次未完成的配置写回，然后重新生成本次确认涉及的实例清单。
+                self.finish_java_write(lib)?;
+                let id = self.choices[index]
+                    .managed
+                    .as_deref()
+                    .context("未找到已登记的 Java 构建。")?;
+                let receipt = self.verified.get(id).context("无法确认 Java 安装来源。")?;
+                let plan = lib
+                    .removal(id, receipt)
+                    .context("安装来源已变化，请重新检查。")?;
+                self.confirm = Some(plan);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn java_header(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        lib: &mut Library,
+        dialog: &mut Dialog,
+    ) -> Result<()> {
+        let request = dialog.request.is_some();
+        let mut left = area.left();
+        let mut right = area.right();
+        let mid = area.center().y;
+        if request {
+            let close = centered(pos2(right - 19.0, mid), 38.0);
+            if btn(ui, close, "close", "", "取消本次操作", Tone::Tab).clicked() {
+                dialog.closed = true;
+            }
+            right -= 44.0;
+        }
+        if dialog.downloads {
+            let back = centered(pos2(left + 19.0, mid), 38.0);
+            if btn(ui, back, "back", "", "返回本机 Java", Tone::Tab).clicked() {
+                dialog.downloads = false;
+            }
+            left += 43.0;
+            let refresh = centered(pos2(right - 19.0, mid), 38.0);
+            let catalog = self.catalogs.entry(dialog.major).or_default();
+            if widgets::tool(
+                ui,
+                refresh,
+                "refresh",
+                "刷新可下载的版本",
+                Tone::Tab,
+                catalog.loading.is_none(),
+            ) {
+                catalog.load(ui.ctx(), dialog.major, true);
+            }
+            right -= 46.0;
+        } else if !request {
+            let download = centered(pos2(right - 19.0, mid), 38.0);
+            if widgets::tool(
+                ui,
+                download,
+                "download",
+                "下载并安装 Java",
+                Tone::Primary,
+                !self.active(),
+            ) {
+                dialog.downloads = true;
+                dialog.verify = None;
+                dialog.error.clear();
+            }
+            right -= 44.0;
+            let refresh = centered(pos2(right - 19.0, mid), 38.0);
+            if widgets::tool(
+                ui,
+                refresh,
+                "refresh",
+                "重新查找本机 Java",
+                Tone::Tab,
+                !self.scanning() && dialog.verify.is_none(),
+            ) {
+                self.finish_java_write(lib)?;
+                self.refresh(ui.ctx(), lib);
+                dialog.reveal = true;
+            }
+            right -= 44.0;
+            let add = centered(pos2(right - 19.0, mid), 38.0);
+            if btn(
+                ui,
+                add,
+                "folderAdd",
+                "",
+                "指定本机 Java 路径",
+                if dialog.manual {
+                    Tone::Active
+                } else {
+                    Tone::Tab
+                },
+            )
+            .clicked()
+            {
+                if dialog.manual {
+                    dialog.clear_input();
+                } else {
+                    dialog.manual = true;
+                    dialog.focus_path = true;
+                }
+            }
+            right -= 50.0;
+        }
+
+        // 标题只显示当前范围需要的版本；全局下载页由分段控件切换主版本。
+        let title = match (dialog.downloads, dialog.required) {
+            (false, _) => "Java 运行环境".to_owned(),
+            (true, 0) => "下载 Java".to_owned(),
+            (true, major) => format!("下载 Java {major}"),
+        };
+        let used = line(
+            ui,
+            rect(left, area.top(), right - left, area.height()),
+            &title,
+            if request { 18.0 } else { 20.0 },
+            true,
+            TEXT,
+            Align::Min,
+        );
+        let detail = if dialog.downloads {
+            format!("Azul Zulu JRE   {}", std::env::consts::ARCH)
+        } else if request {
+            lib.instance(&dialog.scope)
+                .map(|instance| instance.label().to_owned())
+                .unwrap_or_else(|| "安装加载器".to_owned())
+        } else if dialog.required > 0 {
+            format!("需要 Java {}", dialog.required)
+        } else {
+            String::new()
+        };
+        let span = right - left - used - 12.0;
+        if !detail.is_empty() && span >= 54.0 {
+            let width = ui
+                .painter()
+                .layout_no_wrap(detail.clone(), face(12.0, true), MINT)
+                .size()
+                .x
+                + 18.0;
+            let badge = rect(left + used + 12.0, mid - 12.0, width.min(span), 24.0);
+            ui.painter().rect_filled(badge, 7, SELECTED);
+            line(
+                ui,
+                badge.shrink2(vec2(7.0, 0.0)),
+                &detail,
+                12.0,
+                true,
+                MINT,
+                Align::Center,
+            );
+            if width > span {
+                ui.interact(badge, ui.id().with("java-title-detail"), Sense::hover())
+                    .on_hover_text(detail);
+            }
+        }
+        Ok(())
+    }
+
+    fn manual_path(&mut self, ui: &mut Ui, area: Rect, dialog: &mut Dialog) {
+        let id = ui.id().with("java-path");
+        let focused = dialog.focus_path || ui.memory(|m| m.has_focus(id));
+        ui.painter().rect(
+            area,
+            10,
+            BG,
+            Stroke::new(1.0_f32, if focused { MINT } else { OUTLINE }),
+            StrokeKind::Inside,
+        );
+        let edit = rect(
+            area.left() + 12.0,
+            area.top() + 2.0,
+            area.width() - 57.0,
+            area.height() - 4.0,
+        );
+        let response = ui.place(
+            edit,
+            TextEdit::singleline(&mut dialog.path)
+                .id(id)
+                .hint_text("输入 Java 目录或程序路径，按回车确认")
+                .font(face(14.0, false))
+                .frame(false)
+                .margin(Margin::ZERO)
+                .vertical_align(Align::Center)
+                .desired_width(edit.width()),
+        );
+        if dialog.focus_path {
+            dialog.focus_path = false;
+            response.request_focus();
+        }
+        if response.changed() {
+            // 只要用户开始改写路径，旧的检查和后台下载都不能再抢走选择。
+            self.retain_current_choice(dialog);
+            dialog.verify = None;
+            dialog.picker = None;
+            dialog.error.clear();
+        }
+        if response.lost_focus()
+            && ui.input(|i| i.key_pressed(Key::Enter))
+            && !dialog.path.trim().is_empty()
+        {
+            let location = PathBuf::from(dialog.path.trim());
+            let expected = dialog.required;
+            self.verify(ui.ctx(), dialog, location, expected);
+        }
+        let pick = centered(area.right_center() - vec2(22.0, 0.0), 36.0);
+        if widgets::tool(
+            ui,
+            pick,
+            "folder",
+            "选择 Java 可执行文件",
+            Tone::Tab,
+            dialog.picker.is_none(),
+        ) {
+            dialog.verify = None;
+            dialog.picker = Some(Task::start(ui.ctx(), "选择 Java", |job| {
+                job.check()?;
+                let picker = rfd::FileDialog::new().set_title("选择 Java 可执行文件");
+                #[cfg(windows)]
+                let picker = picker.add_filter("Java", &["exe"]);
+                let selected = picker.pick_file();
+                job.check()?;
+                Ok(selected)
+            }));
+        }
+    }
+
+    fn transfer(&self, ui: &Ui, area: Rect) {
+        let Some(task) = &self.download else { return };
+        let progress = task.job.snapshot();
+        let ratio = (progress.total > 0).then(|| progress.done as f32 / progress.total as f32);
+        let mid = area.center().y;
+        glyph(
+            ui,
+            "package",
+            centered(pos2(area.left() + 12.0, mid), 19.0),
+            MINT,
+        );
+        let phase = if task.job.cancelled() {
+            "正在取消"
+        } else {
+            progress.phase.trim_end_matches(" Java")
+        };
+        let text = format!("Java {}   {phase}", self.build);
+        let label_width = (area.width() * 0.53).min(288.0);
+        let label = rect(area.left() + 30.0, area.top(), label_width, area.height());
+        let used = line(ui, label, &text, 14.0, true, TEXT, Align::Min);
+        ui.interact(label, ui.id().with("java-transfer"), Sense::hover())
+            .on_hover_text(&text);
+        let mut right = area.right();
+        if task.job.can_cancel() {
+            if btn(
+                ui,
+                centered(pos2(right - 19.0, mid), 38.0),
+                "close",
+                "",
+                "取消 Java 下载",
+                Tone::Tab,
+            )
+            .clicked()
+            {
+                task.job.cancel();
+            }
+            right -= 44.0;
+        }
+        if let Some(value) = ratio {
+            line(
+                ui,
+                rect(right - 44.0, area.top(), 44.0, area.height()),
+                &format!("{:.0}%", value * 100.0),
+                13.0,
+                false,
+                MUTED,
+                Align::Max,
+            );
+            right -= 52.0;
+        }
+        let x = label.left() + used + 10.0;
+        widgets::progress(ui, rect(x, mid - 3.0, right - x, 6.0), ratio);
+    }
+
+    /// 跟随全局只选中一行，副标题显示当前实际来源，兼容性由实例要求决定。
+    fn inherited_text(&self, lib: &Library, required: u32) -> String {
+        let Some(global) = lib.choice("") else {
+            return "自动匹配".to_owned();
+        };
+        if let Some(choice) = self
+            .choices
+            .iter()
+            .find(|v| !v.runtime.portable && java::references(global, &v.runtime.path))
+        {
+            return if choice.runtime.compatible(required) {
+                format!("Java {}   {}", choice.title(), choice.runtime.vendor)
+            } else {
+                format!("自动匹配（全局为 Java {}）", choice.title())
+            };
+        }
+        if self.checking_paths() {
+            "正在检查全局配置…".to_owned()
+        } else {
+            "全局路径不可用，启动时自动匹配".to_owned()
+        }
+    }
+
+    fn local_list(
+        &self,
+        ui: &mut Ui,
+        area: Rect,
+        lib: &Library,
+        dialog: &mut Dialog,
+        busy: bool,
+    ) -> Option<Action> {
+        let mut list = widgets::pane(ui, area, "local-java");
+        let request = dialog.request.is_some();
+        let required = dialog.required;
+        let saved = if request {
+            None
+        } else {
+            lib.choice(&dialog.scope)
+        };
+        let active = saved.and_then(|path| {
+            self.choices
+                .iter()
+                .position(|item| java::references(path, &item.runtime.path))
+        });
+        let unavailable = saved.is_some()
+            && active.is_none_or(|n| {
+                let runtime = &self.choices[n].runtime;
+                runtime.portable || !runtime.compatible(required)
+            });
+        let mut action = None;
+        let mut has_compatible = false;
+        ScrollArea::vertical()
+            .id_salt("local-java-list")
+            .auto_shrink([false, false])
+            .show(&mut list, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                if !request {
+                    let (symbol, title, detail) = if dialog.scope.is_empty() {
+                        (
+                            "automatic",
+                            "自动匹配",
+                            "根据游戏要求选择可用版本".to_owned(),
+                        )
+                    } else {
+                        ("inherit", "跟随全局", self.inherited_text(lib, required))
+                    };
+                    let row = rows::Local::plain(symbol, title, &detail, saved.is_none(), true);
+                    if row.draw(ui, &mut dialog.reveal).choose {
+                        action = Some(Action::Automatic);
+                    }
+                    // 等待核验或路径已失效时仍保留原选择，不能静默把另一版本显示为已选。
+                    if unavailable && let Some(path) = saved {
+                        let (symbol, title) = if self.checking_paths() {
+                            ("refresh", "正在检查已选 Java…")
+                        } else {
+                            ("notice", "已选 Java 不可用")
+                        };
+                        let detail = path.display().to_string();
+                        let row = rows::Local::plain(symbol, title, &detail, true, false);
+                        let mut reveal = dialog.reveal;
+                        row.draw(ui, &mut reveal);
+                        if !self.checking_paths() {
+                            dialog.reveal = false;
+                        }
+                    }
+                }
+                for (index, item) in self.choices.iter().enumerate() {
+                    let selected = active == Some(index);
+                    let compatible = item.runtime.compatible(required);
+                    if (selected && unavailable) || (required != 0 && !compatible) {
+                        continue;
+                    }
+                    has_compatible |= compatible;
+                    let removing = self
+                        .removing_plan
+                        .as_ref()
+                        .is_some_and(|p| java::references(&item.runtime.path, &p.entry));
+                    let removable = !request
+                        && item
+                            .managed
+                            .as_ref()
+                            .is_some_and(|id| self.verified.contains_key(id));
+                    let reason = if busy {
+                        "游戏、启动或安装任务正在使用 Java"
+                    } else if self.download.is_some() {
+                        "请等待 Java 安装完成"
+                    } else if self.removing() {
+                        "正在移除 Java"
+                    } else {
+                        ""
+                    };
+                    let title = format!("Java {}", item.title());
+                    let path = item.runtime.path.display().to_string();
+                    let row = rows::Local {
+                        key: &item.key,
+                        symbol: "java",
+                        title: &title,
+                        detail: &path,
+                        item: Some(item),
+                        checked: selected,
+                        enabled: compatible && !removing && !(request && self.removing()),
+                        removing,
+                        removable,
+                        reason,
+                    };
+                    let result = row.draw(ui, &mut dialog.reveal);
+                    if result.remove {
+                        action = Some(Action::Remove(index));
+                    } else if result.choose {
+                        action = Some(Action::Choose(index));
+                    }
+                }
+                if !request
+                    && !has_compatible
+                    && !unavailable
+                    && !self.scanning()
+                    && !self.active()
+                    && dialog.verify.is_none()
+                {
+                    // 空状态在列表剩余区域居中，用内容区相对坐标消除滚动偏移。
+                    let offset = ui.next_widget_position().y - ui.max_rect().top();
+                    let space = widgets::slot(ui, (area.height() - offset).max(90.0));
+                    glyph(
+                        ui,
+                        "fox",
+                        Rect::from_center_size(space.center() - vec2(0.0, 15.0), vec2(84.0, 60.0)),
+                        TEXT,
+                    );
+                    line(
+                        ui,
+                        rect(space.left(), space.center().y + 20.0, space.width(), 24.0),
+                        "未找到匹配的 Java 运行环境",
+                        14.0,
+                        false,
+                        MUTED,
+                        Align::Center,
+                    );
+                }
+            });
+        action
+    }
+
+    fn downloads(
+        &mut self,
+        ui: &mut Ui,
+        mut area: Rect,
+        lib: &mut Library,
+        dialog: &mut Dialog,
+    ) -> Result<()> {
+        let mut start = area.left();
+        let mut reset = false;
+        if dialog.required == 0 {
+            let compact = area.width() < 440.0;
+            let tab_width = if compact { 44.0 } else { 82.0 };
+            let tabs = rect(start, area.top(), tab_width * 3.0 + 12.0, 40.0);
+            ui.painter().rect_filled(tabs, 10, BG);
+            for (index, major) in [25, 21, 17].into_iter().enumerate() {
+                let slot = rect(
+                    start + 4.0 + (tab_width + 2.0) * index as f32,
+                    area.top() + 4.0,
+                    tab_width,
+                    32.0,
+                );
+                let tone = if dialog.major == major {
+                    Tone::Active
+                } else {
+                    Tone::Tab
+                };
+                let label = if compact {
+                    major.to_string()
+                } else {
+                    format!("Java {major}")
+                };
+                if btn(ui, slot, "", &label, "", tone).clicked() && dialog.major != major {
+                    dialog.major = major;
+                    dialog.filter.clear();
+                    reset = true;
+                }
+            }
+            start = tabs.right() + 12.0;
+        }
+        let filter = rect(start, area.top(), area.right() - start, 40.0);
+        reset |= design::search(
+            ui,
+            filter,
+            "release-filter",
+            &mut dialog.filter,
+            "筛选小版本或构建号",
+        )
+        .changed();
+        area.min.y += 49.0;
+
+        let catalog = self.catalogs.entry(dialog.major).or_default();
+        catalog.load(ui.ctx(), dialog.major, false);
+        if catalog.loading.is_some() {
+            widgets::progress(ui, rect(area.left(), area.top(), area.width(), 3.0), None);
+        }
+        area.min.y += 7.0;
+        if !catalog.error.is_empty() {
+            let error = rect(area.left(), area.top(), area.width(), 28.0);
+            line(ui, error, &catalog.error, 13.0, false, ERROR, Align::Min);
+            ui.interact(error, ui.id().with("catalog-error"), Sense::hover())
+                .on_hover_text(&catalog.error);
+            area.min.y += 32.0;
+        }
+        let filter = dialog.filter.trim();
+        let entries: Vec<_> = catalog
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.id().contains(filter))
+            .collect();
+        if entries.is_empty() {
+            if catalog.error.is_empty() {
+                let message = if catalog.loading.is_some() {
+                    "正在获取可用版本…"
+                } else if catalog.entries.is_empty() {
+                    "官方暂未提供适合本机的 Java 运行环境"
+                } else {
+                    "没有匹配的小版本"
+                };
+                line(ui, area, message, 14.0, false, MUTED, Align::Center);
+            }
+            return Ok(());
+        }
+
+        let mut list = widgets::pane(ui, area, "java-versions");
+        list.spacing_mut().item_spacing.y = 0.0;
+        let mut scroll = ScrollArea::vertical()
+            .id_salt(("java-catalog", dialog.major))
+            .auto_shrink([false, false]);
+        if reset {
+            scroll = scroll.vertical_scroll_offset(0.0);
+        }
+        let mut selected = None;
+        // 版本目录最多一万条，只排版视口中的行。用完整构建 ID 绑定点击，筛选不能改变下载对象。
+        scroll.show_rows(&mut list, 50.0, entries.len(), |ui, range| {
+            for index in range {
+                let (original, release) = entries[index];
+                let id = release.id();
+                let installed = self
+                    .choices
+                    .iter()
+                    .any(|item| item.managed.as_deref() == Some(id.as_str()));
+                if rows::release(ui, release, installed, original == 0) {
+                    selected = Some(release.clone());
+                }
+            }
+        });
+        if let Some(release) = selected {
+            // 上一次发布的原始凭据尚未写回时不可用新任务覆盖。
+            self.finish_java_write(lib)?;
+            self.start_install(ui.ctx(), dialog, release);
+        }
+        Ok(())
+    }
+}

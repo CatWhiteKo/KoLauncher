@@ -1,0 +1,684 @@
+//! Forge 与 NeoForge 的官方安装器、隔离目录和客户端参数。安装前后使用相同的版本约束。
+
+use super::{
+    LoaderVersion, check_kind, checked_path, download, field, file_sha1,
+    launch::{Parts, STACK_SHADOW_PAGES, classpath, native},
+    loader::numeric_version,
+    matches_file,
+    plan::Plan,
+    read_limited, required_java, sha1, valid_id,
+};
+use crate::{
+    io::{async_client, java_command, run, write_atomic, write_json},
+    java,
+    job::Job,
+    mmc,
+};
+use anyhow::{Context, Result, bail, ensure};
+use quick_xml::{Reader, events::Event};
+use regex::Regex;
+use reqwest::Client;
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeSet, HashSet},
+    fs,
+    io::{Cursor, Read},
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::LazyLock,
+    thread,
+    time::{Duration, Instant},
+};
+use tempfile::{Builder, TempDir};
+use walkdir::WalkDir;
+use zip::ZipArchive;
+
+const FORGE: &str = "https://maven.minecraftforge.net/net/minecraftforge/forge/";
+const NEO: &str = "https://maven.neoforged.net/releases/net/neoforged/neoforge/";
+const PROMOTIONS: &str =
+    "https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json";
+const PROFILE_LIMIT: u64 = 4 * 1024 * 1024;
+const JAR_LIMIT: u64 = 256 * 1024 * 1024;
+const EXTRA_LIMIT: usize = 1024;
+
+/// 版本会进入 Maven 路径。保留官方测试版后缀，禁止路径分隔符、查询串和额外进程参数。
+fn valid_number(value: &str) -> bool {
+    static VERSION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\A[0-9]{1,4}(?:\.[0-9]{1,6}){1,4}(?:-(?:alpha|beta|rc)[0-9]*)?\z")
+            .expect("固定 Forge 版本格式")
+    });
+    VERSION.is_match(value)
+}
+
+/// Forge 构建包含完整游戏版本和连字符。NeoForge 的前缀按两代官方编号规则精确匹配。
+fn build_prefix(mc: &str, forge: bool) -> Option<String> {
+    if !valid_number(mc) || mc.contains('-') {
+        // 安装器只支持正式游戏版本，不能把某个快照映射到同名正式版的加载器。
+        return None;
+    }
+    if forge {
+        return Some(format!("{mc}-"));
+    }
+    match numeric_version(mc)?.as_slice() {
+        // 1.20.1 使用另一套旧仓库坐标 net.neoforged:forge，不能交给当前的 neoforge 安装器。
+        [1, minor] if *minor >= 21 => Some(format!("{minor}.0.")),
+        [1, minor, patch] if (*minor, *patch) >= (20, 2) => Some(format!("{minor}.{patch}.")),
+        // 年号版的第三段是 Minecraft 热修复号，第四段才是加载器构建号。26.1 不包含 26.1.2。
+        [year, update] if *year >= 26 => Some(format!("{year}.{update}.0.")),
+        [year, update, patch] if *year >= 26 => Some(format!("{year}.{update}.{patch}.")),
+        _ => None,
+    }
+}
+
+/// 保留 Forge 的自动安装语义。先取官方 recommended，再取 latest，测试版不能自动入选。
+async fn forge_preferred(client: &Client, mc: &str) -> Result<Option<String>> {
+    let bytes = download::loader(client, PROMOTIONS, PROFILE_LIMIT).await?;
+    let body: Value = serde_json::from_slice(&bytes)?;
+    let promos = body["promos"]
+        .as_object()
+        .context("Forge 推荐版本目录无效。")?;
+    Ok(["recommended", "latest"]
+        .into_iter()
+        .filter_map(|key| promos.get(&format!("{mc}-{key}"))?.as_str())
+        .find(|version| valid_number(version) && !version.contains('-'))
+        .map(str::to_owned))
+}
+
+/// 比较构建号时按十进制分段，避免把 47.4.9 排在 47.4.28 前。同一构建依次为正式版、RC、Beta、Alpha。
+const STABLE: u8 = 3;
+
+fn build_key(raw: &str, prefix: &str, forge: bool) -> Option<(Vec<u32>, u8, u32, String)> {
+    let tail = raw.strip_prefix(prefix)?;
+    let version = if forge { tail } else { raw };
+    if !valid_number(version) {
+        // 例如 26.1.0.0-alpha.1+snapshot-1 只适用于特定快照，不能显示在正式游戏版本下。
+        return None;
+    }
+    let (base, suffix) = version.split_once('-').unwrap_or((version, ""));
+    if !forge && tail.split('-').next()?.contains('.') {
+        return None;
+    }
+    let split = suffix
+        .find(|c: char| c.is_ascii_digit())
+        .unwrap_or(suffix.len());
+    let (label, number) = suffix.split_at(split);
+    let stage = match label {
+        "" => STABLE,
+        "rc" => 2,
+        "beta" => 1,
+        "alpha" => 0,
+        _ => return None,
+    };
+    let rank = if number.is_empty() {
+        0
+    } else {
+        number.parse().ok()?
+    };
+    Some((numeric_version(base)?, stage, rank, version.to_owned()))
+}
+
+/// 只读取目标 Maven 组件的 metadata/versioning/versions/version。错误页或截断的 XML 不能视为无可用版本。
+fn catalog(xml: &[u8], prefix: &str, forge: bool) -> Result<Vec<LoaderVersion>> {
+    let (group, artifact) = if forge {
+        ("net.minecraftforge", "forge")
+    } else {
+        ("net.neoforged", "neoforge")
+    };
+    let mut reader = Reader::from_str(std::str::from_utf8(xml)?);
+    let (mut group_ok, mut artifact_ok, mut has_builds) = (false, false, false);
+    let mut depth = 0usize;
+    let mut builds = BTreeSet::new();
+    loop {
+        match reader.read_event()? {
+            Event::Start(tag) => match (depth, tag.name().as_ref()) {
+                (0, b"metadata") | (1, b"versioning") | (2, b"versions") => depth += 1,
+                (1, b"groupId") => group_ok = reader.read_text(tag.name())?.trim() == group,
+                (1, b"artifactId") => {
+                    artifact_ok = reader.read_text(tag.name())?.trim() == artifact
+                }
+                (3, b"version") => {
+                    let value = reader.read_text(tag.name())?;
+                    has_builds |= !value.trim().is_empty();
+                    if let Some(key) = build_key(value.trim(), prefix, forge) {
+                        builds.insert(key);
+                    }
+                }
+                _ => {
+                    // latest 和 release 指向整个 Maven 项目，可能属于另一个游戏版本，不能用于推荐。
+                    reader.read_to_end(tag.name())?;
+                }
+            },
+            Event::End(_) => {
+                depth = depth.checked_sub(1).context("加载器版本目录结构无效。")?;
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    ensure!(
+        depth == 0 && group_ok && artifact_ok && has_builds,
+        "加载器版本目录不完整或组件不匹配。"
+    );
+    Ok(builds
+        .into_iter()
+        .rev()
+        .map(|(_, stage, _, version)| LoaderVersion {
+            version,
+            recommended: false,
+            preview: stage != STABLE,
+        })
+        .collect())
+}
+
+/// 空集合表示该游戏没有兼容构建，网络和清单错误由调用者展示。仅含测试版时必须等待用户主动选择。
+pub(super) async fn versions(client: &Client, mc: &str, forge: bool) -> Result<Vec<LoaderVersion>> {
+    let Some(prefix) = build_prefix(mc, forge) else {
+        return Ok(Vec::new());
+    };
+    let repository = if forge { FORGE } else { NEO };
+    let xml = download::loader(
+        client,
+        &format!("{repository}maven-metadata.xml"),
+        PROFILE_LIMIT,
+    )
+    .await?;
+    let mut list = catalog(&xml, &prefix, forge)?;
+    if let Some(latest) = list.iter().position(|item| !item.preview) {
+        // 官方推荐也必须出现在当前游戏版本的构建目录里，推荐记录滞后时再取最高稳定版。
+        let preferred = if forge {
+            forge_preferred(client, mc).await?
+        } else {
+            None
+        };
+        let selected = preferred
+            .as_deref()
+            .and_then(|wanted| {
+                list.iter()
+                    .position(|item| !item.preview && item.version == wanted)
+            })
+            .unwrap_or(latest);
+        list[selected].recommended = true;
+    }
+    Ok(list)
+}
+
+/// 整合包明确指定版本时不会进入自动选择。Forge 继续只查官方推荐接口，NeoForge 共用可选列表。
+async fn recommended(client: &Client, mc: &str, forge: bool) -> Result<String> {
+    if forge {
+        return forge_preferred(client, mc)
+            .await?
+            .context("没有适用于当前游戏版本的 Forge 稳定版。");
+    }
+    versions(client, mc, false)
+        .await?
+        .into_iter()
+        .find(|item| item.recommended)
+        .map(|item| item.version)
+        .context("没有适用于当前游戏版本的 NeoForge 稳定版。")
+}
+
+/// 只读取已验摘要安装器的根目录 version.json，不把任意 ZIP 路径展开到磁盘。
+fn client_profile(bytes: &[u8]) -> Result<Value> {
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).context("无法打开 Forge 安装器。")?;
+    let entry = archive
+        .by_name("version.json")
+        .context("加载器安装器缺少客户端配置。")?;
+    let size = entry.size();
+    ensure!(
+        entry.is_file() && (1..=PROFILE_LIMIT).contains(&size),
+        "加载器客户端配置异常。"
+    );
+    let mut raw = Vec::with_capacity(size as usize);
+    entry.take(size + 1).read_to_end(&mut raw)?;
+    ensure!(raw.len() as u64 == size, "加载器客户端配置长度不符。");
+    Ok(serde_json::from_slice(&raw)?)
+}
+
+/// 不从整合包接收任何 URL，使用已校验的版本号构建官方安装器地址，再从同源取得预期摘要。
+async fn fetch(mc: &str, loader: &str, version: &str) -> Result<(String, Vec<u8>, Value)> {
+    let client = async_client()?;
+    let forge = loader == "forge";
+    let version = if version.is_empty() {
+        recommended(&client, mc, forge).await?
+    } else {
+        version.to_owned()
+    };
+    ensure!(valid_number(&version), "加载器版本格式无效。");
+    let repository = if forge { FORGE } else { NEO };
+    let coordinate = if forge {
+        format!("{mc}-{version}")
+    } else {
+        version.clone()
+    };
+    let address = format!("{repository}{coordinate}/{loader}-{coordinate}-installer.jar");
+    let expected = download::maven_sha1(&client, &address).await?;
+    let installer = download::loader(&client, &address, 64 * 1024 * 1024).await?;
+    ensure!(
+        sha1(&installer)? == expected,
+        "官方加载器安装器 SHA-1 校验失败。"
+    );
+    let profile = client_profile(&installer)?;
+    check_entry(&profile, mc, loader, &version)?;
+    Ok((version, installer, profile))
+}
+
+/// 安装前验证嵌入的配置，启动前再验证同一份锁定配置。主类只能选用对应客户端的入口。
+fn check_entry<'a>(profile: &'a Value, mc: &str, loader: &str, version: &str) -> Result<&'a str> {
+    let expected = match loader {
+        "forge" => format!("{mc}-forge-{version}"),
+        "neoforge" => format!("neoforge-{version}"),
+        _ => bail!("加载器名称无效。"),
+    };
+    let main = field(profile, "mainClass")?;
+    ensure!(
+        valid_number(mc)
+            && valid_number(version)
+            && profile["id"] == expected
+            && profile["inheritsFrom"] == mc
+            && (main == "cpw.mods.bootstraplauncher.BootstrapLauncher"
+                || (loader == "forge" && main == "net.minecraftforge.bootstrap.ForgeBootstrap")
+                || (loader == "neoforge" && main == "net.neoforged.fml.startup.Client")),
+        "加载器版本、客户端入口与当前游戏不匹配。"
+    );
+    Ok(main)
+}
+
+/// 启动安装器前重新核验 Java 主版本和架构，避免长时间下载后执行已被替换的程序。
+fn run_installer(java: &Path, work: &Path, major: u32, job: &Job) -> Result<()> {
+    let runtime = java::probe(java, job)?;
+    ensure!(runtime.compatible(major), "所选 Java {major} 已不可用。");
+    job.check()?;
+    let mut command = java_command(&runtime.path);
+    for variable in ["HOME", "APPDATA", "LOCALAPPDATA", "USERPROFILE"] {
+        command.env(variable, work);
+    }
+    let mut child = command
+        .current_dir(work)
+        .arg("-Djava.awt.headless=true")
+        .arg(format!("-Duser.home={}", native(work)?))
+        .args(["-jar", "installer.jar", "--installClient"])
+        .arg(work)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("无法启动加载器安装程序，请检查 Java 设置。")?;
+
+    // 官方安装器负责生成补丁。取消时只终止此次任务创建的进程，待其退出后再释放临时目录。
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                ensure!(
+                    status.success(),
+                    "官方加载器安装失败（{status}），请检查 Java 和 Maven 站点连接。"
+                );
+                return job.check();
+            }
+            Ok(None) => {}
+            Err(reason) => {
+                // 无法确认进程状态时也先回收自己的安装器，防止它继续写入即将释放的临时目录。
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(reason).context("读取加载器安装进程状态失败。");
+            }
+        }
+        if job.cancelled() || start.elapsed() >= Duration::from_secs(20 * 60) {
+            child.kill()?;
+            child.wait()?;
+            job.check()?;
+            bail!("加载器安装超时。");
+        }
+        thread::sleep(Duration::from_millis(120));
+    }
+}
+
+/// Java 安装器只获得空白启动器档案及本次原版客户端的副本，不能直接改写共享游戏目录。
+pub(super) fn prepare(
+    root: &Path,
+    config: &Path,
+    mc: &str,
+    loader: &str,
+    version: &str,
+    java: &Path,
+    job: &Job,
+) -> Result<TempDir> {
+    ensure!(
+        valid_number(mc) && (version.is_empty() || valid_number(version)),
+        "Forge 或 NeoForge 版本无效。"
+    );
+    let instance = config.parent().context("无法定位实例配置目录。")?;
+    let bytes = read_limited(
+        &checked_path(instance, "version.json", false)?,
+        PROFILE_LIMIT,
+    )?;
+    let vanilla: Value = serde_json::from_slice(&bytes)?;
+    ensure!(vanilla["id"] == mc, "加载器与本机游戏版本不一致。");
+    let plan = Plan::parse(&vanilla)?;
+    let major = required_java(&vanilla)?;
+    let client_path = format!("versions/{mc}/{mc}.jar");
+    let client = plan
+        .files
+        .iter()
+        .find(|file| file.path == client_path)
+        .context("找不到原版客户端。")?;
+    let size = client.size.context("原版客户端大小无效。")?;
+    let source = checked_path(root, &client_path, false)?;
+    ensure!(
+        source.metadata()?.len() == size,
+        "游戏文件缺失或已损坏，请先修复。"
+    );
+
+    let title = if loader == "forge" {
+        "Forge"
+    } else {
+        "NeoForge"
+    };
+    job.progress(&format!("获取 {title} 官方安装器"), 0, 0);
+    let (version, installer, profile) = run(job, fetch(mc, loader, version))?;
+    job.check()?;
+
+    // 安装器和生成物使用同一磁盘上的独立目录，只有验证通过的依赖目录进入最终运行位置。
+    let forge_root = checked_path(root, "forge", true)?;
+    fs::create_dir_all(&forge_root)?;
+    let staging = Builder::new().prefix(".install-").tempdir_in(&forge_root)?;
+    let work = staging.path();
+    write_atomic(&work.join("launcher_profiles.json"), br#"{"profiles":{}}"#)?;
+    write_atomic(&work.join(format!("versions/{mc}/{mc}.json")), &bytes)?;
+    let copy = work.join(&client_path);
+    fs::copy(source, &copy)?;
+    ensure!(
+        matches_file(&copy, size, &client.sha1, job)?,
+        "原版客户端校验失败，请修复实例。"
+    );
+    write_atomic(&work.join("installer.jar"), &installer)?;
+    drop(installer);
+    job.progress(&format!("安装 {title} {version} 并应用客户端补丁"), 0, 0);
+    run_installer(java, work, major, job)?;
+
+    // 发布前按真正的启动规则验证所有依赖和参数。失败时保留先前的加载器配置。
+    job.progress(&format!("校验 {title} 客户端依赖"), 0, 0);
+    let output = Builder::new()
+        .prefix("ko-")
+        .rand_bytes(6)
+        .tempdir_in(&forge_root)?;
+    let runtime = output
+        .path()
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("无法编码加载器目录名。")?;
+    fs::rename(
+        checked_path(work, "libraries", true)?,
+        output.path().join("libraries"),
+    )?;
+    let mut lock = json!({"minecraft":mc,"loader":loader,"version":version,"runtime":runtime,"profile":profile});
+    let mut parts = Parts::default();
+    apply(root, mc, &lock, &mut parts, job)?;
+    // 某些版本只在安装阶段生成补丁客户端，运行时由加载器通过 libraryDirectory 查找。
+    // 它们未出现在 version.json 的类路径中，应另行记账，不能直接追加到 JVM 类路径。
+    lock["generated"] = generated_jars(&output.path().join("libraries"), &parts.classpath, job)?;
+    job.check()?;
+    write_json(config, &lock)?;
+    // 运行时目录是本轮新建的，所有权与外层实例一起提交。旧实例和共享原版目录从不参与回收。
+    Ok(output)
+}
+
+/// 仅扫描本次通过校验的官方安装器独占目录。不进入游戏实例、模组目录或既有的 Forge 运行目录。
+fn generated_jars(base: &Path, declared: &[PathBuf], job: &Job) -> Result<Value> {
+    let mut records = Vec::new();
+    job.progress("记录加载器补丁文件", 0, 0);
+    for item in WalkDir::new(base)
+        .follow_root_links(false)
+        .sort_by_file_name()
+    {
+        job.check()?;
+        let item = item.context("无法读取加载器安装结果。")?;
+        let path = item.path();
+        let directory = item.file_type().is_dir();
+        check_kind(path, directory)?;
+        if directory
+            || declared.iter().any(|file| file == path)
+            || !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+        {
+            continue;
+        }
+        // 锁定相对于 libraries 的路径。和启动时一样逐级拒绝链接、目录穿越和特殊设备路径。
+        let relative = path
+            .strip_prefix(base)?
+            .to_str()
+            .context("加载器补丁路径无法编码。")?;
+        let relative = relative.replace(std::path::MAIN_SEPARATOR, "/");
+        let size = path.metadata()?.len();
+        ensure!(
+            records.len() < EXTRA_LIMIT
+                && (1..=JAR_LIMIT).contains(&size)
+                && checked_path(base, &relative, false)? == path,
+            "加载器补丁数量、路径或大小异常。"
+        );
+        let sha1 = file_sha1(path, size, job)?.context("记录摘要时加载器补丁已变化。")?;
+        records.push(json!({"path":relative, "size":size, "sha1":sha1}));
+    }
+    Ok(Value::Array(records))
+}
+
+/// 已经记录补丁的实例必须重验这些文件。没有该记录时仍按官方清单核验，不能把磁盘现状当成可信基线。
+fn verify_generated(lock: &Value, base: &Path, job: &Job) -> Result<()> {
+    let Some(records) = lock.get("generated") else {
+        return Ok(());
+    };
+    let records = records
+        .as_array()
+        .filter(|items| items.len() <= EXTRA_LIMIT)
+        .context("加载器补丁记录无效。")?;
+    for (index, item) in records.iter().enumerate() {
+        job.check()?;
+        job.progress("校验加载器补丁", index, records.len());
+        let relative = field(item, "path")?;
+        let size = item["size"].as_u64().context("加载器补丁缺少长度。")?;
+        let path = checked_path(base, relative, false)?;
+        ensure!(
+            path.extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("jar"))
+                && (1..=JAR_LIMIT).contains(&size)
+                && matches_file(&path, size, field(item, "sha1")?, job)?,
+            "加载器补丁 {relative} 缺失或校验失败，请修复实例。"
+        );
+    }
+    if !records.is_empty() {
+        job.progress("校验加载器补丁", records.len(), records.len());
+    }
+    Ok(())
+}
+
+/// 恢复官方坐标，逐个核验实际 JAR。不能将未声明的本地文件加入模块路径。
+fn dependencies(profile: &Value, base: &Path, job: &Job) -> Result<Vec<PathBuf>> {
+    let libs = profile["libraries"]
+        .as_array()
+        .context("加载器缺少依赖列表。")?;
+    ensure!(
+        (1..=256).contains(&libs.len()),
+        "加载器依赖清单为空或过大。"
+    );
+    let mut paths = Vec::with_capacity(libs.len());
+    let mut seen = HashSet::new();
+    job.progress("校验加载器依赖", 0, libs.len());
+    for library in libs {
+        job.check()?;
+        let name = field(library, "name")?;
+        let (relative, _) = mmc::gradle(name)?;
+        let artifact = &library["downloads"]["artifact"];
+        let hash = field(artifact, "sha1")?.to_ascii_lowercase();
+        let size = artifact["size"]
+            .as_u64()
+            .context("Forge 依赖缺少文件大小。")?;
+        let path = checked_path(base, &relative, false)?;
+        ensure!(
+            artifact["path"] == relative
+                && seen.insert(relative.to_ascii_lowercase())
+                && (1..=JAR_LIMIT).contains(&size)
+                && matches_file(&path, size, &hash, job)?,
+            "加载器依赖缺失或校验失败，{name}。"
+        );
+        paths.push(path);
+        job.progress("校验加载器依赖", paths.len(), libs.len());
+    }
+    Ok(paths)
+}
+
+/// 限定为客户端启动目标、游戏版本和加载器信息。游戏账号、令牌以及目录仍由原版参数负责。
+fn game_arguments(args: &Value, mc: &str, version: &str) -> Result<Vec<String>> {
+    // 以键值对为单位解析，尾部没有配对的参数必须整体拒绝。
+    let (pairs, remainder) = args["game"]
+        .as_array()
+        .context("加载器缺少客户端参数。")?
+        .as_chunks::<2>();
+    ensure!(
+        (1..=16).contains(&pairs.len()) && remainder.is_empty(),
+        "加载器游戏参数不完整。"
+    );
+    let mut result = Vec::new();
+    let mut seen = HashSet::new();
+    for [key, value] in pairs {
+        let key = key.as_str().context("加载器参数名无效。")?;
+        let value = value.as_str().context("加载器参数值无效。")?;
+        let valid = match key {
+            "--fml.neoForgeVersion" | "--fml.forgeVersion" => value == version,
+            "--fml.fmlVersion" | "--fml.neoFormVersion" | "--fml.mcpVersion" => {
+                value.len() <= 96 && valid_id(value)
+            }
+            "--fml.mcVersion" => value == mc,
+            "--fml.forgeGroup" => matches!(value, "net.minecraftforge" | "net.neoforged"),
+            "--launchTarget" => matches!(value, "forgeclient" | "forge_client" | "neoforgeclient"),
+            _ => false,
+        };
+        ensure!(
+            valid && seen.insert(key),
+            "此加载器版本包含尚未支持的游戏参数。"
+        );
+        result.extend([key.to_owned(), value.to_owned()]);
+    }
+    Ok(result)
+}
+
+/// 允许官方模块开放列表，拒绝主类、额外代理以及未经校验的类路径。
+pub(super) fn jvm_arguments(
+    args: &Value,
+    mc: &str,
+    base: &Path,
+    paths: &[PathBuf],
+) -> Result<Vec<String>> {
+    static NAMES: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\A-D(?:ignoreList|mergeModules)=[a-zA-Z0-9_.+,-]{1,4096}\z")
+            .expect("固定模块名格式")
+    });
+    let Some(items) = args.get("jvm") else {
+        return Ok(Vec::new());
+    };
+    let list = items.as_array().context("加载器 JVM 参数无效。")?;
+    ensure!(list.len() <= 64, "加载器 JVM 参数过多。");
+    let mut iter = list.iter();
+    let mut result = Vec::new();
+    while let Some(item) = iter.next() {
+        let key = item
+            .as_str()
+            .context("加载器 JVM 选项不是字符串。")?
+            .replace("${version_name}", mc);
+        if matches!(
+            key.as_str(),
+            "-Djava.net.preferIPv6Addresses=system"
+                | "-XX:+UseCompactObjectHeaders"
+                | STACK_SHADOW_PAGES
+                | "-Dfml.pluginLayerLibraries="
+                | "-Dfml.gameLayerLibraries="
+        ) || NAMES.is_match(&key)
+        {
+            result.push(key);
+            continue;
+        }
+        if key == "-DlibraryDirectory=${library_directory}" {
+            result.push(format!("-DlibraryDirectory={}", native(base)?));
+            continue;
+        }
+        let value = iter
+            .next()
+            .and_then(Value::as_str)
+            .context("加载器 JVM 选项缺少参数。")?;
+        let argument = match (key.as_str(), value) {
+            ("-p" | "--module-path", _) => {
+                let mut modules = Vec::new();
+                for item in value.split("${classpath_separator}") {
+                    // Windows 安装器可能写入本机分隔符。统一成相对路径格式后仍须逐项匹配已校验的 JAR。
+                    #[cfg(windows)]
+                    let item = item.replace('\\', "/");
+                    let relative = item
+                        .strip_prefix("${library_directory}/")
+                        .context("加载器模块路径无效。")?;
+                    let path = checked_path(base, relative, false)?;
+                    ensure!(paths.contains(&path), "未找到已验证的模块依赖。");
+                    modules.push(path);
+                }
+                classpath(&modules)?
+            }
+            (
+                "--add-opens",
+                "java.base/java.util.jar=cpw.mods.securejarhandler"
+                | "java.base/java.lang.invoke=cpw.mods.securejarhandler"
+                | "java.base/java.lang.invoke=ALL-UNNAMED",
+            )
+            | (
+                "--add-exports",
+                "java.base/sun.security.util=cpw.mods.securejarhandler"
+                | "jdk.naming.dns/com.sun.jndi.dns=java.naming",
+            )
+            | ("--add-modules", "ALL-MODULE-PATH") => value.to_owned(),
+            _ => bail!("加载器包含尚未支持的 JVM 参数。"),
+        };
+        result.extend([key, argument]);
+    }
+    Ok(result)
+}
+
+/// 比较 Maven 的组名和组件名，忽略末尾的版本目录及文件名。
+fn component<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+    path.strip_prefix(root).ok()?.parent()?.parent()
+}
+
+pub(super) fn apply(
+    root: &Path,
+    mc: &str,
+    lock: &Value,
+    parts: &mut Parts,
+    job: &Job,
+) -> Result<()> {
+    let runtime = field(lock, "runtime")?;
+    ensure!(
+        runtime
+            .strip_prefix("ko-")
+            .is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric())),
+        "加载器运行目录标识无效。"
+    );
+    let profile = &lock["profile"];
+    let version = field(lock, "version")?;
+    let main = check_entry(profile, mc, field(lock, "loader")?, version)?;
+    let base = checked_path(root, &format!("forge/{runtime}/libraries"), true)?;
+    let mut libraries = dependencies(profile, &base, job)?;
+    verify_generated(lock, &base, job)?;
+    parts.game = game_arguments(&profile["arguments"], mc, version)?;
+    parts.jvm = jvm_arguments(&profile["arguments"], mc, &base, &libraries)?;
+
+    // 加载器的同名组件优先，移除原版列表中的其他版本，避免模块重复加载。
+    let vanilla = root.join("libraries");
+    let replacements: HashSet<&Path> = libraries
+        .iter()
+        .filter_map(|path| component(path, &base))
+        .collect();
+    parts
+        .classpath
+        .retain(|path| component(path, &vanilla).is_none_or(|key| !replacements.contains(key)));
+    libraries.append(&mut parts.classpath);
+    parts.classpath = libraries;
+    parts.main = main.to_owned();
+    Ok(())
+}

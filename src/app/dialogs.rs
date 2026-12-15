@@ -1,0 +1,613 @@
+//! 弹窗只处理确认、补齐和错误。下载、解压、身份验证均由对应工作线程执行。
+use super::*;
+use super::{browser::bytes_text, home::loader_title};
+
+pub(super) fn modal(key: &str) -> Modal {
+    Modal::new(Id::new(key)).frame(
+        Frame::new()
+            .fill(PANEL)
+            .inner_margin(Margin::same(22))
+            .stroke(Stroke::new(1.0_f32, OUTLINE))
+            .corner_radius(15),
+    )
+}
+
+/// 只在创建新实例时显示。保留原始版本或项目标题，输入框为空时沿用这个标题。
+pub(super) fn instance_name_field(ui: &mut Ui, name: &mut String, default: &str) -> bool {
+    let (_, area) = ui.allocate_space(vec2(ui.available_width(), 40.));
+    let id = ui.id().with("new-instance-name");
+    let focused = ui.memory(|memory| memory.has_focus(id));
+    // 留出独立的铅笔图标区域，长名称在输入框内横向滚动，不挤占右侧边距。
+    ui.painter().rect(
+        area,
+        10,
+        Color32::from_rgb(20, 41, 53),
+        Stroke::new(1.0_f32, if focused { MINT } else { OUTLINE }),
+        StrokeKind::Inside,
+    );
+    glyph(
+        ui,
+        "edit",
+        centered(area.left_center() + vec2(20., 0.), 18.),
+        MUTED,
+    );
+    let field = Rect::from_min_max(area.min + vec2(36., 2.), area.max - vec2(12., 2.));
+    ui.place(
+        field,
+        TextEdit::singleline(name)
+            .id(id)
+            .font(face(15., false))
+            .hint_text("自定义实例名称（可选）")
+            .frame(false)
+            .margin(Margin::ZERO)
+            .vertical_align(Align::Center)
+            .desired_width(field.width()),
+    )
+    .on_hover_text(format!("留空使用 {default}"));
+    // 与重命名共用校验。超长输入保留原文供修改，不能截断后直接安装。
+    if let Err(error) = Instance::creation_name(name, default) {
+        ui.colored_label(ERROR, error.to_string());
+        return false;
+    }
+    true
+}
+
+impl Launcher {
+    pub(super) fn dropped(&mut self, ctx: &Context) {
+        let paths = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|item| item.path.clone())
+                .collect::<Vec<_>>()
+        });
+        if paths.is_empty() {
+            return;
+        }
+        if let Some(manual) = self.manual.front() {
+            // 手动补齐优先接收拖入内容。清单外的文件不会被复制或上传。
+            manual.add(paths);
+            return;
+        }
+        if self.login.is_some()
+            || self.before_download.is_some()
+            || self.preview.is_some()
+            || self.loader_picker.is_some()
+            || self.mod_dialog_active()
+            || self.remove.is_some()
+            || self.rename.is_some()
+            || self.transfer.is_some()
+        {
+            return;
+        }
+        if paths.len() == 1
+            && paths[0]
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+        {
+            self.local_zip(paths[0].clone());
+        } else {
+            self.warn("请一次拖入一个 CurseForge ZIP 文件。");
+        }
+    }
+
+    pub(super) fn dialogs(&mut self, ctx: &Context) {
+        if self.closing {
+            return;
+        }
+        if let Some(text) = self.warnings.front() {
+            let result = modal("notice").show(ctx, |ui| {
+                ui.set_width(390.);
+                ui.horizontal(|ui| {
+                    let (area, _) = ui.allocate_exact_size(Vec2::splat(24.), Sense::hover());
+                    glyph(ui, "notice", area, AMBER);
+                    ui.label(RichText::new("KoLauncher").font(face(18., true)));
+                });
+                ui.add_space(4.);
+                ScrollArea::vertical().max_height(210.).show(ui, |ui| {
+                    ui.add(Label::new(text).wrap().selectable(true));
+                });
+                ui.add_space(5.);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    button(ui, "", "确定", true).clicked()
+                })
+                .inner
+            });
+            if result.inner
+                || result.should_close()
+                || ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter))
+            {
+                self.warnings.pop_front();
+            }
+        } else if let Some(request) = self.manual.front().cloned() {
+            self.missing_files(ctx, &request);
+        } else if self.mod_dialog_active() {
+            self.mod_dialog(ctx);
+        } else if self.remove.is_some() {
+            self.confirm_removal(ctx);
+        } else if self.rename.is_some() {
+            self.rename_dialog(ctx);
+        } else if self.before_download.is_some() {
+            self.confirm_download(ctx);
+        } else if self.preview.is_some() {
+            self.confirm_preview(ctx);
+        } else if self.loader_picker.is_some() {
+            self.choose_loader(ctx);
+        } else if self.login.is_none()
+            && self.transfer.is_none()
+            && ctx.input(|i| !i.raw.hovered_files.is_empty())
+        {
+            // 只在窗口接收拖入时显示目标，平时不重复占用主界面空间。
+            let area = ctx.content_rect().shrink(14.);
+            let painter = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("drop")));
+            painter.rect(
+                area,
+                14,
+                Color32::from_rgba_unmultiplied(12, 35, 41, 224),
+                Stroke::new(2.0_f32, MINT),
+                StrokeKind::Inside,
+            );
+            painter.text(
+                area.center(),
+                Align2::CENTER_CENTER,
+                "松开以预览整合包",
+                face(22., true),
+                TEXT,
+            );
+        }
+    }
+
+    fn rename_dialog(&mut self, ctx: &Context) {
+        let Some((instance, name, focus)) = &mut self.rename else {
+            return;
+        };
+        let mut cancel = false;
+        let mut confirm = false;
+        let dialog = modal("rename").show(ctx, |ui| {
+            ui.set_width(360.);
+            ui.label(RichText::new("重命名实例").font(face(18., true)));
+            let edit = ui.add(
+                TextEdit::singleline(name)
+                    .desired_width(f32::INFINITY)
+                    .margin(Margin::symmetric(10, 8)),
+            );
+            if std::mem::take(focus) {
+                edit.request_focus();
+                if let Some(mut state) = TextEdit::load_state(ctx, edit.id) {
+                    use eframe::egui::text::{CCursor, CCursorRange};
+                    state.cursor.set_char_range(Some(CCursorRange::two(
+                        CCursor::new(0),
+                        CCursor::new(name.chars().count()),
+                    )));
+                    state.store(ctx, edit.id);
+                }
+            }
+            let validation = Instance::validate_name(name);
+            if let Err(message) = &validation {
+                ui.colored_label(ERROR, message.to_string());
+            }
+            let valid = validation.is_ok();
+            confirm = valid && edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_enabled_ui(valid, |ui| {
+                    confirm |= button(ui, "", "确定", true).clicked();
+                });
+                cancel = button(ui, "", "取消", false).clicked();
+            });
+        });
+        if cancel || dialog.should_close() {
+            self.rename = None;
+            return;
+        }
+        if confirm {
+            if name.trim() == instance.name {
+                self.rename = None;
+                return;
+            }
+            // 确认时再次核对占用，不能让后台操作继续写入已经改名的旧路径。
+            let item = instance.clone();
+            let title = name.trim().to_owned();
+            if !self.can_move_instance(&item) {
+                self.warn("请先关闭该实例的游戏和设置，等待相关任务完成后再改名。");
+                return;
+            }
+            let result = self.lib.rename_instance(&item, &title);
+            if let Some(id) = self.report(result) {
+                // 已结束游戏的日志也随目录迁移，清除仍持有旧目录的资源查询。
+                if let Some(console) = self.consoles.remove(&item.id) {
+                    self.consoles.insert(id.clone(), console);
+                }
+                if let Some(view) = self.log_view.as_mut().filter(|v| v.id == item.id) {
+                    view.id.clone_from(&id);
+                }
+                self.sources.retain(|_, source| !source.targets(&item.id));
+                // 清除针对旧名称的检索，改名排序后仍滚动到同一个实例。
+                self.filter.clear();
+                self.catalog.reset_scroll = true;
+                self.select_instance(&id);
+                self.rename = None;
+                self.instances_changed();
+            }
+        }
+    }
+
+    fn confirm_download(&mut self, ctx: &Context) {
+        let Some((project, release)) = &self.before_download else {
+            return;
+        };
+        let mut accept = false;
+        let mut cancel = false;
+        let dialog = modal("download-zip").show(ctx, |ui| {
+            ui.set_width(410.);
+            let name = &project.name;
+            ui.add(Label::new(RichText::new(name).font(face(19., true))).truncate())
+                .on_hover_text(name);
+            let info = release.size().map_or_else(
+                || "CurseForge".to_owned(),
+                |n| format!("CurseForge   ·   {}", bytes_text(n)),
+            );
+            ui.colored_label(MUTED, info);
+            ui.add(Label::new(release.file_name()).truncate())
+                .on_hover_text(release.file_name());
+            ui.add_space(5.);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                accept = button(ui, "download", "下载并预览", true).clicked();
+                cancel = button(ui, "", "取消", false).clicked();
+            });
+        });
+        // 下载只为读取清单。选装文件和最终发布仍需用户在内容预览中选择和确认。
+        if cancel || dialog.should_close() {
+            self.before_download = None;
+        } else if accept && let Some((project, release)) = self.before_download.take() {
+            self.prepare_pack(project, release, None, None, String::new());
+        }
+    }
+
+    fn confirm_preview(&mut self, ctx: &Context) {
+        let Some(current) = self.preview.as_mut() else {
+            return;
+        };
+        if let Some(done) = Task::take(&mut current.loading) {
+            match done {
+                Ok(files) => current.choices = files,
+                Err(e) => current.error = format!("{e:#}"),
+            }
+        }
+        let mut accept = false;
+        let mut cancel = false;
+        let dialog = modal("preview").show(ctx, |ui| {
+            ui.set_width(432.);
+            let package = current.pack.kind == Kind::Pack;
+            ui.add(Label::new(RichText::new(&current.pack.name).font(face(19., true))).truncate())
+                .on_hover_text(&current.pack.name);
+            let pack = &current.pack;
+            let mut details = vec![format!("Minecraft {}", pack.mc)];
+            if !pack.loader.is_empty() {
+                details.push(
+                    format!("{} {}", loader_title(&pack.loader), pack.loader_version)
+                        .trim()
+                        .to_owned(),
+                );
+            }
+            if !pack.version.is_empty() {
+                details.push(pack.version.clone());
+            }
+            ui.add(Label::new(RichText::new(details.join("   ·   ")).color(MUTED)).truncate());
+            // 在线整合包、本地 ZIP 和目录导入共用此处。给现有实例添加内容时不提供改名入口。
+            let valid_name = !package
+                || instance_name_field(ui, &mut current.pack.instance_name, &current.pack.name);
+            let pack = &current.pack;
+            if let Some(inst) = &current.target {
+                ui.add(Label::new(format!("安装到  {}", inst.label())).truncate())
+                    .on_hover_text(inst.path.display().to_string());
+                match pack.kind {
+                    Kind::Mod => {
+                        if inst.loader.is_empty() {
+                            ui.label(format!(
+                                "将为原版实例安装 {} 和模组所需的依赖。",
+                                loader_title(&pack.loader)
+                            ));
+                        } else {
+                            ui.label("同时安装此模组所需的依赖。");
+                        }
+                    }
+                    Kind::Shader => {
+                        ui.label("光影需在游戏中通过兼容的渲染模组启用。");
+                    }
+                    _ => {}
+                }
+            } else {
+                // 预览显示真实清单数量。导入已有实例时明确排除原存档和账号。
+                let summary = if pack.source == Source::AtLauncher {
+                    format!("复制 {} 个文件，不含存档", pack.required)
+                } else {
+                    let mut parts = vec![];
+                    if pack.required > 0 {
+                        parts.push(format!("{} 个必要文件", pack.required));
+                    }
+                    if pack.overlays() > 0 {
+                        parts.push(format!("{} 个配置包", pack.overlays()));
+                    }
+                    if pack.source != Source::CurseForge && pack.optional > 0 {
+                        parts.push(format!("跳过 {} 个可选文件", pack.optional));
+                    }
+                    parts.join("   ·   ")
+                };
+                if !summary.is_empty() {
+                    ui.add(Label::new(summary).wrap());
+                }
+            }
+            if pack.source == Source::CurseForge && pack.optional > 0 && packs::proxy_ready() {
+                choices(ui, current);
+            }
+            let picked = current.chosen.iter().copied().collect::<Vec<_>>();
+            let blocked = !packs::proxy_ready() && current.pack.requires_proxy(&picked);
+            ui.add_space(3.);
+            if blocked {
+                ui.colored_label(
+                    ERROR,
+                    "此包需要核对远程文件，当前未配置 CurseForge 目录服务。",
+                );
+            } else if matches!(current.pack.kind, Kind::Pack | Kind::Mod) {
+                ui.add(
+                    Label::new(
+                        RichText::new("模组和加载器可以运行第三方代码，请确认来源可信。")
+                            .size(13.)
+                            .color(MUTED),
+                    )
+                    .wrap(),
+                );
+            }
+            ui.add_space(5.);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !blocked {
+                    let local = current.pack.source == Source::AtLauncher;
+                    let action = if local {
+                        "导入为新实例"
+                    } else if package {
+                        "安装为新实例"
+                    } else {
+                        "安装"
+                    };
+                    let ready =
+                        valid_name && (!self.settings.removing() || !current.pack.needs_java());
+                    ui.add_enabled_ui(ready, |ui| {
+                        accept = button(
+                            ui,
+                            if local { "folderAdd" } else { "download" },
+                            action,
+                            true,
+                        )
+                        .clicked();
+                    });
+                }
+                cancel = button(ui, "", if blocked { "关闭" } else { "取消" }, false).clicked();
+            });
+        });
+        if cancel || dialog.should_close() {
+            self.preview = None;
+        } else if accept && let Some(confirmation) = self.preview.take() {
+            let result = self.install_pack(confirmation);
+            self.report(result);
+        }
+    }
+
+    fn missing_files(&mut self, ctx: &Context, request: &packs::Manual) {
+        let matched = request.matched().into_iter().collect::<HashSet<_>>();
+        let left = request
+            .files
+            .iter()
+            .filter(|f| !matched.contains(&f.sha1))
+            .collect::<Vec<_>>();
+        let mut cancel = false;
+        let dialog = modal("manual").show(ctx, |ui| {
+            let total = request.files.len();
+            ui.set_width(520.);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("补齐缺失文件").font(face(19., true)));
+                ui.colored_label(MINT, format!("{} / {total}", total - left.len()));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    cancel = icon(ui, "close", "取消安装").clicked();
+                    if !left.is_empty()
+                        && icon(ui, "download", "打开下一组未匹配的下载页，每次最多五个").clicked()
+                    {
+                        let group =
+                            Id::new(("manual-group", request.files.first().map(|f| &f.sha1)));
+                        // 以固定清单位置轮转，上一批被识别后不会把下一批向前跳过。
+                        let start =
+                            ctx.data(|d| d.get_temp::<usize>(group)).unwrap_or_default() % total;
+                        let mut next = start;
+                        let mut opened = 0;
+                        for row in (start..total).chain(0..start) {
+                            let file = &request.files[row];
+                            if matched.contains(&file.sha1) {
+                                continue;
+                            }
+                            self.open_site(&file.website);
+                            next = (row + 1) % total;
+                            opened += 1;
+                            if opened == 5 {
+                                break;
+                            }
+                        }
+                        ctx.data_mut(|d| d.insert_temp(group, next));
+                    }
+                });
+            });
+            ui.colored_label(MUTED, "点击文件前往 CurseForge 下载，全部匹配后自动继续。");
+            ui.add(
+                ProgressBar::new((total - left.len()) as f32 / total.max(1) as f32)
+                    .fill(MINT)
+                    .desired_height(4.),
+            );
+            let status = request.status();
+            if !status.is_empty() {
+                ui.add(Label::new(RichText::new(&status).size(13.).color(MINT)).truncate())
+                    .on_hover_text(status);
+            }
+            let max = (ctx.content_rect().height() - 275.).clamp(80., 345.);
+            ScrollArea::vertical()
+                .max_height(max)
+                .show_rows(ui, 43., total, |ui, rows| {
+                    for i in rows {
+                        let item = &request.files[i];
+                        let found = matched.contains(&item.sha1);
+                        let (area, r) =
+                            ui.allocate_exact_size(vec2(ui.available_width(), 43.), Sense::click());
+                        if r.hovered() {
+                            ui.painter().rect_filled(area, 8, HOVER);
+                        }
+                        glyph(
+                            ui,
+                            if found { "check" } else { "package" },
+                            centered(area.left_center() + vec2(17., 0.), 19.),
+                            if found { MINT } else { AMBER },
+                        );
+                        line(
+                            ui,
+                            rect(area.left() + 36., area.top(), area.width() - 155., 43.),
+                            &item.name,
+                            14.,
+                            false,
+                            TEXT,
+                            Align::Min,
+                        );
+                        line(
+                            ui,
+                            rect(area.right() - 110., area.top(), 103., 43.),
+                            &bytes_text(item.size),
+                            13.,
+                            false,
+                            MUTED,
+                            Align::Max,
+                        );
+                        if !found
+                            && r.on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(&item.name)
+                                .clicked()
+                        {
+                            self.open_site(&item.website);
+                        }
+                    }
+                });
+            ui.horizontal(|ui| {
+                let (area, r) =
+                    ui.allocate_exact_size(vec2(ui.available_width() - 52., 48.), Sense::click());
+                ui.painter().rect(
+                    area,
+                    10,
+                    SELECTED,
+                    Stroke::new(1.0_f32, if r.hovered() { MINT } else { OUTLINE }),
+                    StrokeKind::Inside,
+                );
+                line(
+                    ui,
+                    area,
+                    "拖入文件或点击选择",
+                    14.,
+                    false,
+                    MINT,
+                    Align::Center,
+                );
+                if r.on_hover_cursor(CursorIcon::PointingHand).clicked()
+                    && let Some(paths) = rfd::FileDialog::new().pick_files()
+                {
+                    request.add(paths);
+                }
+                if icon(ui, "folderAdd", "临时添加下载目录").clicked()
+                    && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                {
+                    request.add(vec![dir]);
+                }
+            });
+        });
+        if cancel || dialog.should_close() {
+            request.cancel();
+        }
+    }
+}
+
+fn choices(ui: &mut Ui, current: &mut Confirmation) {
+    // 只在主动展开时查询可选文件。未展开或核对失败时仍能安装全部必需文件。
+    let available = current.choices.iter().filter(|item| item.available).count();
+    let total = if current.choices.is_empty() {
+        current.pack.optional
+    } else {
+        available
+    };
+    ui.horizontal(|ui| {
+        let title = format!("可选文件     {} / {total}", current.chosen.len());
+        if button(
+            ui,
+            if current.expanded { "down" } else { "forward" },
+            &title,
+            false,
+        )
+        .clicked()
+        {
+            current.expanded = !current.expanded;
+            if current.expanded && current.choices.is_empty() && current.loading.is_none() {
+                current.error.clear();
+                let pack = current.pack.clone();
+                current.loading = Some(Task::start(ui.ctx(), "获取可选文件", move |job| {
+                    packs::choices(&pack, job)
+                }));
+            }
+        }
+        if current.expanded && available > 0 {
+            let all = available == current.chosen.len();
+            if icon(
+                ui,
+                if all { "reset" } else { "check" },
+                if all {
+                    "取消全选"
+                } else {
+                    "全选可用文件"
+                },
+            )
+            .clicked()
+            {
+                current.chosen.clear();
+                if !all {
+                    current
+                        .chosen
+                        .extend(current.choices.iter().filter(|v| v.available).map(|v| v.id));
+                }
+            }
+        }
+    });
+    if !current.expanded {
+        return;
+    }
+    if current.loading.is_some() {
+        ui.spinner();
+        return;
+    }
+    if !current.error.is_empty() {
+        ui.colored_label(ERROR, &current.error);
+        return;
+    }
+    // 小窗口中为名称框和校验提示留足高度，展开可选文件时确认按钮仍需可见。
+    let height = (ui.ctx().content_rect().height() - 416.).clamp(80., 240.);
+    ScrollArea::vertical().max_height(height).show_rows(
+        ui,
+        30.,
+        current.choices.len(),
+        |ui, rows| {
+            for i in rows {
+                let file = &current.choices[i];
+                ui.style_mut().wrap_mode = Some(TextWrapMode::Truncate);
+                let mut checked = current.chosen.contains(&file.id);
+                let row = ui.add_enabled(file.available, Checkbox::new(&mut checked, &file.name));
+                if row.changed() {
+                    if checked {
+                        current.chosen.insert(file.id);
+                    } else {
+                        current.chosen.remove(&file.id);
+                    }
+                }
+                row.on_hover_text(&file.name);
+            }
+        },
+    );
+}

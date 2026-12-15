@@ -1,0 +1,217 @@
+//! 本机文件读写、网络和子进程的公共约束。
+use anyhow::{Context, Result, ensure};
+use reqwest::{Client, blocking, redirect::Policy};
+use serde_json::Value;
+use std::{
+    fs,
+    io::{Read, Write},
+    path::Path,
+    process::Command,
+    time::Duration,
+};
+
+pub const MAX_CONFIG: u64 = 8 * 1024 * 1024;
+const USER_AGENT: &str = concat!(
+    "KoLauncher/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://github.com/CatWhiteKo/KoLauncher)"
+);
+
+pub fn regular(meta: &fs::Metadata) -> bool {
+    // Windows 的目录联接同样可能跨出用户指定的位置，不能只检查符号链接类型。
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes()
+            & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT
+            != 0
+        {
+            return false;
+        }
+    }
+    !meta.is_symlink()
+}
+
+pub fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
+    // 同时限制元数据与实际读取长度，以防文件在读取期间被换成超大文件。
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        regular(&meta) && meta.is_file() && meta.len() <= limit,
+        "文件类型或大小异常。"
+    );
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= limit, "读取内容超过大小上限。");
+    Ok(bytes)
+}
+
+/// 在线项目配图和本地模组图标共享格式、尺寸与内存上限。只按实际内容识别格式。
+pub fn decode_image(data: &[u8], thumbnail: bool) -> Result<image::DynamicImage> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format()?;
+    ensure!(
+        matches!(
+            reader.format(),
+            Some(
+                image::ImageFormat::Png
+                    | image::ImageFormat::Jpeg
+                    | image::ImageFormat::WebP
+                    | image::ImageFormat::Gif
+            )
+        ),
+        "项目图片格式不支持。"
+    );
+    let mut limits = image::Limits::default();
+    let bound = if thumbnail { 2048 } else { 4096 };
+    limits.max_image_width = Some(bound);
+    limits.max_image_height = Some(bound);
+    limits.max_alloc = Some(if thumbnail { 32 } else { 72 } * 1024 * 1024);
+    reader.limits(limits);
+    let source = reader.decode()?;
+    let (w, h) = (source.width(), source.height());
+    ensure!(w > 0 && h > 0, "项目图片尺寸无效。");
+    Ok(source)
+}
+
+pub fn read_json(path: &Path) -> Result<Value> {
+    let bytes =
+        read_limited(path, MAX_CONFIG).with_context(|| format!("无法读取 {}", path.display()))?;
+    serde_json::from_slice(&bytes)
+        .with_context(|| format!("JSON 文件无效，位置为 {}", path.display()))
+}
+
+/// 目录发布为单次不覆盖的同盘改名。即使用户在检查后新建了同名空目录，也绝不能被覆盖。
+pub fn move_directory(home: &Path, destination: &Path) -> Result<()> {
+    #[cfg(windows)]
+    let success = {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::MoveFileW;
+        let wide = |path: &Path| {
+            path.as_os_str()
+                .encode_wide()
+                .chain([0])
+                .collect::<Vec<_>>()
+        };
+        let from = wide(home);
+        let to = wide(destination);
+        // SAFETY: 两个 UTF-16 路径都在本函数内生成并追加 NUL，调用期间均有效；MoveFileW 不覆盖既有目录。
+        unsafe { MoveFileW(from.as_ptr(), to.as_ptr()) != 0 }
+    };
+    #[cfg(unix)]
+    let success = {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let from = CString::new(home.as_os_str().as_bytes())?;
+        let to = CString::new(destination.as_os_str().as_bytes())?;
+        #[cfg(target_os = "linux")]
+        // SAFETY: 使用两个有效绝对路径和不覆盖标志，不需要目录描述符，不保存指针。
+        unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                from.as_ptr(),
+                libc::AT_FDCWD,
+                to.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            ) == 0
+        }
+        #[cfg(target_os = "macos")]
+        // SAFETY: CString 保证指针有效且路径不含嵌入零字节，RENAME_EXCL 禁止覆盖既有目标。
+        unsafe {
+            libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) == 0
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            anyhow::bail!("此系统不支持禁止覆盖的目录移动。");
+        }
+    };
+    if !success {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(())
+}
+
+pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    // 同目录写临时文件，完成并同步后再替换目标；失败时保留原有文件。
+    let parent = path.parent().context("无法定位目标文件夹。")?;
+    fs::create_dir_all(parent)?;
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        ensure!(regular(&meta) && meta.is_file(), "目标不是常规文件。");
+    }
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    file.write_all(data)?;
+    file.as_file().sync_all()?;
+    file.persist(path)
+        .with_context(|| format!("无法提交 {}", path.display()))?;
+    Ok(())
+}
+
+pub fn write_json(path: &Path, value: &Value) -> Result<()> {
+    let data = serde_json::to_vec(value)?;
+    ensure!(
+        data.len() as u64 <= MAX_CONFIG,
+        "配置超过 8 MiB，未替换原文件。"
+    );
+    write_atomic(path, &data)
+}
+
+pub fn client() -> Result<blocking::Client> {
+    // 登录、目录和下载按任务隔离，禁止自动跟随重定向，避免票据跟随地址转发。
+    Ok(blocking::Client::builder()
+        .user_agent(USER_AGENT)
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
+        .build()?)
+}
+
+pub fn async_client() -> Result<Client> {
+    // 大文件仅限制连接和连续等待时间，传输持续有进度时不受固定总时长限制。
+    Ok(Client::builder()
+        .user_agent(USER_AGENT)
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(60))
+        .build()?)
+}
+
+pub fn java_command(path: &Path) -> Command {
+    // 始终直接启动指定入口，清除可能覆盖用户 JVM 设置的环境参数。
+    let mut cmd = Command::new(path);
+    for key in [
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "CLASSPATH",
+        "CURSEFORGE_API_KEY",
+    ] {
+        cmd.env_remove(key);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW，避免探测时反复弹出控制台。
+    }
+    cmd
+}
+
+/// Java 与游戏共用的可取消异步入口。丢弃未完成的网络 Future 即可停止连接和临时文件写入。
+pub fn run<T>(
+    job: &crate::job::Job,
+    work: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    job.check()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        tokio::select! {
+            biased;
+            _ = async {
+                while !job.cancelled() {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                }
+            } => anyhow::bail!("任务已取消。"),
+            result = work => result,
+        }
+    })
+}

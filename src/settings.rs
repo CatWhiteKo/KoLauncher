@@ -1,0 +1,840 @@
+//! 非模态设置窗口与 Java 补选。配置按实例目录标识绑定，窗口之间共享一次本机搜索、
+//! 每个主版本的在线清单、一个下载任务和一份回收凭据队列，不共享编辑草稿或等待中的回复。
+
+mod frame;
+mod java_ui;
+mod jvm;
+mod rows;
+mod widgets;
+
+use crate::{
+    game,
+    java::{self, Release, Runtime},
+    job::{Job, Task},
+    library::{Library, Removal},
+};
+use anyhow::{Context as _, Result, ensure};
+use eframe::egui::{self, Id, LayerId, Order};
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver, Sender},
+};
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    #[default]
+    Java,
+    Jvm,
+    Curse,
+}
+
+/// 请求和设置分开建模。新游戏或整合包未发布时没有实例标识，不能把它的选择误写成全局配置。
+struct Request {
+    reply: Sender<PathBuf>,
+    job: Job,
+}
+
+#[derive(Default)]
+struct Dialog {
+    serial: u64,
+    scope: String,
+    required: u32,
+    metadata_error: String,
+    request: Option<Request>,
+    page: Page,
+    draft: Option<jvm::Draft>,
+    downloads: bool,
+    major: u32,
+    filter: String,
+    manual: bool,
+    // 路径被改写后，即使用户再次清空了输入框，原下载也不能替本次补选决定运行时。
+    manual_choice: bool,
+    focus_path: bool,
+    path: String,
+    verify: Option<Task<Runtime>>,
+    verify_revision: u64,
+    picker: Option<Task<Option<PathBuf>>>,
+    directory: Option<Task<Option<PathBuf>>>,
+    error: String,
+    reveal: bool,
+    closed: bool,
+}
+
+impl Dialog {
+    fn id(&self) -> Id {
+        Id::new(("java-settings", self.serial))
+    }
+
+    fn waiting(&self) -> bool {
+        self.request
+            .as_ref()
+            .is_some_and(|request| !request.job.cancelled())
+    }
+
+    /// 结束时释放发送端。等待者只会收到这次明确选定的绝对路径，关闭后不会复活旧请求。
+    fn respond(&mut self, path: &Path) {
+        if let Some(request) = self.request.take()
+            && !request.job.cancelled()
+        {
+            let _ = request.reply.send(path.to_owned());
+        }
+        self.closed = true;
+    }
+
+    fn clear_input(&mut self) {
+        self.verify = None;
+        self.picker = None;
+        self.manual = self.request.is_some();
+        self.focus_path = false;
+        self.path.clear();
+        self.error.clear();
+    }
+}
+
+/// 下载由设置发起时，关窗后仍可写回原范围。补选发起的下载只能完成仍在等待的那一次请求。
+enum Destination {
+    Scope(String),
+    Request { serial: u64, scope: String },
+}
+
+/// 后台文件操作成功与偏好保存是两个阶段。保存暂时失败时，只重试已经取得的原始凭据或回收结果。
+enum JavaWrite {
+    Register { receipt: String, id: String },
+    FinishRemoval { moved: bool, plan: Removal },
+}
+
+/// 常规探测与便携扫描各有进度和代数。补选页已完成常规探测，只启动只读扫描；
+/// 此时打开设置可以单独补上系统探测，不重启正在遍历磁盘的任务。
+struct Search {
+    task: Option<Task<()>>,
+    found: Receiver<Runtime>,
+    revision: u64,
+}
+
+impl Search {
+    fn start(ctx: &egui::Context, revision: u64, paths: Option<Vec<PathBuf>>) -> Self {
+        let (send, found) = mpsc::channel();
+        let wake = ctx.clone();
+        let task = Some(Task::start(ctx, "正在查找 Java", move |job| {
+            // 首个程序就绪就唤醒界面，不等最慢的 JVM 或磁盘遍历结束。
+            let emit = |runtime| {
+                if send.send(runtime).is_ok() {
+                    wake.request_repaint();
+                }
+            };
+            if let Some(paths) = paths {
+                java::discover(&paths, job, emit)
+            } else {
+                java::discover_portable(job, emit)
+            }
+        }));
+        Self {
+            task,
+            found,
+            revision,
+        }
+    }
+
+    fn running(&self) -> bool {
+        self.task.is_some()
+    }
+}
+
+#[derive(Default)]
+struct Catalog {
+    entries: Vec<Release>,
+    loading: Option<Task<Vec<Release>>>,
+    error: String,
+    loaded: bool,
+}
+
+impl Catalog {
+    fn load(&mut self, ctx: &egui::Context, major: u32, refresh: bool) {
+        if self.loading.is_some() || (!refresh && (self.loaded || !self.error.is_empty())) {
+            return;
+        }
+        self.error.clear();
+        self.loading = Some(Task::start(ctx, "正在获取 Java 版本", move |job| {
+            java::releases(major, job)
+        }));
+    }
+
+    fn poll(&mut self) {
+        let Some(result) = Task::take(&mut self.loading) else {
+            return;
+        };
+        // 分页失败保留上一次完整清单。服务端有效的空数组则真正清空旧结果。
+        match result {
+            Ok(entries) => {
+                self.entries = entries;
+                self.loaded = true;
+            }
+            Err(error) => {
+                eprintln!("Java 清单查询失败，{error:#}");
+                self.error = format!("{error:#}");
+            }
+        }
+    }
+}
+
+/// 本机程序按版本数值、受管构建和真实路径稳定排序，显示和交互均使用相同的键。
+struct Choice {
+    key: String,
+    runtime: Runtime,
+    managed: Option<String>,
+    version: Vec<u32>,
+    build: u32,
+}
+
+impl Choice {
+    fn new(runtime: Runtime) -> Self {
+        let key = java::path_key(&runtime.path);
+        let managed = if runtime.portable {
+            None
+        } else {
+            runtime.managed_id()
+        };
+        // 补丁段和构建号分别排序。不能把 21.0.1+12 的构建号误作高于 21.0.1.1 的第四段补丁。
+        let label = managed.as_deref().unwrap_or(&runtime.version);
+        let version = label
+            .split(['-', '+'])
+            .next()
+            .unwrap_or_default()
+            .split(['.', '_'])
+            .map_while(|part| part.parse().ok())
+            .collect();
+        let build = label
+            .split_once('+')
+            .and_then(|(_, n)| n.split('-').next()?.parse().ok())
+            .unwrap_or(0);
+        Self {
+            key,
+            runtime,
+            managed,
+            version,
+            build,
+        }
+    }
+
+    fn title(&self) -> &str {
+        self.managed.as_deref().unwrap_or(&self.runtime.version)
+    }
+}
+
+#[derive(Default)]
+pub struct Settings {
+    dialogs: Vec<Dialog>,
+    serial: u64,
+    choices: Vec<Choice>,
+    standard: Option<Search>,
+    portable: Option<Search>,
+    revision: u64,
+    changed_at: HashMap<String, u64>,
+    catalogs: BTreeMap<u32, Catalog>,
+    download: Option<Task<(Runtime, Option<String>)>>,
+    build: String,
+    destination: Option<Destination>,
+    queue: VecDeque<String>,
+    inspection: Option<Task<(String, String, u64)>>,
+    verified: HashMap<String, String>,
+    confirm: Option<Removal>,
+    removal: Option<Task<()>>,
+    removing_plan: Option<Removal>,
+    pending_write: Option<JavaWrite>,
+}
+
+impl Settings {
+    /// 全局与每个实例各至多一个窗口。再次触发只置顶，不丢弃当前页和输入中的参数。
+    pub fn open(&mut self, ctx: &egui::Context, lib: &Library, id: &str) -> Result<()> {
+        if let Some(current) = self
+            .dialogs
+            .iter()
+            .find(|d| d.request.is_none() && d.scope == id && !d.closed)
+        {
+            ctx.move_to_top(LayerId::new(Order::Middle, current.id()));
+            ctx.request_repaint();
+            return Ok(());
+        }
+        // 组件损坏时只禁用依赖版本清单的 Java 操作。其余设置及实例目录仍可打开，以便玩家修复。
+        let required = if id.is_empty() {
+            Ok(0)
+        } else {
+            let instance = lib.instance(id).context("原实例已不存在。")?;
+            instance
+                .metadata()
+                .and_then(|value| game::required_java(&value))
+        };
+        self.push(ctx, lib, id, required, None);
+        Ok(())
+    }
+
+    /// 自动匹配无结果时由启动或加载器任务调用。多个任务即使针对同一实例也分别持有自己的回复。
+    pub fn request(
+        &mut self,
+        ctx: &egui::Context,
+        lib: &Library,
+        id: &str,
+        major: u32,
+        reply: Sender<PathBuf>,
+        job: Job,
+    ) {
+        if !job.cancelled() {
+            self.push(ctx, lib, id, Ok(major), Some(Request { reply, job }));
+        }
+    }
+
+    fn push(
+        &mut self,
+        ctx: &egui::Context,
+        lib: &Library,
+        id: &str,
+        required: Result<u32>,
+        request: Option<Request>,
+    ) {
+        let (required, major, metadata_error) = match required {
+            Ok(required) => {
+                self.start_search(ctx, lib, request.is_none());
+                (
+                    required,
+                    if required == 0 { 25 } else { required },
+                    String::new(),
+                )
+            }
+            // 这里的 0 仅表示尚无版本，页面由错误态拦截，不能进入全局版的下载选择。
+            Err(error) => (0, 0, format!("{error:#}")),
+        };
+        self.serial += 1;
+        let dialog = Dialog {
+            serial: self.serial,
+            scope: id.to_owned(),
+            required,
+            major,
+            metadata_error,
+            manual: request.is_some(),
+            focus_path: request.is_some(),
+            request,
+            reveal: true,
+            ..Dialog::default()
+        };
+        ctx.move_to_top(LayerId::new(Order::Middle, dialog.id()));
+        self.dialogs.push(dialog);
+        ctx.request_repaint();
+    }
+
+    fn start_search(&mut self, ctx: &egui::Context, lib: &Library, standard: bool) {
+        if self.portable.is_none() {
+            self.portable = Some(Search::start(ctx, self.revision, None));
+        }
+        if standard && self.standard.is_none() {
+            self.standard = Some(Search::start(ctx, self.revision, Some(lib.locations())));
+        }
+    }
+
+    pub fn removing(&self) -> bool {
+        self.removal.is_some()
+    }
+
+    /// 删除实例前核对所有仍可能读写该实例配置的窗口和任务。全局页、其他实例和只读扫描互不阻塞。
+    pub fn uses_instance(&self, id: &str) -> bool {
+        if id.is_empty() {
+            return false;
+        }
+        // 补选关闭或任务取消时不再写回。普通设置即使停在 JVM 页，也可能仍有待提交草稿。
+        if self.dialogs.iter().any(|dialog| {
+            !dialog.closed && dialog.scope == id && (dialog.request.is_none() || dialog.waiting())
+        }) {
+            return true;
+        }
+        // 设置窗口关闭后下载仍能完成，不能让它把路径写回已删除的实例。
+        if self.download.is_some()
+            && matches!(
+                &self.destination,
+                Some(Destination::Scope(scope) | Destination::Request { scope, .. }) if scope == id
+            )
+        {
+            return true;
+        }
+        // Java 移除确认包含直接指定和跟随全局的两组实例。连同写入失败后等待重试的快照一起检查。
+        let affected = |plan: &Removal| {
+            plan.direct
+                .iter()
+                .chain(&plan.inherited)
+                .any(|item| item == id)
+        };
+        self.confirm.as_ref().is_some_and(affected)
+            || self.removing_plan.as_ref().is_some_and(affected)
+            || matches!(&self.pending_write, Some(JavaWrite::FinishRemoval { plan, .. }) if affected(plan))
+    }
+
+    /// 主程序退出前需要等写盘和偏好回写完成。查找及清单任务没有持久化副作用，可直接取消。
+    pub fn active(&self) -> bool {
+        self.download.is_some() || self.removing()
+    }
+
+    /// 启动游戏和退出前同步所有已通过校验的编辑。各窗口独立处理，无效草稿不覆盖上次保存的值。
+    pub fn flush_jvm(&mut self, lib: &mut Library) -> Result<()> {
+        let mut result = Ok(());
+        for dialog in &mut self.dialogs {
+            if let Err(error) = jvm::flush(dialog, lib) {
+                dialog.error = format!("{error:#}");
+                result = result.and(Err(error));
+            }
+        }
+        result
+    }
+
+    pub fn cancel(&mut self) {
+        if let Some(task) = &self.download {
+            task.job.cancel();
+        }
+        self.dialogs.clear();
+        self.confirm = None;
+        self.cancel_search();
+        self.catalogs.clear();
+    }
+
+    pub fn hint(&self) -> String {
+        if let Some(task) = &self.download {
+            let state = task.job.snapshot();
+            // 未知总量时只显示阶段。超大文件计算百分比也不能溢出。
+            let percent = state
+                .done
+                .saturating_mul(100)
+                .checked_div(state.total)
+                .map(|p| format!("  {p}%"))
+                .unwrap_or_default();
+            let phase = if task.job.cancelled() {
+                "正在取消"
+            } else {
+                &state.phase
+            };
+            return format!("Java {} · {phase}{percent}", self.build);
+        }
+        if let Some(plan) = &self.removing_plan {
+            return format!("正在移除 Java {}", plan.id);
+        }
+        "全局设置".to_owned()
+    }
+
+    fn cancel_search(&mut self) {
+        self.standard = None;
+        self.portable = None;
+        self.inspection = None;
+        self.queue.clear();
+        self.verified.clear();
+        self.choices.clear();
+    }
+
+    fn refresh(&mut self, ctx: &egui::Context, lib: &Library) {
+        self.cancel_search();
+        self.start_search(ctx, lib, true);
+    }
+
+    fn checking_paths(&self) -> bool {
+        self.standard.as_ref().is_some_and(Search::running)
+    }
+
+    fn scanning(&self) -> bool {
+        self.checking_paths() || self.portable.as_ref().is_some_and(Search::running)
+    }
+
+    fn current(&self, path: &Path, started: u64) -> bool {
+        self.changed_at
+            .get(&java::path_key(path))
+            .is_none_or(|revision| *revision <= started)
+            && !self
+                .removing_plan
+                .as_ref()
+                .is_some_and(|p| java::references(path, &p.entry))
+    }
+
+    fn changed(&mut self, path: &Path) {
+        self.revision += 1;
+        let key = java::path_key(path);
+        self.choices.retain(|item| item.key != key);
+        self.changed_at.insert(key, self.revision);
+    }
+
+    fn insert_runtime(&mut self, runtime: Runtime, lib: &Library) {
+        let choice = Choice::new(runtime);
+        if let Some(index) = self.choices.iter().position(|item| item.key == choice.key) {
+            // 不允许只读 release 覆盖已实际执行得到的版本。真实探测可替换先前的便携候选。
+            if !self.choices[index].runtime.portable || choice.runtime.portable {
+                return;
+            }
+            self.choices.remove(index);
+        }
+        if let Some(id) = &choice.managed
+            && lib.known(id)
+            && !self.verified.contains_key(id)
+            && !self.queue.contains(id)
+        {
+            self.queue.push_back(id.clone());
+        }
+        self.choices.push(choice);
+        self.choices.sort_by(|a, b| {
+            b.version
+                .cmp(&a.version)
+                .then_with(|| b.build.cmp(&a.build))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+    }
+
+    fn poll_search(&mut self, ctx: &egui::Context, lib: &Library) -> Result<()> {
+        // 先读取结束通知，再排空本代结果。末项和完成通知即使同帧到达也不会漏掉。
+        let mut found = Vec::new();
+        let mut status = Ok(());
+        for search in [&mut self.standard, &mut self.portable]
+            .into_iter()
+            .flatten()
+        {
+            let finished = Task::take(&mut search.task);
+            found.extend(
+                search
+                    .found
+                    .try_iter()
+                    .map(|entry| (search.revision, entry)),
+            );
+            if let Some(result) = finished {
+                // 单个来源失败也必须保留已经收到的候选，另一个来源仍能继续工作。
+                status = status.and(result);
+            }
+        }
+        for (revision, runtime) in found {
+            if self.current(&runtime.path, revision) {
+                self.insert_runtime(runtime, lib);
+            }
+        }
+
+        // 每次只读一份整树摘要。未登记、不匹配或无法读取的安装不能获得回收入口。
+        if let Some(result) = Task::take(&mut self.inspection) {
+            match result {
+                Ok((id, receipt, revision))
+                    if java::managed_path(&id)
+                        .is_some_and(|path| self.current(&path, revision))
+                        && lib.removal(&id, &receipt).is_some() =>
+                {
+                    self.verified.insert(id, receipt);
+                }
+                Ok(_) => {}
+                Err(error) => eprintln!("Java 安装凭据核验失败，{error:#}"),
+            }
+        }
+        if self.inspection.is_none()
+            && !self.removing()
+            && let Some(id) = self.queue.pop_front()
+        {
+            // 核验期间若同一路径被移除、重新安装或替换，旧结果不能为新目录开放回收按钮。
+            let revision = self.revision;
+            self.inspection = Some(Task::start(ctx, "正在核验 Java 来源", move |job| {
+                let receipt = java::installation_receipt(&id, job)?;
+                Ok((id, receipt, revision))
+            }));
+        }
+        status
+    }
+
+    /// 玩家重新选择、修改路径或恢复继承的意图，比早先发起的后台下载优先。
+    fn retain_current_choice(&mut self, dialog: &mut Dialog) {
+        dialog.manual_choice = true;
+        let same = match &self.destination {
+            Some(Destination::Scope(id)) => {
+                id == &dialog.scope && (dialog.request.is_none() || !id.is_empty())
+            }
+            Some(Destination::Request { serial, scope }) => {
+                *serial == dialog.serial || (!scope.is_empty() && scope == &dialog.scope)
+            }
+            None => false,
+        };
+        if same {
+            self.destination = None;
+        }
+    }
+
+    fn verify(&mut self, ctx: &egui::Context, dialog: &mut Dialog, path: PathBuf, expected: u32) {
+        self.retain_current_choice(dialog);
+        dialog.error.clear();
+        dialog.verify_revision = self.revision;
+        dialog.verify = Some(Task::start(ctx, "正在检查所选 Java", move |job| {
+            let java = java::probe(&path, job)?;
+            let wanted = if expected == 0 {
+                "Java 17 或更高版本".to_owned()
+            } else {
+                format!("Java {expected}")
+            };
+            ensure!(
+                java.compatible(expected),
+                "所选路径没有可用的 {wanted}（{}）。",
+                std::env::consts::ARCH
+            );
+            Ok(java)
+        }));
+    }
+
+    fn choose(
+        &mut self,
+        dialog: &mut Dialog,
+        lib: &mut Library,
+        path: Option<&Path>,
+    ) -> Result<()> {
+        self.retain_current_choice(dialog);
+        dialog.verify = None;
+        if dialog.request.is_some() {
+            ensure!(
+                dialog.waiting() && !self.removing(),
+                "当前补选已结束或 Java 正在移除。"
+            );
+            ensure!(path.is_some(), "需要选择对应的 Java 运行环境。");
+        }
+        if dialog.request.is_none() || !dialog.scope.is_empty() {
+            self.finish_java_write(lib)?;
+            lib.set_java(&dialog.scope, path)?;
+        }
+        dialog.clear_input();
+        dialog.reveal = true;
+        if dialog.request.is_some()
+            && let Some(path) = path
+        {
+            dialog.respond(path);
+        }
+        Ok(())
+    }
+
+    fn start_install(&mut self, ctx: &egui::Context, dialog: &mut Dialog, release: Release) {
+        if self.active() || (dialog.required != 0 && dialog.required != release.major) {
+            return;
+        }
+        dialog.clear_input();
+        dialog.downloads = false;
+        dialog.manual_choice = false;
+        self.build = release.id();
+        self.destination = Some(if dialog.request.is_some() {
+            Destination::Request {
+                serial: dialog.serial,
+                scope: dialog.scope.clone(),
+            }
+        } else {
+            Destination::Scope(dialog.scope.clone())
+        });
+        self.download = Some(Task::start(ctx, "正在准备", move |job| {
+            java::install(&release, job)
+        }));
+    }
+
+    /// 任何新的安装或回收之前都要先收尾上一笔，以免覆盖仍待恢复的回收记录。失败后不重复移动文件。
+    fn finish_java_write(&mut self, lib: &mut Library) -> Result<()> {
+        match &self.pending_write {
+            Some(JavaWrite::Register { receipt, id }) => {
+                lib.register(receipt.clone(), id.clone())
+                    .context("Java 已安装，但无法保存来源凭据。请检查数据目录后刷新本机列表。")?;
+                // 重新登记成功后仍要读取整树摘要，不能凭本次写入直接开放回收。
+                if (self.standard.is_some() || self.portable.is_some()) && !self.queue.contains(id)
+                {
+                    self.queue.push_back(id.clone());
+                }
+            }
+            Some(JavaWrite::FinishRemoval { moved, .. }) => {
+                lib.finish_removal(*moved)
+                    .context("无法写入 Java 回收状态，请检查数据目录后刷新本机列表。")?;
+            }
+            None => return Ok(()),
+        }
+        self.pending_write = None;
+        Ok(())
+    }
+
+    fn poll_install(&mut self, lib: &mut Library) -> Result<()> {
+        let cancelled = self
+            .download
+            .as_ref()
+            .is_some_and(|task| task.job.cancelled());
+        let Some(result) = Task::take(&mut self.download) else {
+            return Ok(());
+        };
+        let destination = self.destination.take();
+        if cancelled {
+            return Ok(());
+        }
+        let (java, receipt) = result.with_context(|| format!("Java {} 安装失败。", self.build))?;
+        let id = java
+            .managed_id()
+            .context("已安装的 Java 入口不属于启动器。")?;
+        ensure!(id == self.build, "已发布的 Java 构建不符。");
+        self.changed(&java.path);
+        self.verified.remove(&id);
+        // 保存凭据失败时不会显示回收入口，但已通过真实探测的 Java 仍可使用。
+        self.pending_write = receipt.map(|receipt| JavaWrite::Register { receipt, id });
+        let mut status = self.finish_java_write(lib);
+        self.insert_runtime(java.clone(), lib);
+        if let Some(Destination::Scope(scope)) = &destination {
+            // 安装期间某个实例可能已经不存在。单个实例写回失败不得阻断其他等待中的启动任务。
+            status = status.and(lib.set_java(scope, Some(&java.path)));
+        }
+        for dialog in &mut self.dialogs {
+            if matches!(&destination, Some(Destination::Scope(id)) if id == &dialog.scope) {
+                dialog.reveal = true;
+            }
+            if !dialog.waiting()
+                || dialog.manual_choice
+                || dialog.verify.is_some()
+                || dialog.picker.is_some()
+                || !dialog.path.is_empty()
+                || !java.compatible(dialog.required)
+            {
+                continue;
+            }
+            // 已有实例可以使用其他窗口刚装好的兼容构建，但不覆盖其偏好。
+            // 新实例尚无目录标识，发布时会绑定补选结果，因此只接受本窗口的主动选择。
+            let requested = matches!(&destination, Some(Destination::Request { serial, .. }) if *serial == dialog.serial);
+            if !requested && dialog.scope.is_empty() {
+                continue;
+            }
+            if requested
+                && !dialog.scope.is_empty()
+                && let Err(error) = lib.set_java(&dialog.scope, Some(&java.path))
+            {
+                // 未能写入用户明确选择的实例，保留该窗口和发送端，允许重试或改选。
+                dialog.error = format!("无法保存所选 Java，{error:#}");
+                dialog.manual_choice = true;
+                status = status.and(Err(error));
+                continue;
+            }
+            dialog.respond(&java.path);
+        }
+        status
+    }
+
+    fn poll_removal(&mut self, lib: &mut Library) -> Result<()> {
+        let Some(result) = Task::take(&mut self.removal) else {
+            return Ok(());
+        };
+        let plan = self
+            .removing_plan
+            .take()
+            .context("缺少正在回收的 Java 快照。")?;
+        self.verified.remove(&plan.id);
+        if result.is_ok() {
+            self.changed(&plan.entry);
+        } else {
+            self.queue.push_back(plan.id.clone());
+        }
+        // 即使移动失败也要清理待处理标记，只有成功移动才恢复仍指向该安装的偏好。
+        self.pending_write = Some(JavaWrite::FinishRemoval {
+            moved: result.is_ok(),
+            plan,
+        });
+        self.finish_java_write(lib).and(result)
+    }
+
+    fn poll_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        lib: &mut Library,
+        dialog: &mut Dialog,
+    ) -> Result<()> {
+        if let Some(result) = Task::take(&mut dialog.picker)
+            && let Some(file) = result?
+        {
+            dialog.path = file.display().to_string();
+            let expected = dialog.required;
+            self.verify(ctx, dialog, file, expected);
+        }
+        if let Some(result) = Task::take(&mut dialog.directory)
+            && let Some(path) = result?
+        {
+            let mut options = lib.options();
+            options.directory = if dirs::download_dir()
+                .is_some_and(|d| java::path_key(&d) == java::path_key(&path))
+            {
+                PathBuf::new()
+            } else {
+                path
+            };
+            lib.set_options(&options)?;
+            if dialog.page == Page::Curse {
+                dialog.error.clear();
+            }
+        }
+        if let Some(result) = Task::take(&mut dialog.verify) {
+            let runtime = result?;
+            ensure!(
+                self.current(&runtime.path, dialog.verify_revision),
+                "该 Java 已移除或发生变化，请重新选择。"
+            );
+            let path = runtime.path.clone();
+            // 系统软件可能在设置窗口打开期间原地升级。用户重新指定同一路径后的实测结果优先于旧扫描。
+            let key = java::path_key(&path);
+            if self
+                .choices
+                .iter()
+                .any(|item| item.key == key && !item.runtime.portable && item.runtime != runtime)
+            {
+                self.changed(&path);
+                if let Some(id) = runtime.managed_id() {
+                    self.verified.remove(&id);
+                }
+            }
+            self.insert_runtime(runtime, lib);
+            self.choose(dialog, lib, Some(&path))?;
+        }
+        Ok(())
+    }
+
+    /// 每帧先接收后台结果，再逐窗展示。在最后一个选择器关闭后停止本机搜索，保留在途下载及回收。
+    pub fn show(&mut self, ctx: &egui::Context, lib: &mut Library, busy: bool) -> Result<()> {
+        self.dialogs.retain(|d| {
+            !d.closed
+                && (d.scope.is_empty() || lib.instance(&d.scope).is_some())
+                && (d.request.is_none() || d.waiting())
+        });
+        for catalog in self.catalogs.values_mut() {
+            catalog.poll();
+        }
+        // 后台错误统一留到本帧末尾上报，避免失败帧漏绘整个窗口或吞掉同帧键盘输入。
+        let mut status = self.poll_removal(lib).and(self.poll_install(lib));
+        if !self.dialogs.is_empty() {
+            status = status.and(self.poll_search(ctx, lib));
+        }
+
+        // 渲染时将窗口列表暂时取出，避免跨窗口共享同一草稿或因一个窗口操作失败丢失其他请求。
+        let mut dialogs = std::mem::take(&mut self.dialogs);
+        let busy = busy || dialogs.iter().any(Dialog::waiting);
+        for (index, dialog) in dialogs.iter_mut().enumerate() {
+            if dialog.closed {
+                continue;
+            }
+            if self.active() {
+                dialog.downloads = false;
+            }
+            if let Err(error) = self.poll_dialog(ctx, lib, dialog) {
+                eprintln!("Java 设置操作失败，{error:#}");
+                dialog.error = format!("{error:#}");
+            }
+            if !dialog.closed {
+                let previous = dialog.page;
+                self.window(ctx, lib, dialog, index, busy);
+                // Esc、关闭按钮及切换页签都可能跳过编辑器的失焦事件，离开前需要主动提交。
+                if previous == Page::Jvm
+                    && (dialog.closed || dialog.page != previous)
+                    && let Err(error) = jvm::flush(dialog, lib)
+                {
+                    dialog.closed = false;
+                    dialog.page = previous;
+                    dialog.error = format!("{error:#}");
+                    ctx.request_repaint();
+                    status = status.and(Err(error));
+                }
+            }
+        }
+        dialogs.retain(|dialog| !dialog.closed);
+        self.dialogs = dialogs;
+        if self.dialogs.is_empty() {
+            self.cancel_search();
+            // 搜索和人工核验都已释放，旧任务无法再投递结果，路径修订记录可以安全丢弃。
+            self.changed_at.clear();
+            self.confirm = None;
+        }
+        status.and(self.confirm_removal(ctx, lib, busy))
+    }
+}

@@ -7,3 +7,16 @@
 *.user
 *.user.*
 .DS_Store
+
+# Worker 本地凭据、开发会话与工具依赖不能进入仓库。
+.dev.vars
+.dev.vars.*
+.env
+.env.*
+.wrangler/
+node_modules/
+
+# Rust 编译缓存和 Worker 的本地 Wasm 输出。
+/target/
+/server/curseforge/target/
+/server/curseforge/build/

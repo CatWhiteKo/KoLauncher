@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+ <!-- 浅色织线缠绕在木质线轴上，两侧保留棱角和明暗层次。 -->
+ <g transform="rotate(32 12 12)">
+  <path fill="#8b6d54" d="M4 2h16v4h-2v12h2v4H4v-4h2V6H4z"/>
+  <path fill="#edc791" d="M4 2h16v2H4zm0 16h16v2H4z"/>
+  <path fill="#ba9d72" d="M6 6h12v12H6z"/>
+  <path fill="#fff0d1" d="M6 6h9v12H6z"/>
+  <path fill="#e9d9b9" d="M15 6h3v10h-3z"/>
+  <path fill="#bcad94" d="M6 9l12-2v1L6 10zm0 4 12-2v1L6 14zm0 4 12-2v1L6 18z"/>
+  <path fill="#fff9e8" d="M7 6h3v2H7zm0 5h3v1H7zm0 4h3v1H7z"/>
+ </g>
+</svg>

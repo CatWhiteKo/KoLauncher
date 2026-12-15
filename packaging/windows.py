@@ -1,6 +1,7 @@
-"""用 MSYS2 UCRT64 生成可解压运行的 Windows x64 包，不分发编译器和游戏。"""
+"""为 Rust 主程序和 MSYS2 UCRT64 构建的 MMC 生成 Windows x64 分发包。"""
 
 import argparse
+import os
 import pathlib
 import re
 import shutil
@@ -17,14 +18,18 @@ sdk = args.prefix.resolve()
 target = root / "dist" / "KoLauncher-Windows-x64"
 target.mkdir(parents=True, exist_ok=True)
 
-# 复制用户真正需要的 Qt 插件。使用系统自带的 Schannel 证书和 TLS 实现。
-jobs = [(args.binary.resolve(), pathlib.Path("KoLauncher.exe"))]
-for plugin in ("platforms/qwindows.dll", "tls/qschannelbackend.dll", "imageformats/qjpeg.dll",
-               "networkinformation/qnetworklistmanager.dll"):
-    jobs.append((sdk / "share/qt6/plugins" / plugin, pathlib.Path(plugin)))
+# 主程序负责原生绘制和网络。只复制 MMC 及其 Qt Core 运行依赖，无需 Qt 图形和网络插件。
+binary = args.binary.resolve(strict=True)
+bridge = binary.with_name("ko_mmc.dll").resolve(strict=True)
+jobs = [(binary, pathlib.Path("KoLauncher.exe")), (bridge, pathlib.Path("ko_mmc.dll"))]
 
-# 二进制导入表递归找依赖，不需要将 SDK 目录加入运行时 PATH。
+# 按二进制导入表递归解析 UCRT64 依赖。若构建环境提供了可再分发的 MSVC 运行库，也一并收录。
 programs = {path.name.lower(): path for path in (sdk / "bin").glob("*.dll")}
+if redist := os.getenv("VCToolsRedistDir"):
+    for path in sorted(pathlib.Path(redist).glob("x64/Microsoft.VC*.CRT/*.dll")):
+        programs[path.name.lower()] = path
+if "vcruntime140.dll" not in programs:
+    print("未指定 MSVC 可再分发目录，目标系统需已安装 x64 Microsoft Visual C++ 运行库。")
 seen = set()
 selected = []
 while jobs:
@@ -42,7 +47,7 @@ while jobs:
         if lib:
             jobs.append((lib, pathlib.Path(lib.name)))
 
-# 将 Qt 的搜索路径限定到程序目录，避免用户机器上另一份 Qt 干扰平台插件选择。
+# 将 MMC 使用的 Qt Core 运行目录限定为程序所在目录，保持本机与分发目录的结构一致。
 config = target / "qt.conf"
 config.write_text("[Paths]\nPrefix=.\nPlugins=.\n", encoding="utf-8")
 selected.append(config)

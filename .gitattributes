@@ -1,0 +1,2 @@
+# Windows 和 WSL 共用工作树，脚本的解释器行及控制文件结束符必须保留 LF。
+*.sh text eol=lf

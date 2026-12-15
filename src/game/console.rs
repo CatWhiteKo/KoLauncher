@@ -1,0 +1,454 @@
+//! 每次游戏启动独占两条输出管道，界面只持有已脱敏的有界内存快照。
+//! 读取复用该实例已有的后台等待线程，不创建依赖其他进程关闭写端才能退出的阻塞线程。
+
+use crate::{account::Player, job::Job};
+use anyhow::{Context, Result};
+use regex::Regex;
+use std::{
+    borrow::Cow,
+    collections::VecDeque,
+    io::{self, ErrorKind, PipeReader, PipeWriter, Read},
+    process::{Child, Command, ExitStatus},
+    sync::{Arc, LazyLock, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+
+// 分别限制行数、文本总大小与单条未完成的原始输入，避免大量短行或永远不换行的输出占满内存。
+const MAX_LINES: usize = 3_000;
+const MAX_BYTES: usize = 2 * 1024 * 1024;
+const MAX_LINE: usize = 16 * 1024;
+const TOO_LONG: &str = "［已省略过长的游戏输出］";
+const PRIVATE: &str = "［已隐藏启动参数或会话信息］";
+
+type Line = (u64, bool, Arc<str>);
+
+#[derive(Default)]
+struct History {
+    lines: VecDeque<Line>,
+    bytes: usize,
+    sequence: u64,
+}
+
+/// 仅同一次启动的前台与后台持有同一缓冲区。下一次启动由调用方创建新实例。
+#[derive(Clone, Default)]
+pub struct Console(Arc<Mutex<History>>);
+
+impl Console {
+    /// 启动器的阶段和错误信息也经过脱敏。每行独立分配序号，便于界面按位置增量滚动。
+    pub fn push(&self, line: &str, error: bool) {
+        for part in line.split(['\r', '\n']) {
+            self.record(part, error, &[]);
+        }
+    }
+
+    fn record(&self, line: &str, error: bool, secrets: &[&str]) {
+        if line.is_empty() {
+            return;
+        }
+        // 先移除终端控制序列，再匹配凭据，防止彩色格式将一个参数名或令牌拆开。
+        static CONTROL: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r"\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x08\x0b-\x1f\x7f\u202a-\u202e\u2066-\u2069]",
+            )
+            .expect("固定控制字符格式")
+        });
+        // 模组有时会回显整个参数数组。整行隐藏，避免引号、逗号或空格让敏感值残留在后面。
+        static SENSITIVE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"(?ix)
+                (?:^|[\s"'=:,\[(])(?:--[a-z]|-d[\w.-]+=|-x[a-z:]|-cp\b|-classpath\b|-p\b)
+                |(?:access|refresh|id|auth|session)[_\s-]?token
+                |\b(?:authorization|bearer|token|password|passwd|xuid|uuid|client[_\s-]?(?:id|secret)|session[_\s-]?id)\b
+                |\b(?:jvm|launch(?:er)?|game|command)[_\s-]?(?:line|flags|args|arguments|parameters)\b
+                |\bsetting\s+user\s*:|\bxbl3\.0\b|\beyJ[\w-]{10,}\.|[a-z0-9_+-]{96,}
+                |\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b
+            "#).expect("固定敏感参数格式")
+        });
+        let line = if line.len() > MAX_LINE {
+            TOO_LONG
+        } else {
+            line
+        };
+        let clean = CONTROL.replace_all(line, "");
+        let clean = clean.trim_end();
+        if clean.is_empty() {
+            return;
+        }
+        let visible =
+            if SENSITIVE.is_match(clean) || secrets.iter().any(|value| clean.contains(*value)) {
+                PRIVATE
+            } else {
+                clean
+            };
+
+        // 所有文本处理都在锁外完成。锁内仅回收最早的记录，插入新行，不等待游戏或 UI。
+        let text: Arc<str> = Arc::from(visible);
+        let mut history = self.0.lock().expect("日志缓冲区锁异常");
+        while history.lines.len() >= MAX_LINES || history.bytes + text.len() > MAX_BYTES {
+            let Some((_, _, removed)) = history.lines.pop_front() else {
+                break;
+            };
+            history.bytes -= removed.len();
+        }
+        history.sequence += 1;
+        let sequence = history.sequence;
+        history.bytes += text.len();
+        history.lines.push_back((sequence, error, text));
+    }
+
+    /// 返回共享文本的快照。界面持有旧快照时，后台仍可继续接收输出并淘汰旧行。
+    pub fn lines(&self) -> Vec<(u64, bool, Arc<str>)> {
+        self.0
+            .lock()
+            .expect("日志缓冲区锁异常")
+            .lines
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    /// 清空显示内容时保留序号，避免新输出和清空前的记录复用标识。
+    pub fn clear(&self) {
+        let mut history = self.0.lock().expect("日志缓冲区锁异常");
+        history.lines.clear();
+        history.bytes = 0;
+    }
+}
+
+/// Mojang 的控制台使用 LegacyXMLLayout，普通模组也可能直接写纯文本。
+/// 只识别固定事件包装和 CDATA 边界，不解析用户消息中的标签或加载外部 XML 资源。
+fn event_text<'a>(prefix: &mut Option<String>, raw: &'a str) -> Option<Cow<'a, str>> {
+    let mut content = raw;
+    if let Some((tag, tail)) = raw.trim().split_once('>')
+        && tag.starts_with("<log4j:Event ")
+    {
+        static ATTRIBUTE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"\b(thread|level)="([^"]{1,128})""#).expect("固定日志属性格式")
+        });
+        let mut thread = "";
+        let mut level = "";
+        for fields in ATTRIBUTE.captures_iter(tag) {
+            let value = fields.get(2)?.as_str();
+            if &fields[1] == "thread" {
+                thread = value;
+            } else {
+                level = value;
+            }
+        }
+        // 线程名和级别同正文一起脱敏。未识别的诊断行按原样走普通文本路径。
+        if !level.is_empty() {
+            *prefix = Some(if thread.is_empty() {
+                format!("[{level}] ")
+            } else {
+                format!("[{thread}/{level}] ")
+            });
+            // 部分日志实现不在头部标签后换行，余下的正文仍要交给下面的消息处理。
+            content = tail;
+        }
+    }
+    // 事件结束标签也可能紧跟消息正文。先取得当前事件的前缀，避免把它带到下一条普通输出中。
+    let ending = content.trim_end().strip_suffix("</log4j:Event>");
+    let closed = ending.and_then(|_| prefix.take());
+    if let Some(header) = closed.as_ref().or(prefix.as_ref()) {
+        let content = ending.unwrap_or(content).trim_end();
+        let line = content.trim_start();
+        // 只给首行附加线程和级别。异常栈的后续行保留原有缩进，不能被 XML 标签挤掉。
+        let body = line
+            .strip_prefix("<log4j:Message><![CDATA[")
+            .or_else(|| line.strip_prefix("<log4j:Throwable><![CDATA["));
+        let text = body.unwrap_or(content);
+        let text = text
+            .strip_suffix("]]></log4j:Message>")
+            .or_else(|| text.strip_suffix("]]></log4j:Throwable>"))
+            .unwrap_or(text);
+        if text.is_empty() {
+            return None;
+        }
+        if body.is_some() {
+            return Some(Cow::Owned(format!("{header}{text}")));
+        }
+        return Some(Cow::Borrowed(text));
+    }
+    Some(Cow::Borrowed(raw))
+}
+
+/// 两个来源各自积累一条未完成的输出。遇到换行才解码，UTF-8 字符或访问令牌可能跨越多次读取。
+#[derive(Default)]
+struct Pending {
+    bytes: Vec<u8>,
+    overflow: bool,
+    prefix: Option<String>,
+}
+
+impl Pending {
+    fn feed(&mut self, chunk: &[u8], console: &Console, error: bool, secrets: &[&str]) {
+        for &byte in chunk {
+            match byte {
+                // 兼容 CR、LF 和 CRLF。单独的回车也能及时显示游戏进度，连续分隔符不制造空行。
+                b'\r' | b'\n' => self.finish(console, error, secrets),
+                _ if self.overflow => {}
+                _ if self.bytes.len() == MAX_LINE => {
+                    // 不显示截断的前缀或尾部，它们可能恰好是令牌的一部分。
+                    self.bytes.clear();
+                    self.overflow = true;
+                    console.push(TOO_LONG, error);
+                }
+                _ => self.bytes.push(byte),
+            }
+        }
+    }
+
+    fn finish(&mut self, console: &Console, error: bool, secrets: &[&str]) {
+        if !self.bytes.is_empty() {
+            // 旧 Java 或本地模组可能输出非 UTF-8 字节。坏字符使用替代符，继续处理后续行。
+            let text = String::from_utf8_lossy(&self.bytes);
+            if let Some(line) = event_text(&mut self.prefix, &text) {
+                console.record(&line, error, secrets);
+            }
+            self.bytes.clear();
+        }
+        self.overflow = false;
+    }
+}
+
+/// 每个管道都只有一个读取者。Unix 只修改读端的状态，Java 写端保留正常的阻塞写入语义。
+struct Stream {
+    pipe: Option<PipeReader>,
+    pending: Pending,
+    error: bool,
+}
+
+impl Stream {
+    fn open(error: bool) -> io::Result<(Self, PipeWriter)> {
+        let (reader, writer) = io::pipe()?;
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = reader.as_raw_fd();
+            // SAFETY: fd 由当前作用域的 reader 独占，两个 fcntl 调用期间不会被关闭或复用。
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok((
+            Self {
+                pipe: Some(reader),
+                pending: Pending::default(),
+                error,
+            },
+            writer,
+        ))
+    }
+
+    fn read_ready(reader: &mut PipeReader, buffer: &mut [u8]) -> io::Result<usize> {
+        #[cfg(windows)]
+        let buffer = {
+            use std::{os::windows::io::AsRawHandle, ptr::null_mut};
+            use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+            let mut count = 0u32;
+            // SAFETY: 持有读句柄的独占借用，只要求返回可读字节数，不提供接收数据的指针。
+            let ok = unsafe {
+                PeekNamedPipe(
+                    reader.as_raw_handle(),
+                    null_mut(),
+                    0,
+                    null_mut(),
+                    &mut count,
+                    null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if count == 0 {
+                return Err(ErrorKind::WouldBlock.into());
+            }
+            // 只有本线程读取管道，读取长度不超过已到达的字节数，不会等待下一次写入。
+            let size = (count as usize).min(buffer.len());
+            &mut buffer[..size]
+        };
+        reader.read(buffer)
+    }
+
+    /// 一轮只读一个数据块。即使一个来源持续写入，另一个来源和进程退出状态也会被及时检查。
+    fn drain(&mut self, buffer: &mut [u8], console: &Console, secrets: &[&str]) -> bool {
+        let Some(reader) = &mut self.pipe else {
+            return false;
+        };
+        match Self::read_ready(reader, buffer) {
+            Ok(0) => {}
+            Ok(count) => {
+                self.pending
+                    .feed(&buffer[..count], console, self.error, secrets);
+                return true;
+            }
+            Err(error)
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) =>
+            {
+                return false;
+            }
+            Err(error) if error.kind() == ErrorKind::BrokenPipe => {}
+            Err(_) => {
+                // 单路出错时关闭对应的读端，仍需继续读取另一条管道并等待真正的游戏进程。
+                console.push(
+                    if self.error {
+                        "游戏错误输出读取中断。"
+                    } else {
+                        "游戏标准输出读取中断。"
+                    },
+                    true,
+                );
+            }
+        }
+        self.close(console, secrets);
+        false
+    }
+
+    fn close(&mut self, console: &Console, secrets: &[&str]) {
+        self.pipe = None;
+        // Java 最后一条诊断信息不一定带换行符。
+        self.pending.finish(console, self.error, secrets);
+    }
+}
+
+/// 过滤器只借用当前启动任务中的凭据，不能被界面快照或其他实例持有。
+pub struct GameProcess<'a> {
+    child: Child,
+    streams: [Stream; 2],
+    console: Console,
+    secrets: Vec<&'a str>,
+}
+
+impl<'a> GameProcess<'a> {
+    pub(super) fn spawn(
+        mut command: Command,
+        player: &'a Player,
+        jvm: &'a [String],
+        job: &Job,
+        console: &Console,
+    ) -> Result<Self> {
+        // 启动前准备好双管道，创建失败时不存在无人回收的子进程。父进程的写端随 command 释放。
+        let (stdout, out) = Stream::open(false).context("无法创建游戏标准输出管道。")?;
+        let (stderr, err) = Stream::open(true).context("无法创建游戏错误输出管道。")?;
+        let mut secrets: Vec<_> = [
+            player.access_token.as_str(),
+            player.xuid.as_str(),
+            player.account.uuid.as_str(),
+            player.account.client_id.as_str(),
+        ]
+        .into_iter()
+        .filter(|value| !value.is_empty())
+        .collect();
+        // 某些模组会将自定义系统属性的值单独回显。长值和凭据类属性的值也按敏感字段处理。
+        for option in jvm {
+            if let Some((key, value)) = option.strip_prefix("-D").and_then(|s| s.split_once('='))
+                && !value.is_empty()
+                && (value.len() >= 8
+                    || ["token", "secret", "password", "key"]
+                        .iter()
+                        .any(|word| key.to_ascii_lowercase().contains(word)))
+            {
+                secrets.push(value);
+            }
+        }
+        // 只有真正创建 Java 进程才进入不可取消阶段。不打印 Command 或其参数。
+        job.commit()?;
+        job.progress("正在启动", 0, 0);
+        let child = command
+            .stdout(out)
+            .stderr(err)
+            .spawn()
+            .context("无法运行 Java，请检查所选运行时。")?;
+        Ok(Self {
+            child,
+            streams: [stdout, stderr],
+            console: console.clone(),
+            secrets,
+        })
+    }
+
+    /// 进程状态与管道 EOF 相互独立。游戏关闭后若其他程序仍持有写端，最多再读一小段已到达的尾部。
+    pub fn wait(&mut self) -> io::Result<ExitStatus> {
+        let mut buffer = [0u8; 8192];
+        let mut exited: Option<(ExitStatus, Instant)> = None;
+        loop {
+            let mut active = false;
+            for stream in &mut self.streams {
+                active |= stream.drain(&mut buffer, &self.console, &self.secrets);
+            }
+            if let Some((status, when)) = exited {
+                if !active || when.elapsed() >= Duration::from_millis(250) {
+                    for stream in &mut self.streams {
+                        stream.close(&self.console, &self.secrets);
+                    }
+                    return Ok(status);
+                }
+            } else if self.streams.iter().all(|stream| stream.pipe.is_none()) {
+                // 两个管道可能先于游戏关闭。无输出可读时直接等待进程，不能把管道关闭误认为游戏退出。
+                return self.child.wait();
+            } else {
+                match self.child.try_wait() {
+                    Ok(Some(status)) => {
+                        exited = Some((status, Instant::now()));
+                        continue;
+                    }
+                    Ok(None) => {}
+                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            if !active {
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_console_masks_split_credentials_and_preserves_diagnostics() -> io::Result<()> {
+        use std::io::Write;
+        // 仅使用匿名管道，不启动游戏或创建文件。即使写端还存活，未到达下一行时也不能阻塞后台轮询。
+        let console = Console::default();
+        let other = Console::default();
+        let (mut stream, mut writer) = Stream::open(false)?;
+        let mut buffer = [0u8; 8];
+        let secrets = ["test_marker"];
+        writer.write_all(
+            concat!(
+                "<log4j:Event level=\"INFO\" thread=\"Render thread\">\r\n",
+                "  <log4j:Message><![CDATA[游戏已就绪]]></log4j:Message>\n</log4j:Event>\n",
+                "prefix test_\x1b[32mmarker suffix\n--accessToken value\n",
+                "last"
+            )
+            .as_bytes(),
+        )?;
+        while stream.drain(&mut buffer, &console, &secrets) {}
+        stream.close(&console, &secrets);
+        // 最后一行没有换行符，输出错误字节及超长行也不能打断之后的普通日志。
+        let mut stderr = Pending::default();
+        stderr.feed(b"bad\xff\n", &console, true, &secrets);
+        stderr.feed(&vec![b'x'; MAX_LINE + 1], &console, true, &secrets);
+        stderr.feed(b"tail\rnext\n", &console, true, &secrets);
+        let rows = console.lines();
+        assert_eq!(rows.len(), 7);
+        assert_eq!(&*rows[0].2, "[Render thread/INFO] 游戏已就绪");
+        assert_eq!(&*rows[1].2, PRIVATE);
+        assert_eq!(&*rows[2].2, PRIVATE);
+        assert_eq!(&*rows[3].2, "last");
+        assert!(rows[4].1 && rows[4].2.contains('\u{fffd}'));
+        assert_eq!(&*rows[5].2, TOO_LONG);
+        assert_eq!(&*rows[6].2, "next");
+        // 快照和旧序号均不能因清空而失效，其他实例不应收到本轮输出。
+        console.clone().clear();
+        console.push("new", false);
+        let fresh = console.lines();
+        assert!(other.lines().is_empty() && fresh.len() == 1 && fresh[0].0 > rows[6].0);
+        Ok(())
+    }
+}

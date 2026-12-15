@@ -1,0 +1,868 @@
+//! 实例模组管理。直接枚举磁盘上的 JAR，安装记录只有在文件名、摘要及来源编号均相符时才参与操作。
+//! 启用、禁用、回收和更新都要重新校验扫描快照。真正的文件移动始终是最后一步，失败时还原安装记录。
+
+use super::{Source, Target, files, install, jarinfo, modrinth, numeric_id, text};
+use crate::{
+    io,
+    job::Job,
+    library::{DirectoryId, identify_directory},
+    mmc::Digest,
+};
+use anyhow::{Context, Result, ensure};
+use serde_json::Value;
+use std::{
+    collections::HashMap,
+    fs::{self, File},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+/// file 是磁盘上的真实文件名，禁用时含 .disabled。未经过本机摘要核验的文件没有平台身份。
+#[derive(Clone)]
+pub struct Item {
+    pub name: String,
+    pub version: String,
+    // 列表、更新检查和批量操作共用缩略图，复制快照时不再复制像素。
+    pub icon: Option<Arc<image::RgbaImage>>,
+    pub file: String,
+    pub enabled: bool,
+    pub size: u64,
+    pub source: Option<Source>,
+    pub project: String,
+    pub release: String,
+    pub sha1: String,
+    // 界面只复制轻量快照，不持有文件锁。任何写入都从这份私有快照重新构造并复核目标。
+    snapshot: Arc<Snapshot>,
+}
+
+struct Snapshot {
+    instance: Arc<InstanceKey>,
+    file: String,
+    identity: files::Identity,
+    // 增量复查必须包含曾经摘要不符的候选，否则安装记录补齐后仍可能沿用「本地文件」状态。
+    candidates: Vec<Arc<Owner>>,
+    owners: Vec<Arc<Owner>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct InstanceKey {
+    path: PathBuf,
+    directories: Vec<DirectoryId>,
+    index: Value,
+    pack: files::Identity,
+}
+
+/// 仅在扫描或提交期间持有目录句柄。Windows 上保护父目录，其他系统还会在写入前重新按路径核对编号。
+struct Location {
+    key: Arc<InstanceKey>,
+    mods: PathBuf,
+    _guards: Vec<File>,
+}
+
+fn locate(root: &Path, target: &Target) -> Result<Option<Location>> {
+    let instances = root.join("instances");
+    ensure!(
+        target.path.parent() == Some(&instances)
+            && target
+                .path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(files::relative),
+        "目标不属于此实例库。"
+    );
+    let game = target.path.join(".minecraft");
+    let mods = game.join("mods");
+    // 一级一级检查父目录，不能通过联接、符号链接或云端占位目录间接进入其他实例。
+    let mut directories = Vec::new();
+    let mut guards = Vec::new();
+    for path in [root, &instances, &target.path, &game, &mods] {
+        if path == mods && !files::exists(path, true)? {
+            // 原版用户可能还没有安装过模组。只读扫描不为其创建任何文件夹。
+            install::verify_target(root, target)?;
+            return Ok(None);
+        }
+        files::check_dir(path)?;
+        let (guard, id) = identify_directory(path)?;
+        directories.push(id);
+        guards.push(guard);
+    }
+    let pack = files::identity(&target.path.join("mmc-pack.json"))?;
+    let index = install::verify_target(root, target)?;
+    Ok(Some(Location {
+        key: Arc::new(InstanceKey {
+            path: target.path.clone(),
+            directories,
+            index,
+            pack,
+        }),
+        mods,
+        _guards: guards,
+    }))
+}
+
+/// 只接收单个文件名。忽略扩展名大小写，主动改名时保留原始文件名及 .jar 的拼写。
+fn jar_name(name: &str) -> Option<(&str, bool)> {
+    if name.contains('/') || !files::relative(name) {
+        return None;
+    }
+    let lower = name.to_ascii_lowercase();
+    let base = if lower.ends_with(".jar.disabled") {
+        &name[..name.len() - ".disabled".len()]
+    } else if lower.ends_with(".jar") {
+        name
+    } else {
+        return None;
+    };
+    (base.len() > 4).then_some((base, base == name))
+}
+
+/// 每个来源的文件名只来自启动器内置常量，清单中的字符串没有路径权限。
+struct Document {
+    path: PathBuf,
+    original: Option<Vec<u8>>,
+    data: Value,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Owner {
+    document: usize,
+    source: Source,
+    project: String,
+    release: String,
+    hash: String,
+    size: Option<u64>,
+    disabled: bool,
+}
+
+struct Records {
+    documents: Vec<Document>,
+    candidates: HashMap<String, Vec<Arc<Owner>>>,
+}
+
+impl Records {
+    fn read(target: &Target, job: &Job) -> Result<Self> {
+        let mut documents = Vec::new();
+        let mut candidates = HashMap::<String, Vec<Arc<Owner>>>::new();
+        // 同一份 JAR 可同时出现在两个来源的记录中。展示顺序固定，两边的有效绑定都要维护。
+        for (source, file) in [
+            (Source::Modrinth, "modrinth.json"),
+            (Source::CurseForge, "curseforge.json"),
+        ] {
+            job.check()?;
+            let path = target.path.join(file);
+            let original = install::record(&path, job)?;
+            let data: Value = match &original {
+                Some(bytes) => serde_json::from_slice(bytes)
+                    .with_context(|| format!("{file} 安装记录已损坏，未改动文件。"))?,
+                None => Value::Object(Default::default()),
+            };
+            let entries = data
+                .as_object()
+                .with_context(|| format!("{file} 安装记录不是有效对象。"))?;
+            for (project, row) in entries {
+                job.check()?;
+                // 不符合平台编号或摘要约定的旧行保持原状，不能因文件同名就让它认领本机文件。
+                if let Some((base, owner)) = Self::candidate(documents.len(), source, project, row)
+                {
+                    candidates
+                        .entry(base.to_owned())
+                        .or_default()
+                        .push(Arc::new(owner));
+                }
+            }
+            documents.push(Document {
+                path,
+                original,
+                data,
+            });
+        }
+        Ok(Self {
+            documents,
+            candidates,
+        })
+    }
+
+    fn candidate<'a>(
+        document: usize,
+        source: Source,
+        project: &str,
+        row: &'a Value,
+    ) -> Option<(&'a str, Owner)> {
+        let (base, active_name) = jar_name(text(&row["file"]))?;
+        let disabled = match row.get("disabled") {
+            Some(value) => value.as_bool()?,
+            None => !active_name,
+        };
+        let size = match row.get("size") {
+            Some(value) => Some(value.as_u64()?),
+            None => None,
+        };
+        let (release, hash) = match source {
+            Source::Modrinth => {
+                let version = text(&row["versionId"]);
+                let hash = text(&row["hash"]);
+                if !modrinth::id(project)
+                    || !modrinth::id(version)
+                    || !matches!(hash.len(), 40 | 128)
+                {
+                    return None;
+                }
+                (version.to_owned(), files::hash(hash, hash.len()).ok()?)
+            }
+            Source::CurseForge => {
+                let id: i32 = project.parse().ok()?;
+                if id <= 0 || id.to_string() != project {
+                    return None;
+                }
+                let release = numeric_id(&row["fileId"]).ok()?.to_string();
+                (release, files::hash(text(&row["sha1"]), 40).ok()?)
+            }
+            _ => return None,
+        };
+        Some((
+            base,
+            Owner {
+                document,
+                source,
+                project: project.to_owned(),
+                release,
+                hash,
+                size,
+                disabled,
+            },
+        ))
+    }
+
+    /// 允许玩家在启动器外改过禁用后缀，但两份文件都存在时只认记录明确指向的那一份。
+    fn possible(&self, path: &Path) -> Result<Vec<Arc<Owner>>> {
+        let file = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("模组文件名无效。")?;
+        let (base, enabled) = jar_name(file).context("不是独立的模组文件。")?;
+        let Some(candidates) = self.candidates.get(base) else {
+            return Ok(Vec::new());
+        };
+        let counterpart_absent = candidates.iter().any(|o| o.disabled == enabled) && {
+            let other = if enabled {
+                format!("{base}.disabled")
+            } else {
+                base.to_owned()
+            };
+            fs::symlink_metadata(path.with_file_name(other))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        };
+        Ok(candidates
+            .iter()
+            .filter(|o| o.disabled != enabled || counterpart_absent)
+            .cloned()
+            .collect())
+    }
+
+    /// 同一趟读取计算更新查询所需的 SHA-1，以及安装记录要求的 SHA-512，避免反复读大型模组。
+    fn identify(
+        path: &Path,
+        size: u64,
+        candidates: &[Arc<Owner>],
+        job: &Job,
+    ) -> Result<(String, Vec<Arc<Owner>>)> {
+        let mut sha1 = Digest::new(160)?;
+        let mut strong = candidates
+            .iter()
+            .any(|owner| owner.hash.len() == 128)
+            .then(|| Digest::new(512))
+            .transpose()?;
+        files::read(path, size, job, |block| {
+            sha1.update(block);
+            if let Some(sha512) = &mut strong {
+                sha512.update(block);
+            }
+            Ok(())
+        })?;
+        let sha1 = sha1.finish();
+        let strong = strong.map(Digest::finish);
+        let mut owners = Vec::new();
+        for owner in candidates {
+            if size == 0
+                || owner.size.is_some_and(|expected| expected != size)
+                || (owner.hash != sha1 && Some(&owner.hash) != strong.as_ref())
+            {
+                continue;
+            }
+            owners.push(owner.clone());
+        }
+        Ok((sha1, owners))
+    }
+
+    /// 只要文档在本轮操作中发生过外部变化就终止，不能用旧的 JSON 覆盖其他项目刚写入的状态。
+    fn check(&self, job: &Job) -> Result<()> {
+        for document in &self.documents {
+            ensure!(
+                install::record(&document.path, job)? == document.original,
+                "模组安装记录已改变，请刷新。"
+            );
+        }
+        Ok(())
+    }
+}
+
+/// 扫描 mods 第一层。目录、链接、其他扩展名和不可用的设备文件不会作为模组，更不会执行 JAR。
+pub fn scan(root: &Path, target: &Target, job: &Job) -> Result<Vec<Item>> {
+    rescan(root, target, &[], job)
+}
+
+/// 切换单个模组后的增量扫描。每次仍重新枚举目录并读取两份安装记录，只有同一实例中完全一致的
+/// 文件和候选才可复用展示数据。手动刷新及真正的写操作始终重新计算摘要。
+pub fn rescan(root: &Path, target: &Target, previous: &[Item], job: &Job) -> Result<Vec<Item>> {
+    job.check()?;
+    let Some(mut location) = locate(root, target)? else {
+        return Ok(Vec::new());
+    };
+    // 同批快照共用实例信息。一次核对后按引用身份匹配，避免为每个模组重复比较完整 MMC 索引。
+    if let Some(first) = previous.first()
+        && first.snapshot.instance == location.key
+    {
+        location.key = Arc::clone(&first.snapshot.instance);
+    }
+    let cached: HashMap<_, _> = previous
+        .iter()
+        .filter(|item| Arc::ptr_eq(&item.snapshot.instance, &location.key))
+        .map(|item| (item.snapshot.file.as_str(), item))
+        .collect();
+    let records = Records::read(target, job)?;
+    let mut names = Vec::new();
+    for entry in fs::read_dir(&location.mods).context("无法打开实例模组目录。")? {
+        job.check()?;
+        let entry = entry?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if jar_name(&name).is_some() && entry.file_type()?.is_file() {
+            names.push(name);
+        }
+    }
+    let mut result = Vec::with_capacity(names.len());
+    let total = names.len();
+    for (index, file) in names.into_iter().enumerate() {
+        job.check()?;
+        job.progress("读取实例模组", index, total);
+        let path = location.mods.join(&file);
+        // 单个不可读文件或重解析点不能让其他可管理的模组消失，实际操作仍只允许经过验证的普通文件。
+        let identity = match files::identity(&path) {
+            Ok(id) => id,
+            Err(error) => {
+                eprintln!("跳过无法核验的模组 {file}，{error:#}");
+                continue;
+            }
+        };
+        let size = fs::symlink_metadata(&path)?.len();
+        let candidates = records.possible(&path)?;
+        if let Some(&last) = cached.get(file.as_str())
+            && last.file == file && last.size == size
+            // files::Identity 同时包含卷、物理文件编号、长度和最后修改时间。同名替换也要重新读 JAR。
+            && last.snapshot.identity == identity && last.snapshot.candidates == candidates
+        {
+            result.push(last.clone());
+            continue;
+        }
+        let (sha1, owners) = Records::identify(&path, size, &candidates, job)
+            .with_context(|| format!("无法校验模组 {file}。"))?;
+        let (base, enabled) = jar_name(&file).context("模组文件名已变化。")?;
+        // 缺少标准模组清单、旧格式或损坏的 JAR 也可由玩家禁用或回收，不猜测版本号。
+        let (info, icon) = jarinfo::read(&path).unwrap_or_default();
+        let mut name = info.name;
+        if name.trim().is_empty() {
+            name = base[..base.len() - 4].to_owned();
+        }
+        ensure!(
+            files::identity(&path)? == identity,
+            "模组 {file} 在扫描期间已变化，请刷新。"
+        );
+        let first = owners.first();
+        result.push(Item {
+            name,
+            version: info.version,
+            icon: icon.map(Arc::new),
+            file: file.clone(),
+            enabled,
+            size,
+            sha1,
+            source: first.map(|owner| owner.source),
+            project: first.map(|owner| owner.project.clone()).unwrap_or_default(),
+            release: first.map(|owner| owner.release.clone()).unwrap_or_default(),
+            snapshot: Arc::new(Snapshot {
+                instance: location.key.clone(),
+                file,
+                identity,
+                candidates,
+                owners,
+            }),
+        });
+    }
+    // 防止安装任务或外部程序在耗时扫描中换入另一个实例、组件索引或来源记录。
+    check_location(root, target, &location.key)?;
+    records.check(job)?;
+    result.sort_by_cached_key(|item| {
+        (
+            files::key(&item.name),
+            files::key(&item.file),
+            item.file.clone(),
+        )
+    });
+    job.check()?;
+    job.progress("读取实例模组", total, total);
+    Ok(result)
+}
+
+fn check_location(root: &Path, target: &Target, expected: &InstanceKey) -> Result<()> {
+    ensure!(
+        locate(root, target)?.is_some_and(|current| current.key.as_ref() == expected),
+        "实例目录或组件已改变，请重新打开模组列表。"
+    );
+    Ok(())
+}
+
+struct Checked {
+    location: Location,
+    records: Records,
+    path: PathBuf,
+}
+
+/// 执行前复查同一份物理文件、摘要和所有有效的来源绑定。不能拿旧列表去覆盖同路径的新文件。
+fn checked(root: &Path, target: &Target, item: &Item, job: &Job) -> Result<Checked> {
+    job.check()?;
+    let snapshot = &item.snapshot;
+    let location = locate(root, target)?.context("模组目录已不存在。")?;
+    ensure!(
+        location.key == snapshot.instance
+            && item.file == snapshot.file
+            && jar_name(&item.file).is_some_and(|(_, enabled)| enabled == item.enabled),
+        "实例或模组已变化，请刷新。"
+    );
+    let path = location.mods.join(&snapshot.file);
+    ensure!(
+        files::identity(&path)? == snapshot.identity,
+        "模组文件已被替换，请刷新。"
+    );
+    let records = Records::read(target, job)?;
+    let candidates = records.possible(&path)?;
+    let (sha1, owners) = Records::identify(&path, item.size, &candidates, job)?;
+    ensure!(
+        sha1 == item.sha1 && files::identity(&path)? == snapshot.identity,
+        "模组内容已改变，请刷新。"
+    );
+    let first = owners.first();
+    ensure!(
+        owners == snapshot.owners
+            && item.source == first.map(|o| o.source)
+            && item.project == first.map_or("", |o| o.project.as_str())
+            && item.release == first.map_or("", |o| o.release.as_str()),
+        "模组来源或发布记录已变化，请刷新。"
+    );
+    check_location(root, target, &location.key)?;
+    records.check(job)?;
+    job.check()?;
+    Ok(Checked {
+        location,
+        records,
+        path,
+    })
+}
+
+/// 更新查询和发布都可以使用此入口。它只做校验，不提交任务，也不更改平台记录。
+pub(super) fn verify(root: &Path, target: &Target, item: &Item, job: &Job) -> Result<PathBuf> {
+    let checked = checked(root, target, item, job)?;
+    ensure!(
+        item.snapshot.owners.len() <= 1,
+        "多个安装记录指向同一份模组，无法确定应更新的项目。"
+    );
+    Ok(checked.path)
+}
+
+/// 使用系统的独占改名操作。不能把原始模组托付给会自动清理源文件的临时路径对象。
+pub(super) fn move_new(source: &Path, destination: &Path) -> Result<()> {
+    for path in [source, destination] {
+        files::check_dir(path.parent().context("模组目录无效。")?)?;
+        ensure!(path.file_name().is_some(), "模组名称无效。");
+    }
+    ensure!(
+        files::exists(source, false)? && !files::exists(destination, false)?,
+        "原模组不存在或目标已被占用，未覆盖。"
+    );
+    #[cfg(windows)]
+    let success = {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+        let wide = |path: &Path| -> Result<Vec<u16>> {
+            let parent = fs::canonicalize(path.parent().context("模组目录无效。")?)?;
+            let name = path.file_name().context("模组名称无效。")?;
+            Ok(parent
+                .join(name)
+                .as_os_str()
+                .encode_wide()
+                .chain([0])
+                .collect())
+        };
+        let from = wide(source)?;
+        let to = wide(destination)?;
+        // SAFETY: 两个路径都来自本机已验证目录及单个文件名，UTF-16 缓冲区包含尾零并覆盖本次调用。
+        // 标志为 0，既不允许替换目标，也不允许跨卷复制再删除。
+        unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) != 0 }
+    };
+    #[cfg(unix)]
+    let success = {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+        let from = CString::new(source.as_os_str().as_bytes())?;
+        let to = CString::new(destination.as_os_str().as_bytes())?;
+        #[cfg(target_os = "linux")]
+        // SAFETY: 真实绝对路径在调用中有效，RENAME_NOREPLACE 在内核中检查目标不存在。
+        unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                from.as_ptr(),
+                libc::AT_FDCWD,
+                to.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            ) == 0
+        }
+        #[cfg(target_os = "macos")]
+        // SAFETY: CString 已排除内嵌零字节，RENAME_EXCL 拒绝覆盖既有文件。
+        unsafe {
+            libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_EXCL) == 0
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            anyhow::bail!("当前平台不支持安全地切换模组状态。")
+        }
+    };
+    if !success {
+        return Err(std::io::Error::last_os_error())
+            .context("无法改名，请检查文件占用或同名模组。");
+    }
+    Ok(())
+}
+
+/// 记录的原始字节和新文档先写入同盘独占目录。回退前核对新文件身份，不覆盖用户后来写入的内容。
+struct Change {
+    document: usize,
+    backup: PathBuf,
+    staged: PathBuf,
+    identity: files::Identity,
+}
+
+fn prepare(
+    records: &mut Records,
+    item: &Item,
+    enabled: Option<bool>,
+    staging: &Path,
+    job: &Job,
+) -> Result<Vec<Change>> {
+    let (base, _) = jar_name(&item.file).context("模组名称无效。")?;
+    let mut changes = Vec::new();
+    for (index, document) in records.documents.iter_mut().enumerate() {
+        job.check()?;
+        let entries = document
+            .data
+            .as_object_mut()
+            .context("模组记录格式无效。")?;
+        let mut changed = false;
+        for owner in item.snapshot.owners.iter().filter(|o| o.document == index) {
+            if let Some(enabled) = enabled {
+                // 安装记录保留标准 JAR 名，禁用状态单独保存。启用后恢复正常依赖解析所用的原始格式。
+                let row = entries
+                    .get_mut(&owner.project)
+                    .and_then(Value::as_object_mut)
+                    .context("模组记录已消失。")?;
+                row.insert("file".into(), Value::String(base.to_owned()));
+                if enabled {
+                    row.remove("disabled");
+                } else {
+                    row.insert("disabled".into(), Value::Bool(true));
+                }
+            } else {
+                // 只清理已通过文件摘要复核的项目，不尝试删除它的依赖或整合包中的其他文件。
+                entries.remove(&owner.project).context("模组记录已消失。")?;
+            }
+            changed = true;
+        }
+        if !changed {
+            continue;
+        }
+        let name = document.path.file_name().context("模组记录名称无效。")?;
+        let backup = staging.join(name);
+        let staged = staging.join(format!("next-{index}.json"));
+        io::write_atomic(
+            &backup,
+            document.original.as_deref().context("缺少原安装记录。")?,
+        )?;
+        io::write_json(&staged, &document.data)?;
+        let identity = files::identity(&staged)?;
+        changes.push(Change {
+            document: index,
+            backup,
+            staged,
+            identity,
+        });
+    }
+    Ok(changes)
+}
+
+/// 先准备并提交可回退的安装记录，最后一步才做不可覆盖的改名或调用系统回收站。
+fn change(
+    root: &Path,
+    target: &Target,
+    item: &Item,
+    job: &Job,
+    new_file: Option<&str>,
+    operation: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
+    let mut checked = checked(root, target, item, job)?;
+    // 提交前先识别占用和大小写、Unicode 别名冲突，发生冲突时连安装记录也不改动。
+    if let Some(name) = new_file {
+        let key = files::key(name);
+        for entry in fs::read_dir(&checked.location.mods)? {
+            job.check()?;
+            ensure!(
+                entry?
+                    .file_name()
+                    .to_str()
+                    .is_none_or(|file| files::key(file) != key),
+                "目标文件 {name} 已存在，未覆盖。"
+            );
+        }
+    }
+    let enabled = new_file.map(|_| !item.enabled);
+    let records = &mut checked.records;
+    // 玩家手动放入的模组不需要创建任何平台记录或暂存目录。
+    let staging = (!item.snapshot.owners.is_empty())
+        .then(|| {
+            tempfile::Builder::new()
+                .prefix(".ko-mod-")
+                .tempdir_in(&target.path)
+        })
+        .transpose()
+        .context("无法准备模组记录，请检查实例目录写入权限。")?;
+    let changes = match &staging {
+        Some(dir) => prepare(records, item, enabled, dir.path(), job)?,
+        None => Vec::new(),
+    };
+    check_location(root, target, &checked.location.key)?;
+    records.check(job)?;
+    ensure!(
+        files::identity(&checked.path)? == item.snapshot.identity,
+        "模组文件已改变，请刷新。"
+    );
+    // 只有确认所有前置条件后才关闭取消入口，避免执行了一半的文件操作被取消。
+    job.commit()?;
+    let mut applied = 0;
+    let result: Result<()> = (|| {
+        for change in &changes {
+            let record = &records.documents[change.document];
+            ensure!(
+                install::record(&record.path, job)? == record.original
+                    && files::identity(&change.staged)? == change.identity,
+                "模组安装记录在提交期间已发生变化。"
+            );
+            fs::rename(&change.staged, &record.path).context("无法写入模组安装记录。")?;
+            applied += 1;
+        }
+        // 再检查一次目录身份和原文件，避免用户在保存记录期间调整了 mods。
+        check_location(root, target, &checked.location.key)?;
+        ensure!(
+            files::identity(&checked.path)? == item.snapshot.identity,
+            "原模组已发生变化。"
+        );
+        operation(&checked.path)
+    })();
+    if let Err(error) = result {
+        let mut failures = Vec::new();
+        for change in changes[..applied].iter().rev() {
+            let record = &records.documents[change.document];
+            let restore = (|| -> Result<()> {
+                // 必须仍是本轮发布的文档，且备份没有被动过，才可原子恢复。
+                check_location(root, target, &checked.location.key)?;
+                ensure!(
+                    files::identity(&record.path)? == change.identity
+                        && install::record(&change.backup, job)? == record.original,
+                    "模组记录或备份已变化，已停止覆盖。"
+                );
+                fs::rename(&change.backup, &record.path)?;
+                Ok(())
+            })();
+            if let Err(reason) = restore {
+                failures.push(format!("{}，{reason:#}", record.path.display()));
+            }
+        }
+        if !failures.is_empty()
+            && let Some(dir) = staging
+        {
+            let recovery = dir.keep();
+            return Err(error).context(format!(
+                "未能完整恢复模组记录，备份保留于 {}。{}",
+                recovery.display(),
+                failures.join("。")
+            ));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// 启用和禁用仅在原 mods 目录里改变后缀，不复制 JAR，不覆盖同名文件。
+pub fn toggle(root: &Path, target: &Target, item: &Item, job: &Job) -> Result<()> {
+    let (base, enabled) = jar_name(&item.file).context("模组名称无效。")?;
+    let name = if enabled {
+        format!("{base}.disabled")
+    } else {
+        base.to_owned()
+    };
+    ensure!(
+        jar_name(&name).is_some(),
+        "切换状态后的模组名称过长或无效。"
+    );
+    job.progress(
+        if enabled {
+            "正在禁用模组"
+        } else {
+            "正在启用模组"
+        },
+        0,
+        0,
+    );
+    change(root, target, item, job, Some(&name), |source| {
+        let destination = source.with_file_name(&name);
+        // 文件名检测后仍可能有人写入，实际移动仍由系统原子地拒绝覆盖。
+        move_new(source, &destination)
+    })
+}
+
+/// 仅由确认窗口调用。系统不支持回收、权限不足或文件被占用时返回错误，绝不尝试永久删除。
+pub fn remove(root: &Path, target: &Target, item: &Item, job: &Job) -> Result<()> {
+    job.progress("正在核验并回收模组", 0, 0);
+    change(root, target, item, job, None, |path| {
+        trash::delete(path).context("无法将模组移到系统回收站，请检查文件占用或回收站状态。")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// 所有文件均为临时样本，以移动到本用例的另一目录来模拟回收，不执行 Java 或访问真实回收站。
+    #[test]
+    fn local_mod_changes_recheck_identity_and_restore_both_records() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let target = Target {
+            path: root.join("instances").join("one"),
+            mc: "1.21.1".into(),
+            loader: String::new(),
+            loader_version: String::new(),
+        };
+        let game = target.path.join(".minecraft");
+        fs::create_dir_all(&game)?;
+        io::write_json(
+            &target.path.join("mmc-pack.json"),
+            &json!({
+                "formatVersion":1, "components":[{"uid":"net.minecraft","version":target.mc}]
+            }),
+        )?;
+        io::write_json(&target.path.join("version.json"), &json!({"id":target.mc}))?;
+        let context = eframe::egui::Context::default();
+        let job = || Job::new(&context, "临时模组");
+        let list = || scan(root, &target, &job());
+        let mods = game.join("mods");
+        assert!(list()?.is_empty() && !mods.exists());
+        // 缺少加载器、压缩包元数据时也能管理已有文件。忽略子目录与其他扩展名。
+        fs::create_dir_all(mods.join("nested"))?;
+        fs::write(mods.join("nested/skip.jar"), b"nested")?;
+        fs::write(mods.join("skip.zip"), b"zip")?;
+        let active = mods.join("mod.jar");
+        let disabled = mods.join("mod.jar.disabled");
+        fs::write(&active, b"abc")?;
+        fs::write(mods.join("other.jar.disabled"), b"other")?;
+        let sha1 = files::digest(&active, 3, 160, &job())?;
+        let sha512 = files::digest(&active, 3, 512, &job())?;
+        let mr = target.path.join("modrinth.json");
+        let cf = target.path.join("curseforge.json");
+        io::write_json(
+            &mr,
+            &json!({"projectA":{
+                "file":"mod.jar","versionId":"versionA","size":3,"hash":sha512,"custom":42
+            }}),
+        )?;
+        io::write_json(
+            &cf,
+            &json!({
+                "12":{"file":"mod.jar","fileId":34,"sha1":sha1},
+                "56":{"file":"other.jar","fileId":78,"sha1":sha1,"disabled":true}
+            }),
+        )?;
+        let items = list()?;
+        assert_eq!(items.len(), 2);
+        let original = items.iter().find(|i| i.enabled).unwrap();
+        let other = items.iter().find(|i| !i.enabled).unwrap();
+        assert_eq!(original.source, Some(Source::Modrinth));
+        assert!(other.source.is_none());
+        // 多个来源不能各自替换同一 JAR，但本机状态切换必须同时维护所有匹配的记录。
+        assert!(verify(root, &target, original, &job()).is_err());
+        let check = job();
+        verify(root, &target, other, &check)?;
+        assert!(check.can_cancel());
+        toggle(root, &target, original, &job())?;
+        assert!(!active.exists() && fs::read(&disabled)? == b"abc");
+        let before_mr = io::read_json(&mr)?;
+        let before_cf = io::read_json(&cf)?;
+        assert_eq!(before_mr["projectA"]["file"], "mod.jar");
+        assert_eq!(before_mr["projectA"]["disabled"], true);
+        assert_eq!(before_cf["12"]["disabled"], true);
+        // 增量刷新仅为同一实例中同名、同一文件且来源候选完全一致的项目复用快照。
+        let refreshed = rescan(root, &target, &items, &job())?;
+        let reused = refreshed.iter().find(|i| i.file == other.file).unwrap();
+        assert!(Arc::ptr_eq(&reused.snapshot, &other.snapshot));
+        let off = refreshed
+            .into_iter()
+            .find(|i| i.file == "mod.jar.disabled")
+            .unwrap();
+        assert!(!Arc::ptr_eq(&off.snapshot, &original.snapshot));
+        // 启用目标已被占用，不能覆盖另外一个文件。回收被拒绝时，两个平台的记录都恢复原状。
+        fs::write(&active, b"occupied")?;
+        assert!(toggle(root, &target, &off, &job()).is_err());
+        assert_eq!(fs::read(&active)?, b"occupied");
+        fs::rename(&active, root.join("occupied"))?;
+        assert!(
+            change(root, &target, &off, &job(), None, |_| anyhow::bail!(
+                "模拟回收失败"
+            ))
+            .is_err()
+        );
+        assert_eq!(io::read_json(&mr)?, before_mr);
+        assert_eq!(io::read_json(&cf)?, before_cf);
+        toggle(root, &target, &off, &job())?;
+        assert!(io::read_json(&mr)?["projectA"].get("disabled").is_none());
+        assert_eq!(io::read_json(&mr)?["projectA"]["custom"], 42);
+        // 文件名和内容相同也不能复用旧快照。重新扫描后只清理摘要匹配的记录。
+        fs::rename(&active, root.join("old"))?;
+        fs::write(&active, b"abc")?;
+        assert!(toggle(root, &target, original, &job()).is_err());
+        let on = list()?.into_iter().find(|i| i.enabled).unwrap();
+        change(root, &target, &on, &job(), None, |path| {
+            fs::rename(path, root.join("mock-recycle"))?;
+            Ok(())
+        })?;
+        assert!(io::read_json(&mr)?.get("projectA").is_none());
+        assert!(io::read_json(&cf)?.get("12").is_none());
+        assert_eq!(io::read_json(&cf)?["56"], before_cf["56"]);
+        assert_eq!(fs::read(root.join("mock-recycle"))?, b"abc");
+        // 即使 JAR 本身未变化，只要安装记录中的摘要已修正，就应重新核对来源。
+        let mut reindexed = io::read_json(&cf)?;
+        reindexed["56"]["sha1"] = json!(other.sha1);
+        io::write_json(&cf, &reindexed)?;
+        let fresh = rescan(root, &target, &items, &job())?;
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].source, Some(Source::CurseForge));
+        assert!(!Arc::ptr_eq(&fresh[0].snapshot, &other.snapshot));
+        Ok(())
+    }
+}

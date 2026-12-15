@@ -1,0 +1,674 @@
+//! 已安装模组只按平台项目和文件摘要识别。文件名、显示名和模组声明的版本号都不能作为替换依据。
+use super::{
+    Kind, Project, Query, Release, Source, Target, curse, files, managed::Item, modrinth,
+    modrinth_mod, network, rows, supported_loader, text,
+};
+use crate::job::Job;
+use anyhow::{Context, Result, ensure};
+use jiff::Timestamp;
+use serde_json::Value;
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Arc,
+};
+use url::Url;
+
+/// 用户主动为未登记的模组检查更新时，只提交 SHA-1。响应中的附件必须同时匹配文件长度与摘要。
+pub(super) fn identify(item: &Item, job: &Job) -> Result<(String, String)> {
+    let sha = files::hash(&item.sha1, 40)?;
+    let url = Url::parse(&format!(
+        "https://api.modrinth.com/v2/version_file/{sha}?algorithm=sha1"
+    ))?;
+    let row = network::catalog(Source::Modrinth, url, job)
+        .context("无法通过文件摘要在 Modrinth 上识别该模组。")?;
+    identity(&row, item)
+}
+
+fn identity(row: &Value, item: &Item) -> Result<(String, String)> {
+    let project = text(&row["project_id"]);
+    let release = text(&row["id"]);
+    ensure!(
+        modrinth::id(project) && modrinth::id(release) && same_jar(row, item),
+        "Modrinth 返回的版本与本地文件不一致。"
+    );
+    Ok((project.to_owned(), release.to_owned()))
+}
+
+fn same_jar(row: &Value, item: &Item) -> bool {
+    rows(&row["files"]).iter().any(|file| {
+        file["size"] == item.size
+            && text(&file["hashes"]["sha1"]).eq_ignore_ascii_case(&item.sha1)
+            && text(&file["filename"])
+                .to_ascii_lowercase()
+                .ends_with(".jar")
+    })
+}
+
+/// 在选择新版本前保存来源快照。实际提交还会独立核对目标文件，防止用户查看清单时外部替换。
+pub struct Available {
+    pub project: Project,
+    pub releases: Vec<Release>,
+    current: Installed,
+}
+
+/// 批量选择只需要旧发布的身份、时间、渠道及必须保留的精确依赖，避免把整份旧清单带出查询。
+struct Installed {
+    id: String,
+    date: Timestamp,
+    channel: Option<u64>,
+    pinned: Vec<String>,
+}
+
+/// Modrinth 的版本编号全局唯一。只锁定明确要求的版本，不把可选、内嵌和不兼容关系当作必需项。
+fn pins(row: &Value) -> Vec<String> {
+    rows(&row["dependencies"])
+        .iter()
+        .filter(|edge| edge["dependency_type"] == "required")
+        .map(|edge| text(&edge["version_id"]))
+        .filter(|id| modrinth::id(id))
+        .map(str::to_owned)
+        .collect()
+}
+
+fn timestamp(value: &Value) -> Result<Timestamp> {
+    text(value)
+        .parse()
+        .context("平台未提供有效的发布时间，无法判断新旧版本。")
+}
+
+fn modrinth_versions(
+    query: &Query,
+    project: &Project,
+    current: &str,
+    item: &Item,
+    job: &Job,
+) -> Result<(Installed, Vec<Release>)> {
+    let data = modrinth::project_data(project, true, job)?;
+    let row = rows(&data)
+        .iter()
+        .find(|v| v["id"] == current && v["project_id"] == project.id)
+        .context("已安装版本不在 Modrinth 发布列表中，无法安全比较。")?;
+    ensure!(same_jar(row, item), "当前模组与 Modrinth 发布文件不符。");
+    // 两个平台统一按正式、测试、预览依次编码。无法确认的渠道仍允许手动逐项挑选。
+    let installed = Installed {
+        id: current.to_owned(),
+        date: timestamp(&row["date_published"])?,
+        channel: match text(&row["version_type"]) {
+            "release" => Some(1),
+            "beta" => Some(2),
+            "alpha" => Some(3),
+            _ => None,
+        },
+        pinned: pins(row),
+    };
+    let releases = modrinth_mod::releases(query, project, &data, job)?;
+    Ok((installed, releases))
+}
+
+fn curse_versions(
+    mut query: Query,
+    project: &Project,
+    item: &Item,
+    job: &Job,
+) -> Result<(Installed, Vec<Release>)> {
+    let mut releases = Vec::new();
+    let mut current = None;
+    // Worker 的单文件核验结果没有发布日期。按客户端兼容条件遍历版本目录，不用数字编号推断先后。
+    let mut seen = HashSet::new();
+    loop {
+        job.check()?;
+        let page = curse::versions(&query, project, job)?;
+        for row in page.items {
+            if !seen.insert(row.id.clone()) {
+                continue;
+            }
+            if row.id == item.release {
+                let old = curse::File::from_release(project, &row)?;
+                ensure!(
+                    old.sha1.eq_ignore_ascii_case(&item.sha1) && old.size == item.size,
+                    "当前模组与 CurseForge 发布文件不符。"
+                );
+                current = Some(Installed {
+                    id: row.id.clone(),
+                    date: timestamp(&row.data["fileDate"])?,
+                    channel: row.data["releaseType"]
+                        .as_u64()
+                        .filter(|n| (1..=3).contains(n)),
+                    pinned: Vec::new(),
+                });
+            } else if row.loader == query.loader
+                && curse::compatible(&row.data, &query.mc, &query.loader)
+            {
+                releases.push(row);
+            }
+        }
+        query.offset += query.limit;
+        if query.offset >= page.total {
+            break;
+        }
+    }
+    Ok((
+        current.context("CurseForge 的兼容版本中没有当前文件，无法安全比较。")?,
+        releases,
+    ))
+}
+
+/// 单项检查仍提供同一项目全部较新的兼容版本，让用户自行选择发布渠道。
+pub fn check(item: &Item, target: &Target, job: &Job) -> Result<Available> {
+    lookup(item, target, None, job)
+}
+
+/// 两种批量操作共用分组查询。服务明确限流时停止，网络不支持 POST 时沿用逐个查询。
+fn identify_group(chunk: &[Item], job: &Job) -> Result<Option<Value>> {
+    let hashes: Vec<_> = chunk
+        .iter()
+        .filter(|i| i.source.is_none())
+        .map(|i| &i.sha1)
+        .collect();
+    if hashes.len() <= 1 {
+        return Ok(None);
+    }
+    let url = Url::parse("https://api.modrinth.com/v2/version_files")?;
+    let result = network::post(
+        url,
+        &serde_json::json!({"algorithm":"sha1","hashes":hashes}),
+        20,
+        job,
+    );
+    job.check()?;
+    match result {
+        Ok(value) if value.is_object() => Ok(Some(value)),
+        Err(error) if limited(&error) => Err(error),
+        _ => Ok(None),
+    }
+}
+
+/// 整合包可能有数百个未登记模组。分组识别 SHA-1，跳过来源没有收录的文件，
+/// 不为每个无法识别的 JAR 发起额外的项目查询。限流时立即停止，保留已经完成的结果。
+pub fn check_many(
+    items: &[Item],
+    target: &Target,
+    job: &Job,
+    mut report: impl FnMut(&Item, Result<bool>),
+) -> Result<()> {
+    let mut done = 0;
+    for chunk in items.chunks(30) {
+        job.check()?;
+        let group = identify_group(chunk, job)?;
+        for item in chunk {
+            job.check()?;
+            let result = lookup(item, target, group.as_ref(), job);
+            if let Err(error) = &result
+                && limited(error)
+            {
+                return result.map(|_| ());
+            }
+            job.check()?;
+            report(item, result.map(|v| !v.releases.is_empty()));
+            done += 1;
+            job.progress(&item.name, done, items.len());
+        }
+    }
+    Ok(())
+}
+
+fn limited(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<network::Failure>()
+        .is_some_and(|e| e.status == 429)
+}
+
+fn lookup(item: &Item, target: &Target, group: Option<&Value>, job: &Job) -> Result<Available> {
+    ensure!(
+        supported_loader(&target.loader),
+        "请先为实例安装模组加载器。"
+    );
+    job.check()?;
+    let source = item.source.unwrap_or(Source::Modrinth);
+    let (id, current) = if item.source.is_none() {
+        if let Some(values) = group {
+            let version = values
+                .get(&item.sha1)
+                .context("Modrinth 未收录此文件，无法确认更新来源。")?;
+            identity(version, item)?
+        } else {
+            identify(item, job)?
+        }
+    } else {
+        (item.project.clone(), item.release.clone())
+    };
+    let data = match source {
+        Source::Modrinth => {
+            ensure!(
+                modrinth::id(&id) && modrinth::id(&current),
+                "Modrinth 安装记录无效。"
+            );
+            Value::Null
+        }
+        Source::CurseForge => {
+            ensure!(
+                super::proxy_ready(),
+                "未配置 CurseForge 目录服务，暂时无法检查更新。"
+            );
+            let numeric = id.parse::<u64>().context("CurseForge 项目编号无效。")?;
+            let project = curse::batch(&[numeric], true, job)?
+                .remove(&numeric)
+                .context("找不到已安装的 CurseForge 模组。")?;
+            ensure!(
+                project["gameId"] == 432 && project["classId"] == 6,
+                "CurseForge 项目并非 Minecraft 模组。"
+            );
+            project
+        }
+        _ => anyhow::bail!("该来源不支持单模组更新。"),
+    };
+    let project = Project {
+        source,
+        kind: Kind::Mod,
+        id,
+        name: item.name.clone(),
+        author: String::new(),
+        description: String::new(),
+        website: String::new(),
+        icon: String::new(),
+        data: Arc::new(data),
+    };
+    let query = Query {
+        source,
+        kind: Kind::Mod,
+        mc: target.mc.clone(),
+        loader: target.loader.clone(),
+        limit: 30,
+        ..Default::default()
+    };
+    query.validate()?;
+    let (installed, releases) = if source == Source::Modrinth {
+        modrinth_versions(&query, &project, &current, item, job)?
+    } else {
+        curse_versions(query, &project, item, job)?
+    };
+    let mut newer = Vec::new();
+    for row in releases {
+        job.check()?;
+        if row.id == current {
+            continue;
+        }
+        let Ok(published) = timestamp(&row.data["fileDate"]) else {
+            continue;
+        };
+        if published <= installed.date || row.validate_file(&project).is_err() {
+            continue;
+        }
+        // 相同文件重新发布不需要改写实例；同名但内容不同的版本仍可由用户选择。
+        let identical = if source == Source::Modrinth {
+            same_jar(&row.data, item)
+        } else {
+            curse::File::from_release(&project, &row)?
+                .sha1
+                .eq_ignore_ascii_case(&item.sha1)
+        };
+        if !identical {
+            newer.push((published, row));
+        }
+    }
+    newer.sort_by_key(|(date, _)| Reverse(*date));
+    Ok(Available {
+        project,
+        releases: newer.into_iter().map(|(_, r)| r).collect(),
+        current: installed,
+    })
+}
+
+/// 每个原始扫描项只统计一次。失败保留文件名和平台给出的原因，方便用户单独处理。
+#[derive(Default)]
+pub struct Summary {
+    pub updated: usize,
+    pub skipped: usize,
+    pub failed: Vec<String>,
+}
+
+impl Summary {
+    fn fail(&mut self, item: &Item, error: &anyhow::Error) {
+        self.failed.push(format!("{} · {error:#}", item.file));
+    }
+}
+
+/// 每个模组只留一份发布快照，整个过程中继续使用最初的 Item，绝不刷新后认领同名新文件。
+struct Pending<'a> {
+    item: &'a Item,
+    project: Project,
+    release: Release,
+    installed: Installed,
+}
+
+fn automatic(channel: Option<u64>, row: &Value) -> bool {
+    // 正式版始终可选。测试和预览仅在能确认当前渠道且新渠道不更激进时才自动安装。
+    match row["releaseType"].as_u64() {
+        Some(1) => true,
+        Some(next @ 2..=3) => channel.is_some_and(|current| next <= current),
+        _ => false,
+    }
+}
+
+fn collect_updates<'a>(
+    items: &'a [Item],
+    target: &Target,
+    job: &Job,
+    summary: &mut Summary,
+) -> Result<Vec<Pending<'a>>> {
+    let mut pending = Vec::new();
+    let mut pins_in_use = HashSet::new();
+    let mut seen = HashSet::new();
+    let mut duplicates = HashSet::new();
+    let mut checked = 0;
+    for chunk in items.chunks(30) {
+        job.check()?;
+        let group = identify_group(chunk, job)?;
+        for item in chunk {
+            job.check()?;
+            job.progress(&format!("检查更新 · {}", item.name), checked, items.len());
+            checked += 1;
+            // 分组没有命中或单文件查询明确未收录时正常跳过。网络错误、校验不符仍然要告知用户。
+            if item.source.is_none() && group.as_ref().is_some_and(|g| g.get(&item.sha1).is_none())
+            {
+                summary.skipped += 1;
+                continue;
+            }
+            let result = lookup(item, target, group.as_ref(), job);
+            job.check()?;
+            let available = match result {
+                Ok(available) => available,
+                Err(error) if limited(&error) => return Err(error),
+                Err(error)
+                    if item.source.is_none()
+                        && error
+                            .downcast_ref::<network::Failure>()
+                            .is_some_and(|e| e.status == 404) =>
+                {
+                    summary.skipped += 1;
+                    continue;
+                }
+                Err(error) => {
+                    summary.fail(item, &error);
+                    continue;
+                }
+            };
+            let Available {
+                project,
+                releases,
+                current,
+            } = available;
+            let key = (project.source, project.id.clone());
+            if !seen.insert(key.clone()) {
+                duplicates.insert(key);
+            }
+            // lookup 已按真实发布时间倒序排列。仅保留当前渠道允许的首项，其他发布立即释放。
+            let chosen = releases.into_iter().find(|row| {
+                automatic(current.channel, &row.data)
+                    && (project.source != Source::Modrinth || row.data["status"] == "listed")
+            });
+            if let Some(release) = chosen {
+                if project.source == Source::Modrinth {
+                    pins_in_use.extend(pins(&release.data));
+                }
+                pending.push(Pending {
+                    item,
+                    project,
+                    release,
+                    installed: current,
+                });
+            } else {
+                // 已经是最新的模组也可能锁定着旧版依赖，不能只看待升级的项目。
+                pins_in_use.extend(current.pinned);
+                summary.skipped += 1;
+            }
+        }
+    }
+    job.progress("检查更新", checked, items.len());
+    pending.retain(|candidate| {
+        let key = (candidate.project.source, candidate.project.id.clone());
+        if duplicates.contains(&key) {
+            summary.failed.push(format!(
+                "{} · 实例包含同一项目的多份文件，请先确认要保留的版本。",
+                candidate.item.file
+            ));
+            pins_in_use.extend(candidate.installed.pinned.iter().cloned());
+            return false;
+        }
+        true
+    });
+    // 某个被精确锁定的项目保持原版时，其原版自身的锁定依赖也必须保留。每轮至少移出一项。
+    loop {
+        job.check()?;
+        let count = pending.len();
+        pending.retain(|candidate| {
+            if candidate.project.source == Source::Modrinth
+                && pins_in_use.contains(&candidate.installed.id)
+            {
+                pins_in_use.extend(candidate.installed.pinned.iter().cloned());
+                summary.skipped += 1;
+                return false;
+            }
+            true
+        });
+        if pending.len() == count {
+            break;
+        }
+    }
+    Ok(pending)
+}
+
+/// 模组编号只在各自平台内有意义。Modrinth 的必需关系也可以只写具体版本编号。
+fn dependencies(pending: &[Pending<'_>]) -> Vec<Vec<usize>> {
+    let projects: HashMap<_, _> = pending
+        .iter()
+        .enumerate()
+        .map(|(index, candidate)| {
+            (
+                (candidate.project.source, candidate.project.id.as_str()),
+                index,
+            )
+        })
+        .collect();
+    let versions: HashMap<_, _> = pending
+        .iter()
+        .enumerate()
+        .filter(|(_, candidate)| candidate.project.source == Source::Modrinth)
+        .map(|(index, candidate)| (candidate.release.id.as_str(), index))
+        .collect();
+    pending
+        .iter()
+        .enumerate()
+        .map(|(index, candidate)| {
+            let source = candidate.project.source;
+            let mut needs = Vec::new();
+            for edge in rows(&candidate.release.data["dependencies"]) {
+                let dependency = match source {
+                    Source::Modrinth if edge["dependency_type"] == "required" => projects
+                        .get(&(source, text(&edge["project_id"])))
+                        .or_else(|| versions.get(text(&edge["version_id"])))
+                        .copied(),
+                    // 在临时编号字符串释放前复制索引，避免把借用带出查询闭包。
+                    Source::CurseForge if edge["relationType"] == 3 => edge["modId"]
+                        .as_u64()
+                        .and_then(|id| projects.get(&(source, id.to_string().as_str())).copied()),
+                    _ => None,
+                };
+                if let Some(needed) = dependency
+                    && index != needed
+                {
+                    needs.push(needed);
+                }
+            }
+            needs.sort_unstable();
+            needs.dedup();
+            needs
+        })
+        .collect()
+}
+
+/// 用显式栈按依赖优先排序，避免过深依赖链造成栈溢出。遇到环只入栈一次，等待下方有限重试。
+fn order(edges: &[Vec<usize>]) -> Vec<usize> {
+    let mut result = Vec::with_capacity(edges.len());
+    let mut seen = vec![false; edges.len()];
+    for start in 0..edges.len() {
+        let mut stack = vec![(start, false)];
+        while let Some((index, expanded)) = stack.pop() {
+            if expanded {
+                result.push(index);
+            } else if !seen[index] {
+                seen[index] = true;
+                stack.push((index, true));
+                stack.extend(edges[index].iter().rev().map(|&needed| (needed, false)));
+            }
+        }
+    }
+    result
+}
+
+/// 每次只提交一个模组。完成的更新归实例所有，取消或限流只阻止尚未提交的部分。
+pub fn update_all(
+    root: &Path,
+    target: &Target,
+    items: &[Item],
+    vanilla: &Value,
+    options: &super::Options,
+    prompt: &dyn Fn(super::Manual),
+    job: &Job,
+) -> Result<Summary> {
+    job.check()?;
+    ensure!(
+        supported_loader(&target.loader) && vanilla["id"] == target.mc,
+        "请为目标实例安装匹配的模组加载器后再更新。"
+    );
+    // 先验证整个实例的组件。各文件仍由原有单项事务在下载前、提交前分别复查身份和摘要。
+    let initial = super::install::verify_target(root, target)?;
+    let mut summary = Summary::default();
+    let result = (|| -> Result<()> {
+        let pending = collect_updates(items, target, job, &mut summary)?;
+        let edges = dependencies(&pending);
+        let sequence = order(&edges);
+        let mut done = vec![false; pending.len()];
+        let mut succeeded = vec![false; pending.len()];
+        let mut retry = Vec::new();
+        let apply = |index: usize, child: &Job| -> Result<()> {
+            let candidate = &pending[index];
+            let plan = super::preview(
+                root,
+                &candidate.project,
+                &candidate.release,
+                None,
+                Some(target),
+                &target.loader,
+                options,
+                prompt,
+                child,
+            )?;
+            super::update(root, candidate.item, &plan, vanilla, options, prompt, child)?;
+            Ok(())
+        };
+        for (offset, &index) in sequence.iter().enumerate() {
+            job.check()?;
+            let item = pending[index].item;
+            let child = job.batch_item(offset + 1, pending.len(), &item.name);
+            // 子任务进入提交时不占用下一项的提交许可，也不会并行改写同一实例的安装记录。
+            let result = apply(index, &child);
+            done[index] = true;
+            match result {
+                Ok(()) => {
+                    summary.updated += 1;
+                    succeeded[index] = true;
+                }
+                Err(error) => {
+                    job.check()?;
+                    if limited(&error) {
+                        return Err(error);
+                    }
+                    ensure!(
+                        super::install::verify_target(root, target)? == initial,
+                        "目标实例的组件发生了变化，请重新检查更新。"
+                    );
+                    let waiting: Vec<_> = edges[index]
+                        .iter()
+                        .copied()
+                        .filter(|&id| !done[id])
+                        .collect();
+                    if !waiting.is_empty()
+                        && child.can_cancel()
+                        && error.downcast_ref::<network::Failure>().is_none()
+                    {
+                        retry.push((index, waiting, error));
+                    } else {
+                        summary.fail(item, &error);
+                    }
+                }
+            }
+        }
+        // 只有首轮因环状关系尚未先安装的依赖确实更新成功，才允许原快照额外尝试一次。
+        let count = retry.len();
+        for (offset, (index, waiting, error)) in retry.into_iter().enumerate() {
+            job.check()?;
+            let item = pending[index].item;
+            if !waiting.iter().any(|&id| succeeded[id]) {
+                summary.fail(item, &error);
+                continue;
+            }
+            let child = job.batch_item(offset + 1, count, &format!("重试 · {}", item.name));
+            match apply(index, &child) {
+                Ok(()) => summary.updated += 1,
+                Err(error) if limited(&error) => return Err(error),
+                Err(error) => {
+                    job.check()?;
+                    summary.fail(item, &error);
+                }
+            }
+        }
+        job.check()
+    })();
+    result.with_context(|| {
+        format!(
+            "批量更新已停止，已更新 {} 个，跳过 {} 个，失败 {} 个。",
+            summary.updated,
+            summary.skipped,
+            summary.failed.len()
+        )
+    })?;
+    Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// 用同一批离线发布覆盖正式、测试及预览三种渠道，以及必需依赖的顺序与环路终止。
+    #[test]
+    fn batch_channel_and_dependency_order() {
+        // 列表已经按发布时间从新到旧排列，跳过未知渠道，选取第一个不降低稳定性的版本。
+        let releases = json!([
+            {"releaseType":0}, {"releaseType":3}, {"releaseType":2},
+            {"releaseType":1}, {"releaseType":1}
+        ]);
+        for (channel, index) in [(Some(1), 3), (Some(2), 2), (Some(3), 1), (None, 3)] {
+            assert_eq!(
+                rows(&releases)
+                    .iter()
+                    .position(|row| automatic(channel, row)),
+                Some(index)
+            );
+        }
+        // 精确的必需版本必须保留，可选与冲突关系不应锁定其他项目。
+        let release = json!({"dependencies":[
+            {"dependency_type":"required","version_id":"Pinned01"},
+            {"dependency_type":"required","project_id":"Project1"},
+            {"dependency_type":"optional","version_id":"Option01"},
+            {"dependency_type":"incompatible","version_id":"BadBuild"}
+        ]});
+        assert_eq!(pins(&release), vec!["Pinned01"]);
+        // 主模组 0 的两个依赖共享基础库 2，最后两个项目互相引用，都只允许进入首轮一次。
+        let graph = [vec![1, 2], vec![2], vec![], vec![4], vec![3]];
+        assert_eq!(order(&graph), vec![2, 1, 0, 4, 3]);
+    }
+}
