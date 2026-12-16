@@ -1,25 +1,31 @@
 //! 左栏独立展示作者介绍。版本请求、分页及安装任务不会因图文错误或滚动而重启。
+mod translation;
+mod video;
+
 use super::*;
 use crate::packs::description::{self, Article, Block, Paragraph, Picture};
-use eframe::egui::text::LayoutJob;
-
-/// 两栏始终使用同一个分界位置。小窗口保留足够的版本名和输入框空间，大窗口限制段落行长。
-pub(super) fn boundary(area: Rect) -> f32 {
-    let width = area.width() - 64.;
-    area.left() + 32. + (width * 0.575).clamp(390., 790.)
-}
+use egui::text::LayoutJob;
 
 #[derive(Default)]
 pub(super) struct Reader {
     article: Option<Article>,
     request: Option<Task<Article>>,
-    failed: String,
+    // 翻译仅属于当前详情。更换项目时与原文一起释放，旧任务的分批结果也无法进入新页面。
+    translation: translation::Translation,
+    // 同一篇介绍至多有一个活动视频，翻译只改变文字，不会重新打开播放器。
+    player: video::Player,
     media: Media,
+    // 视频封面可能来自当前网络无法访问的站点。单独排队，避免挡住后面的正文插图。
+    posters: Media,
+    // 预览图与点开放大的原图分开持有。离开放大视图时立即释放原图纹理和未完成的请求。
+    enlarged: Media,
     selected: usize,
     zoom: Option<Zoom>,
     reset: bool,
     // 可变高度段落只在栏宽或 DPI 变化时整体重新测量。滚动时跳过屏幕以外的字形排版。
     metrics: (f32, f32),
+    // 保存视口顶端所在的正文块与阅读比例，拖动、收栏和 DPI 变化后仍能接着阅读。
+    anchor: Option<(usize, f32)>,
     heights: Vec<f32>,
 }
 
@@ -42,6 +48,11 @@ struct Asset {
 
 /// 所有图像解码都在后台完成。项目图标正方裁剪，介绍配图保留原始宽高比。
 pub(super) fn decode(data: &[u8], thumbnail: bool, job: &Job) -> Result<ColorImage> {
+    // 实例主封面保留原有 1440 × 960 上限，文章内的小图由对应可见区域单独指定上限。
+    decode_fitted(data, thumbnail, [1440, 960], job)
+}
+
+fn decode_fitted(data: &[u8], thumbnail: bool, bounds: [u32; 2], job: &Job) -> Result<ColorImage> {
     let source = crate::io::decode_image(data, thumbnail)?;
     job.check()?;
     let (w, h) = (source.width(), source.height());
@@ -51,8 +62,8 @@ pub(super) fn decode(data: &[u8], thumbnail: bool, job: &Job) -> Result<ColorIma
         source
             .crop_imm((w - side) / 2, (h - side) / 2, side, side)
             .resize_exact(100, 100, filter)
-    } else if w > 1440 || h > 960 {
-        source.resize(1440, 960, filter)
+    } else if w > bounds[0] || h > bounds[1] {
+        source.resize(bounds[0], bounds[1], filter)
     } else {
         source
     };
@@ -77,14 +88,14 @@ impl Media {
                     .map(|image| ctx.load_texture("项目配图", image, TextureOptions::LINEAR));
             }
         }
-        // 当前页只缓存适量的解码纹理，滚过大量截图时优先回收最久未查看的纹理。
+        // 仅保留约两到三张常规可见配图的滚动缓冲，超过后先回收已滚出视口的纹理。
         let mut pixels = self
             .entries
             .values()
             .filter_map(|s| s.texture.as_ref())
             .map(|t| t.size()[0] * t.size()[1])
             .sum::<usize>();
-        while pixels > 6_000_000 {
+        while pixels > 768_000 {
             let Some((_, asset)) = self
                 .entries
                 .iter_mut()
@@ -100,26 +111,42 @@ impl Media {
         self.entries.retain(|_, asset| asset.used != 0);
     }
 
-    fn texture(&mut self, ctx: &Context, source: Source, pic: &Picture) -> Option<TextureHandle> {
+    fn texture(
+        &mut self,
+        ctx: &Context,
+        source: Source,
+        pic: &Picture,
+        area: Vec2,
+        enlarged: bool,
+    ) -> Option<TextureHandle> {
         if let Some(asset) = self.entries.get_mut(&pic.url) {
             asset.used = self.generation;
             return asset.texture.clone();
         }
-        // 同时最多处理两张可见配图，不能挤占版本查询和用户发起的下载。
-        if self
-            .entries
-            .values()
-            .filter(|e| e.pending.is_some())
-            .count()
-            >= 2
-        {
+        // 让同一正文内的解码串行完成，降低高分辨率原图展开时的瞬时占用。
+        if self.entries.values().any(|e| e.pending.is_some()) {
             return None;
         }
+        // 根据逻辑尺寸与屏幕 DPI 生成纹理，进入放大视图后才申请高分辨率图片。
+        let pixels = area * ctx.pixels_per_point();
+        let limit = if enlarged { [1440, 960] } else { [960, 720] };
+        let bounds = [
+            (pixels.x.ceil() as u32).clamp(1, limit[0]),
+            (pixels.y.ceil() as u32).clamp(1, limit[1]),
+        ];
         let picture = pic.clone();
         let pending = Task::start(ctx, "读取项目配图", move |job| {
-            let load = |url: &str| decode(&description::image(source, url, job)?, false, job);
-            match load(&picture.url) {
-                Err(_) if !job.cancelled() && !picture.preview.is_empty() => load(&picture.preview),
+            // 普通浏览优先采用平台提供的预览图。点开放大时优先原图，不可用时仍能回退显示。
+            let (first, fallback) = if enlarged || picture.preview.is_empty() {
+                (&picture.url, &picture.preview)
+            } else {
+                (&picture.preview, &picture.url)
+            };
+            let load = |url: &str| {
+                decode_fitted(&description::image(source, url, job)?, false, bounds, job)
+            };
+            match load(first) {
+                Err(_) if !job.cancelled() && !fallback.is_empty() => load(fallback),
                 result => result,
             }
         });
@@ -141,8 +168,17 @@ impl Media {
     }
 }
 
-/// 计算等比包含或居中封面的实际坐标。列表内优先展现主画面，放大时保证整张原图都可见。
-fn paint_picture(ui: &Ui, texture: &TextureHandle, area: Rect, cover: bool) {
+const INLINE_MAX_HEIGHT: f32 = 560.;
+
+/// 正文占位和实图使用相同的尺寸上限，窄栏按比例缩小，徽章等小图保留自己的宽度。
+fn inline_size(size: Vec2, width: f32) -> Vec2 {
+    let limit = vec2(width, INLINE_MAX_HEIGHT);
+    let scale = (limit / size).min_elem().min(1.);
+    (size * scale).max(Vec2::splat(1.)).min(limit)
+}
+
+/// 返回实际绘制的区域，声明宽高比与原图不符时，图片两侧或上下的留白不参与点击。
+fn paint_picture(ui: &Ui, texture: &TextureHandle, area: Rect, cover: bool) -> Rect {
     let size = texture.size_vec2();
     let ratio = area.size() / size;
     let scale = if cover {
@@ -160,21 +196,38 @@ fn paint_picture(ui: &Ui, texture: &TextureHandle, area: Rect, cover: bool) {
         .uv(uv)
         .corner_radius(10)
         .paint_at(ui, clipped);
+    clipped
+}
+
+// 介绍、画廊与大图共用等待进度条，滚出可见区后由进度绘制器停止请求刷新。
+fn waiting(ui: &Ui, key: &str, center: Pos2) {
+    liquid::progress(
+        ui,
+        ui.id().with(("article-loading", key)),
+        Rect::from_center_size(center, vec2(42., 6.)),
+        None,
+        MINT,
+    );
 }
 
 fn tag_button(ui: &Ui, area: Rect, key: &str, tip: &str) -> bool {
     let response = hit(ui, area, ("picture", key), tip);
-    let active = response.hovered() || response.has_focus();
+    // 只缩放按钮内的缓存图标，避免翻页时反复缩放或上传整张预览图。
+    let heat = liquid::ease(
+        ui.ctx(),
+        response.id.with("tag-hover"),
+        response.hovered() || response.has_focus(),
+    );
     ui.painter().rect_filled(
         area,
         8,
-        Color32::from_rgba_unmultiplied(6, 18, 24, if active { 230 } else { 168 }),
+        Color32::from_rgba_unmultiplied(6, 18, 24, (168. + 62. * heat) as u8),
     );
     glyph(
         ui,
         key,
-        centered(area.center(), 18.),
-        if active { MINT } else { TEXT },
+        centered(area.center(), 18. + 2. * heat),
+        liquid::mix(TEXT, MINT, heat),
     );
     response.clicked()
 }
@@ -206,14 +259,22 @@ fn paragraph(ui: &mut Ui, p: &Paragraph, app: &mut Launcher, height: &mut f32) {
     }
     let quote = if p.quote { 15. } else { 0. };
     let inset = quote + p.indent as f32 * 19. + if p.pre { 12. } else { 0. };
+    // 每一行都由 egui 在相同的内容宽度内对齐，自动换行后的末行也能独立居中。
+    let alignment = if p.centered {
+        Align::Center
+    } else {
+        Align::Min
+    };
+    let text_width = (width - inset - if p.pre { 12. } else { 0. }).max(20.);
     let mut job = LayoutJob::default();
-    job.wrap.max_width = (width - inset - if p.pre { 12. } else { 0. }).max(20.);
+    job.wrap.max_width = text_width;
+    job.halign = alignment;
     job.break_on_newline = true;
     let size = match p.heading {
-        1 => 23.,
-        2 => 20.,
-        3 => 17.,
-        4.. => 16.,
+        1 => 21.,
+        2 => 18.,
+        3 => 16.,
+        4.. => 15.,
         _ => 14.5,
     };
     let mut links = Vec::new();
@@ -229,7 +290,7 @@ fn paragraph(ui: &mut Ui, p: &Paragraph, app: &mut Launcher, height: &mut f32) {
         } else if p.quote {
             MUTED
         } else {
-            Color32::from_rgb(208, 222, 228)
+            TEXT.gamma_multiply(0.89)
         };
         let mut fmt = TextFormat {
             font_id: face(
@@ -300,9 +361,19 @@ fn paragraph(ui: &mut Ui, p: &Paragraph, app: &mut Launcher, height: &mut f32) {
     let mut child = ui.new_child(
         UiBuilder::new()
             .id_salt(id)
-            .max_rect(Rect::from_min_size(origin, galley.size())),
+            .layout(Layout::top_down(alignment))
+            .max_rect(Rect::from_min_size(
+                origin,
+                vec2(text_width, galley.size().y),
+            )),
     );
-    child.add(Label::new(galley.clone()).selectable(true));
+    let label = child.add(Label::new(galley.clone()).selectable(true));
+    // 居中行的 row.pos.x 相对于标签中心计算。链接热区和选区都跟随真实标签的绘制原点。
+    let origin = if p.centered {
+        label.rect.center_top()
+    } else {
+        label.rect.left_top()
+    };
     let mut row_start = 0;
     let mut first = 0;
     for (i, row) in galley.rows.iter().enumerate() {
@@ -329,12 +400,21 @@ fn paragraph(ui: &mut Ui, p: &Paragraph, app: &mut Launcher, height: &mut f32) {
                 .interact(area, id.with((i, range.start)), Sense::click())
                 .on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text(target.as_ref());
-            if response.hovered() || response.has_focus() {
-                ui.painter().hline(
-                    area.x_range(),
-                    area.bottom() - 2.,
-                    Stroke::new(1.0_f32, MINT),
+            // 链接下划线从中间向两边展开，滚出阅读区域的文字不再驱动动画。
+            if ui.is_rect_visible(area) {
+                let amount = liquid::ease(
+                    ui.ctx(),
+                    response.id.with("underline"),
+                    response.hovered() || response.has_focus(),
                 );
+                let half = area.width() * 0.5 * amount;
+                if half > 0. {
+                    ui.painter().hline(
+                        area.center().x - half..=area.center().x + half,
+                        area.bottom() - 2.,
+                        Stroke::new(1.0_f32, MINT.gamma_multiply(amount)),
+                    );
+                }
             }
             if response.clicked() {
                 app.open_site(target);
@@ -355,38 +435,59 @@ impl Reader {
     pub(super) fn leave(&mut self) {
         // 保留作者文本与原滚动位置，离开来源后不再下载或持有大图。
         self.request = None;
+        self.translation.cancel();
+        self.player = video::Player::default();
         self.zoom = None;
         self.media = Media::default();
+        self.posters = Media::default();
+        self.enlarged = Media::default();
+    }
+
+    /// 详情工具栏只负责摆放操作入口，任务、缓存和当前语言均由阅读器持有。
+    pub(super) fn translation_button(&mut self, ui: &Ui, right: f32, top: f32) -> f32 {
+        self.translation.button(ui, right, top)
     }
 
     fn poll(&mut self, ctx: &Context, project: &packs::Project, querying: bool) {
         if let Some(result) = Task::take(&mut self.request) {
-            match result {
-                Ok(doc) => {
-                    // 正文到达前可能已经滚动过摘要。仅在首次换入正文时回到开头，翻版本页不触及这里。
-                    self.reset = true;
-                    self.heights = vec![0.; doc.blocks.len()];
-                    self.article = Some(doc);
-                }
-                Err(error) => {
-                    eprintln!("读取整合包介绍失败，{error:#}");
-                    self.failed = format!("{error:#}");
-                }
+            // 正文失败时依然可能有独立的图库。保留本次结果，只有用户主动重试才再次请求。
+            let doc = result.unwrap_or_else(|error| Article {
+                error: Some(format!("{error:#}")),
+                ..Article::default()
+            });
+            if let Some(error) = &doc.error {
+                eprintln!("读取项目介绍失败，{error}");
             }
+            // 正文到达前可能已经滚动过摘要。仅在首次换入正文时回到开头，翻版本页不触及这里。
+            self.reset = true;
+            self.heights = vec![0.; doc.blocks.len()];
+            self.article = Some(doc);
         }
         // FTB 和 ATLauncher 的版本与正文来自同一清单，等待版本请求填充缓存，避免同时重复下载。
-        let shared = matches!(project.source, Source::Ftb | Source::AtLauncher);
-        if self.article.is_none()
-            && self.request.is_none()
-            && self.failed.is_empty()
-            && !(querying && shared)
-        {
+        let shared = project.needs_confirmation()
+            || matches!(project.source, Source::Ftb | Source::AtLauncher);
+        if self.article.is_none() && self.request.is_none() && !(querying && shared) {
             let selected = project.clone();
             self.request = Some(Task::start(ctx, "读取项目介绍", move |job| {
                 description::load(&selected, job)
             }));
         }
+        // 目录摘要不是最终正文，等正文成功或明确失败后再处理排队的翻译请求。
+        if project.kind == Kind::Pack
+            && let Some(original) = self.article.as_ref()
+        {
+            // 直接复用阅读器保存的视口位置。点击时先翻当前段落和后文，再补齐前面的段落。
+            let first_text = self.anchor.map_or(0, |(index, _)| index);
+            self.translation.poll(
+                ctx,
+                original,
+                &self.heights,
+                &project.description,
+                first_text,
+            );
+        }
         self.media.poll(ctx);
+        self.posters.poll(ctx);
     }
 
     pub(super) fn show(
@@ -413,17 +514,32 @@ impl Reader {
             scroll = scroll.vertical_scroll_offset(0.);
         }
         let mut retry = false;
-        let view = scroll.show(&mut column, |ui| {
+        let previous = self.anchor.take();
+        // 译文可能在阅读过程中陆续抵达。以原段落定位，避免上一屏译完后正在看的内容跳走。
+        // 用户此时正在滚动则优先执行本次滚动，不能用旧位置抵消滚轮输入。
+        let translated = self.translation.take_reflow()
+            && ui.input(|input| {
+                input.smooth_scroll_delta.y == 0. && !input.pointer.is_decidedly_dragging()
+            });
+        let mut restore = None;
+        let mut view = scroll.show(&mut column, |ui| {
+            let origin = ui.next_widget_position().y;
             // 给浮动滚动条留白，即使正文含超长网址也不会挤入右栏。
             let width = (ui.available_width() - 12.).max(1.);
             ui.set_width(width);
             let key = (width, ui.ctx().pixels_per_point());
-            if self.metrics != key {
+            let resized = self.metrics != key;
+            if resized {
                 self.heights.fill(0.);
+                self.translation.invalidate_layout();
                 self.metrics = key;
             }
             let source = project.source;
-            let doc = self.article.as_ref();
+            // 首批译文到达前保持原文可读。图库始终沿用原始索引与图片缓存，切换语言不重载。
+            let (doc, heights) = match self.translation.visible() {
+                Some((translated, heights)) => (Some(translated), heights),
+                None => (self.article.as_ref(), self.heights.as_mut_slice()),
+            };
             if let Some(article) = doc
                 && !article.gallery.is_empty()
             {
@@ -431,12 +547,19 @@ impl Reader {
                 let height = if self.media.failed(&article.gallery[self.selected]) {
                     64.
                 } else {
-                    (width * 0.455).min(area.height() * 0.49).max(108.)
+                    (width * 0.44).min(area.height() * 0.44).max(108.)
                 };
                 let (_, frame) = ui.allocate_space(vec2(width, height));
                 if ui.is_rect_visible(frame) {
                     let picture = &article.gallery[self.selected];
-                    let img = self.media.texture(ui.ctx(), source, picture);
+                    // 画廊使用居中裁切，给窄长截图留出额外的垂直像素，避免先压扁再放大。
+                    let img = self.media.texture(
+                        ui.ctx(),
+                        source,
+                        picture,
+                        vec2(width, width.max(height).min(560.)),
+                        false,
+                    );
                     ui.painter().rect_filled(frame, 10, PANEL);
                     if let Some(image) = img {
                         paint_picture(ui, &image, frame, true);
@@ -460,7 +583,7 @@ impl Reader {
                             self.media.entries.remove(&picture.url);
                         }
                     } else {
-                        ui.put(centered(frame.center(), 24.), Spinner::new().color(MINT));
+                        waiting(ui, "gallery", frame.center());
                     }
                     let count = article.gallery.len();
                     if count > 1 && !self.media.failed(picture) {
@@ -484,39 +607,60 @@ impl Reader {
                 ui.add_space(14.);
             }
             // 长文来自接口原文。只在未准备好、正文为空或接口失败时显示目录摘要，避免同一介绍出现两次。
-            if doc.is_none_or(|article| article.blocks.is_empty()) {
-                if !project.description.is_empty() {
-                    ui.add(
-                        Label::new(
-                            RichText::new(&project.description)
-                                .font(face(15., false))
-                                .color(TEXT),
-                        )
-                        .wrap(),
-                    );
-                    ui.add_space(14.);
+            let empty = doc.is_none_or(|article| article.blocks.is_empty());
+            if empty && !project.description.is_empty() {
+                ui.add(
+                    Label::new(
+                        RichText::new(&project.description)
+                            .font(face(15., false))
+                            .color(TEXT),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(14.);
+            }
+            // 当译文只有摘要时，仍可独立重试原始详情接口，不再重复输出列表中的原文摘要。
+            if let Some(error) = self
+                .article
+                .as_ref()
+                .and_then(|article| article.error.as_deref())
+            {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(MUTED, "完整介绍暂时无法加载")
+                        .on_hover_text(error);
+                    retry = icon(ui, "refresh", "重试介绍").clicked();
+                });
+                if !empty {
+                    ui.add_space(10.);
                 }
-                if !self.failed.is_empty() {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.colored_label(MUTED, "完整介绍暂时无法加载")
-                            .on_hover_text(&self.failed);
-                        retry = icon(ui, "refresh", "重试介绍").clicked();
-                    });
-                } else if doc.is_none() {
-                    ui.horizontal(|ui| {
-                        ui.add(Spinner::new().color(MINT).size(17.));
-                    });
-                } else if project.description.is_empty() {
-                    ui.colored_label(MUTED, "作者暂未提供介绍。");
-                }
+            } else if doc.is_none() {
+                let (_, row) = ui.allocate_space(vec2(ui.available_width(), 17.));
+                waiting(ui, "description", row.center());
+            } else if empty && project.description.is_empty() {
+                ui.colored_label(MUTED, "作者暂未提供介绍。");
             }
             if let Some(article) = doc {
                 for (i, block) in article.blocks.iter().enumerate() {
                     if i > 0 {
                         ui.add_space(10.);
                     }
+                    // 移动分隔线会改变上方所有段落的高度，原有的像素偏移不再代表阅读位置。
+                    // 使用实际排版高度，图片、译文、屏幕之外的占位块按相同规则折算。
+                    let top = ui.next_widget_position().y;
+                    let mut locate = |bottom: f32| {
+                        let height = (bottom - top + 10.).max(1.);
+                        if (resized || translated)
+                            && let Some((id, fraction)) = previous
+                            && id == i
+                        {
+                            restore = Some(top - origin + height * fraction);
+                        }
+                        if top <= area.top() && area.top() < top + height {
+                            self.anchor = Some((i, (area.top() - top) / height));
+                        }
+                    };
                     match block {
-                        Block::Text(p) => paragraph(ui, p, app, &mut self.heights[i]),
+                        Block::Text(p) => paragraph(ui, p, app, &mut heights[i]),
                         Block::Rule => {
                             let (_, r) = ui.allocate_space(vec2(width, 8.));
                             ui.painter().hline(
@@ -525,23 +669,43 @@ impl Reader {
                                 Stroke::new(1.0_f32, OUTLINE),
                             );
                         }
+                        Block::Video(clip) => {
+                            self.player
+                                .preview(ui, app, &mut self.posters, source, clip, width);
+                        }
                         Block::Image(picture) => {
-                            let height = &mut self.heights[i];
+                            let height = &mut heights[i];
                             let start = ui.next_widget_position();
-                            let estimated = if *height > 0. { *height } else { width * 0.4 };
-                            if !ui.is_rect_visible(rect(start.x, start.y, width, estimated)) {
-                                ui.allocate_space(vec2(width, estimated));
+                            // 首帧就按作者提供的尺寸计算离屏图片高度，避免滚动到图片时才大幅推移下文。
+                            // 没有尺寸时沿用原来的估计值，加载过或已回退为文字时优先复用实测高度。
+                            let declared = picture
+                                .dimensions
+                                .map(|[w, h]| inline_size(vec2(f32::from(w), f32::from(h)), width));
+                            let mut placeholder = declared.unwrap_or(vec2(width, width * 0.4));
+                            if *height > 0. {
+                                placeholder.y = *height;
+                            }
+                            let row = vec2(width, placeholder.y);
+                            if !ui.is_rect_visible(Rect::from_min_size(start, row)) {
+                                ui.allocate_space(row);
+                                locate(ui.next_widget_position().y);
                                 continue;
                             }
-                            let texture = self.media.texture(ui.ctx(), source, picture);
+                            let texture = self.media.texture(
+                                ui.ctx(),
+                                source,
+                                picture,
+                                vec2(width, INLINE_MAX_HEIGHT),
+                                false,
+                            );
                             if let Some(texture) = texture {
-                                let size = texture.size_vec2();
-                                *height = (size.y * (width / size.x).min(1.)).min(560.);
+                                // 声明尺寸只决定版面。按纹理实际比例完整绘制，避免 DPI 或解码缩放引起跳动。
+                                let size = declared
+                                    .unwrap_or_else(|| inline_size(texture.size_vec2(), width));
+                                *height = size.y;
                                 let (id, frame) = ui.allocate_space(vec2(width, *height));
-                                let span = (*height * size.x / size.y).min(width);
-                                let frame =
-                                    Rect::from_center_size(frame.center(), vec2(span, *height));
-                                paint_picture(ui, &texture, frame, false);
+                                let frame = Rect::from_center_size(frame.center(), size);
+                                let frame = paint_picture(ui, &texture, frame, false);
                                 let r = ui.interact(frame, id, Sense::click());
                                 if let Some(target) = &picture.link {
                                     if r.on_hover_cursor(CursorIcon::PointingHand)
@@ -569,16 +733,31 @@ impl Reader {
                                     app.open_site(target);
                                 }
                             } else {
-                                let (_, frame) = ui.allocate_space(vec2(width, estimated));
+                                let (_, frame) = ui.allocate_space(row);
+                                let frame = Rect::from_center_size(frame.center(), placeholder);
                                 ui.painter().rect_filled(frame, 10, PANEL);
-                                glyph(ui, "photo", centered(frame.center(), 24.), MUTED);
+                                if frame.size().min_elem() >= 24. {
+                                    glyph(ui, "photo", centered(frame.center(), 24.), MUTED);
+                                }
                             }
                         }
                     }
+                    locate(ui.next_widget_position().y);
                 }
             }
             ui.add_space(12.);
         });
+        if let Some(offset) = restore {
+            // 到达结尾时以最后一行可见为准。仅当偏移确实改变才重排，不打断普通滚轮操作。
+            let end = (view.content_size.y - view.inner_rect.height()).max(0.);
+            let target = offset.clamp(0., end);
+            if (target - view.state.offset.y).abs() > 0.5 {
+                view.state.offset.y = target;
+                view.state.store(ui.ctx(), view.id);
+                self.anchor = previous;
+                ui.ctx().request_discard("正文重新排版后对齐原段落");
+            }
+        }
         // 仅当下方仍有正文时渐隐最后一行，抵达文末后完全展示尾段和链接。
         if view.state.offset.y + view.inner_rect.height() + 1. < view.content_size.y {
             let fade = rect(area.left(), area.bottom() - 20., area.width() - 10., 20.);
@@ -595,10 +774,18 @@ impl Reader {
             self.clear();
         }
         self.viewer(ui.ctx(), project.source);
+        #[cfg(windows)]
+        self.player.show(ui.ctx(), app);
     }
 
     fn viewer(&mut self, ctx: &Context, source: Source) {
-        let (Some(zoom), Some(article)) = (&self.zoom, &self.article) else {
+        // 使用详情页当前显示的语言读取图注。图片缓存和选中下标在两个版本间共用。
+        let doc = self
+            .translation
+            .visible()
+            .map(|(article, _)| article)
+            .or(self.article.as_ref());
+        let (Some(zoom), Some(article)) = (&self.zoom, doc) else {
             return;
         };
         let pic = match zoom {
@@ -606,25 +793,36 @@ impl Reader {
             Zoom::Inline(picture) => picture,
         };
         let size = ctx.content_rect().size() - vec2(64., 94.);
+        // 翻页时只保留当前放大图。加载期间可继续查看正文中的缩略图。
+        self.enlarged.entries.retain(|url, _| url == &pic.url);
+        self.enlarged.poll(ctx);
         let mut close = false;
         let dialog = Modal::new(Id::new("project-lightbox"))
             .frame(Frame::NONE.inner_margin(8.).fill(BG).corner_radius(14))
             .show(ctx, |ui| {
                 // 放大图用包含模式，不裁掉截图里的文字、菜单或游戏边缘。
                 let (id, frame) = ui.allocate_space(size);
-                if let Some(texture) = self.media.texture(ctx, source, pic) {
+                if let Some(texture) = self.enlarged.texture(ctx, source, pic, size, true) {
                     paint_picture(ui, &texture, frame, false);
                     close = ui
                         .interact(frame, id, Sense::click())
                         .on_hover_cursor(CursorIcon::ZoomOut)
                         .clicked();
-                } else if self.media.failed(pic) {
+                } else if self.enlarged.failed(pic) {
                     if tag_button(ui, centered(frame.center(), 36.), "refresh", "重新加载图片")
                     {
-                        self.media.entries.remove(&pic.url);
+                        self.enlarged.entries.remove(&pic.url);
                     }
                 } else {
-                    ui.put(centered(frame.center(), 30.), Spinner::new().color(MINT));
+                    if let Some(texture) = self
+                        .media
+                        .entries
+                        .get(&pic.url)
+                        .and_then(|a| a.texture.as_ref())
+                    {
+                        paint_picture(ui, texture, frame, false);
+                    }
+                    waiting(ui, "lightbox", frame.center());
                 }
                 close |= tag_button(
                     ui,
@@ -648,6 +846,7 @@ impl Reader {
             });
         if close || dialog.should_close() {
             self.zoom = None;
+            self.enlarged = Media::default();
         }
     }
 }

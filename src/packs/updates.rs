@@ -115,7 +115,7 @@ fn curse_versions(
 ) -> Result<(Installed, Vec<Release>)> {
     let mut releases = Vec::new();
     let mut current = None;
-    // Worker 的单文件核验结果没有发布日期。按客户端兼容条件遍历版本目录，不用数字编号推断先后。
+    // 按客户端兼容条件遍历版本目录，使用实际发布日期比较，不用文件编号推断先后。
     let mut seen = HashSet::new();
     loop {
         job.check()?;
@@ -248,12 +248,8 @@ fn lookup(item: &Item, target: &Target, group: Option<&Value>, job: &Job) -> Res
             Value::Null
         }
         Source::CurseForge => {
-            ensure!(
-                super::proxy_ready(),
-                "未配置 CurseForge 目录服务，暂时无法检查更新。"
-            );
             let numeric = id.parse::<u64>().context("CurseForge 项目编号无效。")?;
-            let project = curse::batch(&[numeric], true, job)?
+            let project = curse::project_batch(&[numeric], job)?
                 .remove(&numeric)
                 .context("找不到已安装的 CurseForge 模组。")?;
             ensure!(

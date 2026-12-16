@@ -1,7 +1,7 @@
 //! 作者维护的项目详情。联网和 HTML 解析都在工作线程完成，前台只接收静态排版数据。
 //! 这里的任何地址都不能作为安装来源、游戏参数或本地路径使用。
 
-use super::{Project, Source, atlauncher, curse, ftb, modrinth, network, rows, text};
+use super::{Kind, Project, Source, atlauncher, curse, ftb, modrinth, network, rows, text};
 use crate::job::Job;
 use anyhow::{Context, Result, ensure};
 use ego_tree::NodeRef;
@@ -12,6 +12,9 @@ use serde_json::Value;
 use std::sync::{Arc, LazyLock};
 use url::Url;
 
+mod video;
+pub use video::Video;
+
 /// 图片只带显示所需的内容，地址在下载前还要经过独立的静态媒体白名单。
 #[derive(Clone, Default)]
 pub struct Picture {
@@ -19,6 +22,8 @@ pub struct Picture {
     pub preview: String,
     pub caption: String,
     pub link: Option<Arc<str>>,
+    // 仅给正文图片预留版面。解码上限与真实分辨率始终由图片加载器确定。
+    pub dimensions: Option<[u16; 2]>,
 }
 
 #[derive(Clone, Default)]
@@ -30,31 +35,37 @@ pub struct Style {
     pub link: Option<Arc<str>>,
 }
 
+#[derive(Clone)]
 pub struct Span {
     pub text: String,
     pub style: Style,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Paragraph {
     pub spans: Vec<Span>,
     pub heading: u8,
     pub quote: bool,
     pub pre: bool,
+    pub centered: bool,
     pub bullet: Option<usize>,
     pub indent: usize,
 }
 
+#[derive(Clone)]
 pub enum Block {
     Text(Paragraph),
     Image(Picture),
+    Video(Video),
     Rule,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Article {
     pub gallery: Vec<Picture>,
     pub blocks: Vec<Block>,
+    // 正文与截图可来自不同接口。正文失败时保留图库，让阅读器提供重试入口。
+    pub error: Option<String>,
 }
 
 /// 展示图用独立的流量预算，不能占用整合包下载缓存或获得 API 请求头。
@@ -80,21 +91,26 @@ fn picture(source: Source, row: &Value) -> Option<Picture> {
         url,
         caption: labels.join("  ·  ").chars().take(512).collect(),
         link: None,
+        dimensions: None,
     })
 }
 
-pub fn load(project: &Project, job: &Job) -> Result<Article> {
+/// 详情和自动封面共用同一组按项目编号、游戏、内容类型校验的来源接口。
+fn metadata(project: &Project, job: &Job) -> Result<Arc<Value>> {
     job.check()?;
-    let source = project.source;
-    // 无论哪个接口出错，都不改变另一条独立的版本查询及它的分页和筛选。
-    let data = match source {
+    let data = match project.source {
         Source::Modrinth => Arc::new(modrinth::details(project, job)?),
         Source::Ftb => Arc::new(ftb::details(project, job)?),
         Source::AtLauncher => atlauncher::details(project, job)?,
-        Source::CurseForge => Arc::new(curse::details(project, job)?),
+        Source::CurseForge => curse::details(project, job)?,
     };
     job.check()?;
-    let mut pictures: Vec<_> = match source {
+    Ok(data)
+}
+
+/// 封面只采用平台图库，不能从作者正文里选中徽章或第三方广告。
+fn gallery(source: Source, data: &Value, cover: bool) -> Vec<Picture> {
+    let pictures = match source {
         Source::Modrinth => {
             let mut images = rows(&data["gallery"]).iter().take(256).collect::<Vec<_>>();
             // 保留作者的展示顺序，打开时优先显示作者指定的精选照。
@@ -107,9 +123,10 @@ pub fn load(project: &Project, job: &Job) -> Result<Article> {
                 .take(128)
                 .filter(|r| matches!(text(&r["type"]), "splash" | "screenshot" | "banner"))
                 .collect::<Vec<_>>();
-            images.sort_by_key(|row| match text(&row["type"]) {
-                "splash" => 0,
-                "screenshot" => 1,
+            // 实例封面优先横幅，详情仍按原顺序先展示宣传图和截图。
+            images.sort_by_key(|row| match (text(&row["type"]), cover) {
+                ("banner", true) | ("splash", false) => 0,
+                ("splash", true) | ("screenshot", false) => 1,
                 _ => 2,
             });
             images
@@ -117,25 +134,142 @@ pub fn load(project: &Project, job: &Job) -> Result<Article> {
         Source::CurseForge => rows(&data["screenshots"]).iter().take(24).collect(),
         Source::AtLauncher => vec![],
     };
-    let mut article = Article::default();
-    for row in pictures.drain(..) {
+    let mut gallery: Vec<Picture> = Vec::new();
+    for row in pictures {
         if let Some(pic) = picture(source, row)
-            && !article.gallery.iter().any(|item| item.url == pic.url)
+            && !gallery.iter().any(|item| item.url == pic.url)
         {
-            article.gallery.push(pic);
-            if article.gallery.len() == 24 {
+            gallery.push(pic);
+            if gallery.len() == 24 {
                 break;
             }
         }
     }
+    gallery
+}
 
-    let field = match source {
-        Source::Modrinth | Source::CurseForge => "body",
-        Source::AtLauncher | Source::Ftb => "description",
+/// 按 modpack.json 的来源和项目编号读取展示图片。回调的布尔位表示回退到项目图标，
+/// 此时前台应完整显示图标，避免将方形标识铺满宽幅区域后裁掉主体。
+pub fn pack_cover<T>(
+    source: &str,
+    project: &str,
+    job: &Job,
+    accept: impl Fn(Vec<u8>, bool) -> Result<T>,
+) -> Result<Option<T>> {
+    job.check()?;
+    // 实例内只读取项目身份，所有地址都由对应平台重新提供。Modrinth 与 FTB 的
+    // 详情接口在构造 URL 前分别核对八位编号和十进制编号。
+    let (source, data, icon) = match source {
+        "modrinth" => (Source::Modrinth, Value::Null, None),
+        "ftb" => (Source::Ftb, Value::Null, None),
+        "curseforge" => {
+            let id = project
+                .parse::<u64>()
+                .context("CurseForge 项目编号无效。")?;
+            ensure!(
+                (1..=i32::MAX as u64).contains(&id) && project == id.to_string(),
+                "CurseForge 项目编号无效。"
+            );
+            (
+                Source::CurseForge,
+                serde_json::json!({"id":id}),
+                curse::pack_icon(id),
+            )
+        }
+        // ATLauncher 的公开项目目录没有可核验的封面字段，本地 ZIP 也没有可信项目编号。
+        _ => return Ok(None),
     };
-    let body = text(&data[field]).trim();
-    if !body.is_empty() {
-        article.blocks = parse(source, &project.website, body, job)?;
+    let mut pack = Project {
+        source,
+        kind: Kind::Pack,
+        id: project.to_owned(),
+        name: String::new(),
+        author: String::new(),
+        description: String::new(),
+        website: String::new(),
+        icon: icon.unwrap_or_default(),
+        data: Arc::new(data),
+    };
+    // 已通过目录和文件核验的图标允许在详情服务暂时不可用时继续展示。
+    let data = match metadata(&pack, job) {
+        Ok(data) => data,
+        Err(error) if !pack.icon.is_empty() && !job.cancelled() => {
+            eprintln!("KoLauncher，读取整合包展示图失败，尝试项目图标。{error:#}");
+            return accept(network::icon(&pack, job)?, true).map(Some);
+        }
+        Err(error) => return Err(error),
+    };
+    // 仅尝试首选展示图及其缩略图，不因某张图失效而连续请求整套图库。
+    let mut failed = None;
+    if let Some(pic) = gallery(source, &data, true).first() {
+        for url in [&pic.url, &pic.preview]
+            .into_iter()
+            .filter(|url| !url.is_empty())
+        {
+            job.check()?;
+            // HTTP 成功也可能得到超大原图或不支持的编码。解码后才接受这张图，
+            // 否则继续尝试较小的预览和项目图标，不把无效数据写到本机。
+            match image(source, url, job).and_then(|bytes| accept(bytes, false)) {
+                Ok(picture) => return Ok(Some(picture)),
+                Err(error) => failed = Some(error),
+            }
+        }
+    }
+    job.check()?;
+    // 图标使用比正文更严格的平台域名限制。优先复用刚刚选中的 CurseForge 项目图标。
+    if pack.icon.is_empty() {
+        pack.icon = match source {
+            Source::Modrinth => text(&data["icon_url"]),
+            Source::Ftb => rows(&data["art"])
+                .iter()
+                .take(128)
+                .find(|row| row["type"] == "square")
+                .map(|row| text(&row["url"]))
+                .unwrap_or_default(),
+            Source::CurseForge => text(&data["logo"]["thumbnailUrl"]),
+            Source::AtLauncher => "",
+        }
+        .to_owned();
+    }
+    if !pack.icon.is_empty() {
+        return accept(network::icon(&pack, job)?, true).map(Some);
+    }
+    // 区分平台没有图片与图片下载失败，后者留给调用方记录日志并允许稍后重试。
+    if let Some(error) = failed {
+        return Err(error);
+    }
+    Ok(None)
+}
+
+pub fn load(project: &Project, job: &Job) -> Result<Article> {
+    let source = project.source;
+    let data = metadata(project, job)?;
+    let mut article = Article {
+        gallery: gallery(source, &data, false),
+        ..Article::default()
+    };
+
+    // 只在打开阅读器时加载正文。来自 CFWidget 和官方的 HTML 共用同一套静态解析与媒体校验。
+    let render = |body: &str| {
+        if body.trim().is_empty() {
+            Ok(Vec::new())
+        } else {
+            parse(source, &project.website, body.trim(), job)
+        }
+    };
+    let blocks = match source {
+        Source::CurseForge => curse::description(project, job).and_then(|body| render(&body)),
+        Source::Modrinth => render(text(&data["body"])),
+        Source::AtLauncher | Source::Ftb => render(text(&data["description"])),
+    };
+    match blocks {
+        Ok(blocks) => article.blocks = blocks,
+        Err(error) => {
+            // 取消必须结束任务。普通网络或排版错误只影响正文，已有的简介、图库和版本照常显示。
+            job.check()?;
+            article.error = Some(format!("{error:#}"));
+            return Ok(article);
+        }
     }
     // 公开接口中单独列出的支持地址只在正文没有同一链接时补入页尾。
     let links: &[(&str, &str)] = match source {
@@ -160,6 +294,7 @@ pub fn load(project: &Project, job: &Job) -> Result<Article> {
         if article.blocks.iter().any(|block| match block {
             Block::Text(p) => p.spans.iter().any(|s| s.style.link.as_ref() == Some(&link)),
             Block::Image(pic) => pic.link.as_ref() == Some(&link),
+            Block::Video(clip) => clip.website == link.as_ref(),
             Block::Rule => false,
         }) || footer
             .spans
@@ -229,6 +364,50 @@ fn web_link(raw: &str, base: Option<&Url>) -> Option<Arc<str>> {
     Some(Arc::from(url.as_str()))
 }
 
+/// 只有一对明确的像素尺寸才能计算宽高比。百分比、零、负数和溢出值都沿用原有占位方式。
+fn image_dimensions(width: &str, height: &str) -> Option<[u16; 2]> {
+    let pixels = |raw: &str| {
+        let raw = raw.trim();
+        raw.strip_suffix("px")
+            .unwrap_or(raw)
+            .trim_end()
+            .parse::<u16>()
+            .ok()
+            .filter(|n| *n > 0)
+    };
+    Some([pixels(width)?, pixels(height)?])
+}
+
+/// 只提取块级元素的居中标志。内联 text-align 优先于 align，嵌套段落可显式恢复普通排版。
+/// 值按固定关键字匹配，不解释其余 CSS、选择器、表达式或资源地址。
+fn paragraph_centered(style: &str, align: &str, inherited: bool) -> bool {
+    let alignment = |value: &str| {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("center") {
+            Some(true)
+        } else if ["left", "start", "right", "end", "justify"]
+            .iter()
+            .any(|key| value.eq_ignore_ascii_case(key))
+        {
+            Some(false)
+        } else {
+            None
+        }
+    };
+    style
+        .rsplit(';')
+        .find_map(|entry| {
+            let (name, value) = entry.split_once(':')?;
+            if name.trim().eq_ignore_ascii_case("text-align") {
+                alignment(value)
+            } else {
+                None
+            }
+        })
+        .or_else(|| alignment(align))
+        .unwrap_or(inherited)
+}
+
 fn parse(source: Source, website: &str, body: &str, job: &Job) -> Result<Vec<Block>> {
     // Markdown 和原生 HTML 进入同一个静态解析器。限制原文、展开大小和标签数量，防止畸形页面卡住排版。
     ensure!(
@@ -275,6 +454,7 @@ fn parse(source: Source, website: &str, body: &str, job: &Job) -> Result<Vec<Blo
         lists: Vec::new(),
         space: false,
         pre: false,
+        centered: false,
     };
     flow.node(doc.tree.root(), &Style::default(), 0)?;
     flow.finish();
@@ -295,6 +475,7 @@ struct Flow<'a> {
     lists: Vec<Option<usize>>,
     space: bool,
     pre: bool,
+    centered: bool,
 }
 
 impl Flow<'_> {
@@ -304,9 +485,30 @@ impl Flow<'_> {
         if self.paragraph.spans.is_empty() {
             return;
         }
+        // 仅将独占一段的视频链接变成播放器，句子中的超链接、代码与编号列表保持原样。
+        if !self.pre
+            && self.lists.is_empty()
+            && let [span] = self.paragraph.spans.as_slice()
+            && !span.style.code
+            && let Some(link) = span.style.link.as_deref()
+            && let Some(clip) = Video::parse(
+                link,
+                if link == span.text { "" } else { &span.text },
+                "",
+                &self.base,
+                self.source,
+            )
+        {
+            self.paragraph = Paragraph::default();
+            self.blocks.push(Block::Video(clip));
+            return;
+        }
         self.paragraph.quote = self.quotes > 0;
         self.paragraph.indent = self.lists.len().min(4);
         self.paragraph.pre = self.pre;
+        // 列表各行和序号共享固定缩进，代码块按原始空白排版，两者不跟随外层居中。
+        self.paragraph.centered =
+            self.centered && self.lists.is_empty() && self.paragraph.bullet.is_none() && !self.pre;
         self.blocks
             .push(Block::Text(std::mem::take(&mut self.paragraph)));
     }
@@ -384,7 +586,25 @@ impl Flow<'_> {
         self.span(&raw[cursor..], style);
     }
 
-    fn illustration(&mut self, raw: &str, caption: &str, style: &Style) {
+    fn illustration(
+        &mut self,
+        raw: &str,
+        caption: &str,
+        dimensions: Option<[u16; 2]>,
+        style: &Style,
+    ) {
+        // 兼容作者直接将视频页填在 img.src 以及用海报链接到视频的两种写法。
+        // 图片与链接只合成一张卡片，避免同一海报下再出现一行播放链接。
+        if let Some(clip) = style
+            .link
+            .as_deref()
+            .and_then(|link| Video::parse(link, caption, raw, &self.base, self.source))
+            .or_else(|| Video::parse(raw, caption, "", &self.base, self.source))
+        {
+            self.finish();
+            self.blocks.push(Block::Video(clip));
+            return;
+        }
         let link = web_link(raw, Some(&self.base));
         let media = link
             .as_deref()
@@ -397,6 +617,7 @@ impl Flow<'_> {
                 preview: String::new(),
                 caption: label.chars().take(384).collect(),
                 link: style.link.clone(),
+                dimensions,
             }));
         } else if let Some(target) = style.link.clone().or(link) {
             // 第三方徽章、视频封面或不允许自动加载的图床改用原链接，不向这些站点发送后台请求。
@@ -481,8 +702,15 @@ impl Flow<'_> {
                 | "tr"
                 | "table"
         );
+        // 先结算上一段再应用当前块的对齐。块内的换行和图片可以拆段，但不能丢掉父级对齐。
+        let parent_centered = self.centered;
         if paragraph {
             self.finish();
+            self.centered = paragraph_centered(
+                attr("style"),
+                attr("align"),
+                name == "center" || parent_centered,
+            );
         }
         match name {
             "a" => style.link = web_link(attr("href"), Some(&self.base)),
@@ -531,13 +759,32 @@ impl Flow<'_> {
                 } else {
                     attr("alt")
                 };
-                self.illustration(attr("src"), label, &style);
+                let dimensions = image_dimensions(attr("width"), attr("height"));
+                self.illustration(attr("src"), label, dimensions, &style);
             }
             "video" | "iframe" => {
-                // 视频仅保留显式的 HTTPS 跳转入口，不嵌入网页播放器。
-                if let Some(link) = web_link(attr("src"), Some(&self.base)) {
+                // 从 video/source 列表挑选首个支持的来源。不执行原有 iframe、脚本或事件。
+                let sources = std::iter::once(attr("src")).chain(
+                    node.children()
+                        .filter_map(|child| child.value().as_element())
+                        .filter(|el| name == "video" && el.name() == "source")
+                        .filter_map(|el| el.attr("src")),
+                );
+                let mut fallback = None;
+                for raw in sources {
+                    if let Some(clip) =
+                        Video::parse(raw, attr("title"), attr("poster"), &self.base, self.source)
+                    {
+                        self.finish();
+                        self.blocks.push(Block::Video(clip));
+                        return Ok(());
+                    }
+                    fallback = fallback.or_else(|| web_link(raw, Some(&self.base)));
+                }
+                // 未识别的来源仍由用户决定是否在浏览器打开，禁止作为内嵌页自动加载。
+                if let Some(link) = fallback {
                     self.span(
-                        "观看视频",
+                        "在原站打开视频",
                         &Style {
                             link: Some(link),
                             ..style
@@ -553,6 +800,7 @@ impl Flow<'_> {
         }
         if paragraph {
             self.finish();
+            self.centered = parent_centered;
         }
         match name {
             "ul" | "ol" => {
@@ -575,7 +823,7 @@ mod tests {
     #[test]
     fn article_keeps_content_and_rejects_active_elements() -> Result<()> {
         // 同时覆盖作者常用的 Markdown 引用链接、内嵌 HTML 和普通文本。全程不发出图片或网页请求。
-        let job = Job::new(&eframe::egui::Context::default(), "读取项目介绍");
+        let job = Job::new(&egui::Context::default(), "读取项目介绍");
         let base = "https://modrinth.com/modpack/example";
         let blocks = parse(
             Source::Modrinth,

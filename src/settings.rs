@@ -1,32 +1,65 @@
 //! 非模态设置窗口与 Java 补选。配置按实例目录标识绑定，窗口之间共享一次本机搜索、
 //! 每个主版本的在线清单、一个下载任务和一份回收凭据队列，不共享编辑草稿或等待中的回复。
 
+pub(crate) mod components;
 mod frame;
+mod game_ui;
+mod instance;
 mod java_ui;
 mod jvm;
+mod logs;
+mod media;
+mod mod_import;
+mod notes;
 mod rows;
+mod saves;
 mod widgets;
 
 use crate::{
+    app::Launcher,
     game,
     java::{self, Release, Runtime},
     job::{Job, Task},
-    library::{Library, Removal},
+    library::{Instance, Library, Removal},
 };
 use anyhow::{Context as _, Result, ensure};
-use eframe::egui::{self, Id, LayerId, Order};
+use egui::{Id, LayerId, Order};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::mpsc::{self, Receiver, Sender},
 };
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum Page {
+#[derive(Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Page {
+    Live,
+    Version,
+    Mods,
+    Resources,
+    Shaders,
+    Notes,
+    Worlds,
+    Servers,
+    Screenshots,
+    Logs,
+    Game,
     #[default]
     Java,
     Jvm,
     Curse,
+}
+
+impl Page {
+    /// 侧栏中的「设置」包含三个原有偏好页。全局专属的 CurseForge 不参与实例导航。
+    fn preference(self) -> bool {
+        matches!(self, Page::Game | Page::Java | Page::Jvm)
+    }
+}
+
+/// 安装和打开在线目录由主窗口统一调度，避免绘制期间重入设置或改变所编辑的实例。
+pub(crate) enum Command {
+    Version(components::Action),
+    DownloadMods,
 }
 
 /// 请求和设置分开建模。新游戏或整合包未发布时没有实例标识，不能把它的选择误写成全局配置。
@@ -43,6 +76,11 @@ struct Dialog {
     metadata_error: String,
     request: Option<Request>,
     page: Page,
+    // 只有真实实例的普通窗口才创建侧栏和页面状态。全局窗口、Java 补选均走原有流程。
+    tools: Option<Box<instance::Tools>>,
+    // 首页快捷入口在下一次实际绘制时切页，与窗口内切换共用草稿校验和失败回退。
+    requested_page: Option<Page>,
+    game: Option<game_ui::Editor>,
     draft: Option<jvm::Draft>,
     downloads: bool,
     major: u32,
@@ -198,6 +236,8 @@ impl Choice {
         // 补丁段和构建号分别排序。不能把 21.0.1+12 的构建号误作高于 21.0.1.1 的第四段补丁。
         let label = managed.as_deref().unwrap_or(&runtime.version);
         let version = label
+            .strip_prefix("1.")
+            .unwrap_or(label)
             .split(['-', '+'])
             .next()
             .unwrap_or_default()
@@ -225,6 +265,7 @@ impl Choice {
 #[derive(Default)]
 pub struct Settings {
     dialogs: Vec<Dialog>,
+    pub(crate) command: Option<(Instance, Command)>,
     serial: u64,
     choices: Vec<Choice>,
     standard: Option<Search>,
@@ -245,6 +286,68 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// 实例管理打开时，拖入的 ZIP 可能是世界或资源包，不能自动按整合包发布到实例库。
+    pub(crate) fn managing_instance(&self) -> bool {
+        self.dialogs
+            .iter()
+            .any(|dialog| !dialog.closed && dialog.tools.is_some())
+    }
+
+    /// ZIP 发布只与当前实例的一个目录有关。保留正在浏览的项目、Java 草稿及其他实例的列表。
+    pub(crate) fn refresh_media(&mut self, id: &str, kind: crate::packs::Kind) {
+        for dialog in &mut self.dialogs {
+            if dialog.scope == id
+                && let Some(tools) = &mut dialog.tools
+            {
+                tools.media.invalidate(kind);
+            }
+        }
+    }
+
+    /// 各窗口仅持有该实例的扫描缓存。无论操作成功或失败，下次进入 Mod 页都从磁盘重读。
+    pub(crate) fn refresh_mods(&mut self, ctx: &egui::Context, lib: &Library, id: &str) {
+        let Some(item) = lib.instance(id) else {
+            return;
+        };
+        for dialog in &mut self.dialogs {
+            if dialog.scope == id
+                && let Some(tools) = &mut dialog.tools
+                && let Some(list) = &mut tools.mods
+            {
+                list.after_change(ctx, &lib.root, item);
+            }
+        }
+    }
+
+    /// 更换原版或加载器后重新读取 Java 要求，丢弃旧组件和旧核验结果，保留该实例其他编辑。
+    pub(crate) fn refresh_version(&mut self, lib: &Library, id: &str) {
+        let Some(item) = lib.instance(id) else {
+            return;
+        };
+        for dialog in &mut self.dialogs {
+            if dialog.scope != id || dialog.request.is_some() {
+                continue;
+            }
+            if let Some(tools) = &mut dialog.tools {
+                tools.components = components::Components::default();
+                tools.mods = None;
+                tools.media.version_changed();
+                tools.catalog = None;
+            }
+            dialog.clear_input();
+            dialog.downloads = false;
+            dialog.reveal = true;
+            match item.metadata().and_then(|v| game::required_java(&v)) {
+                Ok(major) => {
+                    dialog.major = major;
+                    dialog.required = major;
+                    dialog.metadata_error.clear();
+                }
+                Err(error) => dialog.metadata_error = format!("{error:#}"),
+            }
+        }
+    }
+
     /// 全局与每个实例各至多一个窗口。再次触发只置顶，不丢弃当前页和输入中的参数。
     pub fn open(&mut self, ctx: &egui::Context, lib: &Library, id: &str) -> Result<()> {
         if let Some(current) = self
@@ -266,6 +369,24 @@ impl Settings {
                 .and_then(|value| game::required_java(&value))
         };
         self.push(ctx, lib, id, required, None);
+        Ok(())
+    }
+
+    /// 首页的运行配置快捷入口直达对应页。只复用设置窗口，不能接管启动中的 Java 补选。
+    pub(crate) fn open_page(
+        &mut self,
+        ctx: &egui::Context,
+        lib: &Library,
+        id: &str,
+        page: Page,
+    ) -> Result<()> {
+        self.open(ctx, lib, id)?;
+        let dialog = self
+            .dialogs
+            .iter_mut()
+            .find(|d| d.request.is_none() && !d.closed && d.scope == id)
+            .context("找不到目标设置窗口。")?;
+        dialog.requested_page = Some(page);
         Ok(())
     }
 
@@ -292,12 +413,20 @@ impl Settings {
         required: Result<u32>,
         request: Option<Request>,
     ) {
+        // 实例与全局从相同的游戏页进入。只有启动或安装时的 Java 补选需要直接展示运行时。
+        let game = request.is_none();
         let (required, major, metadata_error) = match required {
             Ok(required) => {
-                self.start_search(ctx, lib, request.is_none());
+                if !game {
+                    self.start_search(ctx, lib, false);
+                }
                 (
                     required,
-                    if required == 0 { 25 } else { required },
+                    if required == 0 {
+                        java::GAME_MAJORS[0]
+                    } else {
+                        required
+                    },
                     String::new(),
                 )
             }
@@ -307,6 +436,14 @@ impl Settings {
         self.serial += 1;
         let dialog = Dialog {
             serial: self.serial,
+            page: if game { Page::Game } else { Page::Java },
+            // 每个窗口锁定真实目录。同名目录被外部替换后，旧的异步文件结果将随窗口一起失效。
+            tools: if game && !id.is_empty() {
+                lib.instance(id)
+                    .map(|item| Box::new(instance::Tools::new(item)))
+            } else {
+                None
+            },
             scope: id.to_owned(),
             required,
             major,
@@ -372,13 +509,37 @@ impl Settings {
         self.download.is_some() || self.removing()
     }
 
-    /// 启动游戏和退出前同步所有已通过校验的编辑。各窗口独立处理，无效草稿不覆盖上次保存的值。
-    pub fn flush_jvm(&mut self, lib: &mut Library) -> Result<()> {
+    /// 退出前尝试提交所有窗口。各窗口独立处理，无效草稿不覆盖上次保存的值。
+    pub fn flush(&mut self, lib: &mut Library) -> Result<()> {
+        self.flush_scopes(lib, None)
+    }
+
+    /// 启动只读取全局和当前实例。其他实例可以继续编辑未填完整的变量或命令。
+    pub fn flush_for_launch(&mut self, lib: &mut Library, id: &str) -> Result<()> {
+        self.flush_scopes(lib, Some(id))
+    }
+
+    fn flush_scopes(&mut self, lib: &mut Library, target: Option<&str>) -> Result<()> {
         let mut result = Ok(());
-        for dialog in &mut self.dialogs {
-            if let Err(error) = jvm::flush(dialog, lib) {
-                dialog.error = format!("{error:#}");
-                result = result.and(Err(error));
+        // 先保存全局，使实例变量校验和启动时合并使用同一份最新的全局值。
+        for global in [true, false] {
+            for dialog in self.dialogs.iter_mut().filter(|dialog| {
+                dialog.request.is_none()
+                    && dialog.scope.is_empty() == global
+                    && (global || target.is_none_or(|id| id == dialog.scope))
+            }) {
+                let note = if target.is_none() {
+                    notes::flush(dialog, lib)
+                } else {
+                    Ok(())
+                };
+                if let Err(error) = note
+                    .and(game_ui::flush(dialog, lib))
+                    .and(jvm::flush(dialog, lib))
+                {
+                    dialog.error = format!("{error:#}");
+                    result = result.and(Err(error));
+                }
             }
         }
         result
@@ -559,7 +720,7 @@ impl Settings {
         dialog.verify = Some(Task::start(ctx, "正在检查所选 Java", move |job| {
             let java = java::probe(&path, job)?;
             let wanted = if expected == 0 {
-                "Java 17 或更高版本".to_owned()
+                format!("Java {} 或更高版本", java::MIN_MAJOR)
             } else {
                 format!("Java {expected}")
             };
@@ -733,6 +894,7 @@ impl Settings {
         lib: &mut Library,
         dialog: &mut Dialog,
     ) -> Result<()> {
+        game_ui::poll_file(dialog, lib)?;
         if let Some(result) = Task::take(&mut dialog.picker)
             && let Some(file) = result?
         {
@@ -782,19 +944,24 @@ impl Settings {
     }
 
     /// 每帧先接收后台结果，再逐窗展示。在最后一个选择器关闭后停止本机搜索，保留在途下载及回收。
-    pub fn show(&mut self, ctx: &egui::Context, lib: &mut Library, busy: bool) -> Result<()> {
+    pub fn show(&mut self, ctx: &egui::Context, app: &mut Launcher, busy: bool) -> Result<()> {
         self.dialogs.retain(|d| {
             !d.closed
-                && (d.scope.is_empty() || lib.instance(&d.scope).is_some())
+                && (d.scope.is_empty()
+                    || app.lib.instance(&d.scope).is_some_and(|item| {
+                        d.tools.as_ref().is_none_or(|tools| tools.targets(item))
+                    }))
                 && (d.request.is_none() || d.waiting())
         });
         for catalog in self.catalogs.values_mut() {
             catalog.poll();
         }
         // 后台错误统一留到本帧末尾上报，避免失败帧漏绘整个窗口或吞掉同帧键盘输入。
-        let mut status = self.poll_removal(lib).and(self.poll_install(lib));
+        let mut status = self
+            .poll_removal(&mut app.lib)
+            .and(self.poll_install(&mut app.lib));
         if !self.dialogs.is_empty() {
-            status = status.and(self.poll_search(ctx, lib));
+            status = status.and(self.poll_search(ctx, &mut app.lib));
         }
 
         // 渲染时将窗口列表暂时取出，避免跨窗口共享同一草稿或因一个窗口操作失败丢失其他请求。
@@ -807,23 +974,49 @@ impl Settings {
             if self.active() {
                 dialog.downloads = false;
             }
-            if let Err(error) = self.poll_dialog(ctx, lib, dialog) {
-                eprintln!("Java 设置操作失败，{error:#}");
+            if let Err(error) = self.poll_dialog(ctx, &mut app.lib, dialog) {
+                eprintln!("设置操作失败，{error:#}");
                 dialog.error = format!("{error:#}");
             }
             if !dialog.closed {
                 let previous = dialog.page;
-                self.window(ctx, lib, dialog, index, busy);
+                // 先记住原页再执行快捷跳转。保存失败时依旧停留在出错的编辑器上。
+                if let Some(page) = dialog.requested_page.take() {
+                    dialog.page = page;
+                    if previous != page {
+                        dialog.error.clear();
+                    }
+                    if page == Page::Game
+                        && let Some(editor) = dialog.game.as_mut()
+                    {
+                        editor.show_general();
+                    }
+                    if page == Page::Java {
+                        dialog.downloads = false;
+                        dialog.reveal = true;
+                    }
+                }
+                self.window(ctx, app, dialog, index, busy);
                 // Esc、关闭按钮及切换页签都可能跳过编辑器的失焦事件，离开前需要主动提交。
-                if previous == Page::Jvm
-                    && (dialog.closed || dialog.page != previous)
-                    && let Err(error) = jvm::flush(dialog, lib)
+                if (dialog.closed || dialog.page != previous)
+                    && let Err(error) = match previous {
+                        Page::Jvm => jvm::flush(dialog, &mut app.lib),
+                        Page::Game => game_ui::flush(dialog, &mut app.lib),
+                        Page::Notes => notes::flush(dialog, &app.lib),
+                        _ => Ok(()),
+                    }
                 {
                     dialog.closed = false;
                     dialog.page = previous;
                     dialog.error = format!("{error:#}");
                     ctx.request_repaint();
                     status = status.and(Err(error));
+                }
+                // 侧栏和首页快捷方式都可能切换页面。确认离页成功后再释放旧页的图片。
+                if dialog.page != previous
+                    && let Some(tools) = &mut dialog.tools
+                {
+                    tools.media.leave(previous);
                 }
             }
         }
@@ -835,6 +1028,6 @@ impl Settings {
             self.changed_at.clear();
             self.confirm = None;
         }
-        status.and(self.confirm_removal(ctx, lib, busy))
+        status.and(self.confirm_removal(ctx, &mut app.lib, busy))
     }
 }

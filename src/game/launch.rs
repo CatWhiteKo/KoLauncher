@@ -1,12 +1,13 @@
-//! 原版启动模板与游戏进程。只拼装受支持的参数对，不执行脚本，不记录完整命令或账号令牌。
+//! 原版清单只提供已知参数对。用户命令来自本机偏好，不能由版本或加载器清单指定。
 
 use super::{
-    Console, GameProcess, checked_path, field, loader, matches_file,
+    Commands, Console, GameProcess, checked_path, field, loader, matches_file, online,
     plan::{CLIENT_MAIN, Plan},
+    tweaks,
 };
 use crate::{
     account::{Player, client_id},
-    io::java_command,
+    global::Global,
     java::Runtime,
     job::Job,
     mmc,
@@ -17,7 +18,6 @@ use std::{
     collections::HashSet,
     fs,
     path::{Path, PathBuf},
-    process::Stdio,
 };
 use url::Url;
 
@@ -152,24 +152,96 @@ fn append_loader_jvm(args: &mut Vec<String>, loader: Vec<String>) {
     }
 }
 
+/// 早期启动器使用位置参数，而非现在的命名参数。只认 Mojang 的固定模板，不能把
+/// 版本文件里的任意文字当作启动指令。最早的 RubyDung 没有目录参数，使用实例工作目录。
+fn classic_arguments(
+    template: &[&str],
+    game_dir: &Path,
+    player: &Player,
+    session: &str,
+) -> Result<Vec<String>> {
+    let mut values = vec![player.account.name.clone(), session.to_owned()];
+    match template {
+        ["${auth_player_name}", "${auth_session}"] => {}
+        [
+            "${auth_player_name}",
+            "${auth_session}",
+            "--gameDir",
+            "${game_directory}",
+            "--assetsDir",
+            "${game_assets}",
+            rest @ ..,
+        ] => {
+            values.extend([
+                "--gameDir".into(),
+                native(game_dir)?,
+                "--assetsDir".into(),
+                native(&game_dir.join("resources"))?,
+            ]);
+            if !rest.is_empty() {
+                ensure!(
+                    rest == [
+                        "--tweakClass",
+                        "net.minecraft.launchwrapper.AlphaVanillaTweaker"
+                    ],
+                    "早期客户端的启动组件不符合官方模板。"
+                );
+                values.extend(rest.iter().map(|arg| (*arg).to_owned()));
+            }
+        }
+        _ => bail!("早期客户端的位置参数模板无效。"),
+    }
+    Ok(values)
+}
+
 /// 按名称绑定每个占位符，杜绝把令牌放进其他可见参数。离线时也验证微软字段模板，但整对省略。
 fn game_arguments(
     metadata: &Value,
     root: &Path,
     game_dir: &Path,
     player: &Player,
+    legacy_online: bool,
 ) -> Result<Vec<String>> {
     let account = &player.account;
     let offline = account.offline();
     let mut result = Vec::new();
     let mut seen = HashSet::new();
-    let mut template = select(&metadata["arguments"]["game"])?.into_iter();
+    // 老的明文登录接口已停用。只有启用在线修复且确实支持该版本时，才交付现代会话。
+    let session = if !offline && legacy_online && online::supported(metadata) {
+        format!("token:{}:{}", player.access_token, account.uuid)
+    } else {
+        "0".to_owned()
+    };
+    let legacy = metadata["minecraftArguments"].as_str();
+    let fields = if let Some(template) = legacy {
+        let fields: Vec<_> = template.split_ascii_whitespace().collect();
+        if fields.first() == Some(&"${auth_player_name}") {
+            return classic_arguments(&fields, game_dir, player, &session);
+        }
+        fields
+    } else {
+        select(&metadata["arguments"]["game"])?
+    };
+    let mut template = fields.into_iter().peekable();
     while let Some(name) = template.next() {
         ensure!(seen.insert(name), "原版清单中出现重复的游戏参数。");
         let (placeholder, value) = match name {
             "--username" => ("${auth_player_name}", account.name.clone()),
+            "--session" if legacy.is_some() => ("${auth_session}", session.clone()),
+            "--userProperties" => ("${user_properties}", "{}".to_owned()),
             "--version" => ("${version_name}", field(metadata, "id")?.to_owned()),
             "--gameDir" => ("${game_directory}", native(game_dir)?),
+            "--workDir" if legacy.is_some() => ("${game_directory}", native(game_dir)?),
+            "--assetsDir" if legacy.is_some() && template.peek() == Some(&"${game_assets}") => {
+                // 早期索引把文件铺到实例 resources，后来的虚拟索引使用按名称还原的共享目录。
+                let index = field(&metadata["assetIndex"], "id")?;
+                let path = if index == "pre-1.6" {
+                    game_dir.join("resources")
+                } else {
+                    checked_path(root, &format!("assets/virtual/{index}"), true)?
+                };
+                ("${game_assets}", native(&path)?)
+            }
             "--assetsDir" => ("${assets_root}", native(&root.join("assets"))?),
             "--assetIndex" => (
                 "${assets_index_name}",
@@ -207,6 +279,16 @@ fn game_arguments(
             "游戏参数或登录资料无效。"
         );
         result.extend([name.to_owned(), value]);
+    }
+    if legacy.is_some() {
+        // 1.6 前后的快照缺少版本、资源索引或 UUID，但必须有且仅有一组账号和工作目录参数。
+        ensure!(
+            seen.contains("--username")
+                && (seen.contains("--gameDir") ^ seen.contains("--workDir"))
+                && (seen.contains("--session") ^ seen.contains("--accessToken")),
+            "旧版游戏清单缺少必要的身份或目录参数。"
+        );
+        return Ok(result);
     }
     for required in [
         "--username",
@@ -252,6 +334,8 @@ pub fn launch<'a>(
     java: &Runtime,
     player: &'a Player,
     jvm: &'a [String],
+    options: &'a Global,
+    commands: &mut Commands,
     job: &Job,
     console: &Console,
 ) -> Result<GameProcess<'a>> {
@@ -266,7 +350,8 @@ pub fn launch<'a>(
     let plan = Plan::parse(metadata)?;
     let mut parts = Parts {
         classpath: Vec::new(),
-        main: CLIENT_MAIN.into(),
+        // Plan 已经按代际核对原版入口。仅经过校验的加载器能在下方替换主类。
+        main: field(metadata, "mainClass")?.to_owned(),
         jvm: Vec::new(),
         game: Vec::new(),
     };
@@ -283,7 +368,9 @@ pub fn launch<'a>(
             "游戏文件 {} 缺失或校验失败，请修复实例。",
             file.path
         );
-        if file.path.ends_with(".jar") {
+        if plan.is_native(&file.path) {
+            // 压缩的本机库只作解压输入，不能让它遮蔽类路径中的同名 Java 类。
+        } else if file.path.ends_with(".jar") {
             parts.classpath.push(path);
         } else {
             logging =
@@ -296,31 +383,79 @@ pub fn launch<'a>(
     // 原生库目录位于实例各自的 .minecraft 内。同版本的两个实例共享只读依赖，不共享提取目录。
     let relative = format!(".kolauncher/natives/{}", field(metadata, "id")?);
     let natives = checked_path(game_dir, &relative, true)?;
-    let mut args = vanilla_jvm(
-        &metadata["arguments"]["jvm"],
-        &native(&natives)?,
-        &parts.classpath,
-    )?;
+    plan.prepare_legacy(root, game_dir, &natives, job)?;
+    let mut args = if metadata["minecraftArguments"].is_string() {
+        // 单字符串时代没有 JVM 模板。只指定本次已校验的类路径与独立解压目录。
+        vec![
+            format!("-Djava.library.path={}", native(&natives)?),
+            "-Djava.util.Arrays.useLegacyMergeSort=true".to_owned(),
+            "-cp".to_owned(),
+            classpath(&parts.classpath)?,
+        ]
+    } else {
+        vanilla_jvm(
+            &metadata["arguments"]["jvm"],
+            &native(&natives)?,
+            &parts.classpath,
+        )?
+    };
     if let Some(url) = logging {
         args.push(format!("-Dlog4j.configurationFile={url}"));
     }
+    // 老版本同时使用 Mojang 当前清单签发的日志配置和禁用消息查找的 JVM 属性。
+    if major <= 17 {
+        args.push("-Dlog4j2.formatMsgNoLookups=true".into());
+    }
     append_loader_jvm(&mut args, parts.jvm);
     args.extend_from_slice(jvm);
+    // LWJGL 在主类加载前读取系统属性。仅替换所选的单个库，保留原版的其他提取路径。
+    tweaks::apply(options, metadata, &mut args)?;
+    if options.legacy_online {
+        online::apply(root, metadata, &mut args, job)?;
+    }
+    // 经典版用位置参数传递身份。给命令的可见参数单独记录边界，不能把这两个值复制进环境。
+    let positional = field(metadata, "mainClass")? != CLIENT_MAIN;
     args.push(parts.main);
-    args.extend(game_arguments(metadata, root, game_dir, player)?);
+    let public_end = args.len();
+    args.extend(game_arguments(
+        metadata,
+        root,
+        game_dir,
+        player,
+        options.legacy_online,
+    )?);
     args.extend(parts.game);
+    // MMC 不展开条件分辨率模板。固定追加一次受类型约束的数值，最大化交给真实窗口处理。
+    // 这样保留还原后的窗口大小，也不会把桌面最大化误作全屏独占。
+    ensure!(
+        options.width > 0 && options.height > 0,
+        "游戏窗口的宽度和高度必须大于零。"
+    );
+    args.extend([
+        "--width".to_owned(),
+        options.width.to_string(),
+        "--height".to_owned(),
+        options.height.to_string(),
+    ]);
     job.check()?;
     for dir in ["java", "jna", "lwjgl", "netty"] {
         fs::create_dir_all(checked_path(&natives, dir, true)?)?;
     }
 
     // 参数始终按独立项传入，不拼接命令行。进程运行期间仅借用会话字段过滤输出，不写入日志对象。
-    let mut command = java_command(&java.path);
-    command
-        .current_dir(game_dir)
-        .args(args)
-        .stdin(Stdio::null());
-    GameProcess::spawn(command, player, jvm, job, console)
+    commands.before_launch(
+        &java.path,
+        if positional {
+            &args[..public_end]
+        } else {
+            &args
+        },
+        job,
+    )?;
+    let command = commands.game(&java.path, &args, game_dir)?;
+    // 位置参数时代的窗口通常忽略宽高选项，Windows 可在首次显示时再校正客户区。
+    let legacy_size = (cfg!(windows) && positional).then_some((options.width, options.height));
+    GameProcess::spawn(command, player, jvm, options, legacy_size, job, console)
 }
 
 #[cfg(test)]
@@ -378,7 +513,7 @@ mod tests {
             xuid: String::new(),
         };
         check_session(&player)?;
-        let offline = game_arguments(&version, root, &game, &player)?;
+        let offline = game_arguments(&version, root, &game, &player, false)?;
         assert_eq!(offline[5], native(&game)?);
         assert_eq!(offline[13], "0");
         assert!(
@@ -393,7 +528,7 @@ mod tests {
         player.account.client_id = client_id().to_owned();
         player.xuid = "1".into();
         check_session(&player)?;
-        let online = game_arguments(&version, root, &game, &player)?;
+        let online = game_arguments(&version, root, &game, &player, false)?;
         assert_eq!(
             online.iter().filter(|s| **s == player.access_token).count(),
             1
@@ -401,8 +536,8 @@ mod tests {
         assert_eq!(online[12], "--accessToken");
         assert_eq!(online[13], player.access_token);
         version["arguments"]["game"][1] = json!("${auth_access_token}");
-        let error =
-            game_arguments(&version, root, &game, &player).expect_err("错误的占位符必须被拒绝");
+        let error = game_arguments(&version, root, &game, &player, false)
+            .expect_err("错误的占位符必须被拒绝");
         assert!(!error.to_string().contains(&player.access_token));
         Ok(())
     }

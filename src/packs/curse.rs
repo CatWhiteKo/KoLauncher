@@ -1,73 +1,33 @@
 //! CurseForge 公开目录、文件身份和本地 v1 整合包清单。
-//! 客户端只认识项目的 Worker 契约，不需要项目密钥，也不会推导 ForgeCDN 下载地址。
+//! 目录请求采用官方 v1 接口格式，由网络层选择 MCIM 或官方来源。文件仅使用上游明确给出的地址。
 
 use super::{
     Choice, Kind, Manual, Options, Page, Payload, Plan, Preview, Profile, Project, Query, Release,
-    Source, Target, archive::Archive, files, modern, network, numeric_id, rows, supported_loader,
-    text, transfer, valid_text, valid_version,
+    Source, Target, archive::Archive, files, minecraft_version, network, numeric_id, rows,
+    supported_loader, text, transfer, valid_text, valid_version,
 };
 use crate::job::Job;
 use anyhow::{Context, Result, bail, ensure};
+use rayon::prelude::*;
 use regex::Regex;
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex},
 };
 use url::Url;
 
-fn read_endpoint() -> Result<Url> {
-    let fixed = option_env!("KO_CURSEFORGE_PROXY_URL").unwrap_or_default();
-    let development = fixed.is_empty();
-    let address = if development {
-        std::env::var("KO_CURSEFORGE_PROXY_URL")
-            .unwrap_or_default()
-            .trim()
-            .to_owned()
-    } else {
-        fixed.to_owned()
-    };
-    ensure!(!address.is_empty(), "此版本尚未接入 CurseForge 在线服务。");
-    // 开发环境的原始回环地址可使用明文，其余地址必须是纯 HTTPS 根路径。
-    let invalid = "CurseForge 服务地址无效，请检查维护者配置。";
-    let (scheme, host) = address.split_once("://").context(invalid)?;
-    let authority = host.strip_suffix('/').unwrap_or(host);
-    ensure!(
-        !authority.is_empty()
-            && authority
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b)),
-        "{invalid}"
-    );
-    let mut url = Url::parse(&address).context(invalid)?;
-    let local = development
-        && scheme == "http"
-        && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))
-        && (authority == "127.0.0.1"
-            || authority.starts_with("127.0.0.1:")
-            || authority == "[::1]"
-            || authority.starts_with("[::1]:"));
-    ensure!(
-        (scheme == "https" || local)
-            && url.host_str().is_some()
-            && url.port() != Some(0)
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.query().is_none()
-            && url.fragment().is_none()
-            && url.path() == "/",
-        "{invalid}"
-    );
-    url.set_path("/v1/curseforge/");
-    Ok(url)
-}
+// 目录搜索已拿到项目图标。只在进程内暂存最近预览过的整合包地址，供详情没有截图
+// 或缺少图标字段时使用。地址不会写入实例清单，下载时仍需通过 ForgeCDN 白名单。
+static PACK_ICONS: Mutex<VecDeque<(u64, String)>> = Mutex::new(VecDeque::new());
 
-pub(super) fn endpoint() -> Result<Url> {
-    // 整个进程固定一次，搜索、获取票据和实际传输不能在不同服务间切换。
-    static ENDPOINT: LazyLock<Result<Url, String>> =
-        LazyLock::new(|| read_endpoint().map_err(|e| e.to_string()));
-    ENDPOINT.clone().map_err(anyhow::Error::msg)
+pub(super) fn pack_icon(id: u64) -> Option<String> {
+    let icons = PACK_ICONS.lock().expect("整合包图标缓存锁异常");
+    icons
+        .iter()
+        .find(|(key, _)| *key == id)
+        .map(|(_, url)| url.clone())
 }
 
 fn class(kind: Kind) -> u64 {
@@ -79,61 +39,198 @@ fn class(kind: Kind) -> u64 {
     }
 }
 
-fn loader_id(name: &str) -> Result<u64> {
+/// 同一加载器在单选参数中使用编号，独立筛选参数则使用官方枚举名称。
+fn loader_filter(name: &str) -> Result<(u64, &'static str)> {
     match name {
-        "forge" => Ok(1),
-        "fabric" => Ok(4),
-        "quilt" => Ok(5),
-        "neoforge" => Ok(6),
+        "forge" => Ok((1, "Forge")),
+        "fabric" => Ok((4, "Fabric")),
+        "quilt" => Ok((5, "Quilt")),
+        "neoforge" => Ok((6, "NeoForge")),
         _ => bail!("不支持所选模组加载器。"),
     }
 }
 
-fn query(operation: &str, payload: Value, job: &Job) -> Result<Value> {
-    ensure!(
-        matches!(operation, "search" | "versions" | "projects" | "files"),
-        "不支持该目录操作。"
-    );
-    let url = endpoint()?.join(operation)?;
-    ensure!(
-        serde_json::to_vec(&payload)?.len() <= 4096,
-        "CurseForge 请求过大。"
-    );
-    let reply = network::post(url, &payload, 20, job)?;
-    let limit = payload["pageSize"].as_u64().unwrap_or(50) as usize;
-    let entries = reply["data"]
-        .as_array()
+/// 此处只接受代码中固定的接口路径和已校验的数字编号，用户搜索词统一从查询参数传入。
+fn api(path: &str) -> Result<Url> {
+    Ok(Url::parse("https://api.curseforge.com/v1/")?.join(path)?)
+}
+
+/// 两个来源都要满足 Minecraft 的记录约束。先检查数量和归属，再交给具体目录核对分类或项目。
+fn records(response: &mut Value, limit: usize) -> Result<Vec<Value>> {
+    let entries = response["data"]
+        .as_array_mut()
         .filter(|list| list.len() <= limit)
-        .context("CurseForge 在线服务响应格式无效。")?;
+        .map(std::mem::take)
+        .context("CurseForge 返回的目录格式或数量无效。")?;
     let mut seen = HashSet::new();
-    for row in entries {
+    for row in &entries {
+        ensure!(row["gameId"] == 432, "CurseForge 返回了其他游戏的记录。");
         ensure!(
             seen.insert(numeric_id(&row["id"])?),
             "CurseForge 返回了重复记录。"
         );
     }
-    Ok(reply)
+    Ok(entries)
 }
 
-/// 正文不经过分页接口。必须同时匹配项目、Minecraft 和当前分类，失败时版本列表仍可用。
-pub(super) fn details(project: &Project, job: &Job) -> Result<Value> {
+/// 版本、图库和正文都依据同一份目录快照定位项目。不要把展示名或任意网页地址拼入接口。
+fn project_id(project: &Project) -> Result<u64> {
     let id = numeric_id(&project.data["id"])?;
-    ensure!(project.id == id.to_string(), "CurseForge 项目编号不符。");
-    let mut response = network::post(
-        endpoint()?.join("description")?,
-        &json!({"projectId":id}),
-        20,
-        job,
-    )?;
-    let data = response["data"].take();
     ensure!(
-        data["projectId"] == id
-            && data["gameId"] == 432
-            && data["classId"] == class(project.kind)
-            && data["body"].is_string(),
+        project.source == Source::CurseForge && project.id == id.to_string(),
+        "CurseForge 项目编号不符。"
+    );
+    Ok(id)
+}
+
+/// 浏览目录时沿用已核对的项目数据，即使没有截图也可以独立加载作者正文。
+/// 本地实例只有编号，单独请求图库即可。封面加载不会请求 CFWidget 或解析作者介绍。
+pub(super) fn details(project: &Project, job: &Job) -> Result<Arc<Value>> {
+    let id = project_id(project)?;
+    let data = if project.data.get("gameId").is_some() {
+        project.data.clone()
+    } else {
+        let mut reply = network::curse_api(&api(&format!("mods/{id}"))?, None, job)?;
+        Arc::new(reply["data"].take())
+    };
+    ensure!(
+        data["id"] == id && data["gameId"] == 432 && data["classId"] == class(project.kind),
         "CurseForge 项目介绍与当前条目不符。"
     );
     Ok(data)
+}
+
+/// CFWidget 同时返回下载链接和版本集合。只反序列化项目身份与作者 HTML，避免把其他字段
+/// 带入安装、版本选择、文件校验或官网跳转流程。
+#[derive(serde::Deserialize)]
+struct WidgetDescription {
+    id: u64,
+    game: String,
+    #[serde(rename = "type")]
+    category: String,
+    description: String,
+}
+
+fn widget_body(data: &[u8], id: u64, kind: Kind) -> Result<String> {
+    let item: WidgetDescription =
+        serde_json::from_slice(data).context("CFWidget 项目介绍格式无效。")?;
+    let category = match kind {
+        Kind::Pack => "Modpacks",
+        Kind::Mod => "Mods",
+        Kind::Resource => "Resource Packs",
+        Kind::Shader => "Shaders",
+    };
+    // 项目名可能改动，使用稳定的数字编号、游戏及分类确认归属，拒绝错误缓存和跨项目跳转。
+    ensure!(
+        item.id == id && item.game == "minecraft" && item.category == category,
+        "CFWidget 返回的项目、游戏或分类与当前选择不符。"
+    );
+    Ok(item.description)
+}
+
+/// 只在用户查看项目时获取完整介绍。已有官方授权时优先使用官方原文；无密钥、空正文或请求
+/// 失败时，单独向 CFWidget 请求公开项目数据。两个来源都不参与对方的认证。
+pub(super) fn description(project: &Project, job: &Job) -> Result<String> {
+    let id = project_id(project)?;
+    let url = api(&format!("mods/{id}/description"))?;
+    match network::official_api(&url, None, job) {
+        Ok(Some(mut reply)) => {
+            if let Value::String(body) = reply["data"].take()
+                && !body.trim().is_empty()
+            {
+                return Ok(body);
+            }
+        }
+        Ok(None) => {}
+        Err(error) => {
+            job.check()?;
+            eprintln!("CurseForge 项目 {id} 官方正文暂不可用，尝试 CFWidget。{error:#}");
+        }
+    }
+
+    // 公开接口按编号查询。复用短时缓存，切换详情无需立刻重新下载全部元数据。
+    let url = Url::parse(&format!("https://api.cfwidget.com/{id}"))?;
+    network::read_catalog(Source::CurseForge, url, None, job, |data| {
+        widget_body(data, id, project.kind)
+    })
+    .context("读取 CFWidget 项目介绍失败。")
+}
+
+/// 官网入口沿用当前分类、排序与加载器，所有参数统一编码。
+pub fn search_website(params: &Query) -> Result<Url> {
+    params.validate()?;
+    let sort = match params.sort {
+        0 => "relevancy",
+        2 => "popularity",
+        3 => "latest update",
+        4 => "a-z",
+        6 => "total downloads",
+        11 => "creation date",
+        _ => bail!("CurseForge 排序方式无效。"),
+    };
+    let mut url = Url::parse("https://www.curseforge.com/minecraft/search")?;
+    let mut q = url.query_pairs_mut();
+    // 侧栏里的资源包和光影包入口沿用同一组筛选参数，分类由页面决定。
+    let category = match params.kind {
+        Kind::Pack => "modpacks",
+        Kind::Resource => "texture-packs",
+        Kind::Shader => "shaders",
+        Kind::Mod => "mc-mods",
+    };
+    q.append_pair("class", category)
+        .append_pair("page", "1")
+        .append_pair("pageSize", "20")
+        .append_pair("sortBy", sort);
+    if !params.term.trim().is_empty() {
+        q.append_pair("search", params.term.trim());
+    }
+    if !params.mc.is_empty() {
+        q.append_pair("version", &params.mc);
+    }
+    if !params.loader.is_empty() {
+        let (id, _) = loader_filter(&params.loader)?;
+        q.append_pair("gameVersionTypeId", &id.to_string());
+    }
+    if !params.filters.categories.is_empty() {
+        q.append_pair("categories", &params.filters.categories.join(","));
+    }
+    drop(q);
+    Ok(url)
+}
+
+/// 仅在首次选择分类时查询编号。失败不写入缓存，用户刷新时可再次获取。
+fn category_ids(slugs: &[&str], job: &Job) -> Result<Vec<u64>> {
+    static IDS: std::sync::OnceLock<HashMap<String, u64>> = std::sync::OnceLock::new();
+    if IDS.get().is_none() {
+        let url = api("categories?gameId=432&classId=4471")?;
+        let mut response = network::curse_api(&url, None, job)?;
+        let mut ids = HashMap::new();
+        for item in records(&mut response, 512)? {
+            // 类别接口也可能列出其它资源的分类，仅将整合包及其子分类放入映射。
+            if item["classId"] != 4471 && item["parentCategoryId"] != 4471 {
+                continue;
+            }
+            let slug = text(&item["slug"]);
+            ensure!(
+                valid_text(slug, 128)
+                    && ids
+                        .insert(slug.to_owned(), numeric_id(&item["id"])?)
+                        .is_none(),
+                "CurseForge 分类标识无效或重复。"
+            );
+        }
+        ensure!(!ids.is_empty(), "未获取到 CurseForge 整合包分类。");
+        let _ = IDS.set(ids);
+    }
+    let ids = IDS.get().context("未获取到 CurseForge 分类。")?;
+    slugs
+        .iter()
+        .map(|slug| {
+            ids.get(*slug)
+                .copied()
+                .with_context(|| format!("CurseForge 未返回分类 {slug}。"))
+        })
+        .collect()
 }
 
 fn list(params: &Query, project: Option<u64>, job: &Job) -> Result<Page<Value>> {
@@ -141,40 +238,60 @@ fn list(params: &Query, project: Option<u64>, job: &Job) -> Result<Page<Value>> 
         params.offset < 10_000 && (1..=30).contains(&params.limit),
         "超出 CurseForge 分页范围。"
     );
-    let mut payload = json!({
-        "index":params.offset,
-        "pageSize":params.limit.min(10_000 - params.offset),
-    });
-    let operation = if let Some(id) = project {
-        payload["projectId"] = json!(id);
-        "versions"
+    let limit = params.limit.min(10_000 - params.offset);
+    let mut url = if let Some(id) = project {
+        api(&format!("mods/{id}/files"))?
     } else {
+        api("mods/search")?
+    };
+    let mut q = url.query_pairs_mut();
+    if project.is_none() {
+        // 版本页由项目编号确定归属。搜索页必须指定 Minecraft 及当前资源分类。
         ensure!(
-            matches!(params.sort, 2 | 3 | 6),
+            matches!(params.sort, 2 | 3 | 6)
+                || params.kind == Kind::Pack && matches!(params.sort, 0 | 4 | 11),
             "CurseForge 排序方式无效。"
         );
-        payload["classId"] = json!(class(params.kind));
-        payload["sortField"] = json!(params.sort);
-        if !params.term.trim().is_empty() {
-            payload["searchFilter"] = json!(params.term.trim());
+        q.append_pair("gameId", "432")
+            .append_pair("classId", &class(params.kind).to_string());
+        // 相关性沿用官方默认值，名称升序，其余按热度、时间或下载数降序。
+        if params.sort != 0 {
+            q.append_pair("sortField", &params.sort.to_string())
+                .append_pair("sortOrder", if params.sort == 4 { "asc" } else { "desc" });
         }
-        "search"
-    };
-    if !params.mc.trim().is_empty() {
-        payload["gameVersion"] = json!(params.mc.trim());
+        if !params.filters.categories.is_empty() {
+            let ids = category_ids(&params.filters.categories, job)?;
+            if let [id] = ids.as_slice() {
+                q.append_pair("categoryId", &id.to_string());
+            } else {
+                q.append_pair("categoryIds", &serde_json::to_string(&ids)?);
+            }
+        }
+        if !params.term.trim().is_empty() {
+            q.append_pair("searchFilter", params.term.trim());
+        }
+    }
+    if !params.mc.is_empty() {
+        q.append_pair("gameVersion", &params.mc);
     }
     if !params.loader.is_empty() {
-        ensure!(
-            !params.mc.trim().is_empty(),
-            "按加载器筛选时还需选择游戏版本。"
-        );
-        payload["modLoaderType"] = json!(loader_id(&params.loader)?);
+        let (id, name) = loader_filter(&params.loader)?;
+        if project.is_none() && params.mc.is_empty() {
+            // 搜索只选加载器时需要独立的列表参数，单值参数必须同时指定游戏版本。
+            ensure!(
+                params.kind == Kind::Pack,
+                "按加载器筛选时还需选择游戏版本。"
+            );
+            q.append_pair("modLoaderTypes", &format!("[{name}]"));
+        } else {
+            q.append_pair("modLoaderType", &id.to_string());
+        }
     }
-    let mut response = query(operation, payload, job)?;
-    let items = response["data"]
-        .as_array_mut()
-        .map(std::mem::take)
-        .context("目录结果不是数组。")?;
+    q.append_pair("index", &params.offset.to_string())
+        .append_pair("pageSize", &limit.to_string());
+    drop(q);
+    let mut response = network::curse_api(&url, None, job)?;
+    let items = records(&mut response, limit)?;
     let total = response["pagination"]["totalCount"]
         .as_u64()
         .unwrap_or((params.offset + items.len()) as u64)
@@ -216,42 +333,70 @@ fn website(row: &Value, project: u64, destination: Link) -> String {
     page.into()
 }
 
+/// 目录响应中 latestFiles 会重复携带各版本的依赖和下载地址，不能用于代替用户选择的版本。
+fn retain_project(row: &mut Value, display: bool) {
+    if let Some(fields) = row.as_object_mut() {
+        fields.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "id" | "gameId" | "classId" | "allowModDistribution" | "links"
+            ) || display && matches!(key.as_str(), "downloadCount" | "screenshots" | "logo")
+        });
+        // 大型清单只用官网地址生成补齐入口，无需为每个项目保留论坛、源码等链接。
+        if !display && let Some(links) = fields.get_mut("links").and_then(Value::as_object_mut) {
+            links.retain(|name, url| {
+                name == "websiteUrl" && url.as_str().is_some_and(|value| value.len() <= 8192)
+            });
+        }
+    }
+}
+
+/// 一律按平台项目详情生成同一种快照。索引记录在这里换回站内作者、标题和下载数，
+/// 同时丢弃最新文件数组，防止把未选择的发布版当作安装来源。
+pub(super) fn from_project(mut row: Value, kind: Kind) -> Result<Project> {
+    let project = numeric_id(&row["id"])?;
+    let name = text(&row["name"]).trim();
+    ensure!(
+        row["gameId"] == 432 && row["classId"] == class(kind) && valid_text(name, 256),
+        "CurseForge 返回了与所选游戏或分类不一致的项目。"
+    );
+    let icon = network::address(text(&row["logo"]["thumbnailUrl"]))
+        .filter(|url| {
+            url.host_str()
+                .is_some_and(|host| host.ends_with(".forgecdn.net"))
+        })
+        .map(String::from)
+        .unwrap_or_default();
+    let description = text(&row["summary"])
+        .chars()
+        .take(2048)
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    // 提取独立的列表文字后，项目数据仅保留详情展示、跳转和下载复核需要的内容。
+    let name = name.to_owned();
+    let author = text(&row["authors"][0]["name"]).chars().take(128).collect();
+    retain_project(&mut row, true);
+    Ok(Project {
+        source: Source::CurseForge,
+        kind,
+        id: project.to_string(),
+        name,
+        author,
+        description,
+        icon,
+        website: website(&row, project, Link::Project),
+        data: Arc::new(row),
+    })
+}
+
 pub(super) fn search(params: &Query, job: &Job) -> Result<Page<Project>> {
     let result = list(params, None, job)?;
     let mut items = Vec::new();
     for row in result.items {
         job.check()?;
-        let project = numeric_id(&row["id"])?;
-        let name = text(&row["name"]).trim();
-        ensure!(
-            row["gameId"] == 432 && row["classId"] == class(params.kind) && valid_text(name, 256),
-            "CurseForge 返回了与所选游戏或分类不一致的项目。"
-        );
-        let icon = network::address(text(&row["logo"]["thumbnailUrl"]))
-            .filter(|url| {
-                url.host_str()
-                    .is_some_and(|host| host.ends_with(".forgecdn.net"))
-            })
-            .map(String::from)
-            .unwrap_or_default();
-        let description = text(&row["summary"])
-            .chars()
-            .take(2048)
-            .collect::<String>()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        items.push(Project {
-            source: Source::CurseForge,
-            kind: params.kind,
-            id: project.to_string(),
-            name: name.to_owned(),
-            author: text(&row["authors"][0]["name"]).chars().take(128).collect(),
-            description,
-            icon,
-            website: website(&row, project, Link::Project),
-            data: Arc::new(row),
-        });
+        items.push(from_project(row, params.kind)?);
     }
     Ok(Page {
         items,
@@ -260,11 +405,7 @@ pub(super) fn search(params: &Query, job: &Job) -> Result<Page<Project>> {
 }
 
 pub(super) fn versions(params: &Query, project: &Project, job: &Job) -> Result<Page<Release>> {
-    let project_id = numeric_id(&project.data["id"])?;
-    ensure!(
-        project.id == project_id.to_string(),
-        "CurseForge 项目编号无效。"
-    );
+    let project_id = project_id(project)?;
     let result = list(params, Some(project_id), job)?;
     let mut items = Vec::new();
     for row in result.items {
@@ -283,7 +424,11 @@ pub(super) fn versions(params: &Query, project: &Project, job: &Job) -> Result<P
             .map(str::to_owned)
             .unwrap_or_else(|| format!("文件 {id}"));
         let tags = rows(&row["gameVersions"]);
-        let games: Vec<_> = tags.iter().map(text).filter(|name| modern(name)).collect();
+        let games: Vec<_> = tags
+            .iter()
+            .map(text)
+            .filter(|name| minecraft_version(name))
+            .collect();
         let loaders: Vec<_> = tags
             .iter()
             .map(|value| text(value).to_ascii_lowercase())
@@ -292,10 +437,11 @@ pub(super) fn versions(params: &Query, project: &Project, job: &Job) -> Result<P
         items.push(Release {
             id: id.to_string(),
             name,
-            mc: if games.len() == 1 {
-                games[0].to_owned()
-            } else {
-                params.mc.clone()
+            // 只有来源确实列出该版本时才采用筛选值。仅带加载器或平台标签的文件没有可展示的游戏版本。
+            mc: match games.as_slice() {
+                [only] => (*only).to_owned(),
+                _ if games.contains(&params.mc.as_str()) => params.mc.clone(),
+                _ => String::new(),
             },
             loader: if loaders.len() == 1 {
                 loaders[0].clone()
@@ -314,26 +460,104 @@ pub(super) fn versions(params: &Query, project: &Project, job: &Job) -> Result<P
     })
 }
 
-/// 单次批量查询最多 50 项。返回顺序无关紧要，但绝不接收调用者未要求的项目或文件。
-pub(super) fn batch(ids: &[u64], projects: bool, job: &Job) -> Result<HashMap<u64, Value>> {
-    let unique: HashSet<_> = ids.iter().copied().collect();
-    let mut found = HashMap::new();
-    for group in unique.into_iter().collect::<Vec<_>>().chunks(50) {
-        job.check()?;
-        let response = if projects {
-            query("projects", json!({"modIds":group}), job)?
-        } else {
-            query("files", json!({"fileIds":group}), job)?
-        };
-        for row in rows(&response["data"]) {
-            let id = numeric_id(&row["id"])?;
-            ensure!(
-                group.contains(&id) && found.insert(id, row.clone()).is_none(),
-                "CurseForge 返回了未请求或重复的编号。"
-            );
-        }
+/// 文件号、项目号属于两个不同的编号空间，即使数字相同也必须分别核对。
+#[derive(Default)]
+struct Metadata {
+    files: HashMap<u64, File>,
+    projects: HashMap<u64, Value>,
+}
+
+/// 清单已给出两组编号，可以同时发起查询。两类请求共享三个名额，分批和进度也统一管理。
+/// 每个响应仅保留安装需要的字段，避免保留项目下所有历史版本的依赖和下载地址。
+fn batches(file_ids: &[u64], project_ids: &[u64], optional: bool, job: &Job) -> Result<Metadata> {
+    const LIMIT: usize = 50;
+    job.check()?;
+    // 先对整份清单去重，防止相同项目或同一 FTB 文件跨批重复请求。
+    let unique = |ids: &[u64]| {
+        let mut seen = HashSet::new();
+        ids.iter()
+            .copied()
+            .filter(|id| seen.insert(*id))
+            .collect::<Vec<_>>()
+    };
+    let files = unique(file_ids);
+    let projects = unique(project_ids);
+    let total = files.len() + projects.len();
+    if total == 0 {
+        return Ok(Metadata::default());
     }
-    Ok(found)
+    let phase = match (files.is_empty(), projects.is_empty()) {
+        (true, _) => "核对项目分发许可",
+        (_, true) => "核对整合包文件",
+        _ => "核对文件与分发许可",
+    };
+    let groups: Vec<_> = files
+        .chunks(LIMIT)
+        .map(|ids| (false, ids))
+        .chain(projects.chunks(LIMIT).map(|ids| (true, ids)))
+        .collect();
+    let done = Mutex::new(0);
+    let fetch = |(projects, group): (bool, &[u64])| -> Result<Metadata> {
+        job.check()?;
+        let (path, body) = if projects {
+            ("mods", json!({"modIds":group}))
+        } else {
+            ("mods/files", json!({"fileIds":group}))
+        };
+        let mut response = network::curse_api(&api(path)?, Some(&body), job)?;
+        let mut found = Metadata::default();
+        for mut row in records(&mut response, group.len())? {
+            job.check()?;
+            let id = numeric_id(&row["id"])?;
+            // records 已拒绝每批内的重复编号。仍按本组核对，禁止拿另一批的响应混入当前查询。
+            ensure!(group.contains(&id), "CurseForge 返回了未请求的编号。");
+            // 批量核对只保留安装与更新需要的字段，不为每个依赖长期保存项目的全部发行文件。
+            if projects {
+                retain_project(&mut row, false);
+                found.projects.insert(id, row);
+            } else {
+                // 仅预览可选项时容许缺失文件，必需文件的元数据异常必须中止安装。
+                let file = match File::parse(&row) {
+                    Ok(file) => file,
+                    Err(_) if optional => continue,
+                    Err(error) => return Err(error),
+                };
+                found.files.insert(id, file);
+            }
+        }
+        if groups.len() > 1 {
+            // 统计已完成查询的编号，返回先后不影响进度和最后的清单顺序。
+            let mut count = done.lock().expect("整合包查询进度锁异常");
+            *count += group.len();
+            job.progress(phase, *count, total);
+        }
+        Ok(found)
+    };
+    if groups.len() == 1 {
+        return fetch(groups[0]);
+    }
+    job.progress(phase, 0, total);
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(groups.len().min(3))
+        .build()?;
+    let responses = pool.install(|| {
+        groups
+            .par_iter()
+            .copied()
+            .map(fetch)
+            .collect::<Result<Vec<_>>>()
+    })?;
+    job.check()?;
+    let mut result = Metadata::default();
+    for response in responses {
+        result.files.extend(response.files);
+        result.projects.extend(response.projects);
+    }
+    Ok(result)
+}
+
+pub(super) fn project_batch(ids: &[u64], job: &Job) -> Result<HashMap<u64, Value>> {
+    Ok(batches(&[], ids, false, job)?.projects)
 }
 
 pub(super) fn safe_name(name: &str, kind: Kind) -> bool {
@@ -346,7 +570,7 @@ pub(super) fn safe_name(name: &str, kind: Kind) -> bool {
         && name.to_ascii_lowercase().ends_with(ext)
 }
 
-/// 仅在安装线程内保存票据。避免派生 Debug 或序列化，补齐窗口也只拿到公开元数据。
+/// 文件地址仅供当前安装使用。补齐窗口只接收文件名、摘要及经过校验的官网链接。
 #[derive(Clone)]
 pub(super) struct File {
     pub(super) id: u64,
@@ -354,7 +578,7 @@ pub(super) struct File {
     pub(super) size: u64,
     pub(super) name: String,
     pub(super) sha1: String,
-    pub(super) ticket: String,
+    pub(super) download: Option<Url>,
     pub(super) website: String,
     pub(super) kind: Option<Kind>,
 }
@@ -381,7 +605,7 @@ impl File {
         let project = numeric_id(&value["modId"])?;
         ensure!(
             value["isAvailable"] == true
-                && value.get("isServerPack").is_none_or(|flag| flag == false),
+                && matches!(value["isServerPack"], Value::Bool(false) | Value::Null),
             "此 CurseForge 文件已不可用或不适用于客户端。"
         );
         let size = value["fileLength"]
@@ -405,21 +629,19 @@ impl File {
             );
             sha1 = Some(digest);
         }
-        let ticket = text(&value["downloadTicket"]);
-        ensure!(
-            ticket.is_empty()
-                || ((64..=3600).contains(&ticket.len())
-                    && ticket
-                        .bytes()
-                        .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))),
-            "CurseForge 下载票据格式无效。"
-        );
+        // 文件和项目两层都可以限制分发。没有合法直链仍保留摘要，用来核验用户自行取得的文件。
+        let download =
+            if value["allowModDistribution"].is_null() || value["allowModDistribution"] == true {
+                network::file_source(text(&value["downloadUrl"]), id, name)
+            } else {
+                None
+            };
         Ok(Self {
             id,
             project,
             name: name.to_owned(),
             size,
-            ticket: ticket.to_owned(),
+            download,
             sha1: sha1.context("CurseForge 文件缺少有效 SHA-1。")?,
             website: format!("https://www.curseforge.com/projects/{project}"),
             // 只有项目记录能确定分类，文件扩展名不能用来区分资源包和光影。
@@ -439,7 +661,7 @@ impl File {
             "项目分发许可字段无效。"
         );
         if allowed == false {
-            self.ticket.clear();
+            self.download = None;
         }
         self.website = website(row, self.project, Link::Download(self.id));
         Ok(())
@@ -461,32 +683,6 @@ impl File {
         self.kind = Some(kind);
         Ok(())
     }
-
-    fn same(&self, other: &Self) -> bool {
-        self.id == other.id
-            && self.project == other.project
-            && self.size == other.size
-            && self.name == other.name
-            && self.sha1 == other.sha1
-    }
-
-    pub(super) fn renew_batch(files: &[&Self], job: &Job) -> Result<Vec<Self>> {
-        // 同时过期的票据共用一次目录查询，按请求中的文件号而非上游返回顺序配对。
-        let ids = files.iter().map(|file| file.id).collect::<Vec<_>>();
-        let data = batch(&ids, false, job)?;
-        let mut renewed = Vec::with_capacity(files.len());
-        for &file in files {
-            job.check()?;
-            let fresh = Self::parse(data.get(&file.id).context("CurseForge 文件已下架。")?)?;
-            // 续签不能改变文件名、归属、长度或摘要。若作者收回授权，必须丢弃旧票据。
-            ensure!(file.same(&fresh), "CurseForge 版本信息已改变，请重新选择。");
-            renewed.push(Self {
-                ticket: fresh.ticket,
-                ..file.clone()
-            });
-        }
-        Ok(renewed)
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -496,13 +692,14 @@ pub(super) struct Reference {
     pub(super) required: bool,
 }
 
-fn verify_projects(files: &mut [File], source: Source, job: &Job) -> Result<()> {
-    let projects = batch(
-        &files.iter().map(|file| file.project).collect::<Vec<_>>(),
-        true,
-        job,
-    )?;
+fn verify_projects(
+    files: &mut [File],
+    projects: &HashMap<u64, Value>,
+    source: Source,
+    job: &Job,
+) -> Result<()> {
     for file in files {
+        job.check()?;
         let project = projects
             .get(&file.project)
             .with_context(|| format!("缺少 CurseForge 项目 {} 的有效元数据。", file.project))?;
@@ -521,37 +718,40 @@ fn verify_projects(files: &mut [File], source: Source, job: &Job) -> Result<()> 
     Ok(())
 }
 
+/// 查询时只发送清单里的数字编号。合并结果前必须验证每个文件确实属于声明的项目，
+/// 随后再绑定项目分发许可。两类校验完成以前不能使用下载地址。
+fn required_metadata(references: &[Reference], selected: &[File], job: &Job) -> Result<Metadata> {
+    let ids: Vec<_> = references.iter().map(|item| item.id).collect();
+    let projects: Vec<_> = references
+        .iter()
+        .map(|item| item.project)
+        .chain(selected.iter().map(|item| item.project))
+        .collect();
+    let result = batches(&ids, &projects, false, job)?;
+    for reference in references {
+        job.check()?;
+        let item = result
+            .files
+            .get(&reference.id)
+            .with_context(|| format!("缺少可核验的 CurseForge 文件 {}。", reference.id))?;
+        ensure!(
+            item.project == reference.project && item.id == reference.id,
+            "CurseForge 项目编号与整合包指定文件不符。"
+        );
+    }
+    Ok(result)
+}
+
 pub(super) fn bind(
     references: &[Reference],
     source: Source,
     job: &Job,
 ) -> Result<HashMap<u64, File>> {
-    let mut result = HashMap::new();
-    for (i, group) in references.chunks(50).enumerate() {
-        job.progress("核对整合包文件", i * 50, references.len());
-        let records = batch(
-            &group.iter().map(|item| item.id).collect::<Vec<_>>(),
-            false,
-            job,
-        )?;
-        let mut items = Vec::new();
-        for reference in group {
-            let item =
-                File::parse(records.get(&reference.id).with_context(|| {
-                    format!("缺少可核验的 CurseForge 文件 {}。", reference.id)
-                })?)?;
-            ensure!(
-                item.project == reference.project && item.id == reference.id,
-                "CurseForge 项目编号与整合包指定文件不符。"
-            );
-            items.push(item);
-        }
-        verify_projects(&mut items, source, job)?;
-        for item in items {
-            result.insert(item.id, item);
-        }
-    }
-    Ok(result)
+    // FTB 允许一份文件映射到多个路径。相同编号只核对一次，原始每条引用仍会逐条检查。
+    let metadata = required_metadata(references, &[], job)?;
+    let mut files: Vec<_> = metadata.files.into_values().collect();
+    verify_projects(&mut files, &metadata.projects, source, job)?;
+    Ok(files.into_iter().map(|file| (file.id, file)).collect())
 }
 
 pub(super) struct Manifest {
@@ -571,10 +771,6 @@ impl Manifest {
             .filter(|reference| reference.required)
             .count();
         (required, self.references.len() - required)
-    }
-
-    pub(super) fn requires_proxy(&self, selected: &[u64]) -> bool {
-        !selected.is_empty() || self.references.iter().any(|reference| reference.required)
     }
 
     pub(super) fn resolve(&self, selected: &[u64], job: &Job) -> Result<Vec<File>> {
@@ -605,15 +801,17 @@ impl Manifest {
             items.len() == selected.len(),
             "可选文件重复或不属于本次整合包。"
         );
-        verify_projects(&mut items, Source::CurseForge, job)?;
-        let mut exact = bind(&required, Source::CurseForge, job)?;
+        // 选装文件沿用确认页核验过的版本，但与必需项一起查询项目当前分类和作者分发许可。
+        let mut metadata = required_metadata(&required, &items, job)?;
         for reference in required {
             items.push(
-                exact
+                metadata
+                    .files
                     .remove(&reference.id)
                     .context("缺少整合包所需文件。")?,
             );
         }
+        verify_projects(&mut items, &metadata.projects, Source::CurseForge, job)?;
         Ok(items)
     }
 }
@@ -624,34 +822,27 @@ pub(super) fn choices(manifest: &Manifest, job: &Job) -> Result<Vec<Choice>> {
         .iter()
         .filter(|item| !item.required)
         .collect();
-    let mut available = HashMap::new();
-    let mut choices = Vec::new();
-    for group in selected.chunks(50) {
-        let data = batch(
-            &group.iter().map(|item| item.id).collect::<Vec<_>>(),
-            false,
-            job,
-        )?;
-        for item in group {
-            job.check()?;
-            // 不可用文件保持禁用；单个下架的可选项目不阻止必需文件安装。
-            let file = data
-                .get(&item.id)
-                .and_then(|row| File::parse(row).ok())
-                .filter(|file| file.project == item.project);
-            let name = file
-                .as_ref()
-                .map(|file| file.name.clone())
-                .unwrap_or_else(|| format!("项目 {} · 文件 {}", item.project, item.id));
-            choices.push(Choice {
-                id: item.id,
-                name,
-                available: file.is_some(),
-            });
-            if let Some(file) = file {
-                available.insert(item.id, file);
-            }
+    // 下架或缺少有效摘要的选装文件保持禁用，不阻止必需文件安装。
+    let ids: Vec<_> = selected.iter().map(|item| item.id).collect();
+    let mut available = batches(&ids, &[], true, job)?.files;
+    let mut choices = Vec::with_capacity(selected.len());
+    for item in selected {
+        job.check()?;
+        if available
+            .get(&item.id)
+            .is_some_and(|file| file.project != item.project)
+        {
+            available.remove(&item.id);
         }
+        let file = available.get(&item.id);
+        let name = file
+            .map(|file| file.name.clone())
+            .unwrap_or_else(|| format!("项目 {} · 文件 {}", item.project, item.id));
+        choices.push(Choice {
+            id: item.id,
+            name,
+            available: file.is_some(),
+        });
     }
     job.check()?;
     *manifest.optional.lock().expect("可选项清单锁异常") = available;
@@ -697,8 +888,13 @@ fn profile(data: &Value) -> Result<Profile> {
     Ok(profile)
 }
 
-pub(super) fn read_pack(path: &Path, expected: Option<(&str, u64)>, job: &Job) -> Result<Preview> {
-    let mut archive = Archive::open(path, expected, job)?;
+pub(super) fn read_pack(
+    path: &Path,
+    mut archive: Archive,
+    origin: Option<&File>,
+    job: &Job,
+) -> Result<Preview> {
+    // 在线安装始终使用同一份已核验文件记录决定摘要和来源，本地 ZIP 不能自报项目编号。
     let data: Value =
         serde_json::from_slice(&archive.member("manifest.json", 4 * files::MIB, job)?)
             .context("CurseForge 清单不是有效的 JSON。")?;
@@ -749,12 +945,15 @@ pub(super) fn read_pack(path: &Path, expected: Option<(&str, u64)>, job: &Job) -
         optional: Mutex::new(HashMap::new()),
     };
     Plan {
-        source: Source::CurseForge,
+        source: Some(Source::CurseForge),
         kind: Kind::Pack,
         profile,
         version: version.to_owned(),
-        project: String::new(),
-        release: String::new(),
+        // 清单里的 files 只标识依赖项。只有平台核对过的外层 ZIP 才能关联整合包封面。
+        project: origin
+            .map(|file| file.project.to_string())
+            .unwrap_or_default(),
+        release: origin.map(|file| file.id.to_string()).unwrap_or_default(),
         payload: Payload::Curse(manifest),
     }
     .preview(name.to_owned())
@@ -762,7 +961,7 @@ pub(super) fn read_pack(path: &Path, expected: Option<(&str, u64)>, job: &Job) -
 
 pub(super) fn compatible(data: &Value, mc: &str, loader: &str) -> bool {
     let tags = rows(&data["gameVersions"]);
-    if !tags.iter().any(|tag| text(tag) == mc) {
+    if !minecraft_version(mc) || !tags.iter().any(|tag| text(tag) == mc) {
         return false;
     }
     if loader.is_empty() {
@@ -793,12 +992,42 @@ pub(super) fn preview(
     prompt: &dyn Fn(Manual),
     job: &Job,
 ) -> Result<Preview> {
-    let file = File::from_release(project, release)?;
+    let mut file = File::from_release(project, release)?;
     if project.kind == Kind::Pack {
-        // 在线 ZIP 也可能受分发限制。只有核验过的同一文件才能进入本地清单解析流程。
-        transfer::obtain(root, std::slice::from_ref(&file), options, prompt, job)?;
+        // 搜索页可能已经打开很久，下载前再次核对分发设置。后续依赖在解析各批清单时单独复核。
         let path = files::cached(root, &file.sha1)?;
-        return read_pack(&path, Some((&file.sha1, file.size)), job);
+        let lookup = || project_batch(&[file.project], job);
+        // 再次预览同一 ZIP 时，读缓存与查询作者最新许可互不依赖。只并行本地校验，
+        // 收到项目记录且确认归属和许可前，绝不向文件站发出请求。
+        let (projects, cached) = if files::exists(&path, false)? {
+            rayon::join(lookup, || files::matches(&path, file.size, &file.sha1, job))
+        } else {
+            (lookup(), Ok(false))
+        };
+        let projects = projects?;
+        let current = projects
+            .get(&file.project)
+            .context("未找到所选 CurseForge 整合包。")?;
+        file.bind_project(current)?;
+        ensure!(
+            file.kind == Some(Kind::Pack),
+            "所选项目已不属于整合包分类。"
+        );
+        // 在线 ZIP 也可能受分发限制。只有核验过的同一文件才能进入本地清单解析流程。
+        if !cached? {
+            transfer::obtain(root, std::slice::from_ref(&file), options, prompt, job)?;
+        }
+        // 即使刚命中缓存，打开 ZIP 时仍检查完整长度、摘要及同一文件句柄的稳定性。
+        let archive = Archive::open(&path, Some((&file.sha1, file.size)), job)?;
+        let preview = read_pack(&path, archive, Some(&file), job)?;
+        // 文件和清单校验通过后才记住本次选择。锁内仅更新少量字符串，不进行磁盘或联网操作。
+        if !project.icon.is_empty() {
+            let mut icons = PACK_ICONS.lock().expect("整合包图标缓存锁异常");
+            icons.retain(|(key, _)| *key != file.project);
+            icons.push_front((file.project, project.icon.clone()));
+            icons.truncate(16);
+        }
+        return Ok(preview);
     }
     let target = target.context("请先选择接收文件的实例。")?;
     ensure!(
@@ -831,7 +1060,7 @@ pub(super) fn preview(
         "所选文件不适用于目标实例的游戏或加载器版本。"
     );
     Plan {
-        source: Source::CurseForge,
+        source: Some(Source::CurseForge),
         profile,
         kind: project.kind,
         project: project.id.clone(),
@@ -1085,7 +1314,9 @@ pub(super) fn single(
         .iter()
         .map(File::parse)
         .collect::<Result<Vec<_>>>()?;
-    verify_projects(&mut files, Source::CurseForge, job)?;
+    let ids: Vec<_> = files.iter().map(|file| file.project).collect();
+    let projects = project_batch(&ids, job)?;
+    verify_projects(&mut files, &projects, Source::CurseForge, job)?;
     ensure!(
         files.iter().all(|file| file.kind == Some(kind)),
         "所选文件或必需依赖的项目分类已改变。"
@@ -1107,6 +1338,56 @@ pub(super) fn single(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 只交付与当前项目对应的作者原文。响应中即使包含其他下载地址也不能成为正文或安装来源。
+    #[test]
+    fn cfwidget_checks_project_identity() -> Result<()> {
+        let mut data = json!({
+            "id": 17, "game": "minecraft", "type": "Modpacks",
+            "description": "<p>整合包介绍</p>",
+            "download": {"url": "https://example.invalid/file.zip"}
+        });
+        let bytes = serde_json::to_vec(&data)?;
+        assert_eq!(widget_body(&bytes, 17, Kind::Pack)?, "<p>整合包介绍</p>");
+        assert!(widget_body(&bytes, 18, Kind::Pack).is_err());
+        assert!(widget_body(&bytes, 17, Kind::Mod).is_err());
+        data["game"] = json!("other");
+        assert!(widget_body(&serde_json::to_vec(&data)?, 17, Kind::Pack).is_err());
+        Ok(())
+    }
+
+    /// 有可核验的元数据不等于允许自动下载。文件和项目任一层拒绝分发时仍要保留补齐信息。
+    #[test]
+    fn declared_download_only() -> Result<()> {
+        let mut row = json!({
+            "id": 1234005, "modId": 17, "fileName": "test + 1.jar", "fileLength": 3,
+            "isAvailable": true, "isServerPack": null,
+            "hashes": [{"algo": 1, "value": "a9993e364706816aba3e25717850c26c9cd0d89d"}],
+            "downloadUrl": "https://edge.forgecdn.net/files/1234/5/test%20%2B%201.jar"
+        });
+        let mut file = File::parse(&row)?;
+        assert!(file.download.is_some());
+        file.bind_project(
+            &json!({"id":17, "gameId":432, "classId":6, "allowModDistribution":false}),
+        )?;
+        assert!(file.download.is_none());
+        assert_eq!(file.sha1, row["hashes"][0]["value"]);
+        row["allowModDistribution"] = json!(false);
+        assert!(File::parse(&row)?.download.is_none());
+
+        // 即使项目允许分发，缺失地址、不同文件号、不同文件名与仿冒域名也不能参与下载。
+        row["allowModDistribution"] = json!(true);
+        for url in [
+            "",
+            "https://edge.forgecdn.net/files/1234/6/test%20%2B%201.jar",
+            "https://edge.forgecdn.net/files/1234/5/other.jar",
+            "https://edge.forgecdn.net.example.org/files/1234/5/test%20%2B%201.jar",
+        ] {
+            row["downloadUrl"] = json!(url);
+            assert!(File::parse(&row)?.download.is_none());
+        }
+        Ok(())
+    }
 
     /// 模拟两页官方目录。旧版被手工改名且无安装记录，也要保留它自己的下游依赖。
     #[test]

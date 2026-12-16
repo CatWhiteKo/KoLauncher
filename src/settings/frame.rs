@@ -1,31 +1,35 @@
 //! 设置窗口、全局 CurseForge 偏好和回收确认。
-//! 每个非模态窗口的主标签与关闭按钮固定在横幅内，正文独立滚动，不占用主窗口的导航或快捷操作。
+//! 独立窗口的标题、作用域与操作区固定，正文滚动时也能识别当前正在修改的实例。
 
 use super::{Dialog, Page, Settings, widgets};
 use crate::{
     design::{
-        self, AMBER, ERROR, HOVER, MINT, MUTED, OUTLINE, PANEL, TEXT, Tone, btn, centered, face,
-        glyph, hit, line, rect,
+        self, ACCENT_FILL, AMBER, BG, DIVIDER, ERROR, MINT, MUTED, OUTLINE, PANEL, SURFACE, TEXT,
+        Tone, btn, centered, face, glyph, line, liquid, rect,
     },
     io, java,
     job::Task,
     library::{Library, Removal},
 };
 use anyhow::{Context as _, Result, ensure};
-use eframe::egui::*;
+use egui::*;
 use std::{collections::HashMap, fs, path::PathBuf};
 
 impl Settings {
     pub(super) fn window(
         &mut self,
         ctx: &Context,
-        lib: &mut Library,
+        app: &mut crate::app::Launcher,
         dialog: &mut Dialog,
         index: usize,
         busy: bool,
     ) {
         let request = dialog.request.is_some();
-        let bounds = ctx.content_rect().shrink(10.0);
+        let mut bounds = ctx.content_rect().shrink(10.0);
+        // 任务由主窗口统一执行，露出完整的进度条、阶段说明和取消按钮。
+        if dialog.tools.is_some() && app.has_status_bar() {
+            bounds.max.y -= 56.;
+        }
         let desired = if request {
             // 缺少 Java 时不留整页空白。多项可选或切到构建列表时按内容扩展，其他窗口仍可操作。
             let count = self
@@ -37,11 +41,16 @@ impl Settings {
             let height = if dialog.downloads {
                 440.0
             } else {
-                190.0 + count as f32 * 68.0 + if dialog.error.is_empty() { 0.0 } else { 34.0 }
+                190.0
+                    + count as f32 * (super::rows::LOCAL_HEIGHT + 2.0)
+                    + if dialog.error.is_empty() { 0.0 } else { 34.0 }
             };
             vec2(552.0, height)
+        } else if dialog.tools.is_some() {
+            // 实例窗口额外容纳常驻侧栏。窄屏时仍保留所有文字，列表只在正文中滚动。
+            vec2(958., 636.)
         } else {
-            vec2(660.0, 558.0)
+            vec2(796.0, 574.0)
         };
         let size = desired.min((bounds.size() - Vec2::splat(2.0)).max(Vec2::splat(1.0)));
         let offset = Vec2::splat((index % 5) as f32 * 20.0);
@@ -52,19 +61,10 @@ impl Settings {
         } else {
             "实例设置"
         };
-        // 场景横幅使用完整矩形，避免插画盖住外框。底部与补选窗口保留统一圆角。
-        let radius = if request {
-            CornerRadius::same(14)
-        } else {
-            CornerRadius {
-                nw: 0,
-                ne: 0,
-                sw: 14,
-                se: 14,
-            }
-        };
+        // 背景采用单层实色。标题栏只填充上侧圆角，保留一圈完整描边。
+        let radius = CornerRadius::same(12);
         let frame = Frame::window(&ctx.style())
-            .fill(PANEL)
+            .fill(SURFACE)
             .inner_margin(0)
             .outer_margin(0)
             .stroke(Stroke::new(1.0_f32, OUTLINE))
@@ -79,25 +79,22 @@ impl Settings {
             .movable(true)
             .frame(frame)
             .show(ctx, |ui| {
-                // 同主窗口共享焦点判定，排除已经关闭、仍在 egui 内存里的旧窗口。
-                // 一次 Esc 只作用于顶层，回收确认和其他模态窗口自行处理。
-                if self.confirm.is_none()
-                    && design::accepts_shortcuts(ui)
-                    && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-                {
-                    dialog.closed = true;
-                    ctx.request_repaint();
-                    return;
-                }
                 ui.set_min_size(size);
                 let mut body = Rect::from_min_size(ui.min_rect().min, size);
                 if !request {
-                    let h = if body.height() < 470.0 { 66.0 } else { 92.0 };
+                    let h = 62.0;
                     let top = rect(body.left(), body.top(), body.width(), h);
-                    banner(ui, top, title, lib, dialog);
                     body.min.y = top.bottom();
+                    if dialog.tools.is_some() {
+                        super::instance::sidebar(ui, &mut body, dialog);
+                    }
+                    header(ui, top, title, &app.lib, dialog);
+                    if dialog.tools.is_some() && !dialog.page.preference() {
+                        body.min.y += 14.;
+                        super::instance::header_action(ui, top, app, dialog, &mut self.command);
+                    }
                 }
-                let pad = if body.width() < 450.0 { 12.0 } else { 21.0 };
+                let pad = if body.width() < 450.0 { 12.0 } else { 18.0 };
                 body = body.shrink2(vec2(pad, 0.0));
                 body.max.y -= if request { 18.0 } else { 8.0 };
                 if !dialog.error.is_empty() {
@@ -105,20 +102,24 @@ impl Settings {
                     error_strip(ui, strip, dialog);
                     body.max.y -= 34.0;
                 }
+                // 设置页只淡入当前窗口正文，其他实例的设置窗口不受影响。
+                let show = liquid::arrival(
+                    ctx,
+                    ui.id().with("settings-content"),
+                    Id::new((dialog.page, dialog.downloads)),
+                );
+                ui.multiply_opacity(0.75 + show * 0.25);
                 let result = match dialog.page {
+                    Page::Game => super::game_ui::show(ui, body, &mut app.lib, dialog),
                     Page::Java => {
-                        if !request {
-                            let h = if size.y < 470.0 { 62.0 } else { 74.0 };
-                            let row = rect(body.left(), body.bottom() - h, body.width(), h);
-                            if let Err(error) = directory_row(ui, row, lib, dialog) {
-                                dialog.error = format!("{error:#}");
-                            }
-                            body.max.y = row.top() - 8.0;
+                        if !request && dialog.metadata_error.is_empty() {
+                            self.start_search(ctx, &app.lib, true);
                         }
-                        self.java_page(ui, body, lib, dialog, busy)
+                        self.java_page(ui, body, &mut app.lib, dialog, busy)
                     }
-                    Page::Jvm => super::jvm::show(ui, body, lib, dialog),
-                    Page::Curse => curse_page(ui, body, lib, dialog),
+                    Page::Jvm => super::jvm::show(ui, body, &mut app.lib, dialog),
+                    Page::Curse => curse_page(ui, body, &mut app.lib, dialog),
+                    _ => super::instance::show(ui, body, app, dialog, &mut self.command),
                 };
                 if let Err(error) = result
                     && dialog.error != format!("{error:#}")
@@ -127,6 +128,13 @@ impl Settings {
                     dialog.error = format!("{error:#}");
                     eprintln!("设置操作失败，{}", dialog.error);
                     ctx.request_repaint();
+                }
+                // 先让多选、预览和编辑器处理 Esc，再由最前方的设置窗口消费剩余按键。
+                if self.confirm.is_none()
+                    && design::accepts_shortcuts(ui)
+                    && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+                {
+                    dialog.closed = true;
                 }
                 if dialog.closed {
                     ctx.request_repaint();
@@ -216,48 +224,70 @@ impl Settings {
     }
 }
 
-fn banner(ui: &Ui, area: Rect, title: &str, lib: &Library, dialog: &mut Dialog) {
+/// 左边固定标明作用范围，右边提供所有页面共用的目录入口；切换页签不会改变编辑对象。
+fn header(ui: &Ui, area: Rect, title: &str, lib: &Library, dialog: &mut Dialog) {
     let global = dialog.scope.is_empty();
     let mid = area.center().y;
-    design::scene(ui, if global { "sky" } else { "valley" }, area);
-    let close = centered(pos2(area.right() - 35.0, mid), 38.0);
-    if btn(ui, close, "close", "", "关闭设置", Tone::Glass).clicked() {
+    let painter = ui.painter();
+    painter.rect_filled(
+        area,
+        CornerRadius {
+            nw: 11,
+            ne: 11,
+            sw: 0,
+            se: 0,
+        },
+        PANEL,
+    );
+    painter.hline(area.x_range(), area.bottom(), Stroke::new(1.0_f32, DIVIDER));
+    let close = centered(pos2(area.right() - 26., mid), 32.);
+    if btn(ui, close, "close", "", "关闭设置  Esc", Tone::Caption).clicked() {
         dialog.closed = true;
     }
-    // 先给关闭和页签留位置，再计算身份区宽度。全局多一个标签，窄屏优先使用图标。
-    let compact = area.width() < if global { 628.0 } else { 490.0 };
+    let folder = close.translate(vec2(-36., 0.));
+    if let Err(error) = directory_action(ui, folder, lib, dialog) {
+        dialog.error = format!("{error:#}");
+        ui.ctx().request_repaint();
+    }
+
+    // 一级导航沿用主窗口的弹性选中块。实例设置不显示只作用于全局的下载服务。
+    let compact = area.width() < 660.;
     let entries = [
-        (Page::Java, "java", "Java", 78.0),
-        (Page::Jvm, "memory", "内存与 JVM", 120.0),
-        (Page::Curse, "flame", "CurseForge", 125.0),
+        (Page::Game, "screen", "游戏", 80.),
+        (Page::Java, "java", "Java", 80.),
+        (Page::Jvm, "memory", "内存与 JVM", 118.),
+        (Page::Curse, "flame", "CurseForge", 122.),
     ];
-    // 按当前平台实际字形度量补足图标、字间距和左右留白，避免 JVM 标题被省略。
-    let entries = entries.map(|(page, icon, text, base): (_, _, _, f32)| {
-        let text_width = ui
-            .painter()
-            .layout_no_wrap(String::from(text), face(14., false), TEXT)
-            .size()
-            .x;
-        (page, icon, text, base.max(text_width + 43.))
-    });
-    let tabs = &entries[..if global { 3 } else { 2 }];
-    let tab_width: f32 = tabs
+    let tabs = if global {
+        &entries[..]
+    } else if dialog.page.preference() {
+        &entries[..3]
+    } else {
+        &entries[..0]
+    };
+    let span = tabs
         .iter()
-        .map(|item| if compact { 39.0 } else { item.3 })
-        .sum();
-    let total = tab_width + 8.0 + (tabs.len() - 1) as f32 * 3.0;
-    let backdrop = rect(close.left() - 12.0 - total, mid - 21.0, total, 42.0);
-    ui.painter().rect_filled(
-        backdrop,
-        11,
-        Color32::from_rgba_unmultiplied(10, 28, 39, 215),
-    );
-    let mut left = backdrop.left() + 4.0;
-    for &(page, icon, caption, full_width) in tabs {
-        let width = if compact { 39.0 } else { full_width };
-        let slot = rect(left, mid - 17.0, width, 34.0);
-        let tone = if dialog.page == page {
-            Tone::Active
+        .map(|entry| if compact { 38. } else { entry.3 })
+        .sum::<f32>()
+        + 6.;
+    let track = rect(folder.left() - 14. - span, mid - 19., span, 38.);
+    if !tabs.is_empty() {
+        painter.rect_filled(track, 19, BG);
+    }
+    let mut x = track.left() + 3.;
+    let slots = entries.map(|(_, _, _, normal)| {
+        let width = if compact { 38. } else { normal };
+        let tab = rect(x, mid - 16., width, 32.);
+        x += width;
+        tab
+    });
+    let current = dialog.page;
+    if let Some(i) = tabs.iter().position(|entry| entry.0 == current) {
+        liquid::selection(ui, ui.id().with("settings-tabs"), slots[i], ACCENT_FILL);
+    }
+    for (&(page, icon, label, _), slot) in tabs.iter().zip(slots) {
+        let tone = if page == current {
+            Tone::Selected
         } else {
             Tone::Tab
         };
@@ -265,62 +295,64 @@ fn banner(ui: &Ui, area: Rect, title: &str, lib: &Library, dialog: &mut Dialog) 
             ui,
             slot,
             icon,
-            if compact { "" } else { caption },
-            caption,
+            if compact { "" } else { label },
+            label,
             tone,
         )
         .clicked()
+            && current != page
         {
             dialog.page = page;
+            dialog.error.clear();
+            ui.ctx().request_repaint();
         }
-        left = slot.right() + 3.0;
     }
-    let mut identity = if global {
+
+    // 实例名优先显示，完整名称通过悬停可查；全局页保留应用版本以便排查。
+    let identity = if global {
         format!("KoLauncher  {}", env!("CARGO_PKG_VERSION"))
-    } else if let Some(instance) = lib.instance(&dialog.scope) {
-        if instance.name.contains(&instance.version) {
-            instance.label().to_owned()
-        } else {
-            format!("{}   {}", instance.label(), instance.version)
-        }
     } else {
-        String::new()
+        lib.instance(&dialog.scope)
+            .map(|v| v.label().replace(['\r', '\n'], " "))
+            .unwrap_or_default()
     };
-    identity = identity.replace(['\r', '\n'], " ");
-    let mut x = area.left() + 21.0;
-    if backdrop.left() - x >= 140.0 {
-        glyph(
-            ui,
-            if global { "ko" } else { "world" },
-            centered(pos2(x + 18.0, mid), 36.0),
-            TEXT,
-        );
-        x += 48.0;
-    }
-    let width = backdrop.left() - 10.0 - x;
+    let x = area.left() + 18.;
+    glyph(
+        ui,
+        if global { "ko" } else { "world" },
+        centered(pos2(x + 13., mid), 27.),
+        TEXT,
+    );
+    let left = x + 38.;
+    // 非偏好页的右侧可能有目录、下载或导入操作，长实例名必须在操作区之前截断。
+    let width = track.left()
+        - left
+        - match dialog.page {
+            Page::Resources | Page::Shaders => super::instance::MEDIA_TABS + 6.,
+            Page::Mods => 185.,
+            _ => 12.,
+        };
     line(
         ui,
-        rect(x, mid - 27.0, width, 30.0),
+        rect(left, mid - 21., width, 22.),
         title,
-        21.0,
+        17.,
         true,
         TEXT,
         Align::Min,
     );
-    let subtitle = rect(x, mid + 4.0, width, 22.0);
-    if line(
+    let subtitle = rect(left, mid + 1., width, 20.);
+    line(
         ui,
         subtitle,
         &identity,
-        13.0,
+        13.,
         false,
-        Color32::from_rgb(201, 223, 229),
+        if global { MUTED } else { MINT },
         Align::Min,
-    ) > width - 5.0
-    {
-        ui.interact(subtitle, ui.id().with("scope-caption"), Sense::hover())
-            .on_hover_text(identity);
-    }
+    );
+    ui.interact(subtitle, ui.id().with("scope-caption"), Sense::hover())
+        .on_hover_text(identity);
 }
 
 fn error_strip(ui: &Ui, area: Rect, dialog: &mut Dialog) {
@@ -341,7 +373,42 @@ fn error_strip(ui: &Ui, area: Rect, dialog: &mut Dialog) {
         .on_hover_text(&dialog.error);
     let close = centered(area.right_center() - vec2(15.0, 0.0), 30.0);
     // 外部程序改写配置或磁盘只读时，反复关闭会一直失败。只在实际保存失败时提供恢复入口。
-    if dialog.page == Page::Jvm
+    if dialog.page == Page::Notes && super::notes::failed(dialog) {
+        if btn(
+            ui,
+            close,
+            "reset",
+            "",
+            "放弃未保存的备注，重新读取文件",
+            Tone::Tab,
+        )
+        .clicked()
+        {
+            if let Some(tools) = &mut dialog.tools {
+                tools.notes = None;
+            }
+            dialog.error.clear();
+        }
+    } else if dialog.page == Page::Game
+        && dialog
+            .game
+            .as_ref()
+            .is_some_and(|editor| editor.write_failed())
+    {
+        if btn(
+            ui,
+            close,
+            "reset",
+            "",
+            "放弃未保存的游戏设置，恢复上次保存值",
+            Tone::Tab,
+        )
+        .clicked()
+        {
+            dialog.game = None;
+            dialog.error.clear();
+        }
+    } else if dialog.page == Page::Jvm
         && dialog
             .draft
             .as_ref()
@@ -365,8 +432,8 @@ fn error_strip(ui: &Ui, area: Rect, dialog: &mut Dialog) {
     }
 }
 
-/// 数据目录整行打开，路径保留开头和最终文件夹名。实例窗口只读它自己的 game_dir。
-fn directory_row(ui: &Ui, area: Rect, lib: &Library, dialog: &Dialog) -> Result<()> {
+/// 目录操作始终使用当前窗口绑定的作用域，悬浮可提前核对目标路径。
+fn directory_action(ui: &Ui, area: Rect, lib: &Library, dialog: &Dialog) -> Result<()> {
     let (title, folder) = if dialog.scope.is_empty() {
         ("游戏数据", lib.root.clone())
     } else {
@@ -379,47 +446,8 @@ fn directory_row(ui: &Ui, area: Rect, lib: &Library, dialog: &Dialog) -> Result<
         };
         ("实例目录", folder)
     };
-    let path = folder.display().to_string();
-    let response = hit(ui, area, "open-game-folder", &path);
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, format!("打开{title}")));
-    let hover = response.hovered() || response.has_focus();
-    ui.painter()
-        .hline(area.x_range(), area.top(), Stroke::new(1.0_f32, OUTLINE));
-    if hover {
-        ui.painter()
-            .rect_filled(area.shrink2(vec2(0.0, 4.0)), 9, HOVER);
-    }
-    let mid = area.center().y + 1.0;
-    glyph(
-        ui,
-        "chest",
-        centered(pos2(area.left() + 26.0, mid), 31.0),
-        TEXT,
-    );
-    glyph(
-        ui,
-        "folder",
-        centered(pos2(area.right() - 22.0, mid), 20.0),
-        if hover { MINT } else { MUTED },
-    );
-    let width = area.width() - 103.0;
-    line(
-        ui,
-        rect(area.left() + 54.0, mid - 22.0, width, 22.0),
-        title,
-        14.0,
-        true,
-        TEXT,
-        Align::Min,
-    );
-    widgets::path_line(
-        ui,
-        rect(area.left() + 54.0, mid, width, 21.0),
-        &path,
-        12.0,
-        MUTED,
-    );
-    if response.clicked() {
+    let tip = format!("打开{title}\n{}", folder.display());
+    if btn(ui, area, "folder", "", &tip, Tone::Tab).clicked() {
         let meta = fs::symlink_metadata(&folder).context("无法访问游戏目录。")?;
         ensure!(
             io::regular(&meta) && meta.is_dir(),
@@ -439,7 +467,8 @@ fn curse_page(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog) -
         .id_salt("curse-options")
         .auto_shrink([false, false])
         .show(&mut pane, |ui| {
-            ui.add_space(12.0);
+            ui.spacing_mut().item_spacing.y = 4.0;
+            ui.add_space(14.0);
             ui.label(
                 RichText::new("补齐缺失文件")
                     .font(face(18.0, true))
@@ -451,7 +480,7 @@ fn curse_page(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog) -
                     .color(MUTED),
             );
             ui.add_space(1.0);
-            let first = widgets::slot(ui, 78.0);
+            let first = widgets::slot(ui, 62.0);
             if widgets::setting_row(
                 ui,
                 first,
@@ -463,7 +492,7 @@ fn curse_page(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog) -
             ) {
                 options.match_modrinth = !options.match_modrinth;
             }
-            let second = widgets::slot(ui, 78.0);
+            let second = widgets::slot(ui, 62.0);
             if widgets::setting_row(
                 ui,
                 second,
@@ -476,7 +505,7 @@ fn curse_page(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog) -
                 options.watch_downloads = !options.watch_downloads;
             }
             ui.add_space(2.0);
-            let row = widgets::slot(ui, 78.0);
+            let row = widgets::slot(ui, 62.0);
             let explicit = !options.directory.as_os_str().is_empty();
             let location = if explicit {
                 Some(options.directory.clone())
@@ -531,6 +560,8 @@ fn curse_page(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog) -
     if original != options {
         lib.set_options(&options)?;
         dialog.error.clear();
+        // 开关读取的是行绘制前的值，保存后立即送出新目标，避免等待下次鼠标移动。
+        ui.ctx().request_repaint();
     }
     Ok(())
 }

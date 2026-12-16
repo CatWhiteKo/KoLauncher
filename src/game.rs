@@ -1,21 +1,51 @@
 //! 游戏子系统。目录浏览只提供选择，安装会按版本号回到 Mojang 清单核验摘要。
 //! 原版安装、修复与进程启动共用依赖计划。只有加载器的锁定文件可补充启动参数。
 
+mod commands;
 mod console;
 mod download;
 mod forge;
 mod install;
 mod launch;
+mod legacy_files;
 mod loader;
+mod online;
 mod plan;
 mod repair;
+mod tweaks;
+mod window;
 
+pub(crate) use commands::Commands;
 pub use console::{Console, GameProcess};
 pub use install::{install, versions};
 pub use launch::launch;
+pub(crate) use loader::liteloader;
 pub use loader::{loader_versions, prepare_loader};
 pub use plan::required_java;
 pub use repair::repair_loader;
+
+/// 资源包管理与在线安装共用目录规则，防止旧客户端的材质包被写入无法识别的 resourcepacks。
+/// 正式版按次版本判断，Alpha、Beta 和跨代快照由 Mojang 清单中的发行日期识别。
+pub(crate) fn legacy_textures(version: &str, metadata: &serde_json::Value) -> bool {
+    version
+        .strip_prefix("1.")
+        .and_then(|s| s.split(['.', '-', ' ']).next()?.parse::<u32>().ok())
+        .is_some_and(|minor| minor < 6)
+        || metadata["releaseTime"]
+            .as_str()
+            .and_then(|s| s.get(..10))
+            .is_some_and(|date| date < "2013-06-13")
+}
+
+/// 组件页复用实际安装计划。过滤系统架构、展开旧版原生库分类器后只返回依赖路径，
+/// 客户端、本地日志配置与索引已经在各自的条目中表示，不计入依赖库数量。
+pub(crate) fn component_jars(metadata: &serde_json::Value) -> anyhow::Result<Vec<String>> {
+    Ok(plan::Plan::parse(metadata)?
+        .files
+        .into_iter()
+        .filter_map(|file| file.path.strip_prefix("libraries/").map(str::to_owned))
+        .collect())
+}
 
 /// 手动安装只允许已经接入并能校验的加载器。纯原版没有加载器，用 None 表达。
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -36,11 +66,11 @@ impl ModLoader {
             Self::NeoForge => "neoforge",
         }
     }
+}
 
-    /// 只有通过官方补丁安装器准备游戏时需要在安装阶段运行 Java。
-    pub fn needs_java(self) -> bool {
-        matches!(self, Self::Forge | Self::NeoForge)
-    }
+/// 是否需要用 Java 执行客户端补丁安装器。LaunchWrapper 直接装载已校验的库，不运行补丁安装器。
+pub(crate) fn installer_needs_java(mc: &str, name: &str) -> bool {
+    matches!(name, "forge" | "neoforge") && !loader::launchwrapper(mc, name)
 }
 
 /// 界面只保存来源提供的精确构建号及展示状态，真正安装时仍由对应的安装器验证清单。
@@ -92,6 +122,12 @@ fn valid_id(id: &str) -> bool {
         && !device_name(id)
 }
 
+/// 官方早期预发布版及 3D Shareware 在版本号中包含空格。逐段检查后可安全地用作单个文件名，
+/// 但加载器的 Maven 坐标、资源索引和其他标识仍然只接受不含空格的 valid_id。
+pub(crate) fn valid_version_id(id: &str) -> bool {
+    id.len() <= 128 && id.split(' ').all(valid_id)
+}
+
 /// Windows 的保留设备名即使加了扩展名也不能作为普通文件，跨平台使用同一套路径约束。
 fn device_name(part: &str) -> bool {
     let base = part
@@ -135,7 +171,7 @@ fn check_kind(path: &Path, directory: bool) -> Result<()> {
 }
 
 /// 自固定的本地根目录向下逐层验证，不能只查最终文件。新文件可在验证后由调用方创建。
-fn checked_path(base: &Path, relative: &str, directory: bool) -> Result<PathBuf> {
+pub(crate) fn checked_path(base: &Path, relative: &str, directory: bool) -> Result<PathBuf> {
     ensure!(base.is_absolute(), "游戏数据目录必须是绝对路径。");
     check_kind(base, true)?;
     let mut path = base.to_owned();

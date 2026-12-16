@@ -1,4 +1,4 @@
-//! 无边框主窗口、两级导航、账号菜单与后台下载栏。
+//! 无边框主窗口、两级导航、账号入口与后台下载栏。
 use super::*;
 
 const SOURCES: [(Page, &str, &str, Color32); 5] = [
@@ -47,18 +47,40 @@ impl Launcher {
         }
     }
 
-    pub(super) fn mast(&mut self, ui: &mut Ui, body: Rect) {
+    pub(super) fn mast(&mut self, ui: &mut Ui, body: Rect, workspace: Rect) {
         let x = body.left();
         let y = body.top();
         let right = body.right() - 12.;
         let large = ui.input(|i| i.viewport().maximized.unwrap_or(false));
-        self.drag_region(ui, rect(x, y, body.width(), 64.), "mast");
-        glyph(ui, "ko", rect(x + 25., y + 15., 34., 34.), TEXT);
+        // 顶栏独立于工作区，所有页面共享拖动范围、账号和窗口控制位置。
+        let bar = rect(x, y, body.width(), 52.);
+        self.drag_region(ui, bar, "mast");
+        ui.painter().rect_filled(bar, 0, SURFACE);
+        ui.painter().hline(
+            bar.x_range(),
+            bar.bottom() - 0.5,
+            Stroke::new(1.0_f32, DIVIDER),
+        );
+        let center = self.login.is_none() && self.wardrobe.open;
+        // 返回按钮与标题沿用主窗口基线，账号中心打开期间不重复显示当前角色。
+        if center {
+            let back = rect(x + 12., y + 9., 34., 34.);
+            if self.wardrobe.writing() {
+                // 写请求可能已在服务端生效，等待结果期间不让用户误以为返回可以撤销操作。
+                glyph(ui, "back", centered(back.center(), 17.), OUTLINE);
+                ui.interact(back, ui.id().with("profile-writing"), Sense::hover())
+                    .on_hover_text("正在同步，请稍候");
+            } else if btn(ui, back, "back", "", "返回上一页  Esc", Tone::Tab).clicked() {
+                self.close_wardrobe();
+            }
+        } else {
+            glyph(ui, "ko", rect(x + 19., y + 12., 28., 28.), TEXT);
+        }
         line(
             ui,
-            rect(x + 68., y + 10., 145., 44.),
-            "KoLauncher",
-            20.,
+            rect(x + 56., y, 125., 52.),
+            if center { "账号中心" } else { "KoLauncher" },
+            18.,
             true,
             TEXT,
             Align::Min,
@@ -75,7 +97,7 @@ impl Launcher {
         .into_iter()
         .enumerate()
         {
-            let box_ = rect(right - (3 - index) as f32 * 38., y + 15., 38., 34.);
+            let box_ = rect(right - (3 - index) as f32 * 38., y + 10., 38., 32.);
             if btn(
                 ui,
                 box_,
@@ -93,76 +115,90 @@ impl Launcher {
                 ui.ctx().send_viewport_cmd(command);
             }
         }
-        if self.login.is_some() {
+        if self.login.is_some() || center {
             return;
         }
         let account = self.lib.accounts.first().cloned();
         if let Some(account) = account {
-            let gear = rect(right - 173., y + 13., 38., 38.);
-            ui.painter().rect_filled(
-                rect(right - 126., y + 22., 1., 20.),
-                0,
-                Color32::from_white_alpha(50),
+            // 实例设置属于选中项，标题栏齿轮只负责全局默认值。
+            let gear = rect(right - 167., y + 9., 34., 34.);
+            ui.painter().vline(
+                right - 124.,
+                y + 17. ..=y + 35.,
+                Stroke::new(1.0_f32, OUTLINE),
             );
             let tip = self.settings.hint();
-            let r = hit(ui, gear, "global-settings", &tip);
-            if r.hovered() {
-                ui.painter()
-                    .rect_filled(gear, 10, Color32::from_white_alpha(22));
-            }
-            glyph(
+            if btn(
                 ui,
+                gear,
                 "gear",
-                centered(gear.center(), 20.),
-                if self.settings.active() { AMBER } else { TEXT },
-            );
-            if r.clicked() {
+                "",
+                &tip,
+                if self.settings.active() {
+                    Tone::Active
+                } else {
+                    Tone::Tab
+                },
+            )
+            .clicked()
+            {
                 self.open_settings("");
             }
-            // 窄屏先省略昵称，保留可用头像与导航的间距，鼠标悬浮始终可见完整账号。
-            let available = (gear.left() - body.center().x - 191.).min(184.);
-            let width = if available >= 65. {
-                52. + available.min(
-                    ui.painter()
-                        .layout_no_wrap(account.name.clone(), face(14., true), TEXT)
+            // 根据昵称实际宽度收紧账号区，窄屏可只展示头像。
+            let available = (gear.left() - body.center().x - 130.).min(200.);
+            let width = if available >= 75. {
+                available.min(
+                    56. + ui
+                        .painter()
+                        .layout_no_wrap(account.name.clone(), face(14., false), TEXT)
                         .size()
-                        .x
-                        + 6.,
+                        .x,
                 )
             } else {
-                44.
+                38.
             };
-            let profile = rect(gear.left() - width - 5., y + 12., width, 40.);
-            self.account_menu(ui, profile, &account);
-            if self.page != Page::Library || !self.lib.instances.is_empty() {
-                let start = (body.center().x - 114.).min(profile.left() - 236.);
-                for (i, (page, key, title)) in [
-                    (Page::Library, "grid", "实例库"),
-                    (Page::Vanilla, "add", "添加实例"),
-                ]
-                .into_iter()
-                .enumerate()
+            self.account_entry(
+                ui,
+                rect(gear.left() - width - 6., y + 8., width, 36.),
+                &account,
+            );
+            // 主导航仅含实例和添加两条路径，返回实例库不会重新扫描磁盘。
+            let library = matches!(self.page, Page::Library | Page::Mods(_));
+            let start = body.center().x - 106.;
+            liquid::selection(
+                ui,
+                ui.id().with("main-navigation"),
+                rect(start + if library { 13. } else { 121. }, y + 49., 78., 3.),
+                MINT,
+            );
+            for (index, (page, key, title)) in [
+                (Page::Library, "grid", "实例库"),
+                (Page::Vanilla, "add", "添加实例"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let target = rect(start + index as f32 * 108., y + 5., 104., 42.);
+                if btn(
+                    ui,
+                    target,
+                    key,
+                    title,
+                    "",
+                    if (index == 0) == library {
+                        Tone::NavOn
+                    } else {
+                        Tone::Nav
+                    },
+                )
+                .clicked()
                 {
-                    let active = (page == Page::Library)
-                        == matches!(self.page, Page::Library | Page::Mods(_));
-                    let area = rect(start + i as f32 * 116., y + 8., 111., 48.);
-                    if btn(
-                        ui,
-                        area,
-                        key,
-                        title,
-                        "",
-                        if active { Tone::NavOn } else { Tone::Nav },
-                    )
-                    .clicked()
-                    {
-                        self.switch(page);
-                    }
+                    self.switch(page);
                 }
             }
         }
         if let Page::Mods(source) = self.page {
-            self.mod_sources(ui, body, source);
+            self.mod_sources(ui, workspace, source);
         } else if self.page != Page::Library {
             // 次级来源只出现一次，按实际文字宽度布局并整体居中。
             let widths = SOURCES.map(|(_, text, _, _)| {
@@ -173,30 +209,42 @@ impl Launcher {
                     + 52.
             });
             let width = widths.iter().sum::<f32>() + 22.;
-            let bar = rect(body.center().x - width * 0.5, y + 66., width, 45.);
-            ui.painter().rect(
-                bar,
-                13,
-                Color32::from_rgba_unmultiplied(14, 34, 45, 242),
-                Stroke::new(1.0_f32, OUTLINE),
-                StrokeKind::Inside,
+            let strip = rect(workspace.left(), y + 52., workspace.width(), 48.);
+            ui.painter().rect_filled(strip, 0, SURFACE);
+            ui.painter().hline(
+                strip.x_range(),
+                strip.bottom() - 0.5,
+                Stroke::new(1.0_f32, DIVIDER),
             );
+            let bar = Rect::from_center_size(strip.center(), vec2(width, 44.));
+            // 先按各来源实际宽度定位选中面，再绘制全部图标文字，跨多项时不会遮住中途标签。
+            let current = self.page;
+            let mut cursor = bar.left() + 5.;
+            for ((page, ..), w) in SOURCES.into_iter().zip(widths) {
+                if page == current {
+                    liquid::selection(
+                        ui,
+                        ui.id().with("pack-source"),
+                        rect(cursor, bar.top() + 6., w, 32.),
+                        ACCENT_FILL,
+                    );
+                    break;
+                }
+                cursor += w + 3.;
+            }
             let mut x = bar.left() + 5.;
             for ((page, text, key, color), w) in SOURCES.into_iter().zip(widths) {
-                let area = rect(x, bar.top() + 5., w, 35.);
-                let active = page == self.page;
+                let area = rect(x, bar.top() + 6., w, 32.);
+                let active = page == current;
                 let r = hit(ui, area, ("source", text), text);
-                if active || r.hovered() {
-                    ui.painter().rect_filled(
-                        area,
-                        8,
-                        if active {
-                            Color32::from_rgb(40, 82, 87)
-                        } else {
-                            HOVER
-                        },
-                    );
-                }
+                liquid::hover(
+                    ui,
+                    r.id,
+                    area,
+                    !active && r.hovered(),
+                    HOVER.gamma_multiply(0.65),
+                );
+                let selected = liquid::ease(ui.ctx(), r.id.with("text"), active);
                 glyph(
                     ui,
                     key,
@@ -205,11 +253,11 @@ impl Launcher {
                 );
                 line(
                     ui,
-                    rect(x + 38., area.top(), w - 43., 35.),
+                    rect(x + 38., area.top(), w - 43., 32.),
                     text,
                     14.,
                     false,
-                    if active { MINT } else { TEXT },
+                    liquid::mix(TEXT, MINT, selected),
                     Align::Min,
                 );
                 if r.clicked() {
@@ -220,20 +268,23 @@ impl Launcher {
         }
     }
 
-    fn account_menu(&mut self, ui: &mut Ui, area: Rect, account: &Account) {
+    fn account_entry(&mut self, ui: &mut Ui, area: Rect, account: &Account) {
         let response = hit(
             ui,
             area,
             "account",
-            &format!("{} · 切换或添加账号", account.name),
+            &format!("{} · 账号中心与角色衣柜", account.name),
         );
-        if response.hovered() {
-            ui.painter()
-                .rect_filled(area, 10, Color32::from_white_alpha(22));
-        }
-        portrait(
+        liquid::hover(
             ui,
-            centered(area.left_center() + vec2(22., 0.), 28.),
+            response.id,
+            area,
+            response.hovered(),
+            Color32::from_white_alpha(22),
+        );
+        self.wardrobe.portrait(
+            ui,
+            centered(area.left_center() + vec2(19., 0.), 24.),
             &account.uuid,
         );
         if area.width() > 60. {
@@ -252,66 +303,10 @@ impl Launcher {
                 Align::Min,
             );
         }
-        Popup::menu(&response).show(|ui| {
-            ui.set_width(268.);
-            let mut choice = None;
-            ScrollArea::vertical().max_height(270.).show(ui, |ui| {
-                for (index, user) in self.lib.accounts.iter().enumerate() {
-                    let (area, r) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 40.), Sense::click());
-                    if r.hovered() {
-                        ui.painter().rect_filled(area, 8, HOVER);
-                    }
-                    let image = centered(area.left_center() + vec2(20., 0.), 22.);
-                    if index == 0 {
-                        glyph(ui, "check", image, MINT)
-                    } else {
-                        portrait(ui, image, &user.uuid)
-                    }
-                    line(
-                        ui,
-                        rect(area.left() + 42., area.top(), area.width() - 91., 40.),
-                        &user.name,
-                        14.,
-                        false,
-                        TEXT,
-                        Align::Min,
-                    );
-                    line(
-                        ui,
-                        rect(area.right() - 46., area.top(), 36., 40.),
-                        if user.offline() { "离线" } else { "微软" },
-                        13.,
-                        false,
-                        MUTED,
-                        Align::Max,
-                    );
-                    if r.on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text(&user.name)
-                        .clicked()
-                    {
-                        choice = Some(user.clone());
-                        ui.close();
-                    }
-                }
-            });
-            if let Some(selected) = choice
-                && selected != *account
-            {
-                self.leave_transfer();
-                let result = self.lib.choose(selected);
-                if self.report(result).is_some() {
-                    self.player = None;
-                }
-            }
-            ui.separator();
-            let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::hover());
-            if btn(ui, area, "add", "添加账号", "", Tone::Link).clicked() {
-                self.leave_transfer();
-                self.login = Some(Login::default());
-                ui.close();
-            }
-        });
+        // 头像直达账号中心，左栏可直接切换角色或添加账号。
+        if response.clicked() {
+            self.open_wardrobe();
+        }
     }
 
     pub(super) fn resize_handles(&self, ui: &Ui, screen: Rect) {
@@ -373,8 +368,7 @@ impl Launcher {
     }
 
     pub(super) fn status_bar(&mut self, ui: &Ui, area: Rect) {
-        ui.painter()
-            .rect_filled(area, 0, Color32::from_rgb(23, 44, 56));
+        ui.painter().rect_filled(area, 0, SURFACE);
         ui.painter()
             .hline(area.x_range(), area.top(), Stroke::new(1.0_f32, OUTLINE));
         let point = area.left_center();
@@ -420,23 +414,7 @@ impl Launcher {
             );
             ui.painter()
                 .rect_filled(bar, 3, Color32::from_white_alpha(55));
-            let (offset, width) = if let Some(f) = value {
-                (0., f)
-            } else {
-                let t = ui.input(|i| i.time) as f32;
-                ui.ctx().request_repaint_after(Duration::from_millis(30));
-                (0.36 + 0.36 * (t * 2.5).sin(), 0.28)
-            };
-            ui.painter().rect_filled(
-                rect(
-                    bar.left() + bar.width() * offset,
-                    bar.top(),
-                    bar.width() * width,
-                    6.,
-                ),
-                3,
-                AMBER,
-            );
+            liquid::progress(ui, ui.id().with("transfer-progress"), bar, value, AMBER);
             if let Some(f) = value {
                 let count = if progress.total > 100_000 {
                     format!("{:.0}%", 100. * f)

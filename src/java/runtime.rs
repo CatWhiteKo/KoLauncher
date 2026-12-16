@@ -92,7 +92,10 @@ impl Managed {
         let (number, build_text) = id.split_once('+')?;
         let parts = version_parts(number)?;
         let build = build_text.parse::<u32>().ok()?;
-        if parts[0] < 17 || build == 0 || build > i32::MAX as u32 || build.to_string() != build_text
+        if parts[0] < super::MIN_MAJOR
+            || build == 0
+            || build > i32::MAX as u32
+            || build.to_string() != build_text
         {
             return None;
         }
@@ -113,6 +116,23 @@ impl Managed {
 
     /// 允许 25.0.0 与 25 这种省略尾零的等价写法。版本后若声明构建号，也必须一致。
     pub fn matches(&self, value: &str) -> bool {
+        // Azul 清单与受管目录使用 8.0.442+6，而 Java 8 的 release、java.version、
+        // java.runtime.version 使用 1.8.0_442 或 1.8.0_442-b06。只在读取发行信息时转换，
+        // 目录、安装锁、摘要凭据和回收仍然使用同一个严格的数字 ID。
+        if self.parts[0] == 8 && value.starts_with("1.8.") {
+            static LEGACY: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r"\A1\.8\.0_([0-9]+)(?:-b([0-9]+))?\z").expect("固定 Java 8 版本正则")
+            });
+            let Some(fields) = LEGACY.captures(value) else {
+                return false;
+            };
+            return self.parts.len() == 3
+                && self.parts[1] == 0
+                && fields[1].parse::<u32>().ok() == Some(self.parts[2])
+                && fields
+                    .get(2)
+                    .is_none_or(|build| build.as_str().parse::<u32>().ok() == Some(self.build));
+        }
         static FORMAT: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"\A([0-9]+(?:\.[0-9]+)*)(?:\+([0-9]+)(?:-[A-Za-z0-9][A-Za-z0-9_.-]*)?)?\z")
                 .expect("固定 Java 版本正则")
@@ -130,6 +150,23 @@ impl Managed {
 /// 显示、启动与回收都只从经过约束的 ID 推导固定入口，绝不从配置恢复任意待移动路径。
 pub fn managed_path(id: &str) -> Option<PathBuf> {
     Managed::parse(id)?.entry()
+}
+
+/// 同一份构建核验规则覆盖归档发布、再次启动和回收凭据检查。只用内存数据，不执行真实 JVM。
+#[cfg(test)]
+#[test]
+fn java_builds_match_launcher_and_jvm_formats() {
+    let legacy = Managed::parse("8.0.442+6").expect("Java 8 清单标识");
+    assert!(legacy.matches("1.8.0_442"));
+    assert!(legacy.matches("1.8.0_442-b06"));
+    assert!(!legacy.matches("1.8.0_442-b07"));
+    assert!(!legacy.matches("1.8.0_432-b06"));
+    assert!(!legacy.matches("1.8.0_442-ea-b06"));
+    assert!(Managed::parse("1.8.0_442-b06").is_none());
+    assert!(Managed::parse("7.0.1+1").is_none());
+    let modular = Managed::parse("16.0.2+7").expect("Java 16 清单标识");
+    assert!(modular.matches("16.0.2+7"));
+    assert!(!modular.matches("1.8.0_442-b06"));
 }
 
 pub(super) fn managed_entry(path: &Path) -> Option<Managed> {

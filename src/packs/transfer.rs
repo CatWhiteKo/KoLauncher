@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use serde_json::json;
 use std::{
+    cmp::Reverse,
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
@@ -361,7 +362,7 @@ fn alternate(files: &[&File], job: &Job) -> Result<HashMap<String, Url>> {
     let mut found = HashMap::new();
     for batch in files.chunks(50) {
         job.check()?;
-        // 只向 Modrinth 提交 SHA-1。文件名、来源编号、路径、用户信息和票据都不会发送。
+        // 只向 Modrinth 提交 SHA-1。文件名、来源编号、路径、用户信息和下载地址都不会发送。
         let hashes: Vec<_> = batch.iter().map(|file| &file.sha1).collect();
         let response = network::post(
             Url::parse("https://api.modrinth.com/v2/version_files")?,
@@ -401,6 +402,8 @@ fn alternate(files: &[&File], job: &Job) -> Result<HashMap<String, Url>> {
 #[derive(Default)]
 struct Quota {
     until: Mutex<Option<Instant>>,
+    // 来源没有给出可用的等待时长或重试后仍然限流时，剩余文件一起转入补齐流程。
+    exhausted: AtomicBool,
 }
 
 impl Quota {
@@ -410,14 +413,20 @@ impl Quota {
         *pause = Some(pause.map_or(until, |old| old.max(until)));
     }
 
-    fn acquire(&self, job: &Job) -> Result<()> {
+    fn remaining(&self) -> Option<Duration> {
+        let limit = *self.until.lock().expect("文件限流锁异常");
+        limit.and_then(|end| end.checked_duration_since(Instant::now()))
+    }
+
+    fn acquire(&self, job: &Job) -> Result<bool> {
         let mut shown = 0;
         loop {
             job.check()?;
-            let limit = *self.until.lock().expect("文件限流锁异常");
-            let Some(remaining) = limit.and_then(|end| end.checked_duration_since(Instant::now()))
-            else {
-                return Ok(());
+            if self.exhausted.load(Ordering::Acquire) {
+                return Ok(false);
+            }
+            let Some(remaining) = self.remaining() else {
+                return Ok(true);
             };
             let seconds = remaining.as_secs() + 1;
             if shown != seconds {
@@ -451,18 +460,9 @@ impl Progress<'_> {
     }
 }
 
-/// 同一文件的网络重试、限流等待和票据续签各有一次机会，续签不会重置其他次数。
-#[derive(Clone, Copy, Default)]
-struct Attempt {
-    renewed: bool,
-    waited: bool,
-    retried: bool,
-}
-
 enum Outcome {
     Complete,
     Missing,
-    Expired(Attempt),
 }
 
 fn request(
@@ -471,53 +471,62 @@ fn request(
     alternative: Option<&Url>,
     quota: &Quota,
     progress: &Progress<'_>,
-    mut attempt: Attempt,
 ) -> Result<Outcome> {
     let job = progress.job;
     let path = files::cached(root, &file.sha1)?;
     let mut previous = 0;
+    // 每个文件对临时网络故障和限流各最多重试一次。文件直连与同文件匹配共用这套规则。
+    let mut retried = false;
+    let mut waited = false;
     loop {
-        if file.ticket.is_empty() && alternative.is_none() {
+        if !quota.acquire(job)? {
             return Ok(Outcome::Missing);
         }
-        quota.acquire(job)?;
+        // 与其他安装和普通整合包下载共享并发名额。同一摘要排队期间，前一任务可能已写完。
+        // 必须先拿到该缓存路径的使用权，再按本次清单的大小和完整 SHA-1 复核。
+        let slot = network::reserve_download(&path, job)?;
+        if files::matches(&path, file.size, &file.sha1, job)? {
+            progress.update(&mut previous, file.size);
+            return Ok(Outcome::Complete);
+        }
+        // 排队期间其他连接可能收到 429。返回循环顶部前自动释放名额，限流等待不阻塞其他来源。
+        if quota.exhausted.load(Ordering::Acquire) || quota.remaining().is_some() {
+            continue;
+        }
         let result = network::authorized(file, alternative, &path, job, |current| {
             progress.update(&mut previous, current)
         });
+        drop(slot);
         let Err(error) = result else {
             return Ok(Outcome::Complete);
         };
         job.check()?;
         progress.update(&mut previous, 0);
-        if alternative.is_some() {
-            // 备用来源返回错误内容可以手动补齐，但本机无法写入缓存时切换来源仍会失败。
-            if error.downcast_ref::<std::io::Error>().is_some() {
-                return Err(error).context("无法保存从 Modrinth 匹配到的文件。");
-            }
-            // 可选匹配错误不能替代原件。保留手动下载入口，不输出外部地址或响应。
-            eprintln!("Modrinth 附件 {} 不可用，将由用户补齐。", file.id);
-            return Ok(Outcome::Missing);
-        }
+        // 仅来源或网络不可用时允许改用别的渠道。长度、摘要、写盘等错误直接上报。
         let Some(failure) = error.downcast_ref::<Failure>() else {
             return Err(error);
         };
-        match failure.status {
-            403 | 404 | 409 => return Ok(Outcome::Missing),
-            410 if !attempt.renewed => {
-                attempt.renewed = true;
-                return Ok(Outcome::Expired(attempt));
+        if failure.status == 429 {
+            if !waited && let Some(seconds) = failure.after {
+                waited = true;
+                quota.pause(seconds);
+                continue;
             }
-            429 if !attempt.waited && failure.after.is_some() => {
-                attempt.waited = true;
-                quota.pause(failure.after.context("服务限流信息无效。")?);
-            }
-            // 授权错误和完整性错误直接停止。临时故障、票据失效及限流各只允许一次恢复。
-            status if !attempt.retried && status != 503 && network::transient(&error) => {
-                attempt.retried = true;
-                network::wait(job, Duration::from_millis(600))?;
-            }
-            _ => return Err(error).context("CurseForge 文件下载失败。"),
+            // 避免整合包内数百个附件在同一来源持续撞上限流，已开始的传输仍正常完成。
+            quota.exhausted.store(true, Ordering::Release);
+        } else if !retried && network::transient(&error) {
+            retried = true;
+            network::wait(job, Duration::from_millis(600))?;
+            continue;
         }
+        // 拒绝授权、文件下架、跳转失效等交由同文件匹配或手动补齐。日志不包含链接或请求头。
+        let source = if alternative.is_some() {
+            "Modrinth"
+        } else {
+            "CurseForge"
+        };
+        eprintln!("{source} 文件 {} 转入补齐流程，{failure}", file.id);
+        return Ok(Outcome::Missing);
     }
 }
 
@@ -539,7 +548,8 @@ fn download<'a>(
             } else {
                 pending.push(file);
             }
-        } else if file.ticket.is_empty() {
+        } else if file.download.is_none() {
+            // 受限项目或没有可用文件地址时跳过直连，不能按编号或文件名拼接下载链接。
             pending.push(file);
         } else {
             queue.push((file, None));
@@ -559,47 +569,41 @@ fn download<'a>(
         done: Mutex::new(0),
     };
     let quota = Quota::default();
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(queue.len().min(4))
-        .build()?;
-    // 所有线程只传输自己的文件，每次最多四个。结果按输入顺序收集，响应时间不决定匹配关系。
-    let results = pool.install(|| {
-        queue
-            .par_iter()
-            .map(|(file, url)| request(root, file, *url, &quota, &progress, Attempt::default()))
-            .collect::<Result<Vec<_>>>()
-    })?;
+    // 单个整合包 ZIP 直接沿用预览线程。批量下载优先分发大文件，减少最后只剩一个大文件的等待。
+    // 使用原队列下标还原补齐清单，网络完成顺序不影响手动选择时看到的文件顺序。
     let count = queue.len();
-    let mut expired = Vec::new();
-    for ((file, _), outcome) in queue.into_iter().zip(results) {
-        match outcome {
-            Outcome::Complete => {}
-            Outcome::Missing => pending.push(file),
-            Outcome::Expired(attempt) => expired.push((file, attempt)),
-        }
-    }
-    // 大包可能在等待确认、安装游戏或限流期间整批过期。每次续签至多 50 个精确版本，
-    // 立即下载本批后再续下一批，防止队尾文件在等待前面的大文件时再次失效。
-    for group in expired.chunks(50) {
-        quota.acquire(job)?;
-        let originals = group.iter().map(|(file, _)| *file).collect::<Vec<_>>();
-        let renewed = File::renew_batch(&originals, job)?;
-        let results = pool.install(|| {
-            renewed
-                .par_iter()
-                .zip(group.par_iter())
-                .map(|(file, (_, attempt))| request(root, file, None, &quota, &progress, *attempt))
+    let fetch = |index: usize| -> Result<_> {
+        let (file, url) = queue[index];
+        Ok((index, request(root, file, url, &quota, &progress)?))
+    };
+    let mut results = if count == 1 {
+        vec![fetch(0)?]
+    } else {
+        let mut order: Vec<_> = (0..count).collect();
+        order.sort_unstable_by_key(|&i| Reverse(queue[i].0.size));
+        // 每个安装最多五条传输，所有连接共享同一批的暂停和停止信号，再受全局下载上限约束。
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(count.min(5))
+            .build()?;
+        pool.install(|| {
+            order
+                .into_iter()
+                .par_bridge()
+                .map(fetch)
                 .collect::<Result<Vec<_>>>()
-        })?;
-        for (original, outcome) in originals.into_iter().zip(results) {
-            match outcome {
-                Outcome::Complete => {}
-                Outcome::Missing => pending.push(original),
-                Outcome::Expired(_) => bail!("CurseForge 文件票据再次失效，请稍后重试。"),
-            }
+        })?
+    };
+    results.sort_unstable_by_key(|(index, _)| *index);
+    for (index, outcome) in results {
+        if let Outcome::Missing = outcome {
+            pending.push(queue[index].0);
         }
     }
-    job.progress("文件传输完成", count, count);
+    // 并发传输结束后再次确认未取消。仍有缺件时下一步直接进入补齐，避免误报已完成。
+    job.check()?;
+    if pending.is_empty() {
+        job.progress("文件传输完成", count, count);
+    }
     Ok(pending)
 }
 
@@ -638,6 +642,8 @@ pub(super) fn obtain(
         pending = download(root, &pending, Some(&matches), job)?;
     }
     if !pending.is_empty() {
+        // 无直连地址时可能没有任何下载任务，弹窗前也需响应用户刚发出的取消。
+        job.check()?;
         manual(root, &pending, options, prompt, job)?;
     }
     job.check()

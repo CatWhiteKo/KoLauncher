@@ -8,7 +8,8 @@ pub(super) struct Workspace {
     mc: String,
     loader: String,
     picker: Option<loaders::Picker>,
-    browser: Option<Browser>,
+    // 仅在当前实例工作区保留两个来源的浏览位置。退出实例时释放所有缓存。
+    browsers: HashMap<Source, Browser>,
 }
 
 impl Launcher {
@@ -19,9 +20,16 @@ impl Launcher {
             mc: item.version.clone(),
             loader: item.loader.clone(),
             picker: None,
-            browser: None,
+            browsers: HashMap::new(),
         });
-        self.switch(Page::Mods(None));
+        // 从常驻侧栏切换到另一个实例时，当前页枚举值可能不变，仍须读取新目录。
+        if self.page == Page::Mods(None) {
+            self.leave_transfer();
+            self.load_mod_source(None);
+            self.ctx.request_repaint();
+        } else {
+            self.switch(Page::Mods(None));
+        }
     }
 
     pub(super) fn load_mod_source(&mut self, source: Option<Source>) {
@@ -31,8 +39,10 @@ impl Launcher {
         let Some(item) = self.lib.instance(&work.id) else {
             return;
         };
-        // 旧请求和图片任务随页面释放，避免晚到的结果替换另一个来源。
-        work.browser = None;
+        // 切换时暂停隐藏来源的查询，搜索词、项目详情和页码独立保留。
+        for browser in work.browsers.values_mut() {
+            browser.leave();
+        }
         work.installed.leave();
         let Some(source) = source else {
             work.loader.clone_from(&item.loader);
@@ -40,17 +50,22 @@ impl Launcher {
             work.installed.reload(&self.ctx, &self.lib.root, item);
             return;
         };
-        if source == Source::CurseForge && !packs::proxy_ready() {
-            return;
-        }
+        // 两个在线来源都使用当前实例的兼容条件，原版实例先选择要安装的加载器。
         if work.loader.is_empty() {
             work.picker
                 .get_or_insert_with(|| loaders::Picker::new(&self.ctx, &item.version));
             return;
         }
-        let mut browser = Browser::for_instance(source, item, &work.loader);
-        browser.fetch(&self.ctx, &self.lib);
-        work.browser = Some(browser);
+        // 目标版本或加载器变化后旧目录不再兼容，先丢弃缓存再创建对应查询。
+        work.browsers
+            .retain(|_, b| b.compatible(item, &work.loader));
+        let browser = work
+            .browsers
+            .entry(source)
+            .or_insert_with(|| Browser::for_instance(source, item, &work.loader));
+        if !browser.loaded() {
+            browser.fetch(&self.ctx, &self.lib);
+        }
     }
 
     pub(super) fn mod_sources(&mut self, ui: &mut Ui, area: Rect, source: Option<Source>) {
@@ -60,19 +75,37 @@ impl Launcher {
         let Some(item) = self.lib.instance(&work.id) else {
             return;
         };
-        let x = area.left() + 32.;
-        let y = area.top() + 66.;
+        // 工具栏始终贴在标题栏下方，目标实例与实际兼容版本分别固定在两端。
+        let x = area.left() + 22.;
+        let y = area.top() + 52.;
         let center = area.center().x;
-        let right = area.right() - 32.;
+        let right = area.right() - 22.;
+        let strip = rect(area.left(), y, area.width(), 48.);
+        ui.painter().rect_filled(strip, 0, SURFACE);
+        ui.painter().hline(
+            strip.x_range(),
+            strip.bottom() - 0.5,
+            Stroke::new(1.0_f32, DIVIDER),
+        );
+        // 返回键优先退出详情、清空多选或关闭菜单；未被消费时逐级返回本地页和实例库。
+        let back = accepts_shortcuts(ui)
+            && !ui.ctx().wants_keyboard_input()
+            && !self.mod_dialog_active()
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        if back && source.is_some() {
+            self.switch(Page::Mods(None));
+            return;
+        }
         if btn(
             ui,
-            rect(x, y + 3., 38., 39.),
+            rect(x, y + 7., 34., 34.),
             "back",
             "",
             "返回实例库",
-            Tone::Plain,
+            Tone::Tab,
         )
         .clicked()
+            || back
         {
             let id = item.id.clone();
             self.switch(Page::Library);
@@ -80,22 +113,27 @@ impl Launcher {
             return;
         }
         // 两侧按剩余宽度截断，长实例名、快照版号和加载器都不能挤占居中的来源栏。
-        let name = rect(x + 50., y, center - x - 254., 45.);
+        let name = rect(x + 40., y, center - x - 229., 48.);
         // 默认名称中的版本号已经显示在右侧，窄窗口也保留完整标题。
         let title = if item.label() == format!("Minecraft {}", item.version) {
             "Minecraft"
         } else {
             item.label()
         };
-        line(ui, name, title, 16., true, TEXT, Align::Min);
+        line(ui, name, title, 15., true, TEXT, Align::Min);
         ui.interact(name, ui.id().with("mod-instance"), Sense::hover())
-            .on_hover_text(item.path.display().to_string());
+            .on_hover_text(format!(
+                "{}
+{}",
+                item.label(),
+                item.path.display()
+            ));
         let can_change = item.loader.is_empty()
             && !work.loader.is_empty()
-            && work.browser.is_some()
+            && source.is_some_and(|src| work.browsers.contains_key(&src))
             && self.transfer.as_ref().is_none_or(|t| t.target != item.id);
         let label = format!("{}   ·   {}", item.version, loader_title(&work.loader));
-        let details = rect(center + 202., y + 3., right - center - 202., 39.);
+        let details = rect(center + 189., y + 5., right - center - 189., 38.);
         let offset = if can_change { 30. } else { 0. };
         line(
             ui,
@@ -107,13 +145,20 @@ impl Launcher {
             Align::Max,
         );
         if can_change {
+            // 仅让箭头随悬浮或焦点轻轻下沉，整个版本区仍可点击。
+            let menu = hit(ui, details, "mod-filter", "更换加载器");
+            let reveal = liquid::ease(
+                ui.ctx(),
+                menu.id.with("arrow"),
+                menu.hovered() || menu.has_focus(),
+            );
             glyph(
                 ui,
                 "down",
-                centered(details.right_center() - vec2(13., 0.), 17.),
+                centered(details.right_center() + vec2(-13., reveal * 2.), 17.),
                 MINT,
             );
-            if hit(ui, details, "mod-filter", "更换加载器").clicked() {
+            if menu.clicked() {
                 self.mods.as_mut().expect("已打开实例模组页").loader.clear();
                 self.load_mod_source(source);
                 return;
@@ -122,37 +167,28 @@ impl Launcher {
             ui.interact(details, ui.id().with("mod-version"), Sense::hover())
                 .on_hover_text(label);
         }
-        let bar = rect(center - 191., y, 382., 45.);
-        ui.painter().rect(
-            bar,
-            13,
-            PANEL,
-            Stroke::new(1.0_f32, OUTLINE),
-            StrokeKind::Inside,
-        );
-        for (i, (src, key, name)) in [
+        // 来源切换只移动一枚底色胶囊，三项的文字和图标统一绘制在上层。
+        let sources = [
             (None, "mods", "已安装"),
             (Some(Source::Modrinth), "mountain", "Modrinth"),
             (Some(Source::CurseForge), "package", "CurseForge"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        ];
+        let slot = |i: usize| rect(center - 176. + 118. * i as f32, y + 8., 116., 32.);
+        if let Some(i) = sources.iter().position(|(src, _, _)| *src == source) {
+            liquid::selection(
+                ui,
+                ui.id().with(("mod-sources", &work.id)),
+                slot(i),
+                ACCENT_FILL,
+            );
+        }
+        for (i, (src, key, name)) in sources.into_iter().enumerate() {
             let tone = if source == src {
-                Tone::Active
+                Tone::Selected
             } else {
                 Tone::Tab
             };
-            if btn(
-                ui,
-                rect(bar.left() + 5. + 125. * i as f32, y + 5., 123., 35.),
-                key,
-                name,
-                "",
-                tone,
-            )
-            .clicked()
-            {
+            if btn(ui, slot(i), key, name, "", tone).clicked() {
                 self.switch(Page::Mods(src));
             }
         }
@@ -175,7 +211,7 @@ impl Launcher {
                 work.loader.clone_from(&item.loader);
                 work.installed.reload(&self.ctx, &self.lib.root, &item);
             }
-            work.installed.show(self, ui, area, &item);
+            work.installed.show(self, ui, area, &item, false);
             self.mods = Some(work);
             return;
         }
@@ -189,59 +225,8 @@ impl Launcher {
             return;
         }
         let source = source.expect("已选中下载来源");
-        if source == Source::CurseForge && !packs::proxy_ready() {
-            // 目录服务不可用时不向第三方镜像请求下载地址，保留官网及本地安装位置。
-            let center = area.center() + vec2(0., 44.);
-            let x = center.x - 260.;
-            let y = center.y - 92.;
-            glyph(ui, "package", centered(pos2(center.x, y + 24.), 42.), AMBER);
-            line(
-                ui,
-                rect(x, y + 56., 520., 34.),
-                "CurseForge",
-                21.,
-                true,
-                TEXT,
-                Align::Center,
-            );
-            line(
-                ui,
-                rect(x, y + 95., 520., 28.),
-                "未配置 CurseForge 目录服务，可在官网浏览模组。",
-                14.,
-                false,
-                MUTED,
-                Align::Center,
-            );
-            let installed = !item.loader.is_empty();
-            let left = center.x - if installed { 107. } else { 80. };
-            if btn(
-                ui,
-                rect(left, y + 142., 160., 44.),
-                "link",
-                "浏览模组",
-                "",
-                Tone::Primary,
-            )
-            .clicked()
-            {
-                self.open_site("https://www.curseforge.com/minecraft/mc-mods");
-            }
-            if installed
-                && btn(
-                    ui,
-                    rect(left + 170., y + 142., 44., 44.),
-                    "folder",
-                    "",
-                    "打开此实例的 mods 目录",
-                    Tone::Plain,
-                )
-                .clicked()
-            {
-                self.folder(&item.game_dir().join("mods"));
-            }
-        } else if let Some(picker) = work.picker.as_mut() {
-            let body = Rect::from_min_max(area.min + vec2(0., 116.), area.max);
+        if let Some(picker) = work.picker.as_mut() {
+            let body = Rect::from_min_max(area.min + vec2(0., 100.), area.max);
             if let Some(loader) = picker.mod_filter(ui, body) {
                 work.loader = loader;
                 work.picker = None;
@@ -249,7 +234,7 @@ impl Launcher {
                 self.load_mod_source(Some(source));
                 return;
             }
-        } else if let Some(browser) = work.browser.as_mut() {
+        } else if let Some(browser) = work.browsers.get_mut(&source) {
             ui.push_id(("mods", source, &work.id), |ui| {
                 browser.page(self, ui, area)
             });

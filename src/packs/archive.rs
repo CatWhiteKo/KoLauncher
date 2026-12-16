@@ -16,10 +16,11 @@ use std::{
 use tempfile::NamedTempFile;
 use walkdir::WalkDir;
 
-const MAX_ENTRIES: usize = 50_000;
-const MAX_INDEX: u64 = 32 * MIB;
-const MAX_EXPANDED: u64 = 4096 * MIB;
-const MAX_MEMBER: u64 = 512 * MIB;
+// 导出也沿用导入器的限额，避免创建连本机都无法再次打开的整合包。
+pub(super) const MAX_ENTRIES: usize = 50_000;
+pub(super) const MAX_INDEX: u64 = 32 * MIB;
+pub(super) const MAX_EXPANDED: u64 = 4096 * MIB;
+pub(super) const MAX_MEMBER: u64 = 512 * MIB;
 const MAX_RATIO: u64 = 512;
 
 struct Entry {
@@ -300,6 +301,13 @@ fn verify_descriptor(input: &mut File, entry: &Entry, end: u64, next: u64) -> Re
     bail!("ZIP 数据描述符与中央目录不符。")
 }
 
+/// 用同一读取器复查即将发布的 ZIP 结构，包含文件头、档案大小和压缩比上限。
+pub(super) fn verify_export(file: &mut File, job: &Job) -> Result<()> {
+    let size = file.metadata()?.len();
+    index(file, size, job)?;
+    Ok(())
+}
+
 fn index(input: &mut File, length: u64, job: &Job) -> Result<Vec<Entry>> {
     let (start, count, bytes) = directory(input, length)?;
     let mut entries = Vec::with_capacity(count);
@@ -555,8 +563,22 @@ impl Archive {
         Ok(archive)
     }
 
+    /// 只公开已通过 ZIP 校验的相对路径及文件类型。MMC 导入用它定位唯一的实例根目录。
+    pub(super) fn paths(&self) -> impl Iterator<Item = (&str, bool)> {
+        self.entries
+            .iter()
+            .map(|entry| (entry.path.as_str(), entry.directory))
+    }
+
+    /// 资源类只需确认根目录中存在真实的纹理或着色器文件，跳过目录项与空文件。
+    pub(super) fn contains_file(&self, matches: impl Fn(&str) -> bool) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| !entry.directory && entry.size > 0 && matches(&entry.path))
+    }
+
     pub(super) fn member(&mut self, name: &str, limit: u64, job: &Job) -> Result<Vec<u8>> {
-        // 必须是根目录的精确原名。不能按后缀、折叠键或首个相似文件猜测清单。
+        // 必须是完整的精确相对路径。不能按后缀、折叠键或首个相似文件猜测清单。
         let entry = self
             .entries
             .iter()

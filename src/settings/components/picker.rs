@@ -1,0 +1,474 @@
+//! 组件切换向导。两个步骤使用同一个目标 Minecraft 版本，禁止沿用旧版本的加载器构建号。
+use super::*;
+
+const CHANNELS: [(&str, &str); 4] = [
+    ("release", "正式版"),
+    ("snapshot", "快照版"),
+    ("old_beta", "Beta"),
+    ("old_alpha", "Alpha"),
+];
+
+struct Build {
+    id: String,
+    tag: String,
+    channel: usize,
+}
+
+/// 浏览和确认只保存目标版本，不创建文件。每次进入新列表即释放上一轮任务接收端。
+pub(super) struct Picker {
+    mc: String,
+    select_game: bool,
+    from_game: bool,
+    channel: usize,
+    loader: usize,
+    rows: Vec<Build>,
+    request: Option<Task<Vec<Build>>>,
+    error: String,
+    query: String,
+    reset: bool,
+    // 外层表示是否已进入确认页，内层 None 表示用户明确点选了纯原版。
+    confirm: Option<Option<LoaderSelection>>,
+    pub(super) closed: bool,
+}
+
+impl Picker {
+    pub(super) fn new(
+        ctx: &Context,
+        item: &Instance,
+        select_game: bool,
+        mirror: bool,
+    ) -> Result<Self> {
+        let mut picker = Self {
+            mc: item.version.clone(),
+            select_game,
+            from_game: select_game,
+            channel: 0,
+            loader: LOADERS
+                .iter()
+                .position(|kind| kind.id() == item.loader)
+                .unwrap_or(0),
+            rows: Vec::new(),
+            request: None,
+            error: String::new(),
+            query: String::new(),
+            reset: true,
+            confirm: None,
+            closed: false,
+        };
+        picker.fetch(ctx, item, mirror)?;
+        Ok(picker)
+    }
+
+    /// 原版目录一次获取，切换年份分类只重排本地列表。加载器按当前选项卡向各自的官方源查询。
+    fn fetch(&mut self, ctx: &Context, item: &Instance, mirror: bool) -> Result<()> {
+        self.request = None;
+        self.query.clear();
+        self.rows.clear();
+        self.error.clear();
+        self.reset = true;
+        if self.select_game {
+            let root = root(item)?.to_path_buf();
+            self.request = Some(Task::start(ctx, "查询 Minecraft 版本", move |job| {
+                let entries = game::versions(&root, mirror, job)?;
+                Ok(entries
+                    .into_iter()
+                    .filter_map(|v| {
+                        let id = v["id"].as_str()?.to_owned();
+                        let channel = CHANNELS.iter().position(|(key, _)| v["type"] == *key)?;
+                        let tag = v["releaseTime"]
+                            .as_str()
+                            .and_then(|s| s.get(..10))
+                            .unwrap_or_default()
+                            .to_string();
+                        Some(Build { id, channel, tag })
+                    })
+                    .collect())
+            }));
+        } else if !self.mc.contains(' ') {
+            // 含空格的特殊客户端不拼入 Maven 标识，用户仍能明确选择安装纯原版。
+            let mc = self.mc.clone();
+            let kind = LOADERS[self.loader];
+            self.request = Some(Task::start(ctx, "查询加载器构建", move |job| {
+                let builds = game::loader_versions(&mc, kind, job)?;
+                Ok(builds
+                    .into_iter()
+                    .map(|build| Build {
+                        id: build.version,
+                        tag: if build.recommended {
+                            "推荐"
+                        } else if build.preview {
+                            "预览版"
+                        } else {
+                            ""
+                        }
+                        .to_string(),
+                        channel: 0,
+                    })
+                    .collect())
+            }));
+        }
+        Ok(())
+    }
+
+    fn back(&mut self, ui: &Ui, item: &Instance, mirror: bool) -> Result<()> {
+        if self.confirm.is_some() {
+            self.confirm = None;
+        } else if !self.select_game && self.from_game {
+            self.select_game = true;
+            self.fetch(ui.ctx(), item, mirror)?;
+        } else {
+            self.closed = true;
+        }
+        ui.ctx().request_repaint();
+        Ok(())
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        item: &Instance,
+        busy: bool,
+        mirror: bool,
+    ) -> Result<Option<Action>> {
+        if let Some(result) = Task::take(&mut self.request) {
+            match result {
+                Ok(rows) => self.rows = rows,
+                Err(err) => {
+                    eprintln!("查询组件版本失败，{err:#}");
+                    self.error = format!("{err:#}");
+                }
+            }
+        }
+        let mut pane = widgets::pane(ui, area, "component-picker");
+        let ui = &mut pane;
+        ui.spacing_mut().item_spacing.y = 0.;
+        let head = widgets::slot(ui, 51.);
+        let back = centered(head.left_center() + vec2(17., 0.), 33.);
+        // Esc 逐级退出选择流程，避免确认前误关整个实例窗口。
+        if btn(ui, back, "back", "", "返回上一层  Esc", Tone::Tab).clicked()
+            || (design::accepts_shortcuts(ui)
+                && !ui.ctx().wants_keyboard_input()
+                && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)))
+        {
+            self.back(ui, item, mirror)?;
+            return Ok(None);
+        }
+        let title = if self.confirm.is_some() {
+            "确认切换组件"
+        } else if self.select_game {
+            "选择 Minecraft 版本"
+        } else {
+            "选择模组加载器"
+        };
+        line(
+            ui,
+            rect(head.left() + 44., head.top(), 216., 51.),
+            title,
+            17.,
+            true,
+            TEXT,
+            Align::Min,
+        );
+        if self.confirm.is_some() {
+            return Ok(self.confirmation(ui, item, busy));
+        }
+        if !self.select_game {
+            line(
+                ui,
+                rect(head.left() + 236., head.top(), head.width() - 280., 51.),
+                &format!("Minecraft {}", self.mc),
+                14.,
+                true,
+                MINT,
+                Align::Max,
+            );
+        }
+        if btn(
+            ui,
+            centered(head.right_center() - vec2(17., 0.), 33.),
+            "refresh",
+            "",
+            "重新获取版本",
+            Tone::Tab,
+        )
+        .clicked()
+        {
+            self.fetch(ui.ctx(), item, mirror)?;
+        }
+        let tabs = widgets::slot(ui, 38.);
+        let width = tabs.width() / if self.select_game { 4. } else { 5. };
+        let place = |i: usize| rect(tabs.left() + i as f32 * width, tabs.top(), width - 3., 35.);
+        for (i, kind) in LOADERS.iter().enumerate() {
+            let (title, icon, active) = if self.select_game {
+                (CHANNELS[i].1, "", i == self.channel)
+            } else {
+                let (title, icon) = loader_label(kind.id());
+                (title, icon, i == self.loader)
+            };
+            if btn(
+                ui,
+                place(i),
+                icon,
+                title,
+                "",
+                if active { Tone::Active } else { Tone::Tab },
+            )
+            .clicked()
+                && !active
+            {
+                if self.select_game {
+                    self.channel = i;
+                    self.reset = true;
+                } else {
+                    self.loader = i;
+                    self.fetch(ui.ctx(), item, mirror)?;
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+        // 纯原版与具体构建一样必须进入确认页。如果当前已是同一原版，则不提供无效切换。
+        if !self.select_game {
+            let mut plain = widgets::pane(ui, place(4), "choose-vanilla");
+            if self.mc == item.version && item.loader.is_empty() {
+                plain.disable();
+            }
+            if btn(
+                &plain,
+                place(4),
+                "release",
+                "纯原版",
+                "不加载模组",
+                Tone::Tab,
+            )
+            .clicked()
+            {
+                self.confirm = Some(None);
+                ui.ctx().request_repaint();
+            }
+        }
+        ui.add_space(7.);
+        let field = widgets::slot(ui, 35.);
+        let hint = if self.select_game {
+            "搜索游戏版本"
+        } else {
+            "搜索加载器版本"
+        };
+        if design::search(ui, field, "component-version-search", &mut self.query, hint).changed() {
+            self.reset = true;
+        }
+        ui.add_space(11.);
+        let query = self.query.trim().to_ascii_lowercase();
+        let rows: Vec<_> = self
+            .rows
+            .iter()
+            .filter(|row| {
+                (!self.select_game || row.channel == self.channel)
+                    && (query.is_empty() || row.id.to_ascii_lowercase().contains(&query))
+            })
+            .collect();
+        if self.request.is_some() {
+            let bar = widgets::slot(ui, 3.);
+            widgets::progress(ui, "component-releases", bar, None);
+        } else if rows.is_empty() {
+            let text = if !self.error.is_empty() {
+                &self.error
+            } else if !query.is_empty() || self.select_game {
+                "没有匹配的版本"
+            } else {
+                "此版本没有可用构建，可选择其他加载器或纯原版"
+            };
+            let area = ui.available_rect_before_wrap();
+            line(
+                ui,
+                area,
+                text,
+                15.,
+                false,
+                if self.error.is_empty() { MUTED } else { ERROR },
+                Align::Center,
+            );
+            ui.interact(area, ui.id().with("no-builds"), Sense::hover())
+                .on_hover_text(text);
+        } else {
+            let mut list = ScrollArea::vertical()
+                .id_salt("component-versions")
+                .auto_shrink([false, false]);
+            if std::mem::take(&mut self.reset) {
+                list = list.vertical_scroll_offset(0.);
+            }
+            let mut selected = None;
+            list.show_rows(ui, 41., rows.len(), |ui, range| {
+                for i in range {
+                    let build = rows[i];
+                    let active = if self.select_game {
+                        build.id == item.version
+                    } else {
+                        self.mc == item.version
+                            && LOADERS[self.loader].id() == item.loader
+                            && build.id == item.loader_version
+                    };
+                    let row = widgets::slot(ui, 41.);
+                    let r = hit(ui, row, ("build", self.select_game, &build.id), &build.id);
+                    design::row_highlight(ui, row, r.hovered() || r.has_focus(), HOVER);
+                    let title = rect(row.left() + 12., row.top(), row.width() - 194., 41.);
+                    line(
+                        ui,
+                        title,
+                        &build.id,
+                        15.,
+                        true,
+                        if active { MINT } else { TEXT },
+                        Align::Min,
+                    );
+                    line(
+                        ui,
+                        rect(row.right() - 174., row.top(), 128., 41.),
+                        if active { "当前版本" } else { &build.tag },
+                        14.,
+                        false,
+                        if active { MINT } else { MUTED },
+                        Align::Max,
+                    );
+                    glyph(
+                        ui,
+                        if active { "check" } else { "forward" },
+                        centered(row.right_center() - vec2(19., 0.), 16.),
+                        if active { MINT } else { MUTED },
+                    );
+                    ui.painter()
+                        .hline(row.x_range(), row.bottom(), Stroke::new(1.0_f32, DIVIDER));
+                    if r.clicked() && (!active || self.select_game) {
+                        selected = Some(build.id.clone());
+                    }
+                }
+            });
+            if let Some(version) = selected {
+                if self.select_game {
+                    self.mc = version;
+                    self.select_game = false;
+                    self.fetch(ui.ctx(), item, mirror)?;
+                } else {
+                    self.confirm = Some(Some(LoaderSelection {
+                        kind: LOADERS[self.loader],
+                        version,
+                    }));
+                }
+                ui.ctx().request_repaint();
+            }
+        }
+        Ok(None)
+    }
+
+    /// 确认页明确展示旧值、新值和受影响范围。下载任务仅由最后一次点击触发。
+    fn confirmation(&mut self, ui: &mut Ui, item: &Instance, busy: bool) -> Option<Action> {
+        let target = self.confirm.as_ref()?.as_ref();
+        let (kind, version) = target.map_or(("", ""), |loader| {
+            (loader.kind.id(), loader.version.as_str())
+        });
+        let format_loader =
+            |id: &str, v: &str| format!("{} {v}", loader_label(id).0).trim_end().to_string();
+        let source = format_loader(&item.loader, &item.loader_version);
+        let dest = format_loader(kind, version);
+        let labels = widgets::slot(ui, 31.);
+        let width = (labels.width() - 168.) / 2.;
+        for (i, title) in ["当前", "切换后"].into_iter().enumerate() {
+            let x = labels.left() + 124. + i as f32 * (width + 36.);
+            line(
+                ui,
+                rect(x, labels.top(), width, 31.),
+                title,
+                14.,
+                false,
+                MUTED,
+                Align::Min,
+            );
+        }
+        for (title, a, b) in [
+            ("Minecraft", item.version.as_str(), self.mc.as_str()),
+            ("加载器", source.as_str(), dest.as_str()),
+        ] {
+            let row = widgets::slot(ui, 54.);
+            ui.painter()
+                .rect_filled(row.shrink2(vec2(0., 2.)), 8, PANEL);
+            line(
+                ui,
+                rect(row.left() + 13., row.top(), 111., 54.),
+                title,
+                15.,
+                true,
+                TEXT,
+                Align::Min,
+            );
+            for (i, label) in [a, b].into_iter().enumerate() {
+                let x = row.left() + 124. + i as f32 * (width + 36.);
+                let field = rect(x, row.top(), width, 54.);
+                line(
+                    ui,
+                    field,
+                    label,
+                    15.,
+                    false,
+                    if i == 1 && a != b { MINT } else { MUTED },
+                    Align::Min,
+                );
+                ui.interact(field, ui.id().with(("preview", title, i)), Sense::hover())
+                    .on_hover_text(label);
+            }
+            glyph(
+                ui,
+                "forward",
+                centered(pos2(row.left() + 142. + width, row.center().y), 16.),
+                MUTED,
+            );
+        }
+        ui.add_space(20.);
+        let note = widgets::slot(ui, 30.);
+        glyph(
+            ui,
+            "notice",
+            centered(note.left_center() + vec2(11., 0.), 17.),
+            AMBER,
+        );
+        line(
+            ui,
+            rect(note.left() + 28., note.top(), note.width() - 30., 30.),
+            "仅备份组件清单。游戏版本或加载器变化可能导致模组、存档不兼容。",
+            14.,
+            false,
+            AMBER,
+            Align::Min,
+        );
+        let tip = widgets::slot(ui, 26.);
+        line(
+            ui,
+            rect(tip.left() + 28., tip.top(), tip.width() - 30., 26.),
+            "原存档和模组保留在实例内。请先备份重要世界，尤其是降级前。",
+            14.,
+            false,
+            MUTED,
+            Align::Min,
+        );
+        let remaining = ui.available_rect_before_wrap();
+        let area = rect(
+            remaining.right() - 152.,
+            remaining.bottom() - 47.,
+            152.,
+            39.,
+        );
+        let mut actions = widgets::pane(ui, area, "confirm-switch");
+        if busy {
+            actions.disable();
+        }
+        if btn(&actions, area, "download", "切换版本", "", Tone::Primary)
+            .on_disabled_hover_text("请等待游戏或其他安装任务结束")
+            .clicked()
+        {
+            return Some(Action::Change {
+                mc: self.mc.clone(),
+                loader: self.confirm.take().flatten(),
+            });
+        }
+        None
+    }
+}

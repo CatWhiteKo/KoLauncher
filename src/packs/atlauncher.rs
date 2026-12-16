@@ -3,8 +3,8 @@
 
 use super::{
     Artifact, Content, Kind, Origin, Page, Profile, Project, Query, Release, Source, files,
-    fixed_version, modern, network, numeric_id, rows, supported_loader, text, valid_text,
-    valid_version,
+    fixed_version, minecraft_version, network, numeric_id, rows, supported_loader, text,
+    valid_text, valid_version,
 };
 use crate::{job::Job, mmc::Digest};
 use anyhow::{Context, Result, bail, ensure};
@@ -53,7 +53,7 @@ fn releases(project: &str, number: u64, list: &Value, job: &Job) -> Result<Vec<R
             !mc.is_empty() && mc.len() <= 64,
             "ATLauncher 游戏版本无效。"
         );
-        if !modern(mc) {
+        if !minecraft_version(mc) {
             continue;
         }
         let version = text(&item["version"]);
@@ -233,7 +233,7 @@ fn identity(instance: &Value, project: &Project, release: &Release) -> Result<Pr
     Ok(profile)
 }
 
-fn game_root(name: &str) -> bool {
+pub(super) fn game_root(name: &str) -> bool {
     // 仅进入游戏加载的内容目录。存档、运行时、账号和整个启动器安装根不在范围内。
     matches!(
         name,
@@ -259,7 +259,7 @@ fn game_root(name: &str) -> bool {
     )
 }
 
-fn excluded(key: &str) -> bool {
+pub(super) fn excluded(key: &str) -> bool {
     static PRIVATE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
         r"(?:\A|[._-])(?:accounts?|credentials?|auth(?:entication)?|oauth|sessions?|identity|profiles?|",
@@ -346,7 +346,7 @@ fn excluded(key: &str) -> bool {
 }
 
 /// 只检测明确设置了非空值的敏感字段，不提取、打印或保存字段值。
-fn sensitive(tail: &mut Vec<u8>, block: &[u8]) -> bool {
+pub(super) fn sensitive(tail: &mut Vec<u8>, block: &[u8]) -> bool {
     static FIELD: LazyLock<ByteRegex> = LazyLock::new(|| {
         ByteRegex::new(concat!(
         r"(?i-u)\b(?:(?:access|client|refresh|auth|id|session)?[_-]?token|client[_-]?secret|api[_-]?key|password|",
@@ -594,7 +594,7 @@ pub(super) fn resolve(
     ensure!(
         safe_name(&project.id)
             && valid_version(&release.id)
-            && modern(&release.mc)
+            && minecraft_version(&release.mc)
             && versions(project, job)?
                 .iter()
                 .any(|entry| entry.id == release.id

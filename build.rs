@@ -1,12 +1,12 @@
-//! 只处理平台链接、公开配置和系统资源。MMC 本体由 CMake 使用本机 Qt 工具链编译。
+//! 通过 Cargo 直接构建时也校验公开登录配置，并在 Windows 嵌入应用图标。
 use std::env;
 
 fn main() {
-    // 声明所有影响二进制的外部变量，切换应用注册或服务地址时触发 Cargo 增量重编译。
-    for key in ["KO_MMC_LIB_DIR", "KO_CLIENT_ID", "KO_CURSEFORGE_PROXY_URL"] {
-        println!("cargo:rerun-if-env-changed={key}");
-    }
+    // 应用标识或构建脚本发生变化时，通知 Cargo 重新校验并生成编译环境变量。
+    println!("cargo:rerun-if-env-changed=KO_CLIENT_ID");
     println!("cargo:rerun-if-changed=build.rs");
+    // 桌面端是 OAuth 公共客户端。只嵌入应用标识，浏览器登录用每次随机生成的 PKCE 验证串。
+    // 这里不读取应用机密，也不能通过编译环境将应用机密、玩家令牌或密码写进可执行文件。
     let client = env::var("KO_CLIENT_ID").unwrap_or_default().to_lowercase();
     let client = if client.is_empty() {
         "07381f10-d65c-4d3e-bf29-39d9fe065616"
@@ -28,7 +28,7 @@ fn main() {
     );
     println!("cargo:rustc-env=KO_CLIENT_ID={client}");
 
-    // Windows 可直接通过 DLL 名链接。其他平台在构建时查找共享库，运行时使用相对路径。
+    // 由 Windows 资源编译器把图标和产品名称嵌入主程序，图标替换后也能增量更新。
     #[cfg(windows)]
     {
         println!("cargo:rerun-if-changed=assets/ko.ico");
@@ -39,17 +39,5 @@ fn main() {
             .set("FileDescription", "KoLauncher")
             .compile()
             .expect("无法生成 Windows 应用图标");
-    }
-    #[cfg(not(windows))]
-    {
-        if let Ok(dir) = env::var("KO_MMC_LIB_DIR") {
-            println!("cargo:rustc-link-search=native={dir}");
-        }
-        if cfg!(target_os = "macos") {
-            println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path");
-            println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../Frameworks");
-        } else {
-            println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN:$ORIGIN/../lib/kolauncher");
-        }
     }
 }

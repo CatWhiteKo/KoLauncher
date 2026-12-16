@@ -5,21 +5,33 @@
 
 mod archive;
 mod atlauncher;
+mod catalog_cache;
+pub(crate) use catalog_cache::cached_search;
 mod curse;
 pub mod description;
+pub use description::pack_cover;
 mod fabric_range;
 mod files;
-pub(crate) use files::instance_stem;
+pub mod filters;
+pub(crate) use files::{instance_stem, relative as safe_relative};
 mod ftb;
 mod install;
 mod jarinfo;
 pub mod managed;
 pub mod updates;
 pub(crate) use install::update;
+mod mmc_export;
+mod mmc_import;
+pub(crate) use mmc_export::export as export_mmc;
+mod modpack_index;
 mod modrinth;
+pub use curse::search_website;
+pub use modrinth::content as search_content;
+mod modrinth_media;
 mod modrinth_mod;
 mod network;
 mod transfer;
+pub mod translation;
 
 use crate::job::Job;
 use anyhow::{Context, Result, ensure};
@@ -33,6 +45,35 @@ use url::Url;
 
 pub use transfer::Manual;
 
+/// 手动导入与在线安装共用文件名比较规则，不因大小写或组合字符不同而绕过冲突检查。
+pub(crate) fn local_file_key(name: &str) -> String {
+    files::key(name)
+}
+
+/// 本地导入只接收普通 JAR 的快照，没有在线来源记录，也不会执行其中的任何代码。
+pub(crate) struct LocalJar(files::Identity);
+
+impl LocalJar {
+    pub(crate) fn stage(source: &Path, target: &Path, job: &Job) -> Result<Self> {
+        use std::io::Write;
+        let size = std::fs::symlink_metadata(source)?.len();
+        // 复用带大小限制、文件身份检查和取消机制的本地复制流程。关闭写句柄后再解析 ZIP。
+        let mut copy = std::fs::File::create_new(target)?;
+        files::read(source, size, job, |block| Ok(copy.write_all(block)?))?;
+        copy.sync_all()?;
+        drop(copy);
+        let identity = files::identity(target)?;
+        ensure!(jarinfo::valid(target), "文件不是可读取的 JAR 压缩包。");
+        Ok(Self(identity))
+    }
+
+    /// 发布和回退均核对物理文件身份，拒绝接管第三方新建或已修改的同名文件。
+    pub(crate) fn move_new(&self, from: &Path, to: &Path) -> Result<()> {
+        ensure!(files::identity(from)? == self.0, "模组文件已变化。");
+        managed::move_new(from, to)
+    }
+}
+
 /// 来源由调用方从固定集合中选择，清单不可指定新的接口地址。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
 pub enum Source {
@@ -43,7 +84,7 @@ pub enum Source {
     AtLauncher,
 }
 
-/// CurseForge 和 Modrinth 提供独立模组目录，FTB 和 ATLauncher 只提供整合包。
+/// CurseForge 和 Modrinth 提供独立模组、资源包和光影包，FTB 和 ATLauncher 只提供整合包。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
 pub enum Kind {
     #[default]
@@ -54,7 +95,7 @@ pub enum Kind {
 }
 
 /// 搜索与版本分页共用一份快照，异步切换来源不改变正在进行的请求。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Query {
     pub source: Source,
     pub kind: Kind,
@@ -64,6 +105,8 @@ pub struct Query {
     pub mc: String,
     pub loader: String,
     pub sort: u32,
+    // 只有整合包目录使用这些条件。游戏版本与加载器继续和具体发布页共用。
+    pub filters: filters::PackFilters,
 }
 
 impl Default for Query {
@@ -78,6 +121,7 @@ impl Default for Query {
             mc: String::new(),
             loader: String::new(),
             sort: 2,
+            filters: Default::default(),
         }
     }
 }
@@ -91,27 +135,39 @@ pub struct Page<T> {
 
 impl Query {
     fn validate(&self) -> Result<()> {
+        self.filters.validate(self.source, self.kind)?;
         let curse = self.source == Source::CurseForge;
         // 目录协议限定了条数、搜索长度和最大偏移，先校验才能参加算术运算。
-        let modrinth_mod = self.source == Source::Modrinth && self.kind == Kind::Mod;
+        let modrinth = self.source == Source::Modrinth;
         ensure!(
-            self.kind == Kind::Pack || curse || modrinth_mod,
+            self.kind == Kind::Pack || curse || modrinth,
             "该来源没有独立的资源目录。"
         );
-        if modrinth_mod {
+        // Minecraft 版本与加载器标签在部分平台共用一个数组，不能把任意搜索词当作目标版本。
+        ensure!(
+            self.mc.is_empty() || minecraft_version(&self.mc),
+            "请填写完整的 Minecraft 游戏版本号。"
+        );
+        if modrinth && self.kind == Kind::Mod {
             ensure!(
-                modern(&self.mc) && supported_loader(&self.loader),
+                !self.mc.is_empty() && supported_loader(&self.loader),
                 "请先选择实例及模组加载器。"
+            );
+        }
+        // 资源包和光影按客户端版本筛选。实例的 Fabric 等加载器不能代替 Iris 等光影渲染器。
+        if modrinth && matches!(self.kind, Kind::Resource | Kind::Shader) {
+            ensure!(
+                !self.mc.is_empty() && self.loader.is_empty(),
+                "请选择安装资源的实例，资源包与光影包按游戏版本筛选。"
             );
         }
         ensure!(
             (1..=if curse { 30 } else { 100 }).contains(&self.limit)
                 && self.offset <= (i32::MAX as usize - self.limit)
-                && (!curse || self.offset < 10_000)
+                // 只有原站的 CurseForge 页有一万条限制。索引站的整合包分页使用它自己的总数。
+                && (!curse || self.offset < 10_000 || modpack_index::eligible(self))
                 && self.term.encode_utf16().count() <= if curse { 128 } else { 256 }
-                && !self.term.contains(char::is_control)
-                && self.mc.len() <= 64
-                && !self.mc.contains(char::is_control),
+                && !self.term.contains(char::is_control),
             "搜索词过长或分页参数无效。"
         );
         ensure!(
@@ -149,6 +205,22 @@ pub struct Project {
 }
 
 impl Project {
+    /// 聚合站只负责定位整合包，不能代表作者提供分发许可。进入详情时才向原平台核对，
+    /// 避免搜索一页就要为几十个未选择的项目分别请求详情。
+    pub(crate) fn needs_confirmation(&self) -> bool {
+        self.source == Source::CurseForge
+            && self.kind == Kind::Pack
+            && self.data.get("gameId").is_none()
+    }
+
+    pub(crate) fn confirm_source(self, job: &Job) -> Result<Self> {
+        if !self.needs_confirmation() {
+            return Ok(self);
+        }
+        let data = curse::details(&self, job)?;
+        curse::from_project(Arc::unwrap_or_clone(data), self.kind)
+    }
+
     /// 没有可靠统计时留空，避免把未知下载数显示为零。
     pub fn downloads(&self) -> Option<u64> {
         self.data["downloadCount"].as_u64()
@@ -169,13 +241,17 @@ pub struct Release {
 }
 
 impl Release {
-    /// 在发起任何下载前校验所选模组或 CurseForge 文件。缺票据仍可能由手动提供原件补齐，
+    /// 在发起任何下载前校验所选模组或 CurseForge 文件。缺少直链时仍可手动补齐原件，
     /// 只有缺少可靠元数据、文件不属于当前项目或不适用于客户端才阻止继续。
     pub fn validate_file(&self, project: &Project) -> Result<()> {
         if self.source == Source::CurseForge {
             curse::File::from_release(project, self)?;
         } else if self.source == Source::Modrinth && project.kind == Kind::Mod {
             modrinth_mod::validate(project, self)?;
+        } else if self.source == Source::Modrinth
+            && matches!(project.kind, Kind::Resource | Kind::Shader)
+        {
+            modrinth_media::validate(project, self)?;
         }
         Ok(())
     }
@@ -206,7 +282,7 @@ impl Release {
         let mut games = rows(&self.data[field])
             .iter()
             .map(text)
-            .filter(|v| modern(v));
+            .filter(|v| minecraft_version(v));
         let labels = games.by_ref().take(3).collect::<Vec<_>>().join(" / ");
         if games.next().is_some() {
             format!("{labels}…")
@@ -255,9 +331,17 @@ impl Default for Options {
 #[derive(Clone, Debug)]
 pub struct Target {
     pub path: PathBuf,
+    // 使用预览时识别的实际游戏目录，提交前 verify_target 还会核对目录名。
+    pub game_folder: &'static str,
     pub mc: String,
     pub loader: String,
     pub loader_version: String,
+}
+
+impl Target {
+    pub fn game_dir(&self) -> PathBuf {
+        self.path.join(self.game_folder)
+    }
 }
 
 /// 只将展示所需的字段公开；确认安装继续使用预览时锁定的原始文件和加载器版本。
@@ -273,11 +357,25 @@ pub struct Preview {
     pub required: usize,
     pub optional: usize,
     pub kind: Kind,
-    pub source: Source,
+    // 外部启动器的本地实例没有在线目录身份，不能错误显示成 CurseForge 或 ATLauncher 项目。
+    pub source: Option<Source>,
     plan: Arc<Plan>,
 }
 
 impl Preview {
+    /// 仅在双加载器的 MMC 实例上补充第二个版本，其他来源仍只显示主加载器。
+    pub fn extra_lite(&self) -> Option<&str> {
+        match &self.plan.payload {
+            Payload::Mmc(manifest) => manifest.extra_lite.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// 目录导入不会携带玩家存档。显式选择 ZIP 时，作者放在游戏目录的世界可作为整合包内容导入。
+    pub fn mmc_folder(&self) -> bool {
+        matches!(&self.plan.payload, Payload::Mmc(manifest) if manifest.from_folder())
+    }
+
     /// 只为新建整合包实例应用自定义名称。单独安装模组等资源时沿用项目名。
     pub fn install_title(&self) -> Result<&str> {
         if self.kind == Kind::Pack {
@@ -297,25 +395,13 @@ impl Preview {
 
     /// 只有首次部署 Forge 系加载器才执行安装器，给已有实例追加普通内容无需再次探测 Java。
     pub fn needs_java(&self) -> bool {
-        matches!(self.plan.profile.loader.as_str(), "forge" | "neoforge")
+        crate::game::installer_needs_java(&self.plan.profile.mc, &self.plan.profile.loader)
             && match &self.plan.payload {
                 Payload::Single { target, .. } => {
                     self.kind == Kind::Mod && target.loader.is_empty()
                 }
                 _ => true,
             }
-    }
-
-    /// 在确认页就能判断本轮选择是否需要目录服务。仅有 overrides 的本地包不依赖 Worker。
-    pub fn requires_proxy(&self, selected: &[u64]) -> bool {
-        match &self.plan.payload {
-            Payload::Curse(manifest) => manifest.requires_proxy(selected),
-            Payload::Bundle(content) => content
-                .files
-                .iter()
-                .any(|item| matches!(item.origin, Origin::Curse(_))),
-            Payload::Single { .. } => self.plan.source == Source::CurseForge,
-        }
     }
 }
 
@@ -327,7 +413,7 @@ pub struct Choice {
     pub available: bool,
 }
 
-/// 补齐窗口只显示文件身份和下载页。服务票据及用户本地路径不会随该结构传递。
+/// 补齐窗口只显示文件身份和下载页。文件直链及用户本地路径不会随该结构传递。
 #[derive(Clone, Debug)]
 pub struct Missing {
     pub name: String,
@@ -347,8 +433,8 @@ impl Profile {
     fn validate(&self, first_mod: bool) -> Result<()> {
         // 只有为原版添加第一个模组时，加载器版本才允许由官方目录自动选择。
         ensure!(
-            modern(&self.mc),
-            "整合包没有有效的 Minecraft 1.19 或更新版本。"
+            minecraft_version(&self.mc),
+            "整合包没有有效的 Minecraft 游戏版本号。"
         );
         if self.loader.is_empty() {
             ensure!(
@@ -398,12 +484,13 @@ struct Content {
 /// 预览只保留本次安装需要的信息。ATLauncher 不保存账号、启动参数或完整实例记录。
 enum Payload {
     Bundle(Content),
+    Mmc(mmc_import::Manifest),
     Curse(curse::Manifest),
     Single { target: Target, file: Arc<Value> },
 }
 
 struct Plan {
-    source: Source,
+    source: Option<Source>,
     profile: Profile,
     kind: Kind,
     project: String,
@@ -416,7 +503,11 @@ impl Plan {
     fn preview(self, name: String) -> Result<Preview> {
         let first_mod = matches!(&self.payload, Payload::Single {target,..}
             if self.kind == Kind::Mod && target.loader.is_empty());
-        self.profile.validate(first_mod)?;
+        // MMC 的独立游戏组件已按精确 ID 校验，安装时还须匹配官方清单。
+        // 其他平台的混合标签才需要 minecraft_version 区分游戏、Java 和加载器。
+        if !matches!(&self.payload, Payload::Mmc(_)) {
+            self.profile.validate(first_mod)?;
+        }
         // 构建同一份展示快照和内部安装计划。普通包只统计必装客户端文件。
         let (required, optional) = match &self.payload {
             Payload::Bundle(content) => {
@@ -424,6 +515,7 @@ impl Plan {
                 (content.files.len(), content.optional)
             }
             Payload::Curse(manifest) => manifest.counts(),
+            Payload::Mmc(manifest) => (manifest.count(), 0),
             Payload::Single { .. } => (1, 0),
         };
         Ok(Preview {
@@ -442,16 +534,26 @@ impl Plan {
     }
 }
 
-/// 与原版目录使用同一支持范围，精确的游戏版本还需通过 Mojang 版本清单验证。
-fn modern(id: &str) -> bool {
+/// 只判断版本号格式。项目浏览和本地 ZIP 预览不依赖当前缓存，安装时仍须精确匹配 Mojang 官方清单。
+/// CurseForge 的 gameVersions 还包含 Forge、Java、客户端类型等标签，因此不能只判断文件名是否合法。
+pub(crate) fn minecraft_version(id: &str) -> bool {
     static RE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-        r"\A(?:1\.(?:19|[2-9][0-9])(?:\.[0-9]{1,3})?(?:-(?:pre|rc)[0-9]{1,3})?",
-        r"|(?:2[6-9]|[3-9][0-9])\.[0-9]{1,2}(?:\.[0-9]{1,3})?(?:-(?:snapshot|pre|rc)-[0-9]{1,3})?",
-        r"|(?:22w(?:2[4-9]|[3-5][0-9])|2[3-5]w[0-5][0-9])[a-z][a-z0-9_]{0,20})\z"
-    )).expect("内置游戏版本模式应当有效")
+            // 正式版、候选版和预发布版。部分 1.14 预发布版在官方 ID 中使用空格。
+            r"\A(?:1\.(?:0|[1-9][0-9]?)(?:\.[1-9][0-9]{0,2})?(?:-(?:pre|rc)[1-9][0-9]{0,2})?",
+            r"|1\.14(?:\.[12])? Pre-Release [1-9][0-9]?",
+            // 年号版使用独立的 snapshot、pre 和 rc 序号，常规周快照以单个字母结尾。
+            r"|(?:2[6-9]|[3-9][0-9])\.[1-9][0-9]?(?:\.[1-9][0-9]{0,2})?(?:-(?:snapshot|pre|rc)-[1-9][0-9]{0,2})?",
+            r"|[1-9][0-9]w(?:0[1-9]|[1-4][0-9]|5[0-3])[a-z]",
+            // Alpha、Beta、Classic 和更早的历史客户端保留原始前缀、更新号与修订字母。
+            r"|a1\.[0-2]\.[0-9]{1,2}(?:_[0-9]{2}|[ab])?|b1\.[0-8](?:\.[0-9])?(?:_[0-9]{2}|b)?",
+            r"|c0\.(?:0\.(?:11|13)a(?:_03)?|30_01c)|inf-20100618|rd-(?:[0-9]{6}|20090515)",
+            // 特殊快照的后缀不属于常规版本文法，列出官方名称，避免放宽为任意字母串。
+            r"|1\.RV-Pre1|3D Shareware v1\.34|20w14infinite|22w13oneblockatatime",
+            r"|23w13a_or_b|24w14potato|25w14craftmine)\z"
+        )).expect("内置游戏版本模式应当有效")
     });
-    id.len() <= 64 && RE.is_match(id)
+    id.len() <= 64 && crate::game::valid_version_id(id) && RE.is_match(id)
 }
 
 fn supported_loader(loader: &str) -> bool {
@@ -504,14 +606,10 @@ fn numeric_id(value: &Value) -> Result<u64> {
         .context("项目或文件编号无效。")
 }
 
-/// 判断构建或当前进程是否配置了可用服务地址。此检查不会发送网络请求。
-pub fn proxy_ready() -> bool {
-    curse::endpoint().is_ok()
-}
-
 /// 用户主动刷新时放弃短期目录缓存，已校验的文件缓存不受影响。
 pub fn refresh() {
     network::refresh();
+    catalog_cache::clear();
 }
 
 /// 在后台加载已经核对来源的项目缩略图。尺寸和解码限制由显示端继续检查。
@@ -523,14 +621,57 @@ pub fn icon(project: &Project, job: &Job) -> Result<Vec<u8>> {
 pub fn search(query: &Query, job: &Job) -> Result<Page<Project>> {
     job.check()?;
     query.validate()?;
-    let result = match query.source {
+    let revision = network::revision();
+    if let Some(page) = cached_search(query) {
+        return Ok(page);
+    }
+    let page = fetch_projects(query, job)?;
+    job.check()?;
+    catalog_cache::remember(query, &page, revision);
+    Ok(page)
+}
+
+/// 不同来源对于相同关键词的排序和总数可能不同，选定完整一页后才交给列表缓存。
+fn fetch_projects(query: &Query, job: &Job) -> Result<Page<Project>> {
+    let platform = || match query.source {
         Source::CurseForge => curse::search(query, job),
         Source::Modrinth => modrinth::search(query, job),
         Source::Ftb => ftb::search(query, job),
         Source::AtLauncher => atlauncher::search(query, job),
-    }?;
+    };
+    // 原平台独有的筛选和排序必须留在原平台，不能为了返回列表悄悄忽略用户条件。
+    if !modpack_index::eligible(query) {
+        let page = platform()?;
+        job.check()?;
+        return Ok(page);
+    }
+    let index = || modpack_index::search(query, job);
+    // CurseForge 的一般浏览优先用索引。Modrinth 保留站内相关性，FTB 优先采用官方的可见项目集合。
+    let prefer_index = query.source == Source::CurseForge;
+    let first = if prefer_index { index() } else { platform() };
     job.check()?;
-    Ok(result)
+    // 一个页面只接受一个来源的完整顺序和总数。页码超过原站上限时不能切回原站。
+    if first
+        .as_ref()
+        .is_ok_and(|p| !p.items.is_empty() || p.total > 0)
+        || query.source == Source::CurseForge && query.offset >= 10_000
+    {
+        return first;
+    }
+    if let Err(error) = &first {
+        eprintln!(
+            "{:?} 整合包列表首选来源暂不可用，尝试备用来源。{error:#}",
+            query.source
+        );
+    }
+    let other = if prefer_index { platform() } else { index() };
+    job.check()?;
+    match (first, other) {
+        (_, Ok(page)) | (Ok(page), Err(_)) => Ok(page),
+        (Err(first), Err(second)) => Err(second.context(format!(
+            "整合包列表两个来源均不可用，首选来源报错 {first:#}"
+        ))),
+    }
 }
 
 /// CurseForge 自行分页，其余来源先取得该项目的完整版本数组，随后本地筛选。
@@ -542,11 +683,11 @@ pub fn versions(query: &Query, project: &Project, job: &Job) -> Result<Page<Rele
         "项目与当前来源不匹配。"
     );
     let mut releases = match project.source {
-        Source::CurseForge => return curse::versions(query, project, job),
+        Source::CurseForge => return catalog_cache::versions(query, project, job),
         Source::Modrinth if project.kind == Kind::Mod => {
             modrinth_mod::versions(query, project, job)?
         }
-        Source::Modrinth => modrinth::versions(project, job)?,
+        Source::Modrinth => modrinth::versions(query, project, job)?,
         Source::Ftb => ftb::versions(project, job)?,
         Source::AtLauncher => atlauncher::versions(project, job)?,
     };
@@ -585,11 +726,29 @@ pub fn versions(query: &Query, project: &Project, job: &Job) -> Result<Page<Rele
     Ok(query.page(releases))
 }
 
-/// 读取本地 CurseForge ZIP 的清单和目录，不联网，不修改原文件。
-pub fn local_zip(path: &Path, job: &Job) -> Result<Preview> {
+/// 本地只读预览。先检查 ZIP 一次，再交给唯一匹配的清单解析器，在线来源不能借此改变安装格式。
+pub fn local_pack(path: &Path, job: &Job) -> Result<Preview> {
     job.check()?;
     job.progress("读取整合包", 0, 0);
-    curse::read_pack(path, None, job)
+    if path.is_dir() {
+        return mmc_import::directory(path, job);
+    }
+    if path
+        .file_name()
+        .is_some_and(|name| name == "instance.cfg" || name == "mmc-pack.json")
+    {
+        return mmc_import::directory(path.parent().context("无法定位来源实例。")?, job);
+    }
+    ensure!(
+        path.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("zip")),
+        "请选择整合包 ZIP、MMC 实例目录或其中的 instance.cfg、mmc-pack.json。"
+    );
+    let archive = archive::Archive::open(path, None, job)?;
+    if let Some(prefix) = mmc_import::prefix(&archive)? {
+        return mmc_import::zip(path, archive, &prefix, job);
+    }
+    curse::read_pack(path, archive, None, job)
 }
 
 /// 预览与安装均在工作线程中运行。需要用户补齐时，prompt 只负责转发请求，
@@ -620,6 +779,9 @@ pub fn preview(
         Source::Modrinth if project.kind == Kind::Mod => {
             return modrinth_mod::preview(root, project, release, target, loader);
         }
+        Source::Modrinth if matches!(project.kind, Kind::Resource | Kind::Shader) => {
+            return modrinth_media::preview(root, project, release, target);
+        }
         Source::Modrinth => modrinth::resolve(root, project, release, job)?,
         Source::Ftb => ftb::resolve(project, release, job)?,
         Source::AtLauncher => atlauncher::resolve(
@@ -631,7 +793,7 @@ pub fn preview(
     };
     job.check()?;
     Plan {
-        source: project.source,
+        source: Some(project.source),
         profile,
         kind: Kind::Pack,
         project: project.id.clone(),
@@ -684,12 +846,48 @@ mod tests {
     use std::{fs, io::Write};
     use zip::{ZipWriter, write::SimpleFileOptions};
 
+    #[test]
+    fn historical_minecraft_ids_and_curse_tags() {
+        // 这些格式均来自官方版本目录，特别保留空格、下划线和特殊快照后缀。
+        for id in [
+            "rd-132211",
+            "c0.0.13a_03",
+            "inf-20100618",
+            "a1.2.2b",
+            "b1.7.3",
+            "1.0",
+            "1.7.10",
+            "1.12.2",
+            "1.14 Pre-Release 5",
+            "3D Shareware v1.34",
+            "20w14infinite",
+            "23w13a_or_b",
+            "26w14a",
+            "26.4.1-rc-3",
+        ] {
+            assert!(minecraft_version(id), "{id}");
+        }
+        // CurseForge 的其他标签和带路径的伪造版本即便出现在原始数组，也不能成为游戏版本。
+        for tag in [
+            "Forge",
+            "Fabric",
+            "Java 8",
+            "Client",
+            "1.12.x",
+            "../1.8.9",
+            "26w14fake",
+        ] {
+            assert!(!minecraft_version(tag), "{tag}");
+            assert!(!curse::compatible(&json!({"gameVersions": [tag]}), tag, ""));
+        }
+    }
+
     /// 只依赖临时目录和 MMC 校验器，不连接线上目录，也不读写用户的游戏文件。
     #[test]
     fn local_pack_install_and_traversal() -> Result<()> {
         let sandbox = tempfile::tempdir()?;
         let root = sandbox.path().canonicalize()?;
-        let job = Job::new(&eframe::egui::Context::default(), "读取本地整合包");
+        let job = Job::new(&egui::Context::default(), "读取本地整合包");
         let make_pack = |name: &str, game_path: &str| -> Result<PathBuf> {
             let path = root.join(name);
             let mut zip = ZipWriter::new(fs::File::create(&path)?);
@@ -710,13 +908,13 @@ mod tests {
         };
         // 所有外部路径在预览阶段拒绝，不能把实例外的文件误当成配置。
         let unsafe_path = make_pack("invalid.zip", "overrides/../escaped.txt")?;
-        assert!(local_zip(&unsafe_path, &job).is_err());
+        assert!(local_pack(&unsafe_path, &job).is_err());
         let path = make_pack("pack.zip", "overrides/config/本机设置.cfg")?;
-        let mut pack = local_zip(&path, &job)?;
+        let mut pack = local_pack(&path, &job)?;
         // 本地实例名独立于来源标题，留空仍沿用包名。
         assert_eq!(pack.install_title()?, pack.name);
         pack.instance_name = "整合包 · 单人存档".into();
-        assert!(!pack.requires_proxy(&[]) && !pack.needs_java());
+        assert!(!pack.needs_java());
         let instance = install(
             &root,
             &pack,
@@ -736,7 +934,7 @@ mod tests {
             b"preview=true"
         );
         assert!(path.is_file() && !instance.join("escaped.txt").exists());
-        // 通过真正的实例库重新打开，覆盖跨语言中文路径、改名、离线身份与偏好持久化。
+        // 通过真正的实例库重新打开，覆盖中文路径、改名、离线身份与偏好持久化。
         let config = root.join("launcher.json");
         // 在同一临时目录模拟带扩展属性和错误 JVM 字段的配置。修改账号时不能清除其他数据。
         crate::io::write_json(

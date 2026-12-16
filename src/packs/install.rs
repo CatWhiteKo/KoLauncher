@@ -3,19 +3,23 @@
 use super::{
     Artifact, Content, Kind, Manual, Options, Origin, Payload, Plan, Profile, Source, Target,
     archive::{Archive, Paths},
-    curse, files, managed, modrinth_mod, network, transfer,
+    curse, files, managed, modrinth_media, modrinth_mod, network, transfer,
 };
 use crate::{game, io, job::Job};
 use anyhow::{Context, Result, bail, ensure};
 use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::{
+    cmp::Reverse,
     collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::Mutex,
 };
 use tempfile::{Builder, TempDir, TempPath};
+
+// 媒体 ZIP 与模组 JAR 使用不同的文件名和启用规则。分开记录，避免模组冲突分析误读资源包记录。
+const MODRINTH_MEDIA: &str = "modrinth-media.json";
 
 /// 在安装原版之前锁定所有游戏内路径。相同目录的拼写、文件与目录冲突也一起检查。
 pub(super) fn validate(content: &Content) -> Result<()> {
@@ -98,7 +102,7 @@ impl Replacement<'_> {
         // 复查扫描时记录的磁盘文件身份、安装记录和摘要。即使同名替换也必须让玩家重新选择。
         let path = managed::verify(root, target, self.item, job)?;
         ensure!(
-            path == target.path.join(".minecraft").join(&self.old),
+            path == target.game_dir().join(&self.old),
             "原模组路径发生了变化，请重新检查更新。"
         );
         Ok(path)
@@ -376,9 +380,10 @@ impl Installer<'_> {
 
     fn bundle(&self, content: &Content) -> Result<Option<TempDir>> {
         validate(content)?;
-        let source = self.plan.source;
+        let source = self.plan.source.context("缺少整合包平台。")?;
         let mut unique = HashSet::new();
         let mut queue = Vec::new();
+        let mut remaining = Vec::new();
         let mut references = Vec::new();
         let mut local = HashSet::new();
         for file in &content.files {
@@ -390,7 +395,14 @@ impl Installer<'_> {
                         "这个来源不能下载客户端文件。"
                     );
                     if unique.insert(&file.hash) {
-                        queue.push(file);
+                        // 每个摘要首次出现时下载并立即写入对应位置。重复引用稍后从同一缓存
+                        // 独立校验并复制，避免多个工作线程排队等待一个大文件而阻塞其他附件。
+                        queue.push(Placement {
+                            file,
+                            relative: &file.path,
+                            extra: None,
+                        });
+                        continue;
                     }
                 }
                 Origin::Curse(reference) => {
@@ -407,17 +419,27 @@ impl Installer<'_> {
                     }
                 }
             }
+            remaining.push(file);
         }
         // 先处理需要手动补齐的所有引用，每批安装只显示一次缺件清单。
         transfer::obtain(self.root, &references, self.options, self.prompt, self.job)?;
-        download(self.root, source, &queue, "下载整合包文件", self.job)?;
+        download(
+            self.root,
+            self.game,
+            source,
+            queue,
+            "下载并写入整合包文件",
+            self.job,
+        )?;
         let phase = if source == Source::AtLauncher {
             "复制本地实例"
         } else {
             "写入整合包文件"
         };
-        self.job.progress(phase, 0, content.files.len());
-        for (index, file) in content.files.iter().enumerate() {
+        if !remaining.is_empty() {
+            self.job.progress(phase, 0, remaining.len());
+        }
+        for (index, file) in remaining.iter().enumerate() {
             self.job.check()?;
             let destination = files::target(self.game, &file.path, true)?;
             let (origin, extra) = match &file.origin {
@@ -438,28 +460,19 @@ impl Installer<'_> {
                 false,
                 self.job,
             )?;
-            self.job.progress(phase, index + 1, content.files.len());
+            self.job.progress(phase, index + 1, remaining.len());
         }
         for overlay in &content.overlays {
             self.job.progress("校验并解压整合包配置", 0, 0);
             let item = &overlay.archive;
-            let path = network::download(self.root, source, item, self.job)?;
-            let mut archive = Archive::open(&path, Some((&item.hash, item.size)), self.job)?;
+            // 覆盖层仍在所有独立文件写完后按原顺序展开。Archive::open 会在读取 ZIP
+            // 时复核完整摘要，预览和安装之间被改动的缓存不能直接用于提取。
+            let mut archive =
+                network::download_verified(self.root, source, item, self.job, |path| {
+                    Archive::open(path, Some((&item.hash, item.size)), self.job)
+                })?;
             archive.extract(&overlay.prefixes, self.game, self.job)?;
         }
-        let name = match source {
-            Source::Modrinth => "modrinth",
-            Source::Ftb => "ftb",
-            Source::AtLauncher => "atlauncher",
-            Source::CurseForge => bail!("CurseForge 包必须使用项目文件记录。"),
-        };
-        // 仅记录来源及不可变发布信息，不保存外部下载地址、用户原实例路径或授权凭据。
-        io::write_json(
-            &self.stage.join("modpack.json"),
-            &json!({
-                "source":name, "project":self.plan.project, "release":self.plan.release, "version":self.plan.version,
-            }),
-        )?;
         self.loader()
     }
 
@@ -749,43 +762,101 @@ impl Installer<'_> {
             });
         }
         resources.protect_mods(game, self.replacement.as_ref(), self.job)?;
-        let queue: Vec<_> = pending.iter().map(|item| &item.file).collect();
+        // 更新时的目标名可能保留 .disabled。使用已检查过的实际目标，不用平台名覆盖它。
+        let queue = pending
+            .iter()
+            .zip(&resources.pending)
+            .map(|(item, (relative, _, _))| Placement {
+                file: &item.file,
+                relative,
+                extra: item.sha1.as_deref(),
+            })
+            .collect();
         download(
             self.root,
+            self.game,
             Source::Modrinth,
-            &queue,
-            "下载模组及依赖",
+            queue,
+            "下载并写入模组及依赖",
             self.job,
         )?;
-        for (index, (item, (relative, _, _))) in pending.iter().zip(&resources.pending).enumerate()
-        {
-            self.job.check()?;
-            self.job.progress("写入已校验的模组", index, pending.len());
-            let file = &item.file;
-            let cached = files::cached(self.root, &file.hash)?;
-            // 缓存和平台仍使用 .jar；实际暂存路径由既有启用状态决定。
-            let destination = files::target(self.game, relative, true)?;
+        io::write_json(&self.stage.join("modrinth.json"), &record)?;
+        Ok(resources)
+    }
+
+    /// 只向实例追加已验证的资源 ZIP。检查和下载都在独占目录完成，最后复用统一的提交与回退。
+    fn media(&self, existing: &Path, row: &Value, previous: &Value) -> Result<Resources> {
+        let plan = self.plan;
+        let file = modrinth_media::file(
+            plan.kind,
+            &plan.project,
+            &plan.release,
+            &plan.profile.mc,
+            row,
+        )?;
+        // 只允许应用选择的固定目录，不能采纳项目元数据提供的路径或加载器。
+        let folder = match plan.kind {
+            Kind::Shader => "shaderpacks",
+            Kind::Resource => {
+                let vanilla = io::read_json(&self.stage.join("version.json"))?;
+                if game::legacy_textures(&plan.profile.mc, &vanilla) {
+                    "texturepacks"
+                } else {
+                    "resourcepacks"
+                }
+            }
+            _ => bail!("此类型不是 Modrinth 资源包或光影包。"),
+        };
+        let relative = format!("{folder}/{}", file.path);
+        let mut resources = Resources::default();
+        let entry = (relative.clone(), file.size, file.hash.clone());
+        let present = files::exists(&existing.join(folder), true)?;
+        let target = existing.join(&relative);
+        if present && files::exists(&target, false)? {
+            // 已安装的同名文件只有完全相同时才可复用，不能覆盖本地修改。
+            ensure!(
+                files::matches(&target, file.size, &file.hash, self.job)?,
+                "已存在内容不同的同名文件，未覆盖 {}。",
+                file.path
+            );
+            resources.reused.push(entry);
+            resources.check_aliases(existing, self.job)?;
+            modrinth_media::check_archive(&target, folder, &file, self.job)?;
+        } else {
+            resources.pending.push(entry);
+            resources.check_aliases(existing, self.job)?;
+            self.job.progress("下载 Modrinth 资源", 0, 0);
+            let cached = network::download(self.root, Source::Modrinth, &file, self.job)?;
+            self.job.progress("核验资源压缩包", 0, 0);
+            modrinth_media::check_archive(&cached, folder, &file, self.job)?;
+            let destination = files::target(self.game, &relative, true)?;
             files::copy_checked(
                 &cached,
                 &destination,
                 file.size,
                 &file.hash,
-                item.sha1.as_deref(),
+                None,
                 false,
                 self.job,
             )?;
         }
-        io::write_json(&self.stage.join("modrinth.json"), &record)?;
+        // 玩家可并存不同分辨率或预设的 ZIP。按实例内相对路径登记，不删其他发布，不改写启用配置。
+        let mut record = previous.clone();
+        record[&relative] = json!({"projectId":plan.project,"versionId":plan.release,"size":file.size,"hash":file.hash});
+        io::write_json(&self.stage.join(MODRINTH_MEDIA), &record)?;
         Ok(resources)
     }
 
     fn single(&self, target: &Target, row: &Value, staging: TempDir) -> Result<PathBuf> {
-        let existing = target.path.join(".minecraft");
+        let existing = target.game_dir();
         let index = verify_target(self.root, target)?;
         // 两个平台的项目编号互不通用。分开保存安装记录，共用下方临时目录和原子提交。
-        let record_name = match self.plan.source {
+        let record_name = match self.plan.source.context("缺少资源平台。")? {
             Source::CurseForge => "curseforge.json",
             Source::Modrinth if self.plan.kind == Kind::Mod => "modrinth.json",
+            Source::Modrinth if matches!(self.plan.kind, Kind::Resource | Kind::Shader) => {
+                MODRINTH_MEDIA
+            }
             _ => bail!("此来源不支持向实例安装单个资源。"),
         };
         let lock = target.path.join(record_name);
@@ -825,7 +896,11 @@ impl Installer<'_> {
                 );
             }
         }
-        let resources = if self.plan.source == Source::Modrinth {
+        let resources = if self.plan.source == Some(Source::Modrinth)
+            && matches!(self.plan.kind, Kind::Resource | Kind::Shader)
+        {
+            self.media(&existing, row, &previous)?
+        } else if self.plan.source == Some(Source::Modrinth) {
             self.modrinth(&existing, row, &previous)?
         } else {
             let entries = curse::single(
@@ -856,14 +931,7 @@ impl Installer<'_> {
             // 只给原有 Minecraft 组件追加加载器，保留玩家在 MMC 索引中的其他字段。
             crate::library::stage_components(self.stage, &target.mc)?;
             let generated = io::read_json(&staged_index)?;
-            let loader = generated["components"]
-                .get(1)
-                .context("缺少新加载器组件。")?;
-            let mut updated = index.clone();
-            updated["components"]
-                .as_array_mut()
-                .context("实例组件索引无效。")?
-                .push(loader.clone());
+            let updated = crate::mmc::pack::update(index.clone(), &generated)?;
             io::write_json(&staged_index, &updated)?;
         }
         // 新组件索引可能因权限或占用无法替换，先留存安装记录的原始字节供失败时恢复。
@@ -998,21 +1066,22 @@ pub(super) fn verify_target(root: &Path, target: &Target) -> Result<Value> {
         "所选实例不属于当前实例库。"
     );
     files::check_dir(&target.path)?;
-    files::check_dir(&target.path.join(".minecraft"))?;
+    ensure!(
+        crate::mmc::pack::game_folder(&target.path)? == target.game_folder,
+        "目标游戏目录已改变。"
+    );
+    files::check_dir(&target.game_dir())?;
     // 浏览实例列表后用户可能已改动 MMC 组件，仅核对 version.json 无法识别这种变化。
     let index_path = target.path.join("mmc-pack.json");
     files::open(&index_path)?;
     let index = io::read_json(&index_path)?;
-    let parts = index["components"]
-        .as_array()
-        .context("实例组件索引无效。")?;
-    let count = if target.loader.is_empty() { 1 } else { 2 };
+    // 与实例库共用 UID 解析，兼容已由其他启动器补齐的依赖、版本缓存和禁用项。
+    let components = crate::mmc::pack::parse(&index)?;
+    crate::mmc::pack::check_patches(&target.path, &index)?;
     ensure!(
-        index["formatVersion"] == 1
-            && parts.len() == count
-            && parts[0]["uid"] == "net.minecraft"
-            && parts[0]["version"] == target.mc
-            && parts.iter().all(|part| part["disabled"] != true),
+        components.mc == target.mc
+            && components.loader == target.loader
+            && components.loader_version == target.loader_version,
         "目标实例的组件已改变，请重新选择。"
     );
     let vanilla = io::read_json(&target.path.join("version.json"))?;
@@ -1022,14 +1091,6 @@ pub(super) fn verify_target(root: &Path, target: &Target) -> Result<Value> {
         "目标实例的游戏或加载器已经改变，请先修复或重新选择。"
     );
     if !target.loader.is_empty() {
-        // 与实例库使用同一份加载器 UID 规则，防止短名称相同但实际组件已被替换。
-        let component = &parts[1];
-        ensure!(
-            component["uid"] == crate::library::loader_uid(&target.loader)?
-                && component["koLoader"] == target.loader
-                && component["version"] == target.loader_version,
-            "目标实例的加载器组件已改变，请重新选择。"
-        );
         let info = io::read_json(&loader)?;
         ensure!(
             info["loader"] == target.loader
@@ -1081,11 +1142,13 @@ impl Changes {
     }
 
     fn destination(&mut self, root: &Path, relative: &str) -> Result<PathBuf> {
-        // 独立安装只会写入 mods、resourcepacks 或 shaderpacks 的第一层。
+        // 只向固定的资源目录写入一级文件。旧版材质包使用 texturepacks，不能落入现代资源包目录。
         let (folder, name) = relative.split_once('/').context("资源缺少目标目录。")?;
         ensure!(
-            matches!(folder, "mods" | "resourcepacks" | "shaderpacks")
-                && !name.contains('/')
+            matches!(
+                folder,
+                "mods" | "resourcepacks" | "texturepacks" | "shaderpacks"
+            ) && !name.contains('/')
                 && files::game_path(relative),
             "资源目标路径无效。"
         );
@@ -1172,10 +1235,18 @@ impl Change {
     }
 }
 
+/// 路径冲突已由清单或模组安装计划统一检查。只有本次独占的暂存目录允许并行写入。
+struct Placement<'a> {
+    file: &'a Artifact,
+    relative: &'a str,
+    extra: Option<&'a str>,
+}
+
 fn download(
     root: &Path,
+    game: &Path,
     source: Source,
-    items: &[&Artifact],
+    mut items: Vec<Placement<'_>>,
     phase: &str,
     job: &Job,
 ) -> Result<()> {
@@ -1184,20 +1255,41 @@ fn download(
     }
     let total = items.len();
     job.progress(phase, 0, total);
-    let done = AtomicUsize::new(0);
-    // 私有线程池限制为六条并发请求，同一内容只会在一个线程提交。下载不阻塞 UI 或 Java 安装。
+    let done = Mutex::new(0);
+    // 大文件先开始，每个工作线程完成一件才从同一队列领取下一件。避免按连续区间
+    // 分配时把大文件集中到少数线程，导致末尾只剩一条下载。跨任务总量由网络层限制。
+    items.sort_unstable_by_key(|item| Reverse(item.file.size));
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(total.min(6))
         .build()?;
     pool.install(|| {
-        items.par_iter().try_for_each(|item| -> Result<()> {
-            job.check()?;
-            network::download(root, source, item, job)
-                .with_context(|| format!("{phase}失败，文件为 {}", item.path))?;
-            let finished = done.fetch_add(1, Ordering::AcqRel) + 1;
-            job.progress(phase, finished, total);
-            Ok(())
-        })
+        items
+            .into_iter()
+            .par_bridge()
+            .try_for_each(|item| -> Result<()> {
+                job.check()?;
+                let destination = files::target(game, item.relative, true)?;
+                let file = item.file;
+                // 本件下载完即可复制，其他线程同时下载下一件。复制时仍计算主摘要和可选的
+                // 第二摘要，只有通过核对的临时文件才会独占发布到暂存目录。
+                network::download_verified(root, source, file, job, |cached| {
+                    files::copy_checked(
+                        cached,
+                        &destination,
+                        file.size,
+                        &file.hash,
+                        item.extra,
+                        false,
+                        job,
+                    )
+                })
+                .with_context(|| format!("{phase}失败，文件为 {}", item.relative))?;
+                // 同一把短锁内发布完成数，防止并发完成时界面进度倒退。
+                let mut finished = done.lock().expect("文件进度锁异常");
+                *finished += 1;
+                job.progress(phase, *finished, total);
+                Ok(())
+            })
     })
 }
 
@@ -1219,7 +1311,7 @@ pub(crate) fn update(
     };
     ensure!(
         plan.kind == Kind::Mod
-            && matches!(plan.source, Source::Modrinth | Source::CurseForge)
+            && matches!(plan.source, Some(Source::Modrinth | Source::CurseForge))
             && super::supported_loader(&target.loader)
             && plan.profile.mc == target.mc
             && vanilla["id"] == target.mc
@@ -1244,7 +1336,7 @@ pub(crate) fn update(
         (Source::Modrinth, project, release)
     };
     ensure!(
-        source == plan.source && project == plan.project && release != plan.release,
+        Some(source) == plan.source && project == plan.project && release != plan.release,
         "更新文件不属于原项目，或仍是当前版本。"
     );
     // 所有下载、依赖解析、手动补齐与回退共用现有单模组安装器，不在更新时重建 MMC 索引。
@@ -1299,10 +1391,41 @@ pub(super) fn run(
     io::write_json(&stage.join("version.json"), vanilla)?;
     let runtime = match &plan.payload {
         Payload::Bundle(content) => installer.bundle(content)?,
+        Payload::Mmc(manifest) => {
+            // 仅展开游戏内容，启动入口、原版文件与加载器一律走本机安装器。
+            manifest.install(&game, job)?;
+            // 双加载器实例先核验 LiteLoader 的固定构建，再安装清单指定的 Forge。
+            if let Some(version) = &manifest.extra_lite {
+                game::liteloader::libraries(root, &plan.profile.mc, version, job, true)?;
+            }
+            installer.loader()?
+        }
         Payload::Curse(manifest) => installer.curse(manifest, selected)?,
         Payload::Single { target, file } => return installer.single(target, file, staging),
     };
-    crate::library::stage_instance(&stage, title, &plan.profile.mc)?;
+    // 各平台都在发布前写入身份记录，给实例封面提供稳定来源。单独安装模组已提前返回，
+    // 本地 ZIP 没有经过平台核验的项目编号，不能根据名称或依赖猜测归属。
+    if !plan.project.is_empty() {
+        let name = match plan.source.context("项目缺少来源平台。")? {
+            Source::Modrinth => "modrinth",
+            Source::Ftb => "ftb",
+            Source::AtLauncher => "atlauncher",
+            Source::CurseForge => "curseforge",
+        };
+        // 不保存外部下载地址、用户原实例路径或授权凭据。
+        io::write_json(
+            &stage.join("modpack.json"),
+            &json!({
+                "source":name, "project":plan.project, "release":plan.release, "version":plan.version,
+            }),
+        )?;
+    }
+    if let Payload::Mmc(manifest) = &plan.payload {
+        // 在独占暂存区中回读原始组件及刚安装的锁文件，任何不一致都中止本次发布。
+        crate::library::stage_mmc(&stage, title, &manifest.document)?;
+    } else {
+        crate::library::stage_instance(&stage, title, &plan.profile.mc)?;
+    }
     // 整合包与原版共用按名称发布和同名避让规则。
     files::check_dir(&parent)?;
     job.progress("发布整合包实例", 0, 0);

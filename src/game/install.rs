@@ -3,7 +3,7 @@
 use super::{
     MAX_JSON, checked_path, download, field, matches_file,
     plan::{Artifact, Plan, manifest_source},
-    read_limited, sha1, valid_id,
+    read_limited, sha1, valid_version_id,
 };
 use crate::{
     io::{async_client, run, write_atomic},
@@ -40,35 +40,7 @@ fn list_cache(root: &Path) -> Result<PathBuf> {
     checked_path(&base, "mojang/version_manifest_v2.json", false)
 }
 
-/// 与版本选择页使用同一条日期边界。只取发布日期，不按本机时区换算以免跨天。
-fn supported_date(value: &Value) -> bool {
-    let Some(day) = value.as_str().and_then(|text| text.get(..10)) else {
-        return false;
-    };
-    // 固定宽度的 ISO 日期才能按字典序比较；预先排除错误分隔符和非 ASCII 字符。
-    if day < "2022-06-07"
-        || !day.bytes().enumerate().all(|(i, byte)| match i {
-            4 | 7 => byte == b'-',
-            _ => byte.is_ascii_digit(),
-        })
-    {
-        return false;
-    }
-    // 验证月、日和闰年。单条无效发布日期仅让该版本不可选，不影响列表中的其余版本。
-    let (Ok(year), Ok(date)) = (day[..4].parse::<u32>(), day[8..].parse::<u8>()) else {
-        return false;
-    };
-    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
-    let last = match &day[5..7] {
-        "02" => 28 + u8::from(leap),
-        "04" | "06" | "09" | "11" => 30,
-        "01" | "03" | "05" | "07" | "08" | "10" | "12" => 31,
-        _ => return false,
-    };
-    (1..=last).contains(&date)
-}
-
-/// 每条记录都要校验官方来源。修复或导入时按确切版本号查找，不能先按选择页的日期筛掉。
+/// 每条记录都要校验官方来源。修复或导入时按确切版本号查找，保留 Mojang 的原始顺序。
 fn parse_list(bytes: &[u8]) -> Result<Vec<Value>> {
     let mut data: Value = serde_json::from_slice(bytes).context("无法解析 Mojang 版本清单。")?;
     // 不可信的列表可能返回标量或数组，使用 get_mut 拒绝这些情况，不走 Value 的隐式插入。
@@ -158,11 +130,12 @@ pub fn versions(root: &Path, mirror: bool, job: &Job) -> Result<Vec<Value>> {
         }
         Err(reason).context("无法加载游戏版本列表。")
     })?;
-    // 只向选择页提供 1.19 起的现代正式版和快照。历史 ID 可能包含空格，不能参与本地路径生成。
+    // 发布日期仅用于界面展示。沿用 Mojang 的四种分类，包含正式版、快照、Beta 和 Alpha。
     list.retain(|entry| {
-        matches!(entry["type"].as_str(), Some("release" | "snapshot"))
-            && supported_date(&entry["releaseTime"])
-            && entry["id"].as_str().is_some_and(valid_id)
+        matches!(
+            entry["type"].as_str(),
+            Some("release" | "snapshot" | "old_beta" | "old_alpha")
+        ) && entry["id"].as_str().is_some_and(valid_version_id)
     });
     ensure!(!list.is_empty(), "没有适用于当前启动器的游戏版本。");
     Ok(list)
@@ -304,7 +277,7 @@ async fn resource(
 pub fn install(root: &Path, entry: &Value, mirror: bool, job: &Job) -> Result<Value> {
     let id = field(entry, "id")?;
     ensure!(
-        root.is_absolute() && valid_id(id),
+        root.is_absolute() && valid_version_id(id),
         "游戏安装位置或版本号无效。"
     );
     run(job, async {

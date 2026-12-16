@@ -239,7 +239,7 @@ pub(super) fn preview(
         "所选实例的游戏版本或加载器已改变，请重新选择模组。"
     );
     Plan {
-        source: Source::Modrinth,
+        source: Some(Source::Modrinth),
         kind: Kind::Mod,
         project: project.id.clone(),
         release: release.id.clone(),
@@ -676,12 +676,13 @@ mod tests {
         )?;
         library::stage_instance(&instance, "测试实例", "1.21.1")?;
         let target = Target {
+            game_folder: ".minecraft",
             path: instance.clone(),
             mc: "1.21.1".into(),
             loader: "fabric".into(),
             loader_version: "0.16.14".into(),
         };
-        let job = || Job::new(&eframe::egui::Context::default(), "安装模组");
+        let job = || Job::new(&egui::Context::default(), "安装模组");
         let query = Query {
             kind: Kind::Mod,
             source: Source::Modrinth,
@@ -732,7 +733,7 @@ mod tests {
         assert_eq!(versions.len(), 1);
         assert_eq!(versions[0].file_name(), "example.jar");
         let plan = preview(&root, &project, &versions[0], Some(&target), &query.loader)?;
-        assert!(!plan.requires_proxy(&[]) && !plan.needs_java());
+        assert!(!plan.needs_java());
         let install = || {
             packs::install(
                 &root,

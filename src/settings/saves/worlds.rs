@@ -1,0 +1,456 @@
+//! 从所选实例的 saves 读取世界。读取和压缩在后台执行，单个损坏的存档仍可打开目录或导出。
+use super::*;
+use flate2::read::GzDecoder;
+use jiff::Timestamp;
+use std::io::Read;
+use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub(super) struct Worlds {
+    rows: Vec<World>,
+    images: Vec<Picture>,
+    search: String,
+    scan: Option<Task<Vec<World>>>,
+    transfer: Option<Task<Option<archive::Transfer>>>,
+    initialized: bool,
+    busy: bool,
+    // 确认时锁定原目录的物理身份，不能只记住可能在刷新后改变的列表序号。
+    remove: Option<(PathBuf, crate::library::DirectoryId, String)>,
+    notice: Option<(Instant, String)>,
+}
+
+struct World {
+    dir: PathBuf,
+    identity: crate::library::DirectoryId,
+    title: String,
+    subtitle: String,
+    search: String,
+    date: String,
+    info: Info,
+    error: Option<String>,
+}
+
+#[derive(Default)]
+pub(super) struct Info {
+    pub name: String,
+    version: String,
+    mode: Option<&'static str>,
+    time: Option<i64>,
+    seed: Option<i64>,
+}
+
+/// 兼容早期直接记录种子的存档和含 WorldGenSettings 的存档；缺少的字段不从实例版本猜测。
+pub(super) fn metadata(path: &Path) -> Result<Info> {
+    const LIMIT: u64 = 32 * 1024 * 1024;
+    let raw = io::read_limited(&path.join("level.dat"), LIMIT)?;
+    let bytes = if raw.starts_with(&[0x1f, 0x8b]) {
+        let mut output = Vec::new();
+        GzDecoder::new(raw.as_slice())
+            .take(LIMIT + 1)
+            .read_to_end(&mut output)?;
+        ensure!(output.len() as u64 <= LIMIT, "解压后的 level.dat 过大。");
+        output
+    } else {
+        raw
+    };
+    let data = nbt::Tag::root(&bytes)?
+        .get("Data")?
+        .context("存档缺少 Data 标签。")?;
+    let name = data
+        .get("LevelName")?
+        .map(nbt::Tag::text)
+        .transpose()?
+        .unwrap_or_default();
+    let version = if let Some(t) = data.get("Version")? {
+        t.get("Name")?
+            .map(nbt::Tag::text)
+            .transpose()?
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let time = data
+        .get("LastPlayed")?
+        .map(nbt::Tag::number)
+        .transpose()?
+        .filter(|n| *n > 0);
+    let mut seed = data.get("RandomSeed")?.map(nbt::Tag::number).transpose()?;
+    if let Some(t) = data.get("WorldGenSettings")? {
+        seed = t.get("seed")?.map(nbt::Tag::number).transpose()?.or(seed);
+    }
+    let mode = if data
+        .get("hardcore")?
+        .map(nbt::Tag::number)
+        .transpose()?
+        .is_some_and(|n| n != 0)
+    {
+        Some("极限")
+    } else {
+        match data.get("GameType")?.map(nbt::Tag::number).transpose()? {
+            Some(0) => Some("生存"),
+            Some(1) => Some("创造"),
+            Some(2) => Some("冒险"),
+            Some(3) => Some("旁观"),
+            _ => None,
+        }
+    };
+    Ok(Info {
+        name,
+        version,
+        time,
+        mode,
+        seed,
+    })
+}
+
+fn scan(item: &Instance, job: &Job) -> Result<Vec<World>> {
+    let _guard = guard(item)?;
+    let saves = item.game_dir().join("saves");
+    if !exists(&saves, true)? {
+        return Ok(Vec::new());
+    }
+    let _saves = identify_directory(&saves)?;
+    let mut rows = Vec::new();
+    for entry in fs::read_dir(&saves)? {
+        job.check()?;
+        let dir = entry?.path();
+        let meta = fs::symlink_metadata(&dir)?;
+        if !io::regular(&meta) || !meta.is_dir() || !dir.join("level.dat").try_exists()? {
+            continue;
+        }
+        let folder = dir
+            .file_name()
+            .context("世界文件夹名称无效。")?
+            .to_string_lossy()
+            .into_owned();
+        let (_world, identity) = identify_directory(&dir)?;
+        let (info, error) = match metadata(&dir) {
+            Ok(value) => (value, None),
+            Err(err) => (Info::default(), Some(format!("{err:#}"))),
+        };
+        let title = if info.name.is_empty() {
+            folder.clone()
+        } else {
+            info.name.clone()
+        };
+        let mut details = Vec::new();
+        if let Some(mode) = info.mode {
+            details.push(mode);
+        }
+        if !info.version.is_empty() {
+            details.push(&info.version);
+        }
+        if title != folder {
+            details.push(&folder);
+        }
+        if error.is_some() {
+            details.push("无法读取存档信息");
+        }
+        let subtitle = details.join("   ·   ");
+        let search = format!("{title} {subtitle}").to_lowercase();
+        let date = info
+            .time
+            .and_then(|n| Timestamp::from_millisecond(n).ok())
+            .map(|t| t.strftime("%Y-%m-%d %H:%M UTC").to_string())
+            .unwrap_or_default();
+        rows.push(World {
+            dir,
+            identity,
+            title,
+            subtitle,
+            search,
+            date,
+            info,
+            error,
+        });
+    }
+    // 最近游玩的世界在前，时间相同的存档保持稳定顺序。
+    rows.sort_by(|a, b| {
+        b.info
+            .time
+            .cmp(&a.info.time)
+            .then_with(|| a.title.cmp(&b.title))
+    });
+    Ok(rows)
+}
+
+impl Worlds {
+    fn refresh(&mut self, ctx: &Context, item: &Instance) {
+        let item = item.clone();
+        self.initialized = true;
+        self.remove = None;
+        self.scan = Some(Task::start(ctx, "读取世界", move |job| {
+            scan(&item, job)
+        }));
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        item: &Instance,
+        busy: bool,
+    ) -> Result<()> {
+        let (top, mut body) = bar(ui, area, &mut self.search, "搜索世界、目录或版本", 3);
+        let refresh = tool(ui, top, 0, "refresh", "刷新世界", true);
+        if !self.initialized || (self.busy && !busy) || refresh {
+            self.refresh(ui.ctx(), item);
+        }
+        self.busy = busy;
+        if busy {
+            self.remove = None;
+        }
+        if let Some(result) = Task::take(&mut self.scan) {
+            self.rows = result?;
+            self.images.clear();
+            self.images.resize_with(self.rows.len(), Picture::default);
+        }
+        // 后台只产生未发布的临时文件。开始游戏后不再提交，以免拿到一份正在写入的存档。
+        if let Some(result) = Task::take(&mut self.transfer)
+            && let Some(pending) = result?
+        {
+            ensure!(!busy, "实例正在使用，本次世界操作未提交。");
+            let message = pending.finish(item)?;
+            self.notice = Some((Instant::now() + Duration::from_secs(5), message));
+            ui.ctx().request_repaint_after(Duration::from_secs(5));
+            self.refresh(ui.ctx(), item);
+        }
+        let saves = item.game_dir().join("saves");
+        if tool(ui, top, 1, "folder", "打开存档文件夹", true) {
+            let _guard = guard(item)?;
+            if !exists(&saves, true)? {
+                ensure!(!busy, "游戏未创建存档目录。");
+                fs::create_dir(&saves)?;
+            }
+            open::that_detached(&saves)?;
+        }
+        let idle = !busy && self.transfer.is_none() && self.scan.is_none();
+        let add = centered(top.right_center() - vec2(97., 0.), 34.);
+        let mut button = widgets::pane(ui, add, "import-world");
+        if !idle {
+            button.disable();
+        }
+        let r = btn(&button, add, "folderAdd", "", "导入世界", Tone::Tab)
+            .on_disabled_hover_text("实例正在使用，暂时不能导入世界");
+        Popup::menu(&r).show(|ui| {
+            for (caption, zip) in [("从文件夹导入", false), ("从 ZIP 导入", true)] {
+                if ui.add_enabled(idle, Button::new(caption)).clicked() {
+                    let item = item.clone();
+                    self.transfer = Some(Task::start(ui.ctx(), "选择世界", move |job| {
+                        archive::import(&item, zip, job)
+                    }));
+                    ui.close();
+                }
+            }
+        });
+
+        // 进度区只在操作期间占位，取消按钮只影响本实例的这一轮归档任务。
+        if let Some(task) = &self.transfer {
+            let progress = task.job.snapshot();
+            let status = rect(body.left(), body.top(), body.width(), 36.);
+            line(
+                ui,
+                rect(status.left(), status.top(), 180., 36.),
+                &progress.phase,
+                14.,
+                false,
+                TEXT,
+                Align::Min,
+            );
+            let ratio = (progress.total > 0).then(|| progress.done as f32 / progress.total as f32);
+            widgets::progress(
+                ui,
+                "world-transfer",
+                rect(
+                    status.left() + 190.,
+                    status.center().y - 2.,
+                    status.width() - 248.,
+                    4.,
+                ),
+                ratio,
+            );
+            if tool(ui, status, 0, "close", "取消本次操作", true) {
+                self.transfer = None;
+            }
+            body.min.y += 38.;
+        } else if let Some((until, message)) = &self.notice
+            && Instant::now() < *until
+        {
+            let notice = rect(body.left(), body.top(), body.width(), 32.);
+            widgets::path_line(ui, notice, message, 13., MINT);
+            ui.interact(notice, ui.id().with("result"), Sense::hover())
+                .on_hover_text(message);
+            body.min.y += 34.;
+        }
+        let needle = self.search.trim().to_lowercase();
+        let visible: Vec<_> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.search.contains(&needle))
+            .collect();
+        if visible.is_empty() {
+            empty(
+                ui,
+                body,
+                "world",
+                if self.scan.is_some() {
+                    "正在读取世界"
+                } else if self.rows.is_empty() {
+                    "此实例还没有世界"
+                } else {
+                    "没有匹配的世界"
+                },
+            );
+            return Ok(());
+        }
+        let mut pane = widgets::pane(ui, body, "worlds");
+        let mut open_folder = None;
+        ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show_rows(&mut pane, 64., visible.len(), |ui, range| {
+                for i in range {
+                    let (index, world) = visible[i];
+                    let row = widgets::slot(ui, 64.);
+                    let mut child = widgets::pane(ui, row, ("world", index));
+                    let ui = &mut child;
+                    let target = rect(row.left(), row.top(), row.width() - 202., row.height());
+                    let tooltip = world
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| world.dir.display().to_string());
+                    let r = hit(ui, target, "folder", &tooltip);
+                    row_highlight(ui, row, r.hovered(), HOVER);
+                    self.images[index].show(
+                        ui,
+                        centered(row.left_center() + vec2(28., 0.), 42.),
+                        "world",
+                        || {
+                            let _guard = guard(item).ok()?;
+                            let _saves = identify_directory(&saves).ok()?;
+                            let _world = identify_directory(&world.dir).ok()?;
+                            io::read_limited(&world.dir.join("icon.png"), 512 * 1024).ok()
+                        },
+                    );
+                    let margin = if world.date.is_empty() { 0. } else { 170. };
+                    let left = row.left() + 62.;
+                    let width = target.right() - left - 8.;
+                    line(
+                        ui,
+                        rect(left, row.top() + 6., width - margin, 26.),
+                        &world.title,
+                        15.,
+                        true,
+                        TEXT,
+                        Align::Min,
+                    );
+                    if !world.date.is_empty() {
+                        line(
+                            ui,
+                            rect(left + width - margin, row.top() + 6., margin, 26.),
+                            &world.date,
+                            12.,
+                            false,
+                            MUTED,
+                            Align::Max,
+                        );
+                    }
+                    line(
+                        ui,
+                        rect(left, row.top() + 33., width, 23.),
+                        &world.subtitle,
+                        13.,
+                        false,
+                        if world.error.is_some() { ERROR } else { MUTED },
+                        Align::Min,
+                    );
+                    if let Some(seed) = world.info.seed
+                        && tool(ui, row, 4, "seed", "复制世界种子", true)
+                    {
+                        ui.ctx().copy_text(seed.to_string());
+                    }
+                    // 副本保存在当前实例的 saves 中。导出备份时则单独选择 ZIP 文件保存位置。
+                    if tool(
+                        ui,
+                        row,
+                        3,
+                        "copy",
+                        "在当前实例内创建世界副本",
+                        idle && world.error.is_none(),
+                    ) {
+                        let (item, dir, identity) =
+                            (item.clone(), world.dir.clone(), world.identity);
+                        self.transfer = Some(Task::start(ui.ctx(), "复制世界", move |job| {
+                            archive::duplicate(&item, &dir, identity, job)
+                        }));
+                    }
+                    if tool(
+                        ui,
+                        row,
+                        2,
+                        "download",
+                        if busy {
+                            "请先退出游戏再备份"
+                        } else {
+                            "导出 ZIP 备份"
+                        },
+                        idle,
+                    ) {
+                        let (item, dir) = (item.clone(), world.dir.clone());
+                        self.transfer =
+                            Some(Task::start(ui.ctx(), "选择备份位置", move |job| {
+                                archive::backup(&item, &dir, job)
+                            }));
+                    }
+                    if tool(ui, row, 1, "trash", "将世界移到回收站", idle) {
+                        self.remove =
+                            Some((world.dir.clone(), world.identity, world.title.clone()));
+                    }
+                    if tool(ui, row, 0, "folder", "打开世界文件夹", true) || r.clicked() {
+                        open_folder = Some(world.dir.clone());
+                    }
+                }
+            });
+        if let Some(folder) = open_folder {
+            let _guard = guard(item)?;
+            let _saves = identify_directory(&saves)?;
+            let _world = identify_directory(&folder)?;
+            open::that_detached(folder)?;
+        }
+        // 显示完整存档路径，避免多个内部名称相同的世界引起误操作。取消和 Esc 都不改写文件。
+        if let Some((path, identity, title)) = &self.remove {
+            let mut confirmed = false;
+            let modal = Modal::new(ui.id().with("recycle-world")).show(ui.ctx(), |ui| {
+                ui.set_width(395.);
+                ui.spacing_mut().item_spacing.y = 12.;
+                ui.heading("将整个世界移到回收站？");
+                ui.label(RichText::new(title).strong());
+                ui.add(Label::new(RichText::new(path.display().to_string()).color(MUTED)).wrap());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    confirmed = ui
+                        .add_enabled(idle, Button::new("移到回收站").fill(ERROR))
+                        .clicked();
+                    if ui.button("取消").clicked() {
+                        ui.close();
+                    }
+                });
+            });
+            if confirmed && idle {
+                // 回收前再次核验实例、父目录、存档目录及入口文件，任何变化都要求玩家重新确认。
+                let _guard = guard(item)?;
+                let _saves = identify_directory(&saves)?;
+                let unchanged = path.parent() == Some(saves.as_path())
+                    && identify_directory(path)?.1 == *identity
+                    && exists(&path.join("level.dat"), false)?;
+                let path = path.clone();
+                self.remove = None;
+                ensure!(unchanged, "世界目录已变化，请刷新后再操作。");
+                trash::delete(&path).context("无法将世界移到系统回收站。")?;
+                self.refresh(ui.ctx(), item);
+            } else if modal.should_close() {
+                self.remove = None;
+            }
+        }
+        Ok(())
+    }
+}

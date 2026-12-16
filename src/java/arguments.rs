@@ -109,6 +109,8 @@ fn reserved_property(key: &str) -> bool {
             // 游戏依赖的原生目录、日志与平台判定。
             | "os.name" | "os.version" | "jna.tmpdir" | "jna.boot.library.path" | "jna.library.path"
             | "org.lwjgl.librarypath" | "org.lwjgl.system.sharedlibraryextractpath"
+            // 三种本机库统一从全局微调页取值，防止 JVM 参数与选定的路径相互覆盖。
+            | "org.lwjgl.glfw.libname" | "org.lwjgl.openal.libname" | "org.lwjgl.sdl.libname"
             | "io.netty.native.workdir" | "log4j.configurationfile" | "log4j2.configurationfile"
             | "log4j.configuration"
             // Mod 加载器查找游戏、模组及依赖所使用的属性。

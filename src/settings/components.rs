@@ -1,0 +1,505 @@
+//! 每个实例一份组件页。列表直接来自当前原版清单和加载器锁，切换时重新查询官方版本。
+mod change;
+mod picker;
+
+use super::widgets;
+use crate::{
+    design::{
+        self, AMBER, DIVIDER, ERROR, HOVER, MINT, MUTED, PANEL, TEXT, Tone, btn, centered, glyph,
+        hit, line, rect,
+    },
+    game::{self, LoaderSelection, ModLoader},
+    io,
+    job::{Job, Task},
+    library::{self, Instance},
+    mmc,
+};
+use anyhow::{Context as _, Result, ensure};
+pub(crate) use change::publish_change;
+use egui::*;
+use std::path::Path;
+
+/// 版本页仅返回已确认的操作。Java 补选、取消、任务互斥与进度由主窗口统一管理。
+pub(crate) enum Action {
+    Repair,
+    Java,
+    Change {
+        mc: String,
+        loader: Option<LoaderSelection>,
+    },
+}
+
+const LOADERS: [ModLoader; 4] = [
+    ModLoader::Fabric,
+    ModLoader::Quilt,
+    ModLoader::Forge,
+    ModLoader::NeoForge,
+];
+
+/// 加载器标识来自已校验的 MMC 组件。同一处决定选项卡、概览和最终确认时的文字与图标。
+fn loader_label(id: &str) -> (&'static str, &'static str) {
+    match id {
+        "fabric" => ("Fabric", "loader-fabric"),
+        "quilt" => ("Quilt", "loader-quilt"),
+        "forge" => ("Forge", "loader-forge"),
+        "neoforge" => ("NeoForge", "loader-neoforge"),
+        "liteloader" => ("LiteLoader", "mods"),
+        _ => ("纯原版", "mods"),
+    }
+}
+
+fn root(item: &Instance) -> Result<&Path> {
+    item.path
+        .parent()
+        .and_then(Path::parent)
+        .context("实例库目录无效。")
+}
+
+struct Dependency {
+    owner: &'static str,
+    path: String,
+    found: bool,
+}
+
+struct Report {
+    major: u32,
+    release: String,
+    dependencies: Vec<Dependency>,
+    missing: usize,
+    backup: bool,
+}
+
+impl Report {
+    /// 文件检查放在工作线程。这里只标识存在性，实际摘要校验使用“校验并修复”流程。
+    fn scan(item: &Instance, job: &Job) -> Result<Self> {
+        let root = root(item)?;
+        let _guard = item.cover_guard()?;
+        item.check_repair_target(root)?;
+        let metadata = item.metadata()?;
+        let mut dependencies = Vec::new();
+        let mut push = |owner, path: String| -> Result<()> {
+            job.check()?;
+            let file = game::checked_path(root, &path, false)?;
+            dependencies.push(Dependency {
+                owner,
+                found: file.is_file(),
+                path,
+            });
+            Ok(())
+        };
+        // 同一版本在不同平台有不同的原生库。原版复用游戏安装计划，包含老式原生分类包。
+        for path in game::component_jars(&metadata)? {
+            push("Minecraft", format!("libraries/{path}"))?;
+        }
+        if !item.loader.is_empty() {
+            let lock = io::read_json(&item.path.join("loader.json"))?;
+            let owner = loader_label(&item.loader).0;
+            // LaunchWrapper 与 Fabric 一样按坐标共享 JAR，只有补丁安装器才生成独立运行目录。
+            let patched = game::installer_needs_java(&item.version, &item.loader);
+            let (prefix, profile) = if patched {
+                let id = lock["runtime"].as_str().context("缺少加载器运行目录。")?;
+                ensure!(
+                    id.strip_prefix("ko-")
+                        .is_some_and(|suffix| suffix.len() == 6
+                            && suffix.bytes().all(|b| b.is_ascii_alphanumeric())),
+                    "加载器目录标识无效。"
+                );
+                (format!("forge/{id}/libraries"), &lock["profile"])
+            } else {
+                ("loader-libraries".to_owned(), &lock)
+            };
+            // 普通依赖按 MMC 坐标解析。Forge 生成的额外补丁单独计入，不将它当作原版依赖。
+            let libs = profile["libraries"]
+                .as_array()
+                .context("缺少加载器依赖。")?;
+            for file in libs {
+                let name = file["name"].as_str().context("加载器依赖缺少坐标。")?;
+                let (path, _) = mmc::gradle(name)?;
+                push(owner, format!("{prefix}/{path}"))?;
+            }
+            if let Some(build) = &item.extra_lite {
+                // 联用时 LaunchWrapper 通常已由 Forge 提供。重复坐标只展示一次。
+                for name in game::liteloader::coordinates(&item.version, build)? {
+                    if !libs.iter().any(|file| file["name"] == name) {
+                        let (path, _) = mmc::gradle(name)?;
+                        push("LiteLoader", format!("loader-libraries/{path}"))?;
+                    }
+                }
+            }
+            if patched && let Some(generated) = lock["generated"].as_array() {
+                for patch in generated {
+                    let path = patch["path"].as_str().context("加载器补丁路径无效。")?;
+                    push("客户端补丁", format!("{prefix}/{path}"))?;
+                }
+            }
+        }
+        dependencies.sort_by_key(|row| row.found);
+        let missing = dependencies.iter().filter(|row| !row.found).count();
+        let release = metadata["releaseTime"]
+            .as_str()
+            .and_then(|s| s.get(..10))
+            .unwrap_or_default()
+            .to_string();
+        Ok(Self {
+            major: game::required_java(&metadata)?,
+            release,
+            dependencies,
+            missing,
+            backup: library::identify_directory(&item.path.join("component-backups")).is_ok(),
+        })
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Components {
+    item: Option<Instance>,
+    busy: bool,
+    scan: Option<Task<Report>>,
+    report: Option<Result<Report, String>>,
+    filter: String,
+    picker: Option<picker::Picker>,
+}
+
+impl Components {
+    fn reload(&mut self, ctx: &Context, item: &Instance) {
+        self.report = None;
+        let target = item.clone();
+        self.scan = Some(Task::start(ctx, "读取实例组件", move |job| {
+            Report::scan(&target, job)
+        }));
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        item: &Instance,
+        busy: bool,
+        mirror: bool,
+    ) -> Result<Option<Action>> {
+        // 同名实例被替换或切换成功时，连同旧的确认草稿一起作废。原版本修复完成也需重读文件状态。
+        if self.item.as_ref() != Some(item) {
+            self.item = Some(item.clone());
+            self.filter.clear();
+            self.picker = None;
+            self.reload(ui.ctx(), item);
+        } else if self.busy && !busy {
+            self.reload(ui.ctx(), item);
+        }
+        self.busy = busy;
+        if let Some(result) = Task::take(&mut self.scan) {
+            self.report = Some(result.map_err(|err| {
+                eprintln!("读取组件失败，{err:#}");
+                format!("{err:#}")
+            }));
+        }
+        if let Some(picker) = &mut self.picker {
+            let action = picker.show(ui, area, item, busy, mirror)?;
+            if picker.closed || action.is_some() {
+                self.picker = None;
+                ui.ctx().request_repaint();
+            }
+            return Ok(action);
+        }
+        let ready = self.report.as_ref().and_then(|r| r.as_ref().ok());
+        let mut body = widgets::pane(ui, area, "components");
+        body.spacing_mut().item_spacing.y = 0.;
+        let toolbar = widgets::slot(&mut body, 48.);
+        line(ui, toolbar, "已安装组件", 17., true, TEXT, Align::Min);
+        // 组件损坏时保留修复入口和实例文件夹，禁止用损坏的锁作为新安装的起点。
+        let end = toolbar.right();
+        let tool = |x: f32| centered(pos2(end - x, toolbar.center().y), 33.);
+        if widgets::tool(
+            &mut body,
+            tool(17.),
+            "repair",
+            "校验并修复游戏文件与加载器",
+            Tone::Tab,
+            !busy,
+        ) {
+            return Ok(Some(Action::Repair));
+        }
+        let reload = widgets::tool(
+            &mut body,
+            tool(54.),
+            "refresh",
+            "重新读取组件清单",
+            Tone::Tab,
+            self.scan.is_none(),
+        );
+        if btn(ui, tool(91.), "folder", "", "打开实例组件目录", Tone::Tab).clicked() {
+            let _guard = item.cover_guard()?;
+            open::that_detached(&item.path)?;
+        }
+        if ready.is_some_and(|r| r.backup)
+            && btn(
+                ui,
+                tool(128.),
+                "history",
+                "",
+                "查看切换前的组件清单备份",
+                Tone::Tab,
+            )
+            .clicked()
+        {
+            let _guard = item.cover_guard()?;
+            let dir = item.path.join("component-backups");
+            let _folder = library::identify_directory(&dir)?;
+            open::that_detached(dir)?;
+        }
+        if reload {
+            self.reload(ui.ctx(), item);
+            ui.ctx().request_repaint();
+            return Ok(None);
+        }
+        let report = self.report.as_ref().and_then(|r| r.as_ref().ok());
+        let change = report.is_some() && !busy;
+        let (loader, logo) = loader_label(&item.loader);
+        let load_title = if item.extra_lite.is_some() {
+            "Forge + LiteLoader"
+        } else if item.loader.is_empty() {
+            "模组加载器"
+        } else {
+            loader
+        };
+        let build = if item.loader.is_empty() {
+            "未安装"
+        } else {
+            &item.loader_version
+        };
+        let major = report
+            .map(|r| format!("Java {}", r.major))
+            .unwrap_or_default();
+        let release = report.map(|r| r.release.as_str()).unwrap_or_default();
+        for (index, (icon, title, detail, tag, tip)) in [
+            (
+                "release",
+                "Minecraft",
+                item.version.as_str(),
+                release,
+                "更换 Minecraft 版本",
+            ),
+            (logo, load_title, build, "", "选择加载器与构建版本"),
+            (
+                "java",
+                "所需运行环境",
+                major.as_str(),
+                "",
+                "管理此实例的 Java",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let row = widgets::slot(&mut body, 49.);
+            let enabled = change || index == 2;
+            let response = enabled.then(|| hit(&body, row, ("component", index), tip));
+            let hover = response
+                .as_ref()
+                .is_some_and(|r| r.hovered() || r.has_focus());
+            body.painter().rect_filled(
+                row.shrink2(vec2(0., 2.)),
+                7,
+                if hover { HOVER } else { PANEL },
+            );
+            glyph(
+                &body,
+                icon,
+                centered(row.left_center() + vec2(25., 0.), 24.),
+                if matches!(icon, "java" | "mods") {
+                    MINT
+                } else {
+                    Color32::WHITE
+                },
+            );
+            let label = |x: f32, w: f32| rect(row.left() + x, row.top(), w, row.height());
+            line(&body, label(48., 130.), title, 15., true, TEXT, Align::Min);
+            line(
+                &body,
+                label(182., row.width() - if tag.is_empty() { 227. } else { 337. }),
+                detail,
+                15.,
+                false,
+                TEXT,
+                Align::Min,
+            );
+            line(
+                &body,
+                label(row.width() - 145., 100.),
+                tag,
+                13.,
+                false,
+                MUTED,
+                Align::Max,
+            );
+            if enabled {
+                glyph(
+                    &body,
+                    if index == 2 {
+                        "settings"
+                    } else if index == 1 && item.loader.is_empty() {
+                        "add"
+                    } else {
+                        "edit"
+                    },
+                    centered(row.right_center() - vec2(22., 0.), 17.),
+                    if hover { MINT } else { MUTED },
+                );
+            }
+            if response.is_some_and(|r| r.clicked()) {
+                if index == 2 {
+                    return Ok(Some(Action::Java));
+                }
+                self.picker = Some(picker::Picker::new(ui.ctx(), item, index == 0, mirror)?);
+                ui.ctx().request_repaint();
+            }
+        }
+        body.add_space(12.);
+        match &self.report {
+            Some(Ok(report)) => dependencies(&mut body, item, report, &mut self.filter)?,
+            Some(Err(error)) => {
+                let field = widgets::slot(&mut body, 38.);
+                line(&body, field, error, 14., false, ERROR, Align::Min);
+                body.interact(field, body.id().with("component-error"), Sense::hover())
+                    .on_hover_text(error);
+            }
+            None => {
+                let progress = widgets::slot(&mut body, 3.);
+                widgets::progress(&body, "components", progress, None);
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// 每行可以复制相对路径或定位文件夹。永远不直接启动下载的 JAR。
+fn dependencies(ui: &mut Ui, item: &Instance, report: &Report, filter: &mut String) -> Result<()> {
+    let header = widgets::slot(ui, 42.);
+    let count = report.dependencies.len();
+    line(
+        ui,
+        rect(header.left(), header.top(), 147., 42.),
+        &format!("依赖库   {count}"),
+        16.,
+        true,
+        TEXT,
+        Align::Min,
+    );
+    if report.missing > 0 {
+        line(
+            ui,
+            rect(header.left() + 140., header.top(), 125., 42.),
+            &format!("缺少 {} 项", report.missing),
+            14.,
+            false,
+            AMBER,
+            Align::Min,
+        );
+    }
+    let search = rect(header.right() - 229., header.top() + 4., 229., 34.);
+    let changed =
+        design::search(ui, search, "dependency-filter", filter, "搜索文件或组件").changed();
+    ui.add_space(4.);
+    let query = filter.trim().to_ascii_lowercase();
+    let matches: Vec<_> = report
+        .dependencies
+        .iter()
+        .filter(|row| {
+            query.is_empty()
+                || row.path.to_ascii_lowercase().contains(&query)
+                || row.owner.to_ascii_lowercase().contains(&query)
+        })
+        .collect();
+    if matches.is_empty() {
+        line(
+            ui,
+            ui.available_rect_before_wrap(),
+            "没有匹配的依赖库",
+            15.,
+            false,
+            MUTED,
+            Align::Center,
+        );
+        return Ok(());
+    }
+    let mut open = None;
+    let mut scroll = ScrollArea::vertical()
+        .id_salt("component-files")
+        .auto_shrink([false, false]);
+    if changed {
+        scroll = scroll.vertical_scroll_offset(0.);
+    }
+    // 只为可见行测量文字，避免大型加载器的数百项依赖影响低配设备的滚动。
+    scroll.show_rows(ui, 36., matches.len(), |ui, range| {
+        for i in range {
+            let jar = matches[i];
+            let row = widgets::slot(ui, 36.);
+            let mut field = row;
+            field.max.x -= 36.;
+            let r = hit(
+                ui,
+                field,
+                ("copy-coordinate", &jar.path),
+                &format!("复制相对路径\n{}", jar.path),
+            );
+            design::row_highlight(ui, field, r.hovered() || r.has_focus(), HOVER);
+            if r.clicked() {
+                ui.ctx().copy_text(jar.path.clone());
+            }
+            let file = jar.path.rsplit('/').next().unwrap_or_default();
+            let color = if jar.found { MUTED } else { AMBER };
+            glyph(
+                ui,
+                if !jar.found {
+                    "notice"
+                } else if r.hovered() {
+                    "copy"
+                } else {
+                    "cube"
+                },
+                centered(field.left_center() + vec2(16., 0.), 16.),
+                color,
+            );
+            widgets::path_line(
+                ui,
+                rect(row.left() + 36., row.top(), row.width() - 187., 36.),
+                file,
+                14.,
+                if jar.found { TEXT } else { AMBER },
+            );
+            line(
+                ui,
+                rect(row.right() - 142., row.top(), 99., 36.),
+                if jar.found { jar.owner } else { "文件缺失" },
+                13.,
+                false,
+                color,
+                Align::Max,
+            );
+            let folder = centered(row.right_center() - vec2(16., 0.), 30.);
+            if jar.found
+                && btn(
+                    ui,
+                    folder,
+                    "folder",
+                    "",
+                    &format!("打开 {file} 所在目录"),
+                    Tone::Tab,
+                )
+                .clicked()
+            {
+                open = Some(&jar.path);
+            }
+            ui.painter()
+                .hline(row.x_range(), row.bottom(), Stroke::new(1.0_f32, DIVIDER));
+        }
+    });
+    // 在点击时重新检查每级目录，避免扫描后用户更换了文件夹或插入了重解析点。
+    if let Some(path) = open {
+        let file = game::checked_path(root(item)?, path, false)?;
+        let folder = file.parent().context("无法定位依赖目录。")?;
+        let _guard = library::identify_directory(folder)?;
+        open::that_detached(folder)?;
+    }
+    Ok(())
+}

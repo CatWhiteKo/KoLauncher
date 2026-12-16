@@ -1,5 +1,58 @@
-//! 实例库和原版下载共用的画布、工具栏与列表。
+//! 常驻实例索引、游戏管理区与版本选择。所有入口按实例标识定位操作目标。
 use super::*;
+use std::rc::Rc;
+
+// 与 Mojang 的四种真实版本类型逐一对应，经典版与最早的开发版都归在 old_alpha。
+const CHANNELS: [(&str, &str); 4] = [
+    ("release", "正式版"),
+    ("snapshot", "快照版"),
+    ("old_beta", "Beta"),
+    ("old_alpha", "Alpha"),
+];
+
+/// 只在展示时换算单位，运行中继续按秒累加。很短的游戏不会被四舍五入成从未运行。
+fn time_label(seconds: u64, hours_only: bool) -> String {
+    if hours_only {
+        return match seconds {
+            0 => "0 小时".to_owned(),
+            1..36 => "< 0.01 小时".to_owned(),
+            _ => format!("{:.2} 小时", seconds as f64 / 3600.0),
+        };
+    }
+    let minutes = seconds / 60;
+    match minutes {
+        0 => format!("{seconds} 秒"),
+        1..60 => format!("{minutes} 分钟"),
+        _ if minutes.is_multiple_of(60) => format!("{} 小时", minutes / 60),
+        _ => format!("{} 小时 {} 分", minutes / 60, minutes % 60),
+    }
+}
+
+/// 图标与时长共享一个提示，避免在每个实例名称后重复标注单位含义。
+fn clock_label(ui: &Ui, area: Rect, id: &str, value: &str, tip: &str, color: Color32) {
+    glyph(
+        ui,
+        "clock",
+        centered(area.left_center() + vec2(9., 0.), 16.),
+        color,
+    );
+    line(
+        ui,
+        rect(
+            area.left() + 23.,
+            area.top(),
+            area.width() - 23.,
+            area.height(),
+        ),
+        value,
+        13.,
+        false,
+        color,
+        Align::Min,
+    );
+    ui.interact(area, ui.id().with(("play-clock", id)), Sense::hover())
+        .on_hover_text(tip);
+}
 
 pub(super) fn loader_title(value: &str) -> &str {
     match value {
@@ -7,138 +60,387 @@ pub(super) fn loader_title(value: &str) -> &str {
         "forge" => "Forge",
         "quilt" => "Quilt",
         "neoforge" => "NeoForge",
+        "liteloader" => "LiteLoader",
         "" => "原版",
         _ => value,
     }
 }
 
+/// 版本列表只在界面线程使用。缓存一份当前分组的结果，切换动画每帧只复制引用。
+pub(super) struct VersionRows {
+    channel: usize,
+    filter: String,
+    rows: Rc<[Row]>,
+}
+
 struct Row {
     id: String,
-    name: String,
     detail: String,
     latest: bool,
-    running: Option<&'static str>,
     snapshot: bool,
 }
 
+/// 实例列表每帧只读取这三个展示开关，避免为每一行复制完整命令、路径和环境变量。
+struct TimeDisplay {
+    show_time: bool,
+    show_total: bool,
+    hours_only: bool,
+}
+
 impl Launcher {
-    fn rows(&self, catalog: bool) -> Vec<Row> {
-        if catalog {
-            let kind = if self.catalog.snapshot {
-                "snapshot"
-            } else {
-                "release"
-            };
-            let filter = self.catalog.filter.trim().to_lowercase();
-            self.catalog
-                .items
-                .iter()
-                .filter(|v| v["type"] == kind)
-                .enumerate()
-                .filter_map(|(i, v)| {
-                    let id = v["id"].as_str()?;
-                    if !id.to_lowercase().contains(&filter) {
-                        return None;
-                    }
-                    let date = v["releaseTime"]
-                        .as_str()
-                        .and_then(|s| s.get(..10))
-                        .unwrap_or("")
-                        .replace('-', ".");
-                    Some(Row {
-                        id: id.into(),
-                        name: id.into(),
-                        detail: date,
-                        latest: i == 0,
-                        running: None,
-                        snapshot: self.catalog.snapshot,
-                    })
-                })
-                .collect()
-        } else {
-            let filter = self.filter.trim().to_lowercase();
-            self.lib
-                .instances
-                .iter()
-                .filter(|item| {
-                    item.label().to_lowercase().contains(&filter)
-                        || item.version.to_lowercase().contains(&filter)
-                        || loader_title(&item.loader).to_lowercase().contains(&filter)
-                        || item.loader_version.to_lowercase().contains(&filter)
-                })
-                .map(|item| {
-                    // 同一游戏可以安装多种加载器和多个构建，列表中直接区分，避免仅凭同名实例猜测。
-                    let loader = format!("{} {}", loader_title(&item.loader), item.loader_version);
-                    let loader = loader.trim_end();
-                    let detail = if item.name.contains(&item.version) {
-                        loader.into()
-                    } else {
-                        format!("{}  ·  {loader}", item.version)
-                    };
-                    Row {
-                        id: item.id.clone(),
-                        name: item.label().to_owned(),
-                        detail,
-                        latest: false,
-                        running: self
-                            .runs
-                            .get(&item.id)
-                            .map(|p| if p.playing { "运行中" } else { "启动中" }),
-                        snapshot: false,
-                    }
-                })
-                .collect()
+    /// 详情需要同时展示图文与版本。复用已有的实例图标栏，仍能切换实例和访问右键菜单。
+    pub(super) fn compact_index(&self, page: Page, width: f32) -> bool {
+        (width < 952. && page != Page::Library)
+            || matches!(page, Page::Packs(source)
+                if self.sources.get(&source).is_some_and(Browser::pack_detail))
+    }
+
+    /// 展示选项跟随最新设置。搜索没有匹配项时没有选中实例，汇总恢复使用全局偏好。
+    fn time_display(&self, id: Option<&str>) -> TimeDisplay {
+        let global = self.lib.global();
+        let local = id.and_then(|id| self.lib.game_overrides(id));
+        TimeDisplay {
+            show_time: local.and_then(|v| v.show_time).unwrap_or(global.show_time),
+            show_total: local
+                .and_then(|v| v.show_total)
+                .unwrap_or(global.show_total),
+            hours_only: local
+                .and_then(|v| v.hours_only)
+                .unwrap_or(global.hours_only),
         }
     }
 
-    pub(super) fn home(&mut self, ui: &mut Ui, area: Rect) {
-        let catalog = self.page == Page::Vanilla;
-        let single = !catalog && self.lib.instances.len() == 1;
-        let fresh = !catalog && self.lib.instances.is_empty();
-        // 单实例只显示一排快捷目录。多实例与版本列表平分高度，较矮窗口优先保留主操作和来源栏。
-        let h = if fresh {
-            area.height()
-        } else if single {
-            area.height() - 100.
-        } else {
-            (area.height() * 0.5).max(if catalog { 282. } else { 247. })
-        };
-        let hero = rect(area.left(), area.top(), area.width(), h);
-        scene(ui, if catalog { "sky" } else { "valley" }, hero);
-        self.drag_region(ui, hero, "hero");
-        if single || fresh {
-            self.filter.clear();
+    /// 上次结算值与当前进程的单调计时合并，未开启记录时只显示已有历史。
+    fn seconds(&self, id: &str) -> u64 {
+        let live = self
+            .runs
+            .get(id)
+            .filter(|p| p.options.record_time)
+            .and_then(|p| p.started)
+            .map_or(0, |start| start.elapsed().as_secs());
+        self.lib.play_seconds(id).saturating_add(live)
+    }
+
+    fn version_rows(&mut self) -> Rc<[Row]> {
+        let channel = self.catalog.channel;
+        if let Some(cache) = &self.catalog.cached
+            && cache.channel == channel
+            && cache.filter == self.catalog.filter
+        {
+            return Rc::clone(&cache.rows);
         }
-        let body =
-            Rect::from_min_max(hero.left_bottom(), area.right_bottom()).shrink2(vec2(32., 0.));
-        let mut enter = false;
-        if !fresh && !single {
-            enter = self.toolbar(ui, body, catalog);
+        let kind = CHANNELS[channel].0;
+        let filter = self.catalog.filter.trim().to_lowercase();
+        let rows: Rc<[Row]> = self
+            .catalog
+            .items
+            .iter()
+            .filter(|v| v["type"] == kind)
+            .enumerate()
+            .filter_map(|(i, v)| {
+                let id = v["id"].as_str()?;
+                if !id.to_lowercase().contains(&filter) {
+                    return None;
+                }
+                let date = v["releaseTime"]
+                    .as_str()
+                    .and_then(|s| s.get(..10))
+                    .unwrap_or("")
+                    .replace('-', ".");
+                Some(Row {
+                    id: id.into(),
+                    detail: date,
+                    latest: i == 0 && self.catalog.channel < 2,
+                    snapshot: self.catalog.channel == 1,
+                })
+            })
+            .collect();
+        self.catalog.cached = Some(VersionRows {
+            channel,
+            filter: self.catalog.filter.clone(),
+            rows: Rc::clone(&rows),
+        });
+        rows
+    }
+
+    /// 版本目录、镜像和本地导入使用同一工具栏，选择后直接进入加载器与命名步骤。
+    pub(super) fn versions(&mut self, ui: &mut Ui, area: Rect) {
+        let x = area.left() + 22.;
+        let y = area.top() + 114.;
+        let w = area.width() - 44.;
+        let right = x + w;
+        let h = if area.height() < 605. { 64. } else { 92. };
+        let banner = rect(x, y, w, h);
+        scene(ui, "sky", banner);
+        line(
+            ui,
+            rect(x + 18., y, w - 206., h),
+            "Minecraft Java 版",
+            24.,
+            true,
+            TEXT,
+            Align::Min,
+        );
+        if btn(
+            ui,
+            rect(right - 138., banner.center().y - 17., 120., 34.),
+            "folderAdd",
+            "导入实例",
+            "选择整合包 ZIP 或 MMC 实例配置，也可直接拖入实例目录",
+            Tone::Glass,
+        )
+        .clicked()
+        {
+            self.choose_pack();
         }
-        let rows = self.rows(catalog);
-        let selected = if catalog {
-            &self.catalog.selected
-        } else {
-            &self.current
-        };
+        let y = banner.bottom() + 12.;
+        let channel = self.catalog.channel;
+        let group = rect(x, y, 258., 36.);
+        ui.painter().rect_filled(group, 8, SURFACE);
+        let tab = |i: usize| rect(x + 3. + 63. * i as f32, y + 3., 63., 30.);
+        liquid::selection(ui, ui.id().with("channels"), tab(channel), ACCENT_FILL);
+        for (i, (_, title)) in CHANNELS.into_iter().enumerate() {
+            let selected = channel == i;
+            if btn(
+                ui,
+                tab(i),
+                "",
+                title,
+                "",
+                if selected { Tone::Selected } else { Tone::Tab },
+            )
+            .clicked()
+                && !selected
+            {
+                self.leave_transfer();
+                self.catalog.channel = i;
+                self.catalog.selected.clear();
+                self.catalog.reset_scroll = true;
+                ui.ctx().request_repaint();
+            }
+        }
+        let mirror = self.lib.mirror();
+        let source = btn(
+            ui,
+            rect(right - 151., y + 1., 109., 34.),
+            "server",
+            if mirror { "BMCLAPI" } else { "官方源" },
+            "下载源",
+            Tone::Plain,
+        );
+        Popup::menu(&source).show(|ui| {
+            for (flag, label) in [
+                (true, "BMCLAPI 优先，失败回退官方"),
+                (false, "仅使用官方源"),
+            ] {
+                if ui.selectable_label(flag == mirror, label).clicked() {
+                    ui.close();
+                    if flag != mirror {
+                        let result = self.lib.set_mirror(flag);
+                        if self.report(result).is_some() {
+                            self.leave_transfer();
+                            self.fetch();
+                        }
+                    }
+                }
+            }
+        });
+        if btn(
+            ui,
+            rect(right - 34., y + 1., 34., 34.),
+            "refresh",
+            "",
+            "刷新版本",
+            Tone::Plain,
+        )
+        .clicked()
+        {
+            self.fetch();
+        }
+        let width = (w - 430.).min(256.);
+        let edit = search(
+            ui,
+            rect(right - 160. - width, y + 1., width, 34.),
+            "version-search",
+            &mut self.catalog.filter,
+            "搜索游戏版本",
+        );
+        if edit.changed() {
+            self.catalog.selected.clear();
+            self.catalog.reset_scroll = true;
+        }
+        let rows = self.version_rows();
+        let panel = Rect::from_min_max(pos2(x, y + 50.), pos2(right, area.bottom() - 16.));
+        ui.painter().rect_filled(panel, 10, SURFACE);
+        if rows.is_empty() {
+            let text = if self.catalog.request.is_some() {
+                "正在获取版本列表…"
+            } else if !self.catalog.error.is_empty() {
+                &self.catalog.error
+            } else if self.catalog.filter.is_empty() {
+                "暂无可用版本"
+            } else {
+                "没有匹配的版本"
+            };
+            line(
+                ui,
+                panel.shrink(16.),
+                text,
+                14.,
+                false,
+                MUTED,
+                Align::Center,
+            );
+            if self.catalog.request.is_some() {
+                liquid::progress(
+                    ui,
+                    ui.id().with("loading-versions"),
+                    Rect::from_center_size(panel.center() + vec2(0., 26.), vec2(124., 4.)),
+                    None,
+                    MINT,
+                );
+            }
+            return;
+        }
+        let head = rect(x + 18., panel.top(), w - 36., 34.);
+        line(ui, head, "游戏版本", 13., false, MUTED, Align::Min);
+        line(
+            ui,
+            rect(right - 245., head.top(), 120., 34.),
+            "发布日期",
+            13.,
+            false,
+            MUTED,
+            Align::Min,
+        );
+        ui.painter()
+            .hline(head.x_range(), head.bottom(), Stroke::new(1.0_f32, DIVIDER));
+        let bounds = Rect::from_min_max(panel.min + vec2(5., 36.), panel.max - Vec2::splat(5.));
         let mut index = rows
             .iter()
-            .position(|r| r.id == *selected)
-            .unwrap_or_default();
-        // 只有查询或分组发生变化时才优先跳到完全匹配项，列表中手动点击的其他版本仍可选中。
-        if catalog
-            && self.catalog.selected.is_empty()
-            && let Some(exact) = rows
-                .iter()
-                .position(|r| r.id.eq_ignore_ascii_case(self.catalog.filter.trim()))
-        {
-            index = exact;
+            .position(|row| row.id == self.catalog.selected)
+            .or_else(|| {
+                rows.iter()
+                    .position(|row| row.id.eq_ignore_ascii_case(self.catalog.filter.trim()))
+            })
+            .unwrap_or(0);
+        let mut activate = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        if self.library_keys(ui) {
+            let step = ui.input_mut(|i| {
+                i.consume_key(Modifiers::NONE, Key::ArrowDown) as i32
+                    - i.consume_key(Modifiers::NONE, Key::ArrowUp) as i32
+            });
+            if step != 0 {
+                index = index
+                    .saturating_add_signed(step as isize)
+                    .min(rows.len() - 1);
+                self.catalog.reset_scroll = true;
+            }
+            activate |= ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         }
-        if !fresh
-            && !single
-            && !rows.is_empty()
+        let mut pane = ui.new_child(UiBuilder::new().max_rect(bounds).id_salt("version-list"));
+        pane.spacing_mut().item_spacing.y = 0.;
+        let mut scroll = ScrollArea::vertical().auto_shrink([false, false]);
+        if std::mem::take(&mut self.catalog.reset_scroll) {
+            scroll = scroll
+                .vertical_scroll_offset((index as f32 * 50. + 25. - bounds.height() * 0.5).max(0.));
+        }
+        scroll.show_rows(&mut pane, 50., rows.len(), |ui, range| {
+            for i in range {
+                let v = &rows[i];
+                let (_, slot) = ui.allocate_space(vec2(ui.available_width(), 50.));
+                let row = slot.shrink2(vec2(2., 1.));
+                let r = hit(ui, row, ("version", &v.id), "");
+                let hot = r.hovered() || r.has_focus() || index == i;
+                row_highlight(ui, row, hot, if index == i { SELECTED } else { HOVER });
+                glyph(
+                    ui,
+                    if v.snapshot { "snapshot" } else { "release" },
+                    centered(row.left_center() + vec2(25., 0.), 27.),
+                    TEXT,
+                );
+                let len = line(
+                    ui,
+                    rect(x + 58., row.top(), w - 390., row.height()),
+                    &v.id,
+                    15.,
+                    true,
+                    TEXT,
+                    Align::Min,
+                );
+                if v.latest {
+                    let tag = rect(x + len + 69., row.center().y - 10., 42., 20.);
+                    ui.painter().rect_filled(tag, 5, ACCENT_FILL);
+                    line(ui, tag, "最新", 12., false, MINT, Align::Center);
+                }
+                line(
+                    ui,
+                    rect(right - 245., row.top(), 120., row.height()),
+                    &v.detail,
+                    14.,
+                    false,
+                    MUTED,
+                    Align::Min,
+                );
+                if hot {
+                    line(
+                        ui,
+                        rect(right - 124., row.top(), 72., row.height()),
+                        "选择版本",
+                        13.,
+                        false,
+                        MINT,
+                        Align::Max,
+                    );
+                }
+                glyph(
+                    ui,
+                    "forward",
+                    centered(row.right_center() - vec2(22., 0.), 16.),
+                    if hot { MINT } else { MUTED },
+                );
+                if r.clicked() {
+                    index = i;
+                    activate = true;
+                }
+            }
+        });
+        self.catalog.selected.clone_from(&rows[index].id);
+        if activate && self.transfer.is_none() {
+            self.loader_picker = Some(loaders::Picker::new(&self.ctx, &self.catalog.selected));
+        }
+    }
+}
+
+/// 同一库的搜索、排序与滚动独立于在线版本目录。排序仅影响显示顺序。
+#[derive(Default)]
+pub(super) struct Sidebar {
+    pub(super) order: usize,
+    pub(super) reveal: bool,
+    // 框架的双击只比较时间，另外核对上次点击的行，避免跨控件连点误启动。
+    pub(super) last_click: Option<(Id, f64)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Action {
+    Select,
+    Launch,
+    Mods,
+    Settings,
+    Folder,
+    Logs,
+    Rename,
+    Repair,
+    Export,
+    Remove,
+}
+
+impl Launcher {
+    // 键盘动作只属于最前面的界面，避免弹窗回车触发后台启动。
+    fn library_keys(&self, ui: &Ui) -> bool {
+        accepts_shortcuts(ui)
             && !ui.ctx().wants_keyboard_input()
-            && accepts_shortcuts(ui)
+            && ui.is_enabled()
             && self.rename.is_none()
             && self.remove.is_none()
             && self.loader_picker.is_none()
@@ -146,325 +448,841 @@ impl Launcher {
             && self.before_download.is_none()
             && self.warnings.is_empty()
             && self.manual.is_empty()
-        {
-            let movement = ui.input(|i| {
-                i.key_pressed(Key::ArrowDown) as i32 - i.key_pressed(Key::ArrowUp) as i32
-            });
-            if movement != 0 {
-                index = index
-                    .saturating_add_signed(movement as isize)
-                    .min(rows.len() - 1);
-                self.catalog.reset_scroll = true;
-            }
-            enter |= ui.input(|i| i.key_pressed(Key::Enter));
-        }
-        if !fresh && !single {
-            let list = rect(
-                body.left(),
-                body.top() + 56.,
-                body.width(),
-                body.height() - 74.,
-            );
-            if rows.is_empty() {
-                let message = if catalog && self.catalog.request.is_some() {
-                    "正在获取版本列表…"
-                } else if catalog && !self.catalog.error.is_empty() {
-                    self.catalog.error.as_str()
-                } else if catalog && self.catalog.filter.is_empty() {
-                    "暂时没有可用版本"
-                } else {
-                    "没有匹配的结果"
-                };
-                let mut nested = ui.new_child(
-                    UiBuilder::new()
-                        .max_rect(list)
-                        .layout(Layout::centered_and_justified(Direction::TopDown)),
-                );
-                nested.add(Label::new(RichText::new(message).size(15.).color(MUTED)).wrap());
-            } else {
-                let reset = std::mem::take(&mut self.catalog.reset_scroll);
-                let (next, activate) = row_list(ui, list, &rows, index, catalog, reset);
-                if next != index {
-                    self.leave_transfer();
-                }
-                index = next;
-                enter |= activate;
-            }
-        }
-        if let Some(row) = rows.get(index) {
-            if catalog {
-                self.catalog.selected = row.id.clone();
-            } else if self.current != row.id {
-                self.select_instance(&row.id);
-            }
-        }
-        let item = if !catalog {
-            rows.get(index)
-                .and_then(|r| self.lib.instance(&r.id))
-                .cloned()
-        } else {
-            None
-        };
-        if single && let Some(instance) = &item {
-            self.shortcuts(ui, body, instance);
-        }
-        self.hero(ui, hero, catalog, fresh, rows.get(index), item, enter);
     }
 
-    fn toolbar(&mut self, ui: &mut Ui, area: Rect, catalog: bool) -> bool {
-        let (x, y, right) = (area.left(), area.top() + 6., area.right());
-        if catalog {
-            ui.painter()
-                .rect_filled(rect(x, y, 176., 40.), 11, Color32::from_rgb(25, 46, 58));
-            for (i, name) in ["正式版", "快照版"].into_iter().enumerate() {
-                let checked = self.catalog.snapshot == (i == 1);
-                if btn(
-                    ui,
-                    rect(x + 4. + 85. * i as f32, y + 4., 83., 32.),
-                    "",
-                    name,
-                    "",
-                    if checked { Tone::Active } else { Tone::Tab },
-                )
-                .clicked()
-                    && !checked
-                {
-                    self.leave_transfer();
-                    self.catalog.snapshot = i == 1;
-                    self.catalog.selected.clear();
-                    self.catalog.reset_scroll = true;
-                }
+    fn allowed(&self, item: &Instance, action: Action) -> bool {
+        match action {
+            Action::Launch => self.can_launch(item) || self.runs.contains_key(&item.id),
+            Action::Mods => !self.in_use(&item.id),
+            Action::Repair => self.can_repair(item),
+            Action::Export => {
+                self.transfer.is_none() && !self.in_use(&item.id) && !self.instance_busy(item)
             }
-            let mirror = self.lib.mirror();
-            let select = btn(
-                ui,
-                rect(right - 170., y + 1., 122., 38.),
-                "server",
-                if mirror { "BMCLAPI" } else { "官方源" },
-                "下载源",
-                Tone::Plain,
+            Action::Remove | Action::Rename => self.can_move_instance(item),
+            _ => true,
+        }
+    }
+
+    // 右键、快捷键和详情区共用同一组前置条件，始终以触发操作的实例为目标。
+    fn perform(&mut self, item: &Instance, action: Action) {
+        if !self.allowed(item, action) {
+            return;
+        }
+        self.leave_transfer();
+        // 目录、日志和设置都可以在当前页面打开，避免意外清掉正在浏览的模组详情。
+        let change = self.current != item.id;
+        if matches!(
+            action,
+            Action::Select | Action::Launch | Action::Mods | Action::Rename | Action::Remove
+        ) && change
+        {
+            self.select_instance(&item.id);
+        }
+        match action {
+            Action::Select
+                if matches!(self.page, Page::Mods(_)) && change && !self.in_use(&item.id) =>
+            {
+                self.open_mods(item)
+            }
+            Action::Select => self.switch(Page::Library),
+            Action::Launch if self.runs.contains_key(&item.id) => self.open_console(&item.id),
+            Action::Launch => {
+                self.switch(Page::Library);
+                let result = self.start_play(item.clone());
+                self.report(result);
+            }
+            Action::Mods if self.mods.as_ref().is_some_and(|work| work.id == item.id) => {
+                self.switch(Page::Mods(None))
+            }
+            Action::Mods => self.open_mods(item),
+            Action::Settings => self.open_settings(&item.id),
+            Action::Folder => self.folder(&item.game_dir()),
+            Action::Logs => self.open_console(&item.id),
+            Action::Rename => {
+                self.switch(Page::Library);
+                self.rename = Some((item.clone(), item.name.clone(), true));
+            }
+            Action::Repair => self.download(GameRequest::Repair(item.clone())),
+            Action::Export => self.export_mmc(item),
+            Action::Remove => {
+                self.switch(Page::Library);
+                self.remove = Some(item.clone());
+            }
+        }
+        self.ctx.request_repaint();
+    }
+
+    // 常用动作排在上半部，回收实例放在单独的危险操作区，仍需原有二次确认。
+    fn instance_menu(&self, ui: &mut Ui, item: &Instance, full: bool) -> Option<Action> {
+        ui.set_width(174.);
+        ui.spacing_mut().item_spacing.y = 2.;
+        let mut result = None;
+        for (op, key, name) in [
+            (Action::Launch, "play", "启动游戏"),
+            (Action::Mods, "mods", "模组管理"),
+            (Action::Settings, "settings", "实例设置"),
+            (Action::Logs, "terminal", "实时日志"),
+            (Action::Folder, "folder", "打开游戏目录"),
+            (Action::Rename, "edit", "重命名"),
+            (Action::Repair, "repair", "校验并修复"),
+            (Action::Export, "upload", "导出 MMC 整合包"),
+            (Action::Remove, "trash", "删除实例"),
+        ] {
+            if !full
+                && !matches!(
+                    op,
+                    Action::Rename | Action::Repair | Action::Export | Action::Remove
+                )
+            {
+                continue;
+            }
+            if op == Action::Remove || (full && op == Action::Rename) {
+                ui.separator();
+            }
+            let (key, name) = if op == Action::Launch && self.runs.contains_key(&item.id) {
+                ("terminal", "查看运行日志")
+            } else {
+                (key, name)
+            };
+            if op == Action::Logs && self.runs.contains_key(&item.id) {
+                continue;
+            }
+            let allowed = self.allowed(item, op);
+            let (area, r) = ui.allocate_exact_size(
+                vec2(ui.available_width(), 31.),
+                if allowed {
+                    Sense::click()
+                } else {
+                    Sense::hover()
+                },
             );
-            Popup::menu(&select).show(|ui| {
-                for (flag, label) in [
-                    (true, "BMCLAPI 优先，失败回退官方"),
-                    (false, "仅使用官方源"),
-                ] {
-                    if ui.selectable_label(mirror == flag, label).clicked() {
-                        ui.close();
-                        if flag != mirror {
-                            let result = self.lib.set_mirror(flag);
-                            if self.report(result).is_some() {
-                                self.leave_transfer();
-                                self.fetch();
-                            }
-                        }
-                    }
-                }
-            });
-        } else {
+            let focus = allowed && (r.hovered() || r.has_focus());
+            let danger = op == Action::Remove;
+            row_highlight(
+                ui,
+                area,
+                focus,
+                if danger {
+                    Color32::from_rgb(80, 43, 48)
+                } else {
+                    HOVER
+                },
+            );
+            let color = if !allowed {
+                MUTED.gamma_multiply(0.6)
+            } else if danger {
+                ERROR
+            } else {
+                TEXT
+            };
+            glyph(
+                ui,
+                key,
+                centered(area.left_center() + vec2(16., 0.), 16.),
+                color,
+            );
             line(
                 ui,
-                rect(x + 1., y, 200., 40.),
-                "我的实例",
-                20.,
+                rect(area.left() + 34., area.top(), area.width() - 38., 31.),
+                name,
+                14.,
+                false,
+                color,
+                Align::Min,
+            );
+            if op == Action::Rename {
+                line(ui, area.shrink(9.), "F2", 12., false, MUTED, Align::Max);
+            }
+            // 导出包含作者的模组配置，给分享前的隐私核对留出明确提示。
+            let r = if allowed && op == Action::Export {
+                r.on_hover_text("导出模组、资源和配置，不含存档。分享前请检查配置中的个人信息。")
+            } else {
+                r
+            };
+            if !allowed {
+                r.on_hover_text("实例或相关任务正在使用中");
+            } else if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                result = Some(op);
+                ui.close();
+            }
+        }
+        result
+    }
+
+    /// 常驻索引与右侧工作区在同一帧完成选择，切换后所有动作立即引用新目标。
+    pub(super) fn library_layout(&mut self, ui: &mut Ui, area: Rect) -> Rect {
+        if self.library_keys(ui) && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
+            self.switch(Page::Vanilla);
+        }
+        // 浏览详情时把实例名称占用的空间交给正文。返回目录后沿用原筛选和选中项。
+        let compact = self.compact_index(self.page, area.width());
+        let width = if compact {
+            60.
+        } else {
+            if area.width() < 952. {
+                218.
+            } else {
+                (area.width() * 0.245).min(area.width() - 730.).min(306.)
+            }
+        };
+        let side = rect(area.left(), area.top() + 52., width, area.height() - 52.);
+        let mut pane = ui.new_child(UiBuilder::new().id_salt("instance-sidebar").max_rect(side));
+        pane.shrink_clip_rect(side);
+        pane.painter().rect_filled(side, 0, SURFACE);
+        pane.painter().vline(
+            side.right() - 0.5,
+            side.y_range(),
+            Stroke::new(1.0_f32, DIVIDER),
+        );
+        self.instance_index(&mut pane, side, compact);
+        Rect::from_min_max(pos2(side.right(), area.top()), area.max)
+    }
+
+    fn instance_index(&mut self, ui: &mut Ui, side: Rect, compact: bool) {
+        let (x, y, w) = (side.left() + 14., side.top() + 13., side.width() - 28.);
+        let library = self.page == Page::Library;
+        let keys = library && self.library_keys(ui);
+        let (list, submit) = if compact {
+            (side.shrink2(vec2(6., 10.)), false)
+        } else {
+            let caption = format!("我的实例   {}", self.lib.instances.len());
+            line(
+                ui,
+                rect(x + 3., y, w - 75., 30.),
+                &caption,
+                15.,
                 true,
                 TEXT,
                 Align::Min,
             );
-        }
-        let end = right - if catalog { 180. } else { 48. };
-        let width = (end - x - 200.).clamp(154., 225.);
-        let search_rect = rect(end - width, y + 1., width, 38.);
-        let input = if catalog {
-            search(
+            let sort = btn(
                 ui,
-                search_rect,
-                "version-search",
-                &mut self.catalog.filter,
-                "搜索版本",
-            )
-        } else {
-            search(
+                rect(x + w - 62., y, 30., 30.),
+                "sort",
+                "",
+                "排序",
+                Tone::Tab,
+            );
+            Popup::menu(&sort).show(|ui| {
+                ui.set_min_width(125.);
+                for (n, title) in ["默认顺序", "名称", "游戏时长", "运行中优先"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if ui
+                        .selectable_label(self.sidebar.order == n, title)
+                        .clicked()
+                    {
+                        self.sidebar.order = n;
+                        self.sidebar.reveal = true;
+                        ui.close();
+                    }
+                }
+            });
+            if btn(
                 ui,
-                search_rect,
-                "library-search",
-                &mut self.filter,
-                "搜索实例",
+                rect(x + w - 30., y, 30., 30.),
+                "refresh",
+                "",
+                "刷新实例  F5",
+                Tone::Tab,
             )
-        };
-        if input.changed() {
-            self.leave_transfer();
-            if catalog {
-                self.catalog.selected.clear();
-            } else if self.filter.is_empty() {
-                // 搜索期间选中的第一条结果没有写入配置，清空后恢复原来的实例。
-                self.current = self.lib.default_instance_id().to_owned();
-            }
-            self.catalog.reset_scroll = true;
-        }
-        if btn(
-            ui,
-            rect(right - 38., y + 1., 38., 38.),
-            "refresh",
-            "",
-            "刷新列表",
-            Tone::Plain,
-        )
-        .clicked()
-        {
-            self.leave_transfer();
-            if catalog {
-                self.fetch();
-            } else {
+            .clicked()
+                || (keys && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5)))
+            {
                 let result = self.lib.scan();
                 if self.report(result).is_some() {
                     self.instances_changed();
+                    // 网络恢复后可以直接刷新，已缓存的图片继续从本地读取。
+                    self.covers.refresh();
+                    self.sidebar.reveal = true;
+                }
+            }
+            let edit = search_field(
+                ui,
+                rect(x, y + 39., w, 34.),
+                "library-search",
+                &mut self.filter,
+                "搜索实例、版本",
+                library,
+            );
+            if edit.changed() {
+                self.sidebar.reveal = true;
+            }
+            let submit = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+            let display = self.time_display(Some(&self.current));
+            let footer = if display.show_total && self.lib.instances.len() > 1 {
+                48.
+            } else {
+                10.
+            };
+            let list = Rect::from_min_max(
+                pos2(x - 4., y + 85.),
+                pos2(x + w + 4., side.bottom() - footer),
+            );
+            if footer > 10. {
+                let sum = self
+                    .lib
+                    .instances
+                    .iter()
+                    .fold(0_u64, |n, v| n.saturating_add(self.seconds(&v.id)));
+                ui.painter()
+                    .hline(x..=x + w, list.bottom() + 2., Stroke::new(1.0_f32, DIVIDER));
+                clock_label(
+                    ui,
+                    rect(x + 4., list.bottom() + 3., w - 8., 43.),
+                    "",
+                    &format!("总时长   {}", time_label(sum, display.hours_only)),
+                    "所有实例的游戏总时长",
+                    MUTED,
+                );
+            }
+            (list, submit)
+        };
+        // 筛选只改变可见行。真正选中或双击后才切换实例，不让搜索隐式改动启动目标。
+        let needle = if compact {
+            String::new()
+        } else {
+            self.filter.trim().to_lowercase()
+        };
+        let mut items: Vec<_> = self
+            .lib
+            .instances
+            .iter()
+            .filter(|v| {
+                needle.is_empty()
+                    || v.label().to_lowercase().contains(&needle)
+                    || v.version.to_lowercase().contains(&needle)
+                    || loader_title(&v.loader).to_lowercase().contains(&needle)
+                    || v.loader_version.to_lowercase().contains(&needle)
+            })
+            .collect();
+        match self.sidebar.order {
+            1 => items.sort_by_cached_key(|v| v.label().to_lowercase()),
+            2 => items.sort_by_cached_key(|v| std::cmp::Reverse(self.seconds(&v.id))),
+            3 => items.sort_by_key(|v| !self.in_use(&v.id)),
+            _ => {}
+        }
+        if items.is_empty() {
+            if compact {
+                return;
+            }
+            line(
+                ui,
+                rect(x, list.top() + 12., w, 30.),
+                if self.lib.instances.is_empty() {
+                    "暂无实例"
+                } else {
+                    "没有匹配的实例"
+                },
+                14.,
+                false,
+                MUTED,
+                Align::Center,
+            );
+            return;
+        }
+        let index = items.iter().position(|v| v.id == self.current);
+        let mut chosen = None;
+        if submit {
+            chosen = Some((0, Action::Select));
+        }
+        if keys && !submit {
+            let delta = ui.input_mut(|i| {
+                i.consume_key(Modifiers::NONE, Key::ArrowDown) as i32
+                    - i.consume_key(Modifiers::NONE, Key::ArrowUp) as i32
+            });
+            if delta != 0 {
+                let next = index.map_or(0, |n| {
+                    n.saturating_add_signed(delta as isize).min(items.len() - 1)
+                });
+                self.sidebar.reveal = true;
+                chosen = Some((next, Action::Select));
+            } else if let Some(n) = index {
+                if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F2)) {
+                    chosen = Some((n, Action::Rename));
+                } else if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+                    chosen = Some((n, Action::Launch));
                 }
             }
         }
-        input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter))
+        let mut nested = ui.new_child(UiBuilder::new().max_rect(list).id_salt("index-rows"));
+        nested.spacing_mut().item_spacing.y = 0.;
+        let mut scroll = ScrollArea::vertical().auto_shrink([false, false]);
+        if std::mem::take(&mut self.sidebar.reveal) {
+            let target = chosen.map(|(n, _)| n).or(index).unwrap_or(0);
+            scroll = scroll
+                .vertical_scroll_offset((target as f32 * 60. + 30. - list.height() * 0.5).max(0.));
+        }
+        let mut last_click = None;
+        scroll.show_rows(&mut nested, 60., items.len(), |ui, range| {
+            for n in range {
+                let item = items[n];
+                let (_, slot) = ui.allocate_space(vec2(ui.available_width(), 60.));
+                let row = slot.shrink2(vec2(1., 2.));
+                let r = hit(ui, row, ("instance", &item.id), "");
+                let selected = index == Some(n);
+                let active = self.in_use(&item.id);
+                row_highlight(
+                    ui,
+                    row,
+                    r.hovered() || selected,
+                    if selected { SELECTED } else { HOVER },
+                );
+                let icon = centered(
+                    if compact {
+                        row.center() - vec2(0., 6.)
+                    } else {
+                        row.left_center() + vec2(26., 0.)
+                    },
+                    if compact { 23. } else { 31. },
+                );
+                glyph(
+                    ui,
+                    match item.loader.as_str() {
+                        "forge" => "loader-forge",
+                        "liteloader" => "mods",
+                        "neoforge" => "loader-neoforge",
+                        "quilt" => "loader-quilt",
+                        "fabric" => "loader-fabric",
+                        _ => "release",
+                    },
+                    icon,
+                    TEXT,
+                );
+                let truncated = if compact {
+                    // 同加载器仍可按版本区分，完整名称与版本在悬停时显示。
+                    line(
+                        ui,
+                        rect(row.left(), row.bottom() - 19., row.width(), 17.),
+                        &item.version,
+                        12.,
+                        false,
+                        if selected { MINT } else { MUTED },
+                        Align::Center,
+                    );
+                    true
+                } else {
+                    let left = row.left() + 51.;
+                    let width = row.right() - left - 24.;
+                    let measured = line(
+                        ui,
+                        rect(left, row.top() + 7., width, 21.),
+                        item.label(),
+                        14.,
+                        selected,
+                        if selected { MINT } else { TEXT },
+                        Align::Min,
+                    );
+                    let label = if item.extra_lite.is_some() {
+                        "Forge + LiteLoader"
+                    } else {
+                        loader_title(&item.loader)
+                    };
+                    let details = if item.label().contains(&item.version) {
+                        label.to_owned()
+                    } else {
+                        format!("{}  ·  {}", item.version, label)
+                    };
+                    line(
+                        ui,
+                        rect(left, row.top() + 28., width + 10., 20.),
+                        &details,
+                        12.,
+                        false,
+                        MUTED,
+                        Align::Min,
+                    );
+                    if active {
+                        ui.painter()
+                            .circle_filled(row.right_center() - vec2(14., 0.), 3.5, MINT);
+                    } else if selected {
+                        glyph(
+                            ui,
+                            "forward",
+                            centered(row.right_center() - vec2(14., 0.), 14.),
+                            MINT,
+                        );
+                    }
+                    measured >= width - 5.
+                };
+                if r.clicked() {
+                    let now = ui.input(|i| i.time);
+                    let same_row = self.sidebar.last_click.is_some_and(|(id, at)| {
+                        id == r.id
+                            && now - at
+                                <= ui.ctx().options(|o| o.input_options.max_double_click_delay)
+                    });
+                    // 只有实例库中同一行的连续两次点击可以启动，管理页不会因切换实例意外运行游戏。
+                    let launch = library && selected && same_row && r.double_clicked();
+                    last_click = if library && !launch {
+                        Some((r.id, now))
+                    } else {
+                        None
+                    };
+                    chosen = Some((
+                        n,
+                        if launch {
+                            Action::Launch
+                        } else {
+                            Action::Select
+                        },
+                    ));
+                }
+                r.context_menu(|ui| {
+                    if let Some(op) = self.instance_menu(ui, item, true) {
+                        chosen = Some((n, op));
+                    }
+                });
+                if truncated || active {
+                    let status = self.runs.get(&item.id).map_or("", |p| p.label());
+                    r.on_hover_text(format!(
+                        "{}
+{}  {}  {}",
+                        item.label(),
+                        item.version,
+                        loader_title(&item.loader),
+                        status
+                    ));
+                }
+            }
+        });
+        if ui.input(|i| i.pointer.any_click()) {
+            self.sidebar.last_click = last_click;
+        }
+        if let Some((n, op)) = chosen {
+            let item = items[n].clone();
+            self.perform(&item, op);
+        }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn hero(
-        &mut self,
-        ui: &mut Ui,
-        area: Rect,
-        catalog: bool,
-        fresh: bool,
-        row: Option<&Row>,
-        item: Option<Instance>,
-        enter: bool,
-    ) {
-        let x = area.left() + 44.;
-        let top = if catalog { 123. } else { 77. };
-        let y = area.top() + top + ((area.height() - top - 24. - 146.) * 0.5).max(0.);
-        let span = (area.width() * 0.535).clamp(340., 880.);
-        let (name, detail, command, icon, enabled) = if fresh {
-            (
+    pub(super) fn home(&mut self, ui: &mut Ui, area: Rect) {
+        // 顶栏与下载状态栏各自占用固定高度。小窗先压缩风景区，常用动作整行保留。
+        let pad = if area.height() < 590. { 16. } else { 22. };
+        let view = Rect::from_min_max(area.min + vec2(pad, 52. + pad), area.max - Vec2::splat(pad));
+        let Some(item) = self.lib.instance(&self.current).cloned() else {
+            scene(ui, "valley", view);
+            let x = view.left() + 30.;
+            let y = view.center().y - 45.;
+            line(
+                ui,
+                rect(x, y, view.width() - 60., 40.),
                 "创建第一个实例",
-                "Minecraft Java 版".to_owned(),
-                "添加实例",
-                "add",
+                30.,
                 true,
+                TEXT,
+                Align::Min,
+            );
+            if btn(
+                ui,
+                rect(x, y + 56., 128., 39.),
+                "add",
+                "添加实例",
+                "",
+                Tone::Primary,
             )
-        } else if catalog {
-            (
-                row.map_or("Minecraft", |r| r.name.as_str()),
-                "Minecraft Java 版".to_owned(),
-                "安装游戏",
-                "download",
-                row.is_some() && self.transfer.is_none(),
-            )
-        } else if let Some(inst) = &item {
-            let mut detail = if inst.name.contains(&inst.version) {
-                "Java 版".to_owned()
-            } else {
-                format!("Minecraft   /   {}", inst.version)
-            };
-            if !inst.loader.is_empty() {
-                detail.push_str(&format!(
-                    "   /   {} {}",
-                    loader_title(&inst.loader),
-                    inst.loader_version
-                ));
-            }
-            let command = if let Some(play) = self.runs.get(&inst.id) {
-                play.label()
-            } else if self.lib.accounts.first().is_some_and(Account::offline) {
-                "离线启动"
-            } else {
-                "启动游戏"
-            };
-            (inst.label(), detail, command, "play", self.can_launch(inst))
-        } else {
-            ("Minecraft", "Java 版".to_owned(), "启动游戏", "play", false)
-        };
-        for (key, box_, value, size, color) in [
-            (
-                "detail",
-                rect(x, y, span, 23.),
-                detail.as_str(),
-                14.,
-                Color32::from_rgb(225, 233, 235),
-            ),
-            (
-                "title",
-                rect(x, y + 26., span, 53.),
-                name,
-                38.,
-                Color32::WHITE,
-            ),
-        ] {
-            let width = line(ui, box_, value, size, true, color, Align::Min);
-            if width >= span - 20. {
-                ui.interact(box_, ui.id().with(key), Sense::hover())
-                    .on_hover_text(value);
-            }
-        }
-        let buttons = y + 97.;
-        let mut controls = ui.new_child(UiBuilder::new().max_rect(area).id_salt("actions"));
-        if !enabled {
-            controls.disable();
-        }
-        let action = btn(
-            &controls,
-            rect(x, buttons, 158., 49.),
-            icon,
-            command,
-            "",
-            Tone::Primary,
-        );
-        // 运行期间主按钮改为状态指示，终端图标是唯一日志入口，双击或回车同样可查看。
-        if enter && let Some(inst) = item.as_ref().filter(|i| self.runs.contains_key(&i.id)) {
-            self.open_console(&inst.id);
-        } else if enabled && (action.clicked() || enter) {
-            if fresh {
-                self.switch(Page::Vanilla);
-            } else if let Some(row) = row.filter(|_| catalog) {
-                // 主按钮、回车和双击同走选择窗口。此时只请求兼容列表，尚未创建实例。
-                self.loader_picker = Some(loaders::Picker::new(&self.ctx, &row.id));
-            } else if let Some(inst) = &item {
-                let result = self.start_play(inst.clone());
-                self.report(result);
-            }
-        }
-        if let Some(inst) = item {
-            for (n, (key, tip)) in [
-                ("mods", "管理与下载模组"),
-                ("terminal", "实时日志"),
-                ("settings", "实例设置"),
-                ("folder", "打开游戏目录"),
-                ("edit", "重命名实例"),
-                ("repair", "校验并修复游戏文件"),
-                ("trash", "删除实例"),
-            ]
-            .into_iter()
-            .enumerate()
+            .clicked()
             {
-                let box_ = rect(x + 167. + n as f32 * 56., buttons + 1., 47., 47.);
-                let mut controls =
-                    ui.new_child(UiBuilder::new().max_rect(box_).id_salt(("tool", key)));
-                if (key == "repair" && !self.can_repair(&inst))
-                    || (matches!(key, "trash" | "edit") && !self.can_move_instance(&inst))
-                    || (key == "mods" && self.in_use(&inst.id))
-                {
-                    controls.disable();
-                }
-                if !btn(&controls, box_, key, "", tip, Tone::Glass).clicked() {
-                    continue;
-                }
+                self.switch(Page::Vanilla);
+            }
+            if btn(
+                ui,
+                rect(x + 140., y + 56., 116., 39.),
+                "folderAdd",
+                "导入实例",
+                "选择整合包 ZIP 或 MMC 实例配置，也可直接拖入实例目录",
+                Tone::Glass,
+            )
+            .clicked()
+            {
+                self.choose_pack();
+            }
+            return;
+        };
+        let tight = view.height() < 500.;
+        let bottom = if tight { 178. } else { 218. };
+        let controls = if tight { 56. } else { 68. };
+        let cover = rect(
+            view.left(),
+            view.top(),
+            view.width(),
+            (view.height() - bottom - controls).min(440.),
+        );
+        self.instance_cover(ui, cover, &item);
+        let tools = rect(cover.left(), cover.bottom(), cover.width(), controls);
+        // 模组和实例设置保持在第一层，日志、目录与低频操作不挤占启动按钮。
+        let gap = 8.;
+        let width = (tools.width() - 36. - gap * 4.) / 4.;
+        let h = if tight { 34. } else { 38. };
+        let y = tools.center().y - h * 0.5;
+        for (n, (op, key, title)) in [
+            (Action::Mods, "mods", "模组管理"),
+            (Action::Settings, "settings", "实例设置"),
+            (Action::Logs, "terminal", "实时日志"),
+            (Action::Folder, "folder", "游戏目录"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let zone = rect(tools.left() + (width + gap) * n as f32, y, width, h);
+            let mut child = ui.new_child(
+                UiBuilder::new()
+                    .id_salt(("instance-action", key))
+                    .max_rect(zone),
+            );
+            if !self.allowed(&item, op) {
+                child.disable();
+            }
+            if btn(&child, zone, key, title, "", Tone::Plain)
+                .on_disabled_hover_text("请先关闭正在运行的实例")
+                .clicked()
+            {
+                self.perform(&item, op);
+            }
+        }
+        let extra = btn(
+            ui,
+            rect(view.right() - 36., y, 36., h),
+            "more",
+            "",
+            "更多实例操作",
+            Tone::Plain,
+        );
+        Popup::menu(&extra).show(|ui| {
+            if let Some(action) = self.instance_menu(ui, &item, false) {
+                self.perform(&item, action);
+            }
+        });
+        // 文件入口与运行配置共用基线，一边直接定位目录，另一边直达设置页。
+        let region = rect(view.left(), tools.bottom() + 2., view.width(), bottom - 2.);
+        let split = region.center().x;
+        let left = rect(
+            region.left(),
+            region.top(),
+            region.width() * 0.5 - 12.,
+            region.height(),
+        );
+        let right = rect(
+            split + 12.,
+            region.top(),
+            region.width() * 0.5 - 12.,
+            region.height(),
+        );
+        self.environment(ui, left, &item);
+        self.shortcuts(ui, right, &item);
+    }
+
+    fn instance_cover(&mut self, ui: &mut Ui, area: Rect, item: &Instance) {
+        // 展示真实版本和加载器。长名称在编辑图标前截断，悬停可看全名。
+        self.covers.show(ui, area, item);
+        let pad = if area.width() < 600. { 18. } else { 25. };
+        let x = area.left() + pad;
+        let launch = rect(
+            area.right() - pad - 128.,
+            area.bottom() - pad - 44.,
+            128.,
+            44.,
+        );
+        let span = launch.left() - x - 22.;
+        let title = rect(x, area.bottom() - pad - 62., span - 34., 36.);
+        let width = line(
+            ui,
+            title,
+            item.label(),
+            if area.width() < 600. { 25. } else { 32. },
+            true,
+            TEXT,
+            Align::Min,
+        );
+        ui.interact(title, ui.id().with("full-title"), Sense::hover())
+            .on_hover_text(item.label());
+        let edit = rect(x + width + 3., title.center().y - 14., 28., 28.);
+        if self.can_move_instance(item)
+            && btn(ui, edit, "edit", "", "重命名  F2", Tone::Tab).clicked()
+        {
+            self.perform(item, Action::Rename);
+        }
+        let mut label = if item.label().contains(&item.version) {
+            format!("{} {}", loader_title(&item.loader), item.loader_version)
+        } else {
+            format!(
+                "Minecraft {}   /   {} {}",
+                item.version,
+                loader_title(&item.loader),
+                item.loader_version
+            )
+        };
+        if let Some(build) = &item.extra_lite {
+            label.push_str(&format!(" + LiteLoader {build}"));
+        }
+        let meta = rect(x, area.bottom() - pad - 21., span, 22.);
+        line(
+            ui,
+            meta,
+            &label,
+            14.,
+            false,
+            Color32::from_rgb(211, 225, 231),
+            Align::Min,
+        );
+        ui.interact(meta, ui.id().with("mc-detail"), Sense::hover())
+            .on_hover_text(label);
+        let display = self.time_display(Some(&item.id));
+        if display.show_time || (display.show_total && self.lib.instances.len() == 1) {
+            let value = time_label(self.seconds(&item.id), display.hours_only);
+            let w = ui
+                .painter()
+                .layout_no_wrap(value.clone(), face(13., false), TEXT)
+                .size()
+                .x
+                + 43.;
+            let chip = rect(area.left() + 16., area.top() + 15., w, 26.);
+            ui.painter()
+                .rect_filled(chip, 7, Color32::from_black_alpha(150));
+            clock_label(
+                ui,
+                chip.shrink2(vec2(9., 0.)),
+                &item.id,
+                &value,
+                "游戏时长",
+                TEXT,
+            );
+        }
+        // 启动中或运行中，主入口转向这个实例的实时日志，避免误启动第二个进程。
+        let (key, text, tip) = if let Some(play) = self.runs.get(&item.id) {
+            ("terminal", play.label(), "查看实时日志")
+        } else if self.lib.accounts.first().is_some_and(Account::offline) {
+            ("play", "离线启动", "启动游戏  Enter")
+        } else {
+            ("play", "启动游戏", "启动游戏  Enter")
+        };
+        let mut child = ui.new_child(UiBuilder::new().max_rect(launch).id_salt("launch-instance"));
+        if !self.allowed(item, Action::Launch) {
+            child.disable();
+        }
+        if btn(&child, launch, key, text, tip, Tone::Primary)
+            .on_disabled_hover_text("实例或相关任务正在使用中")
+            .clicked()
+        {
+            self.perform(item, Action::Launch);
+        }
+    }
+
+    fn environment(&mut self, ui: &mut Ui, area: Rect, item: &Instance) {
+        line(
+            ui,
+            rect(area.left(), area.top(), area.width(), 30.),
+            "运行配置",
+            16.,
+            true,
+            TEXT,
+            Align::Min,
+        );
+        let java = self.lib.preferred(&item.id);
+        let path = java.as_deref().map(|p| p.display().to_string());
+        let runtime = java
+            .as_deref()
+            .map(|p| {
+                p.parent()
+                    .and_then(Path::parent)
+                    .and_then(Path::file_name)
+                    .and_then(|x| x.to_str())
+                    .unwrap_or("指定路径")
+            })
+            .unwrap_or("自动选择");
+        // 未指定内存时明确显示自动分配。读取失败保留进入修正页面的入口。
+        let heap = match self
+            .lib
+            .jvm(&item.id)
+            .and_then(|j| self.lib.jvm("").map(|global| j.effective(&global)))
+        {
+            Ok(options) => match options.memory.unwrap_or_default().maximum_mib {
+                0 => "自动分配".to_owned(),
+                n if n % 1024 == 0 => format!("{} GiB", n / 1024),
+                n => format!("{n} MiB"),
+            },
+            Err(_) => "检查配置".to_owned(),
+        };
+        let global = self.lib.global();
+        let local = self.lib.game_overrides(&item.id);
+        let screen = if local.and_then(|o| o.maximize).unwrap_or(global.maximize) {
+            "最大化".into()
+        } else {
+            format!(
+                "{} × {}",
+                local.and_then(|o| o.width).unwrap_or(global.width),
+                local.and_then(|o| o.height).unwrap_or(global.height)
+            )
+        };
+        let panel = Rect::from_min_max(area.min + vec2(0., 38.), area.max);
+        ui.painter().rect_filled(panel, 10, SURFACE);
+        let h = panel.height() / 3.;
+        for (i, (key, title, text)) in [
+            ("java", "Java", runtime),
+            ("memory", "内存上限", heap.as_str()),
+            ("screen", "游戏窗口", screen.as_str()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let row = rect(
+                panel.left() + 3.,
+                panel.top() + i as f32 * h,
+                panel.width() - 6.,
+                h,
+            );
+            let tip = if i == 0 {
+                path.as_deref().unwrap_or("选择 Java")
+            } else {
+                title
+            };
+            let r = hit(ui, row, ("runtime", key), tip);
+            if i > 0 {
+                ui.painter().hline(
+                    row.left() + 12. ..=row.right() - 12.,
+                    row.top(),
+                    Stroke::new(1.0_f32, DIVIDER),
+                );
+            }
+            row_highlight(ui, row.shrink(2.), r.hovered() || r.has_focus(), HOVER);
+            glyph(
+                ui,
+                key,
+                centered(row.left_center() + vec2(21., 0.), 17.),
+                MUTED,
+            );
+            line(
+                ui,
+                rect(row.left() + 40., row.top(), 62., h),
+                title,
+                14.,
+                false,
+                TEXT,
+                Align::Min,
+            );
+            line(
+                ui,
+                rect(row.left() + 105., row.top(), row.width() - 138., h),
+                text,
+                13.,
+                false,
+                if r.hovered() { MINT } else { MUTED },
+                Align::Max,
+            );
+            glyph(
+                ui,
+                "forward",
+                centered(row.right_center() - vec2(17., 0.), 14.),
+                MUTED,
+            );
+            if r.clicked() {
                 self.leave_transfer();
-                match key {
-                    "mods" => self.open_mods(&inst),
-                    "terminal" => self.open_console(&inst.id),
-                    "trash" => self.remove = Some(inst.clone()),
-                    "settings" => self.open_settings(&inst.id),
-                    "folder" => self.folder(&inst.game_dir()),
-                    "edit" => self.rename = Some((inst.clone(), inst.name.clone(), true)),
-                    "repair" => self.download(GameRequest::Repair(inst.clone())),
-                    _ => unreachable!(),
-                }
+                use crate::settings::Page as SettingsPage;
+                let target = [SettingsPage::Java, SettingsPage::Jvm, SettingsPage::Game][i];
+                let result = self
+                    .settings
+                    .open_page(&self.ctx, &self.lib, &item.id, target);
+                self.report(result);
             }
         }
     }
@@ -476,10 +1294,19 @@ impl Launcher {
         }
     }
 
-    fn shortcuts(&mut self, ui: &Ui, area: Rect, inst: &Instance) {
-        // 单实例时不重复列出同一名称，只保留四个最常用的本机路径。
-        let width = area.width() / 4.;
-        for (index, (key, name, dir)) in [
+    fn shortcuts(&mut self, ui: &mut Ui, area: Rect, inst: &Instance) {
+        line(
+            ui,
+            rect(area.left(), area.top(), area.width(), 30.),
+            "快捷目录",
+            16.,
+            true,
+            TEXT,
+            Align::Min,
+        );
+        let panel = Rect::from_min_max(area.min + vec2(0., 38.), area.max);
+        let size = (panel.size() - Vec2::splat(8.)) * 0.5;
+        for (n, (key, title, dir)) in [
             ("world", "存档", "saves"),
             ("chest", "资源包", "resourcepacks"),
             ("camera", "截图", "screenshots"),
@@ -488,134 +1315,125 @@ impl Launcher {
         .into_iter()
         .enumerate()
         {
-            let center = pos2(
-                area.left() + width * (index as f32 + 0.5),
-                area.center().y - 6.,
+            let zone = Rect::from_min_size(
+                panel.min
+                    + vec2(
+                        (n % 2) as f32 * (size.x + 8.),
+                        (n / 2) as f32 * (size.y + 8.),
+                    ),
+                size,
             );
-            let box_ = Rect::from_center_size(center, vec2(width - 12., 66.));
-            if index != 0 {
-                ui.painter().rect_filled(
-                    rect(box_.left() - 6., center.y - 14., 1., 29.),
-                    0,
-                    Color32::from_white_alpha(48),
-                );
-            }
-            let r = hit(ui, box_, ("shortcut", key), &format!("打开{name}目录"));
-            if r.hovered() {
-                ui.painter().rect_filled(box_, 12, HOVER);
-            }
-            let text = ui
-                .painter()
-                .layout_no_wrap(name.into(), face(15., false), TEXT);
-            let start = center.x - (50. + text.size().x) * 0.5;
-            glyph(ui, key, centered(pos2(start + 18., center.y), 37.), TEXT);
-            ui.painter().galley(
-                pos2(start + 50., center.y - text.size().y * 0.5),
-                text,
+            let path = inst.game_dir().join(dir);
+            let r = hit(ui, zone, ("shortcut", key), &path.display().to_string());
+            let active = r.hovered() || r.has_focus();
+            ui.painter()
+                .rect_filled(zone, 10, if active { HOVER } else { SURFACE });
+            let icon = if size.x < 135. { 26. } else { 33. };
+            glyph(
+                ui,
+                key,
+                centered(zone.left_center() + vec2(icon * 0.5 + 13., 0.), icon),
                 TEXT,
             );
+            line(
+                ui,
+                rect(
+                    zone.left() + icon + 22.,
+                    zone.top(),
+                    size.x - icon - 28.,
+                    size.y,
+                ),
+                title,
+                14.,
+                false,
+                TEXT,
+                Align::Min,
+            );
+            if active && size.x > 140. {
+                glyph(
+                    ui,
+                    "open",
+                    centered(zone.right_top() + vec2(-15., 15.), 14.),
+                    MINT,
+                );
+            }
             if r.clicked() {
-                self.folder(&inst.game_dir().join(dir));
+                self.folder(&path);
             }
         }
     }
 }
 
-fn row_list(
-    ui: &mut Ui,
-    area: Rect,
-    rows: &[Row],
-    index: usize,
-    catalog: bool,
-    reset: bool,
-) -> (usize, bool) {
-    let mut result = (index, false);
-    let mut list = ui.new_child(
-        UiBuilder::new()
-            .max_rect(area)
-            .id_salt(("game-list", catalog)),
-    );
-    list.spacing_mut().item_spacing.y = 0.;
-    let mut scroll = ScrollArea::vertical().auto_shrink([false, false]);
-    if reset {
-        scroll =
-            scroll.vertical_scroll_offset((index as f32 * 64. - area.height() * 0.5 + 32.).max(0.));
-    }
-    scroll.show_rows(&mut list, 64., rows.len(), |ui, range| {
-        for i in range {
-            let row = &rows[i];
-            let (box_, r) = ui.allocate_exact_size(vec2(ui.available_width(), 64.), Sense::click());
-            let box_ = box_.shrink2(vec2(2., 2.));
-            let selected = index == i;
-            if selected || r.hovered() {
-                ui.painter()
-                    .rect_filled(box_, 12, if selected { SELECTED } else { HOVER });
-            } else {
-                ui.painter().hline(
-                    box_.left() + 64. ..=box_.right() - 20.,
-                    box_.bottom(),
-                    Stroke::new(1.0_f32, Color32::from_white_alpha(18)),
-                );
-            }
-            if selected {
-                ui.painter().rect_filled(
-                    rect(box_.left() + 1., box_.center().y - 11., 3., 22.),
-                    2,
-                    MINT,
-                );
-                glyph(
-                    ui,
-                    "check",
-                    centered(box_.right_center() - vec2(29., 0.), 22.),
-                    MINT,
-                );
-            }
-            glyph(
-                ui,
-                if row.snapshot { "snapshot" } else { "release" },
-                rect(box_.left() + 17., box_.center().y - 17., 32., 35.),
-                TEXT,
-            );
-            let start = box_.left() + 67.;
-            let width = line(
-                ui,
-                rect(start, box_.top(), box_.width() - 371., 60.),
-                &row.name,
-                15.,
-                true,
-                TEXT,
-                Align::Min,
-            );
-            if row.latest || row.running.is_some() {
-                let badge = rect(start + width + 12., box_.center().y - 11., 47., 22.);
-                ui.painter()
-                    .rect_filled(badge, 6, Color32::from_rgb(48, 89, 88));
-                line(
-                    ui,
-                    badge,
-                    row.running.unwrap_or("最新"),
-                    12.,
-                    false,
-                    MINT,
-                    Align::Center,
-                );
-            }
-            line(
-                ui,
-                rect(box_.right() - 230., box_.top(), 165., 60.),
-                &row.detail,
-                13.,
-                false,
-                MUTED,
-                Align::Max,
-            );
-            if r.clicked() || r.double_clicked() {
-                // 键盘焦点在列表项上时直接启动该项，避免 Enter 只改变选中行。
-                let enter = r.has_focus() && ui.input(|input| input.key_pressed(Key::Enter));
-                result = (i, r.double_clicked() || enter);
-            }
-            r.on_hover_cursor(CursorIcon::PointingHand);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_sidebar_keeps_instance_target() -> Result<()> {
+        // 用独立离线库走真实命中流程，避免点击测试修改本机账号、设置和实例。
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path();
+        let mut lib = Library::open(root.to_owned())?;
+        lib.accounts.push(Account::local("Player")?);
+        for (name, version) in [("原版存档", "1.20.1"), ("模组测试", "1.21.1")] {
+            let folder = root.join("instances").join(name);
+            std::fs::create_dir_all(folder.join(".minecraft"))?;
+            crate::io::write_json(&folder.join("version.json"), &json!({"id":version}))?;
+            library::stage_instance(&folder, name, version)?;
         }
-    });
-    result
+        lib.scan()?;
+        let ctx = Context::default();
+        configure(&ctx);
+        let mut app = Launcher::new(ctx.clone(), lib, None);
+        app.select_instance("原版存档");
+        app.catalog.items = vec![json!({"id":"1.21.1","type":"release"})];
+        let frame = |app: &mut Launcher, click: Option<Pos2>| {
+            let mut input = RawInput {
+                screen_rect: Some(rect(0., 0., 790., 560.)),
+                ..Default::default()
+            };
+            if let Some(pos) = click {
+                input.events.push(Event::PointerMoved(pos));
+                for pressed in [true, false] {
+                    input.events.push(Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    });
+                }
+            }
+            let output = ctx.run(input, |ctx| app.frame(ctx));
+            output
+                .shapes
+                .into_iter()
+                .filter_map(|s| match s.shape {
+                    Shape::Text(t) => Some((
+                        t.galley.text().to_owned(),
+                        t.visual_bounding_rect().center(),
+                    )),
+                    _ => None,
+                })
+                .collect::<HashMap<_, _>>()
+        };
+        // 限定点击真实文字中心，避免测试在控件挤出屏幕或标题被意外截断时继续通过。
+        frame(&mut app, None);
+        let first = frame(&mut app, None);
+        frame(&mut app, Some(first["模组管理"]));
+        assert_eq!(app.page, Page::Mods(None));
+        let mods = frame(&mut app, None);
+        let target = mods["1.21.1"];
+        assert!(target.x < 60.);
+        frame(&mut app, Some(target));
+        assert_eq!(app.current, "模组测试");
+        assert!(app.runs.is_empty() && app.authorizing.is_none());
+        assert_eq!(app.mods.as_ref().map(|w| w.id.as_str()), Some("模组测试"));
+        let tools = frame(&mut app, None);
+        frame(&mut app, Some(tools["添加实例"]));
+        let catalog = frame(&mut app, None);
+        assert_eq!(app.page, Page::Vanilla);
+        assert!(catalog.contains_key("导入实例") && catalog.contains_key("正式版"));
+        assert_eq!(app.current, "模组测试");
+        Ok(())
+    }
 }

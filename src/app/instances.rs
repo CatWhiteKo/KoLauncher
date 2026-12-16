@@ -4,21 +4,24 @@ use std::sync::Arc;
 
 type LogLine = (u64, bool, Arc<str>);
 
-pub(super) struct LogView {
+pub(crate) struct LogView {
     pub id: String,
     filter: String,
     // 暂停只冻结读者的快照。后台持续排空管道，避免 Java 因输出过多卡住。
     frozen: Option<Vec<LogLine>>,
     follow: bool,
+    // 只过滤展示内容，切换后仍能恢复同一份原始日志。
+    issues_only: bool,
 }
 
 impl LogView {
-    pub(super) fn new(id: &str) -> Self {
+    pub(crate) fn new(id: &str) -> Self {
         Self {
             id: id.to_owned(),
             filter: String::new(),
             frozen: None,
             follow: true,
+            issues_only: false,
         }
     }
 }
@@ -27,6 +30,7 @@ impl Launcher {
     pub(super) fn can_move_instance(&self, item: &Instance) -> bool {
         // 改名与回收都会移动目录，不能与运行、校验、安装或仍可能写回的实例偏好并发。
         !self.in_use(&item.id)
+            && !self.covers.saving(item)
             && !self.settings.uses_instance(&item.id)
             && self
                 .transfer
@@ -47,22 +51,73 @@ impl Launcher {
         let mut cancel = false;
         let dialog = dialogs::modal("remove-instance").show(ctx, |ui| {
             ui.set_width(410.);
-            ui.horizontal(|ui| {
-                let (area, _) = ui.allocate_exact_size(Vec2::splat(24.), Sense::hover());
-                glyph(ui, "trash", area, ERROR);
-                ui.label(RichText::new("删除实例").font(face(19., true)));
-            });
+            dialogs::heading(ui, "trash", "删除实例", ERROR);
+            // 名称与目录用于辨认对象，悬停可核对完整路径，同名目录显示实际编号。
+            let (_, row) = ui.allocate_space(vec2(ui.available_width(), 54.));
+            ui.painter().rect_filled(row, 8, PANEL);
+            glyph(
+                ui,
+                "release",
+                centered(row.left_center() + vec2(26., 0.), 30.),
+                TEXT,
+            );
+            line(
+                ui,
+                rect(row.left() + 52., row.top() + 5., row.width() - 62., 23.),
+                item.label(),
+                16.,
+                true,
+                TEXT,
+                Align::Min,
+            );
+            line(
+                ui,
+                rect(row.left() + 52., row.top() + 28., row.width() - 62., 20.),
+                &format!("instances/{}", item.id),
+                13.,
+                false,
+                MUTED,
+                Align::Min,
+            );
+            ui.interact(row, ui.id().with("delete-target"), Sense::hover())
+                .on_hover_text(item.path.display().to_string());
+            ui.add(
+                Label::new(
+                    "存档、模组和配置将随整个实例移到系统回收站。其他实例和共享游戏文件不受影响。",
+                )
+                .wrap(),
+            );
             ui.add_space(6.);
-            // 显示实际路径以区分同名实例。确认只能由明确的回收按钮触发。
-            ui.add(Label::new(RichText::new(&item.name).font(face(17., true))).truncate()).on_hover_text(&item.name);
-            let path = item.path.display().to_string();
-            // 优先显示末级目录，即使父路径很长也能直接核对唯一标识。
-            ui.add(Label::new(RichText::new(format!("instances/{}", item.id)).color(MUTED)).truncate()).on_hover_text(path);
-            ui.add_space(8.);
-            ui.add(Label::new("整个实例目录（包括存档、模组和配置）将移到系统回收站。其他实例和共享游戏文件不受影响。").wrap());
-            ui.add_space(12.);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                accept = button(ui, "trash", "移到回收站", false).clicked();
+                // 危险操作使用独立的红色按钮，保留显式点击和关闭取消语义。
+                let (area, r) = ui.allocate_exact_size(vec2(128., 36.), Sense::click());
+                let r = r.on_hover_cursor(CursorIcon::PointingHand);
+                r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "移到回收站"));
+                ui.painter().rect_filled(
+                    area,
+                    8,
+                    if r.hovered() || r.has_focus() {
+                        Color32::from_rgb(178, 62, 61)
+                    } else {
+                        Color32::from_rgb(148, 48, 50)
+                    },
+                );
+                glyph(
+                    ui,
+                    "trash",
+                    centered(area.left_center() + vec2(22., 0.), 17.),
+                    TEXT,
+                );
+                line(
+                    ui,
+                    rect(area.left() + 34., area.top(), 86., area.height()),
+                    "移到回收站",
+                    14.,
+                    true,
+                    TEXT,
+                    Align::Center,
+                );
+                accept = r.clicked();
                 cancel = button(ui, "", "取消", false).clicked();
             });
         });
@@ -85,6 +140,9 @@ impl Launcher {
 
     pub(super) fn open_console(&mut self, id: &str) {
         self.log_view = Some(LogView::new(id));
+        // 已打开的日志窗口可能被设置窗口遮住。切换实例或显示崩溃日志时把同一浮窗移到最上层。
+        self.ctx
+            .move_to_top(LayerId::new(Order::Middle, Id::new("instance-console")));
     }
 
     pub(super) fn show_console(&mut self, ctx: &Context) {
@@ -97,19 +155,19 @@ impl Launcher {
             .id(Id::new("instance-console"))
             .open(&mut open)
             .collapsible(false)
-            .default_size(vec2(730., 405.))
+            .default_size(vec2(728., 402.))
             .min_size(vec2(570., 220.))
-            .default_pos(ctx.content_rect().center() - vec2(384., 256.))
+            .default_pos(ctx.content_rect().center() - vec2(376., 232.))
             .show(ctx, |ui| {
-                self.console_body(ui, &mut view);
+                self.console_body(ui, &mut view, false);
             });
         if open {
             self.log_view = Some(view);
         }
     }
 
-    fn console_body(&self, ui: &mut Ui, view: &mut LogView) {
-        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 38.), Sense::hover());
+    pub(crate) fn console_body(&self, ui: &mut Ui, view: &mut LogView, pinned: bool) {
+        let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::hover());
         let x = bar.left();
         let y = bar.top();
         let name = self
@@ -117,35 +175,46 @@ impl Launcher {
             .instance(&view.id)
             .map_or(view.id.as_str(), Instance::label);
         // 使用与实例库一致的标题和重名编号，避免重复展示目录名。
-        let choice = rect(x, y, 166., 38.);
-        let menu = btn(ui, choice, "", "", name, Tone::Plain);
-        line(
-            ui,
-            rect(x + 11., y, 123., 38.),
-            name,
-            14.,
-            true,
-            TEXT,
-            Align::Min,
-        );
-        glyph(
-            ui,
-            "down",
-            centered(choice.right_center() - vec2(18., 0.), 16.),
-            MUTED,
-        );
-        Popup::menu(&menu).show(|ui| {
-            ui.set_max_width(390.);
-            ScrollArea::vertical().max_height(245.).show(ui, |ui| {
-                for inst in &self.lib.instances {
-                    let label = inst.label();
-                    if ui.selectable_label(inst.id == view.id, label).clicked() {
-                        *view = LogView::new(&inst.id);
-                        ui.close();
+        // 实例窗口已经固定目标，省去重复的切换菜单，把横向空间交给日志搜索。
+        let width = if pinned {
+            0.
+        } else {
+            (bar.width() * 0.29).clamp(154., 270.)
+        };
+        let choice = rect(x, y, width, 34.);
+        if !pinned {
+            let menu = btn(ui, choice, "", "", name, Tone::Plain);
+            line(
+                ui,
+                rect(x + 11., y, width - 42., 34.),
+                name,
+                14.,
+                true,
+                TEXT,
+                Align::Min,
+            );
+            glyph(
+                ui,
+                "down",
+                centered(choice.right_center() - vec2(18., 0.), 16.),
+                MUTED,
+            );
+            Popup::menu(&menu).show(|ui| {
+                ui.set_max_width(390.);
+                ScrollArea::vertical().max_height(245.).show(ui, |ui| {
+                    for inst in &self.lib.instances {
+                        let label = inst.label();
+                        if ui
+                            .add(Button::selectable(inst.id == view.id, label))
+                            .clicked()
+                        {
+                            *view = LogView::new(&inst.id);
+                            ui.close();
+                        }
                     }
-                }
+                });
             });
-        });
+        }
         let run = self.runs.get(&view.id);
         let console = self.consoles.get(&view.id);
         let state = run.map_or(
@@ -158,7 +227,7 @@ impl Launcher {
         );
         line(
             ui,
-            rect(x + 172., y, 90., 38.),
+            rect(choice.right() + 4., y, 82., 34.),
             state,
             13.,
             false,
@@ -166,12 +235,12 @@ impl Launcher {
             Align::Center,
         );
         let right = bar.right();
-        let mut tools = right - 124.;
+        let mut tools = right - 112.;
         if let Some(play) = run.filter(|p| p.can_cancel()) {
-            tools -= 42.;
+            tools -= 38.;
             if btn(
                 ui,
-                rect(tools, y, 38., 38.),
+                rect(tools, y, 34., 34.),
                 "close",
                 "",
                 "取消启动",
@@ -184,7 +253,7 @@ impl Launcher {
         }
         let field = search(
             ui,
-            rect(x + 268., y, tools - x - 276., 38.),
+            rect(choice.right() + 90., y, tools - choice.right() - 97., 34.),
             "log-query",
             &mut view.filter,
             "筛选日志",
@@ -197,7 +266,7 @@ impl Launcher {
         };
         if btn(
             ui,
-            rect(right - 124., y, 38., 38.),
+            rect(right - 112., y, 34., 34.),
             key,
             "",
             tip,
@@ -213,7 +282,7 @@ impl Launcher {
         }
         if btn(
             ui,
-            rect(right - 38., y, 38., 38.),
+            rect(right - 34., y, 34., 34.),
             "trash",
             "",
             "清空内存日志",
@@ -233,13 +302,39 @@ impl Launcher {
             .as_ref()
             .cloned()
             .unwrap_or_else(|| console.map(game::Console::lines).unwrap_or_default());
+        // 关键字与级别筛选可以叠加，复制和显示使用同一结果，暂停期间也能筛查异常。
+        let (_, filters) = ui.allocate_space(vec2(ui.available_width(), 28.));
+        let toggle = btn(
+            ui,
+            rect(filters.left(), filters.top(), 114., 28.),
+            "notice",
+            "警告和错误",
+            "仅显示警告和错误",
+            if view.issues_only {
+                Tone::Active
+            } else {
+                Tone::Tab
+            },
+        );
+        if toggle.clicked() {
+            view.issues_only = !view.issues_only;
+            view.follow = true;
+        }
+        if view.issues_only {
+            lines.retain(|(_, stderr, value)| {
+                *stderr
+                    || value.contains("ERROR")
+                    || value.contains("FATAL")
+                    || value.contains("WARN")
+            });
+        }
         let term = view.filter.trim().to_lowercase();
         if !term.is_empty() {
             lines.retain(|(_, _, value)| value.to_lowercase().contains(&term));
         }
         if btn(
             ui,
-            rect(right - 81., y, 38., 38.),
+            rect(right - 73., y, 34., 34.),
             "copy",
             "",
             "复制筛选结果",
@@ -256,7 +351,20 @@ impl Launcher {
                     .join("\n"),
             );
         }
-        ui.add_space(4.);
+        let summary = if view.frozen.is_some() {
+            format!("已暂停    {} 行", lines.len())
+        } else {
+            format!("{} 行", lines.len())
+        };
+        line(
+            ui,
+            rect(filters.right() - 206., filters.top(), 200., 28.),
+            &summary,
+            13.,
+            false,
+            MUTED,
+            Align::Max,
+        );
         Frame::new()
             .fill(BG)
             .corner_radius(8)
@@ -264,7 +372,7 @@ impl Launcher {
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
                 if lines.is_empty() {
-                    let hint = if term.is_empty() {
+                    let hint = if term.is_empty() && !view.issues_only {
                         if console.is_some() {
                             "暂无输出"
                         } else {
@@ -279,17 +387,17 @@ impl Launcher {
                 // 虚拟滚动只绘制可见行，长行水平查看。用户向上滚动时暂停自动跟随。
                 ui.spacing_mut().item_spacing.y = 0.;
                 // horizontal 默认会采用按钮的最小高度，必须和虚拟列表的行距一致。
-                ui.spacing_mut().interact_size.y = 21.;
+                ui.spacing_mut().interact_size.y = 20.;
                 let mut scroll = ScrollArea::both()
                     .id_salt(("log", &view.id))
                     .auto_shrink([false, false])
                     .stick_to_bottom(true);
                 if std::mem::take(&mut view.follow) {
                     scroll = scroll.vertical_scroll_offset(
-                        (lines.len() as f32 * 21. - ui.available_height()).max(0.),
+                        (lines.len() as f32 * 20. - ui.available_height()).max(0.),
                     );
                 }
-                scroll.show_rows(ui, 21., lines.len(), |ui, range| {
+                scroll.show_rows(ui, 20., lines.len(), |ui, range| {
                     for i in range {
                         let (n, stderr, text) = &lines[i];
                         let color = if *stderr || text.contains("ERROR") || text.contains("FATAL") {
@@ -301,15 +409,17 @@ impl Launcher {
                         };
                         ui.push_id(n, |ui| {
                             ui.horizontal(|ui| {
-                                ui.set_height(21.);
+                                ui.set_height(20.);
                                 ui.add_sized(
-                                    [48., 21.],
+                                    [48., 20.],
                                     Label::new(RichText::new(n.to_string()).size(12.).color(MUTED)),
                                 );
                                 ui.add(
-                                    Label::new(RichText::new(text.as_ref()).size(13.).color(color))
-                                        .extend()
-                                        .selectable(true),
+                                    Label::new(
+                                        RichText::new(text.as_ref()).size(12.5).color(color),
+                                    )
+                                    .extend()
+                                    .selectable(true),
                                 );
                             });
                         });

@@ -62,7 +62,9 @@ pub fn repair_loader(
     let instances = checked_path(root, "instances", true)?;
     let instance = game_dir.parent().context("无法定位修复目标。")?;
     ensure!(
-        valid_id(mc) && instance.parent() == Some(instances.as_path()) && instance.is_dir(),
+        super::valid_version_id(mc)
+            && instance.parent() == Some(instances.as_path())
+            && instance.is_dir(),
         "修复目标不是有效的游戏实例。"
     );
     // 允许 .minecraft 缺失，由实例库在提交时重建。已有文件、目录联接和符号链接仍由路径检查拒绝。
@@ -75,7 +77,10 @@ pub fn repair_loader(
         return Ok(None);
     }
     ensure!(
-        matches!(loader, "fabric" | "quilt" | "forge" | "neoforge") && valid_id(loader_version),
+        matches!(
+            loader,
+            "fabric" | "quilt" | "forge" | "neoforge" | "liteloader"
+        ) && valid_id(loader_version),
         "MMC 加载器信息无效，无法确定要修复的版本。"
     );
     job.progress("校验加载器配置", 0, 0);
@@ -101,7 +106,7 @@ pub fn repair_loader(
         }
     }
     job.check()?;
-    let java = if matches!(loader, "forge" | "neoforge") {
+    let java = if super::installer_needs_java(mc, loader) {
         Some(select_java()?)
     } else {
         None

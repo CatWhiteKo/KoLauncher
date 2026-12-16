@@ -47,22 +47,31 @@ fn mirror_redirect(next: &Url, origin: &Url, digest: Option<&str>) -> bool {
             || next.path() == format!("/openbmclapi/{}/{hash}", &hash[..2]))
 }
 
-/// 容许的加载器仓库只有这七个，元数据中的任意其他主机均不会收到请求。
+/// 仅向指定的加载器仓库请求资源。Prism 提供 Forge 描述文件，Mojang 提供客户端库和摘要。
 fn loader_url(url: &Url) -> bool {
     secure(url)
         && url.query().is_none()
-        && matches!(
-            url.host_str(),
+        && match url.host_str() {
+            // 只允许固定组件下的单层 JSON 文件，不能由整合包选择其他组件、脚本或跳转地址。
+            Some("meta.prismlauncher.org") => url
+                .path()
+                .strip_prefix("/v1/net.minecraftforge/")
+                .and_then(|name| name.strip_suffix(".json"))
+                .is_some_and(|v| v == "index" || super::valid_id(v)),
+            // 旧版 LiteLoader 只接受逐个固定的官方归档与 ASM 地址，不能开放整个构建服务器。
+            _ if super::liteloader::allowed_url(url.as_str()) => true,
+            Some(LIBRARIES) => url.path().ends_with(".jar") || url.path().ends_with(".jar.sha1"),
             Some(
                 "meta.fabricmc.net"
-                    | "maven.fabricmc.net"
-                    | "meta.quiltmc.org"
-                    | "maven.quiltmc.org"
-                    | "files.minecraftforge.net"
-                    | "maven.minecraftforge.net"
-                    | "maven.neoforged.net"
-            )
-        )
+                | "maven.fabricmc.net"
+                | "meta.quiltmc.org"
+                | "maven.quiltmc.org"
+                | "files.minecraftforge.net"
+                | "maven.minecraftforge.net"
+                | "maven.neoforged.net",
+            ) => true,
+            _ => false,
+        }
 }
 
 #[derive(Clone, Copy, PartialEq)]

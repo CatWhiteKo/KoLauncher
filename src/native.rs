@@ -1,0 +1,340 @@
+//! Windows 使用一个原生窗口承载所有 egui 面板。窗口只处理输入、重绘和显示，
+//! 游戏进程、后台任务与关闭前的保存流程仍由 Launcher 统一管理。
+mod painter;
+pub(crate) mod video;
+
+use crate::{app::Launcher, design, library::Library};
+use anyhow::{Context as _, Result};
+use egui::{Context, IconData, ViewportCommand, ViewportEvent, ViewportId};
+use egui_winit::{ActionRequested, State};
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+use winit::{
+    application::ApplicationHandler,
+    event::WindowEvent,
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    window::{Window, WindowId},
+};
+
+// 用上一帧的开始时间作为基准，耗时计入帧间隔。没有动画或任务时不设定周期性唤醒。
+const FRAME_TIME: Duration = Duration::from_nanos(1_000_000_000 / 60);
+
+pub(crate) fn run(library: Library, icon: IconData, profile: Option<Instant>) -> Result<()> {
+    let event_loop = EventLoop::<Instant>::with_user_event().build()?;
+    let ctx = Context::default();
+    ctx.set_embed_viewports(true);
+    design::configure(&ctx);
+
+    // UI 线程本帧的请求会随 FullOutput 一起返回。只有其他线程需要向消息泵投递通知，
+    // 使下载、日志和目录扫描能从无限等待中唤醒窗口，也避免每帧给自己再发一条消息。
+    let ui_thread = std::thread::current().id();
+    let proxy = Mutex::new(event_loop.create_proxy());
+    ctx.set_request_repaint_callback(move |info| {
+        if std::thread::current().id() != ui_thread
+            && let Some(time) = Instant::now().checked_add(info.delay)
+        {
+            // 退出后任务仍可能完成，此时原生消息队列已销毁，不再需要其绘制结果。
+            let _ = proxy.lock().expect("重绘队列锁异常").send_event(time);
+        }
+    });
+    let mut desktop = Desktop {
+        app: Launcher::new(ctx.clone(), library, profile),
+        ctx,
+        icon: Some(icon),
+        view: None,
+        error: None,
+        wake: None,
+        earliest: Instant::now(),
+    };
+    event_loop.run_app(&mut desktop)?;
+    desktop.error.map_or(Ok(()), Err)
+}
+
+struct Desktop {
+    app: Launcher,
+    ctx: Context,
+    icon: Option<IconData>,
+    view: Option<View>,
+    error: Option<anyhow::Error>,
+    // 同一帧只保留最早一次请求。窗口事件密集时鼠标和按键仍全部进入输入队列。
+    wake: Option<Instant>,
+    earliest: Instant,
+}
+
+struct View {
+    // Rust 按字段顺序释放资源。播放器必须在父窗口和它的 STA 消息环境之前关闭。
+    video: video::Host,
+    window: Window,
+    input: State,
+    painter: painter::Painter,
+}
+
+impl View {
+    fn create(events: &ActiveEventLoop, ctx: &Context, icon: IconData) -> Result<Self> {
+        // 按主屏的逻辑尺寸居中。先在不可见状态设置尺寸和图标，防止窗口闪现后再移动。
+        let mut size = egui::vec2(1040., 720.);
+        let mut builder = egui::ViewportBuilder::default()
+            .with_title("KoLauncher")
+            .with_app_id("kolauncher")
+            .with_icon(icon)
+            .with_visible(false)
+            .with_decorations(false)
+            .with_resizable(true)
+            .with_min_inner_size([790., 560.])
+            .with_drag_and_drop(true);
+        if let Some(monitor) = events
+            .primary_monitor()
+            .or_else(|| events.available_monitors().next())
+        {
+            let scale = monitor.scale_factor();
+            let pixels = monitor.size().to_logical::<f32>(scale);
+            let origin = monitor.position().to_logical::<f32>(scale);
+            let screen = egui::vec2(pixels.width, pixels.height);
+            size = size.min(screen);
+            builder = builder.with_position(egui::pos2(origin.x, origin.y) + (screen - size) * 0.5);
+        }
+        let window = egui_winit::create_window(ctx, events, &builder.with_inner_size(size))
+            .context("无法创建 KoLauncher 主窗口。")?;
+        let mut input = State::new(
+            ctx.clone(),
+            ViewportId::ROOT,
+            events,
+            Some(window.scale_factor() as f32),
+            window.theme(),
+            Some(4096),
+        );
+        egui_winit::update_viewport_info(
+            input
+                .egui_input_mut()
+                .viewports
+                .entry(ViewportId::ROOT)
+                .or_default(),
+            ctx,
+            &window,
+            true,
+        );
+        Ok(Self {
+            video: video::Host::default(),
+            window,
+            input,
+            painter: painter::Painter::default(),
+        })
+    }
+
+    fn visible(&self) -> bool {
+        self.window.is_visible() != Some(false) && self.window.is_minimized() != Some(true)
+    }
+
+    // 系统关闭和标题栏的关闭按钮均进入同一条事件通道，由业务层检查是否仍有未提交的操作。
+    fn close_request(&mut self) {
+        self.input
+            .egui_input_mut()
+            .viewports
+            .entry(ViewportId::ROOT)
+            .or_default()
+            .events
+            .push(ViewportEvent::Close);
+    }
+
+    /// 返回 None 表示已获准退出，Some 则携带下一次刷新所需的等待时长。
+    fn frame(&mut self, ctx: &Context, app: &mut Launcher) -> Result<Option<Duration>> {
+        // 每次读取最新 DPI、可用区域和最大化状态。take_egui_input 只消费本次输入事件。
+        egui_winit::update_viewport_info(
+            self.input
+                .egui_input_mut()
+                .viewports
+                .entry(ViewportId::ROOT)
+                .or_default(),
+            ctx,
+            &self.window,
+            false,
+        );
+        let mut raw = self.input.take_egui_input(&self.window);
+        // WebView2 获得焦点后，普通按键不会再进入 winit。只把退出弹层的 Esc 交还给 egui。
+        self.video.forward_escape(&mut raw);
+        let closing = raw.viewport().close_requested();
+        let mut output = ctx.run(raw, |ctx| {
+            // 布局调整可能让 egui 在同一帧内重新计算多次，只使用最后一次的播放区域。
+            video::begin(ctx);
+            app.frame(ctx);
+        });
+        // 系统输入法候选框、复制文字/图片、浏览器跳转和鼠标样式沿用 egui-winit。
+        self.input
+            .handle_platform_output(&self.window, output.platform_output);
+        let root = output
+            .viewport_output
+            .remove(&ViewportId::ROOT)
+            .context("主窗口缺少视口信息。")?;
+        if closing && !root.commands.contains(&ViewportCommand::CancelClose) {
+            return Ok(None);
+        }
+        // 拖动、缩放、最大化、隐藏和恢复都作用于当前窗口。Close 在这里变成下一帧的输入，
+        // 不能直接退出，否则会绕过设置保存、子进程管理和下载取消。
+        let mut actions = Vec::new();
+        let viewport = self
+            .input
+            .egui_input_mut()
+            .viewports
+            .entry(ViewportId::ROOT)
+            .or_default();
+        egui_winit::process_viewport_commands(
+            ctx,
+            viewport,
+            root.commands,
+            &self.window,
+            &mut actions,
+        );
+        let mut delay = root.repaint_delay;
+        if viewport.close_requested() || !actions.is_empty() {
+            delay = Duration::ZERO;
+        }
+        for action in actions {
+            let event = match action {
+                ActionRequested::Copy => egui::Event::Copy,
+                ActionRequested::Cut => egui::Event::Cut,
+                ActionRequested::Paste => {
+                    let Some(text) = self.input.clipboard_text().filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    egui::Event::Paste(text.replace("\r\n", "\n"))
+                }
+                // 启动器的截图页直接读取实例 PNG，当前未使用窗口截屏命令。
+                ActionRequested::Screenshot(_) => continue,
+            };
+            self.input.egui_input_mut().events.push(event);
+        }
+        // 隐藏时继续处理任务和纹理的增量写入/释放，不创建三角网格和屏幕缓冲副本。
+        let visible = self.visible();
+        if self
+            .video
+            .sync(ctx, &self.window, output.pixels_per_point, visible)
+        {
+            // 原生子窗口移动或消失时，之前被子窗口裁掉的像素必须补画。
+            self.painter.invalidate();
+        }
+        if visible {
+            let shapes = ctx.tessellate(output.shapes, output.pixels_per_point);
+            self.painter.paint(
+                &self.window,
+                &shapes,
+                output.textures_delta,
+                output.pixels_per_point,
+            )?;
+        } else {
+            self.painter.paint(
+                &self.window,
+                &[],
+                output.textures_delta,
+                output.pixels_per_point,
+            )?;
+        }
+        Ok(Some(delay))
+    }
+}
+
+impl Desktop {
+    fn schedule(&mut self, time: Instant) {
+        let due = time.max(self.earliest);
+        self.wake = Some(self.wake.map_or(due, |old| old.min(due)));
+    }
+
+    fn redraw(&mut self, events: &ActiveEventLoop) {
+        let Some(view) = &mut self.view else {
+            return;
+        };
+        let start = Instant::now();
+        self.wake = None;
+        self.earliest = start + FRAME_TIME;
+        match view.frame(&self.ctx, &mut self.app) {
+            Ok(Some(delay)) => {
+                // egui 用 Duration::MAX 表示无需重绘，保持消息泵休眠直到再次输入。
+                if let Some(time) = start.checked_add(delay) {
+                    self.schedule(time);
+                }
+            }
+            Ok(None) => events.exit(),
+            Err(error) => {
+                self.error = Some(error);
+                events.exit();
+            }
+        }
+    }
+}
+
+impl ApplicationHandler<Instant> for Desktop {
+    fn resumed(&mut self, events: &ActiveEventLoop) {
+        // Windows 初次进入消息循环后建立唯一窗口，后续恢复事件无需重建应用状态。
+        let Some(icon) = self.icon.take() else {
+            return;
+        };
+        match View::create(events, &self.ctx, icon) {
+            Ok(view) => {
+                view.window.set_visible(true);
+                self.view = Some(view);
+                self.redraw(events);
+            }
+            Err(error) => {
+                self.error = Some(error);
+                events.exit();
+            }
+        }
+    }
+
+    fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(view) = self.view.as_mut().filter(|view| view.window.id() == id) else {
+            return;
+        };
+        match event {
+            WindowEvent::Destroyed => events.exit(),
+            WindowEvent::CloseRequested => {
+                view.close_request();
+                self.redraw(events);
+            }
+            // 直接响应系统的重绘和边框拖动。Windows 调整尺寸期间会进入原生消息循环。
+            WindowEvent::RedrawRequested => {
+                // 由窗口系统请求的重绘不能假定屏幕上还保留上一帧内容。
+                view.painter.invalidate();
+                self.redraw(events);
+            }
+            _ => {
+                if matches!(event, WindowEvent::Moved(_)) {
+                    view.video.parent_moved();
+                }
+                let response = view.input.on_window_event(&view.window, &event);
+                if matches!(
+                    event,
+                    WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. }
+                ) {
+                    self.redraw(events);
+                } else if response.repaint {
+                    self.schedule(Instant::now());
+                }
+            }
+        }
+    }
+
+    fn user_event(&mut self, _: &ActiveEventLoop, time: Instant) {
+        self.schedule(time);
+    }
+
+    fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        if events.exiting() {
+            // 如果窗口创建失败，Windows 的消息泵尚未收到过窗口消息，需要跳过最后一次等待。
+            events.set_control_flow(ControlFlow::Poll);
+            return;
+        }
+        if self.wake.is_some_and(|time| time <= Instant::now()) {
+            self.wake = None;
+            // 应用自身的重绘可以只提交发生变化的屏幕区域。隐藏时同样推进游戏恢复与退出。
+            self.redraw(events);
+        }
+        // 隐藏期间最后一个任务结束时可能在上面的 redraw 中直接退出，也不能阻塞在无限等待。
+        events.set_control_flow(if events.exiting() {
+            ControlFlow::Poll
+        } else {
+            self.wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil)
+        });
+    }
+}

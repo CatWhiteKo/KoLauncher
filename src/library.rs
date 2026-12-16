@@ -6,6 +6,7 @@ pub(crate) use names::publish_directory;
 use crate::{
     account::Account,
     game::{self, LoaderSelection},
+    global::{Global, Overrides},
     io,
     java::{self, Jvm},
     job::Job,
@@ -28,7 +29,11 @@ pub struct Instance {
     pub version: String,
     pub loader: String,
     pub loader_version: String,
+    // 仅限经验证的 Forge 与 LiteLoader 联用实例，独立 LiteLoader 仍显示为主加载器。
+    pub extra_lite: Option<String>,
     pub path: PathBuf,
+    // 与扫描快照绑定，不能在一次操作中途从原来的存档目录切换到另一套目录。
+    game_folder: &'static str,
     // 目录名和显示名都能重复使用，不能只按字符串判断确认框仍指向原来的存档。
     directory_id: Option<DirectoryId>,
     metadata_hash: [u8; 32],
@@ -106,17 +111,6 @@ pub(crate) fn identify_directory(path: &Path) -> Result<(File, DirectoryId)> {
     ))
 }
 
-pub(crate) fn loader_uid(loader: &str) -> Result<&'static str> {
-    // 组件只接受正式支持的加载器。实例文件不能向启动参数注入任意入口。
-    Ok(match loader {
-        "fabric" => "net.fabricmc.fabric-loader",
-        "quilt" => "org.quiltmc.quilt-loader",
-        "forge" => "net.minecraftforge",
-        "neoforge" => "net.neoforged",
-        _ => anyhow::bail!("不支持的加载器。"),
-    })
-}
-
 impl Instance {
     fn load(path: PathBuf) -> Result<Self> {
         let id = path
@@ -128,37 +122,17 @@ impl Instance {
         let directory_id = identify_directory(&path).ok().map(|(_, key)| key);
         let pack_bytes = io::read_limited(&path.join("mmc-pack.json"), io::MAX_CONFIG)?;
         let pack: Value = serde_json::from_slice(&pack_bytes).context("MMC 组件列表格式异常。")?;
-        let parts = pack["components"].as_array().context("组件列表缺失。")?;
-        ensure!(
-            pack["formatVersion"] == 1
-                && (1..=2).contains(&parts.len())
-                && parts[0]["uid"] == "net.minecraft"
-                && parts.iter().all(|p| p["disabled"] != true),
-            "游戏组件不受支持。"
-        );
-        let version = parts[0]["version"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .context("缺少游戏版本。")?
-            .to_owned();
-        // 如果有第二个组件，实际加载器及精确版本必须和 MMC 索引相符。
-        let (mut loader, mut loader_version) = (String::new(), String::new());
-        if let Some(extra) = parts.get(1) {
-            loader = extra["koLoader"]
-                .as_str()
-                .context("加载器字段缺失。")?
-                .into();
-            loader_version = extra["version"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .context("加载器版本缺失。")?
-                .into();
-            ensure!(
-                extra["uid"] == loader_uid(&loader)?,
-                "加载器组件与索引不符。"
-            );
-        }
+        // MMC 会自动加入映射、LWJGL 和 Java 组件，数组顺序与是否已在其他启动器运行过有关。
+        let mmc::pack::Components {
+            mc: version,
+            loader,
+            loader_version,
+            extra_lite,
+        } = mmc::pack::parse(&pack)?;
+        let game_folder = mmc::pack::game_folder(&path)?;
+        mmc::pack::check_patches(&path, &pack)?;
         let bytes = io::read_limited(&path.join("instance.cfg"), 256 * 1024)?;
+        mmc::pack::check_type(&bytes)?;
         let name = mmc::instance_name(&bytes, &version)?;
         // 两份原始配置一起核对，包含启动器不解析的自定义字段，长度前缀避免两份文件拼接歧义。
         let mut digest = Sha256::new();
@@ -171,19 +145,37 @@ impl Instance {
             version,
             loader,
             loader_version,
+            extra_lite,
             path,
+            game_folder,
             directory_id,
             metadata_hash: digest.finalize().into(),
         })
     }
 
+    /// 封面读写只允许落到选中时的同一个实例。下载期间释放句柄，提交时再核对，
+    /// 防止慢请求把图片写入已经移走、随后又被同名新实例占用的目录。
+    pub(crate) fn cover_guard(&self) -> Result<(File, File)> {
+        let folder = self.path.parent().context("实例目录无效。")?;
+        let (parent, _) = identify_directory(folder)?;
+        let (target, id) = identify_directory(&self.path)?;
+        ensure!(self.directory_id == Some(id), "实例已变化，请刷新后重试。");
+        Ok((parent, target))
+    }
+
+    /// 换版本或重命名显示标题时允许保留编辑状态，原目录被同名替换后旧窗口失效。
+    pub(crate) fn same_directory(&self, other: &Self) -> bool {
+        self.path == other.path && self.directory_id == other.directory_id
+    }
+
     pub fn game_dir(&self) -> PathBuf {
-        self.path.join(".minecraft")
+        self.path.join(self.game_folder)
     }
 
     pub fn target(&self) -> packs::Target {
         packs::Target {
             path: self.path.clone(),
+            game_folder: self.game_folder,
             mc: self.version.clone(),
             loader: self.loader.clone(),
             loader_version: self.loader_version.clone(),
@@ -210,12 +202,24 @@ impl Instance {
     pub fn check_repair_target(&self, root: &Path) -> Result<()> {
         let current = self.read_target(root)?;
         ensure!(
-            self.version == current.version
+            self.same_directory(&current)
+                && self.game_folder == current.game_folder
+                && self.version == current.version
                 && self.loader == current.loader
-                && self.loader_version == current.loader_version,
+                && self.loader_version == current.loader_version
+                && self.extra_lite == current.extra_lite,
             "实例组件已变化，请刷新后再修复。"
         );
         Ok(())
+    }
+
+    /// 直接放入实例库的 MultiMC / Prism 实例没有本机运行记录。两份均不存在才允许自动准备，
+    /// 只缺其一、文件损坏或路径含链接时交给显式修复，不能悄悄覆盖已有配置。
+    pub(crate) fn needs_preparation(&self) -> Result<bool> {
+        Ok(
+            !game::checked_path(&self.path, "version.json", false)?.try_exists()?
+                && !game::checked_path(&self.path, "loader.json", false)?.try_exists()?,
+        )
     }
 
     pub fn metadata(&self) -> Result<Value> {
@@ -224,7 +228,13 @@ impl Instance {
             directory(&self.path) && directory(&self.game_dir()),
             "实例目录已变化，请刷新。"
         );
-        let mut value = io::read_json(&self.path.join("version.json"))?;
+        // Prism 或 MultiMC 可能在启动器运行期间切换了组件。启动前重新校验，不使用旧加载器打开新存档。
+        ensure!(
+            Self::load(self.path.clone())? == *self,
+            "实例配置已改变，请刷新实例库。"
+        );
+        let mut value = io::read_json(&self.path.join("version.json"))
+            .context("缺少可用的本机版本清单，请先校验并修复实例。")?;
         ensure!(
             value["id"] == self.version,
             "实例的版本清单不一致，请修复游戏文件。"
@@ -237,6 +247,11 @@ impl Instance {
         let object = value.as_object_mut().context("实例版本清单无效。")?;
         object.remove("koLoader");
         object.remove("koLoaderVersion");
+        // 附加的 Tweaker 必须来自刚复核的 MMC 清单，不接受 version.json 自带的同名选项。
+        object.remove("koLiteLoader");
+        if let Some(version) = &self.extra_lite {
+            object.insert("koLiteLoader".into(), json!(version));
+        }
         if !self.loader.is_empty() {
             let lock = io::read_json(&loader)?;
             ensure!(
@@ -286,7 +301,9 @@ pub fn stage_components(path: &Path, id: &str) -> Result<()> {
             meta["minecraft"] == id && meta["version"].as_str().is_some_and(|v| !v.is_empty()),
             "加载器与游戏版本不符。"
         );
-        parts.push(json!({"uid":loader_uid(key)?,"version":meta["version"],"koLoader":key,"important":true}));
+        parts.push(
+            json!({"uid":mmc::pack::loader_uid(key)?,"version":meta["version"],"important":true}),
+        );
     }
     io::write_json(
         &path.join("mmc-pack.json"),
@@ -302,6 +319,18 @@ pub fn stage_instance(path: &Path, title: &str, id: &str) -> Result<()> {
     );
     mmc::save_instance(&path.join("instance.cfg"), None, title)?;
     stage_components(path, id)?;
+    Instance::load(path.to_owned())?.metadata()?;
+    Ok(())
+}
+
+/// 跨启动器导入只复用已核验的声明式组件。重建实例配置，避免引入外部账号、启动命令和绝对路径。
+pub(crate) fn stage_mmc(path: &Path, title: &str, document: &Value) -> Result<()> {
+    ensure!(
+        directory(path) && directory(&path.join(".minecraft")),
+        "实例暂存目录异常。"
+    );
+    io::write_json(&path.join("mmc-pack.json"), document)?;
+    mmc::save_instance(&path.join("instance.cfg"), None, title)?;
     Instance::load(path.to_owned())?.metadata()?;
     Ok(())
 }
@@ -377,7 +406,7 @@ pub fn publish_game(
         None
     };
 
-    // stage_instance 通过已保留的 MMC 接口写入实例配置，并回读检查组件与锁定文件。
+    // 发布前写入标准 MMC 实例配置，并回读检查组件与锁定文件。
     job.check()?;
     job.progress("登记实例", 0, 0);
     stage_instance(&stage, title, id)?;
@@ -432,6 +461,12 @@ struct Config {
     java: JavaConfig,
     jvm: Value,
     curseforge: Value,
+    // 全局偏好与时长独立保存，打开设置期间结束的游戏不会被较早的设置草稿覆盖。
+    game: Global,
+    // 实例目录名是本机偏好的键。只保存明确覆盖的字段，实例及整合包内的文件不能注入命令。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    game_overrides: BTreeMap<String, Overrides>,
+    play_seconds: BTreeMap<String, u64>,
     #[serde(flatten)]
     extra: Map<String, Value>,
 }
@@ -447,6 +482,9 @@ impl Default for Config {
             java: JavaConfig::default(),
             jvm: json!({}),
             curseforge: json!({}),
+            game: Global::default(),
+            game_overrides: BTreeMap::new(),
+            play_seconds: BTreeMap::new(),
             extra: Map::new(),
         }
     }
@@ -458,16 +496,21 @@ impl Config {
         let java = self.java.instances.get(id);
         let jvm = self.jvm.get("instances").and_then(|items| items.get(id));
         let selected = self.last_instance == id;
-        if java.is_none() && jvm.is_none() && !selected {
+        let game = self.game_overrides.get(id);
+        let seconds = self.play_seconds.get(id);
+        if java.is_none() && jvm.is_none() && !selected && seconds.is_none() && game.is_none() {
             return Ok(None);
         }
-        let fields = serde_json::to_vec(&(id, java, jvm, selected))?;
+        // 只包含原始覆盖。其他实例或全局偏好改变不应阻止该实例的回收收尾。
+        let fields = serde_json::to_vec(&(id, java, jvm, selected, seconds, game))?;
         Ok(Some(hex::encode(Sha256::digest(fields))))
     }
 
     /// 只摘掉当前实例对应的键，保留全局偏好、独立安装的 Java、账号、其他实例和未识别的扩展配置。
     fn forget_instance(&mut self, id: &str, next: &str) {
         self.java.instances.remove(id);
+        self.game_overrides.remove(id);
+        self.play_seconds.remove(id);
         if let Some(instances) = self.jvm.get_mut("instances").and_then(Value::as_object_mut) {
             instances.remove(id);
         }
@@ -741,6 +784,81 @@ impl Library {
         self.edit(|c| c.last_instance = id.to_owned())
     }
 
+    pub fn global(&self) -> &Global {
+        &self.config.game
+    }
+
+    /// 设置页只更新本机的游戏偏好，其余字段使用此刻最新的已提交快照。
+    pub fn set_global(&mut self, value: &Global) -> Result<()> {
+        value.validate_env()?;
+        self.edit(|config| config.game = value.clone())
+            .context("无法保存全局游戏设置。")
+    }
+
+    /// 界面直接读取覆盖状态，不能从当前值是否等于全局值反推玩家的选择。
+    pub fn game_overrides(&self, id: &str) -> Option<&Overrides> {
+        self.config.game_overrides.get(id)
+    }
+
+    /// 每次启动重新合并。返回独立的运行快照，使后续编辑不影响已启动的进程。
+    pub fn game_options(&self, id: &str) -> Global {
+        let global = self.global();
+        self.game_overrides(id)
+            .map_or_else(|| global.clone(), |value| value.effective(global))
+    }
+
+    /// 延时保存前确认目标仍是实例库中的原目录。文件选择器和编辑草稿都不能在实例消失后遗留命令。
+    pub fn set_game_overrides(&mut self, id: &str, value: &Overrides) -> Result<()> {
+        let item = self
+            .instance(id)
+            .context("实例已不存在，无法保存游戏设置。")?;
+        ensure!(
+            instance_id(id)
+                && directory(&self.root.join("instances"))
+                && directory(&item.path)
+                && item.directory_id.is_none_or(|identity| {
+                    identify_directory(&item.path).is_ok_and(|(_, current)| identity == current)
+                }),
+            "实例目录已变化，请刷新后再修改游戏设置。"
+        );
+        value.validate(self.global())?;
+        self.edit(|config| {
+            // 恢复最后一项继承时移除整条实例记录，不向磁盘写入全局默认值。
+            if value == &Overrides::default() {
+                config.game_overrides.remove(id);
+            } else {
+                config.game_overrides.insert(id.to_owned(), value.clone());
+            }
+        })
+        .context("无法保存实例游戏设置。")
+    }
+
+    /// 不保存多余的总计字段。实例库按当前可见的实例集合累加，不受搜索筛选影响。
+    pub fn play_seconds(&self, id: &str) -> u64 {
+        self.config
+            .play_seconds
+            .get(id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// 只在真正启动过的游戏进程结束时提交一次，不能让被外部换入的同名目录继承本次时长。
+    pub fn record_play(&mut self, item: &Instance, seconds: u64) -> Result<()> {
+        if seconds == 0 {
+            return Ok(());
+        }
+        ensure!(
+            self.instance(&item.id)
+                .is_some_and(|current| current.directory_id == item.directory_id),
+            "实例目录已变化，未写入本次游戏时长。"
+        );
+        self.edit(|config| {
+            let total = config.play_seconds.entry(item.id.clone()).or_default();
+            *total = total.saturating_add(seconds);
+        })
+        .context("无法保存本次游戏时长。")
+    }
+
     fn edit(&mut self, change: impl FnOnce(&mut Config)) -> Result<()> {
         // 在候选副本上操作。外部进程修改、序列化或原子替换失败时保留上一份内存与磁盘状态。
         let mut next = self.config.clone();
@@ -788,6 +906,21 @@ impl Library {
         self.accounts
             .retain(|a| !a.uuid.eq_ignore_ascii_case(&account.uuid));
         self.accounts.insert(0, account);
+        Ok(())
+    }
+
+    /// 仅移除明确选中的本机档案。保留无法识别的配置条目、其他玩家和游戏目录。
+    pub fn forget_account(&mut self, user: &Account) -> Result<()> {
+        ensure!(self.accounts.first() == Some(user), "当前账号已经变化。");
+        self.edit(|config| {
+            config.accounts.retain(|row| {
+                !serde_json::from_value::<Account>(row.clone())
+                    .is_ok_and(|known| known.valid() && known.uuid.eq_ignore_ascii_case(&user.uuid))
+            });
+        })?;
+        // 确定持久化成功后再切换当前身份，失败时用户可以重试。
+        self.accounts
+            .retain(|known| !known.uuid.eq_ignore_ascii_case(&user.uuid));
         Ok(())
     }
 
@@ -1046,6 +1179,33 @@ mod tests {
         assert_eq!(fs::read(first.path.join(world))?, b"one");
         assert_eq!(io::read_json(&config)?, original);
 
+        // 修改第一项时不影响同名的第二个实例。即使宽度恰好等于原全局值，明确覆盖也应生效。
+        let width = lib.global().width;
+        let mut local = Overrides {
+            width: Some(width),
+            pre_launch: Some(String::new()),
+            ..Overrides::default()
+        };
+        lib.set_game_overrides("one", &local)?;
+        let mut global = lib.global().clone();
+        global.width = 1280;
+        global.height = 720;
+        global.pre_launch = "global-hook".into();
+        lib.set_global(&global)?;
+        let options = lib.game_options("one");
+        assert_eq!((options.width, options.height), (width, 720));
+        assert!(options.pre_launch.is_empty() && lib.game_options("two") == global);
+        // 只落盘独立项。恢复继承后移除整条记录，再保留不同设置检查后面的正常回收和中断恢复。
+        assert_eq!(
+            io::read_json(&config)?["gameOverrides"]["one"],
+            json!({"width":width,"preLaunch":""})
+        );
+        lib.set_game_overrides("one", &Overrides::default())?;
+        assert!(io::read_json(&config)?.get("gameOverrides").is_none());
+        lib.set_game_overrides("one", &local)?;
+        local.width = Some(1024);
+        lib.set_game_overrides("two", &local)?;
+
         // 同名且配置完全相同的替身也不能通过确认，物理目录编号必须与快照一致。
         let held = root.join("held");
         fs::rename(&first.path, &held)?;
@@ -1075,6 +1235,8 @@ mod tests {
         assert!(reopened.instance("one").is_none());
         assert!(reopened.choice("one").is_none());
         assert_eq!(reopened.jvm("one")?, Jvm::default());
+        assert!(reopened.game_overrides("one").is_none());
+        assert_eq!(reopened.game_options("two").width, 1024);
         assert_eq!(reopened.choice("two"), Some(Path::new("second")));
         assert_eq!(reopened.jvm("two")?.arguments.as_deref(), Some("-esa"));
         assert_eq!(io::read_json(&config)?["extension"]["keep"], true);
@@ -1100,6 +1262,7 @@ mod tests {
         assert!(recovered.last().is_empty() && recovered.choice("two").is_none());
         assert_eq!(recovered.jvm("two")?, Jvm::default());
         let document = io::read_json(&config)?;
+        assert!(document.get("gameOverrides").is_none());
         assert_eq!(document["extension"]["changed"], true);
         assert!(document.get("pendingInstanceRemoval").is_none());
         assert_eq!(fs::read(moved.join(world))?, b"two");
@@ -1111,7 +1274,7 @@ mod tests {
         // 使用最小原版清单，覆盖两条发布分支。所有实例均在本次独占的临时目录内，不发出网络请求。
         let dir = tempfile::tempdir()?;
         let root = dir.path();
-        let context = eframe::egui::Context::default();
+        let context = egui::Context::default();
         let version = json!({"id":"1.21.1"});
         let plain = publish_game(
             root,

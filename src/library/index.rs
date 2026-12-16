@@ -2,7 +2,6 @@
 use super::{Instance, Library, directory};
 use crate::{io, job::Task};
 use anyhow::{Result, ensure};
-use eframe::egui;
 use std::{
     collections::BTreeMap,
     fs,
@@ -31,7 +30,9 @@ impl Stamp {
 }
 
 // 同一父目录下按路径排列即为按实例标识排列，文件系统的枚举顺序变化不会触发刷新。
-type Files = BTreeMap<PathBuf, [Stamp; 2]>;
+// 只比较两种游戏目录的存在性。外部复制可能先写完清单再创建 minecraft，
+// 游戏运行时频繁更新的日志和存档不应触发重新扫描或让详情页失去选择。
+type Files = BTreeMap<PathBuf, ([Stamp; 2], [bool; 2])>;
 
 fn inspect(root: &Path) -> Result<Files> {
     let dir = root.join("instances");
@@ -59,7 +60,8 @@ fn inspect(root: &Path) -> Result<Files> {
         if let Some(pack) = Stamp::read(&path.join("mmc-pack.json"))
             && let Some(config) = Stamp::read(&path.join("instance.cfg"))
         {
-            files.insert(path, [pack, config]);
+            let folders = [".minecraft", "minecraft"].map(|name| directory(&path.join(name)));
+            files.insert(path, ([pack, config], folders));
         }
     }
     Ok(files)

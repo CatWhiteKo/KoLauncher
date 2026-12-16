@@ -3,14 +3,14 @@
 use super::{Dialog, widgets};
 use crate::{
     design::{
-        AMBER, BG, ERROR, MINT, MUTED, OUTLINE, PANEL, TEXT, Tone, btn, centered, face, glyph,
-        line, rect,
+        AMBER, BG, DIVIDER, ERROR, MINT, MUTED, OUTLINE, PANEL, SURFACE, TEXT, Tone, btn, centered,
+        face, glyph, line, liquid, rect,
     },
     java::{self, Jvm, Memory},
     library::Library,
 };
 use anyhow::{Context as _, Result, ensure};
-use eframe::egui::*;
+use egui::*;
 use std::time::{Duration, Instant};
 
 pub(super) struct Draft {
@@ -218,13 +218,15 @@ fn amount_field(
         TEXT,
         Align::Min,
     );
-    let field = rect(x, area.bottom() - 46.0, area.width(), 46.0);
+    let field = rect(x, area.bottom() - 38.0, area.width(), 38.0);
     let id = ui.id().with(flag);
     let focused = ui.memory(|memory| memory.has_focus(id));
-    let edge = if focused && !follows { MINT } else { OUTLINE };
+    // 输入焦点只改变描边颜色，避免文字输入时布局移动。
+    let focus = liquid::ease(ui.ctx(), id.with("focus"), focused && !follows);
+    let edge = liquid::mix(OUTLINE, MINT, focus);
     ui.painter().rect(
         field,
-        10,
+        7,
         if follows { PANEL } else { BG },
         Stroke::new(1.0_f32, edge),
         StrokeKind::Inside,
@@ -268,22 +270,20 @@ fn scale(ui: &mut Ui, capacity: u32, memory: Memory) {
         return;
     }
     let row = widgets::slot(ui, 10.0);
-    let width = |n: u32| row.width() * (n as f32 / capacity as f32).min(1.0);
     ui.painter().rect_filled(row, 1, OUTLINE);
-    for (amount, color) in [(memory.maximum_mib, AMBER), (memory.initial_mib, MINT)] {
-        if amount > 0 {
-            ui.painter().rect_filled(
-                rect(row.left(), row.top(), width(amount), row.height()),
-                1,
-                color,
-            );
-        }
+    // 两个堆边界各自记录进度，清空输入也传入零值，让指示条回到起点。
+    for (key, amount, color) in [
+        ("maximum", memory.maximum_mib, AMBER),
+        ("initial", memory.initial_mib, MINT),
+    ] {
+        let ratio = (amount as f32 / capacity as f32).min(1.0);
+        liquid::progress(ui, ui.id().with(("heap", key)), row, Some(ratio), color);
     }
     let count = (row.width() / 19.0).floor().max(1.0) as usize;
     for i in 1..count {
         let x = row.left() + row.width() * i as f32 / count as f32;
         ui.painter()
-            .rect_filled(rect(x - 1.0, row.top(), 2.0, row.height()), 0, PANEL);
+            .rect_filled(rect(x - 1.0, row.top(), 2.0, row.height()), 0, SURFACE);
     }
     ui.interact(row, ui.id().with("jvm-scale"), Sense::hover())
         .on_hover_text("指定堆大小占本机物理内存的比例");
@@ -338,7 +338,7 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
         .auto_shrink([false, false])
         .show(&mut body, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            ui.add_space(18.0);
+            ui.add_space(12.0);
             let physical = if draft.physical == 0 {
                 String::new()
             } else {
@@ -360,8 +360,8 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
             if follow_memory {
                 draft.set_memory(global_config.memory.unwrap_or_default());
             }
-            ui.add_space(15.0);
-            let fields = widgets::slot(ui, 76.0);
+            ui.add_space(11.0);
+            let fields = widgets::slot(ui, 66.0);
             let gap = if fields.width() >= 410.0 { 18.0 } else { 10.0 };
             let width = (fields.width() - gap) / 2.0;
             let left = rect(fields.left(), fields.top(), width, fields.height());
@@ -388,7 +388,7 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
             let changed = !follow_memory && (first.changed() || second.changed());
             edited |= changed;
             flush_now |= !follow_memory && (first.lost_focus() || second.lost_focus());
-            ui.add_space(15.0);
+            ui.add_space(11.0);
             match draft.memory() {
                 Ok(memory) => {
                     scale(ui, draft.physical, memory);
@@ -414,10 +414,10 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
                 }
             }
 
-            ui.add_space(22.0);
+            ui.add_space(16.0);
             let rule = widgets::slot(ui, 1.0);
-            ui.painter().rect_filled(rule, 0, OUTLINE);
-            ui.add_space(17.0);
+            ui.painter().rect_filled(rule, 0, DIVIDER);
+            ui.add_space(12.0);
             let mut follow_arguments = !global && local.arguments.is_none();
             if heading(ui, "terminal", "JVM 参数", "", global, follow_arguments) {
                 edited = true;
@@ -433,7 +433,7 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
             if follow_arguments {
                 draft.set_arguments(global_config.arguments.as_deref().unwrap_or_default());
             }
-            ui.add_space(13.0);
+            ui.add_space(9.0);
             // 用内容坐标计算剩余高度，避免向下滚动时把偏移量反复加到输入框高度上。
             let offset = ui.next_widget_position().y - ui.max_rect().top();
             let available = (content.height() - offset - 14.0).max(100.0);

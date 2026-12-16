@@ -52,7 +52,7 @@ pub(crate) fn instance_stem(title: &str) -> String {
 }
 
 /// 先校验原始名称，绝不先合并斜线或解析父目录。点文件本身仍可用作模组配置。
-pub(super) fn relative(path: &str) -> bool {
+pub(crate) fn relative(path: &str) -> bool {
     static DEVICE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(
             r"(?i)\A(?:con|prn|aux|nul|conin\$|conout\$|clock\$|(?:com|lpt)[0-9¹²³]) *(?:\.|\z)",
@@ -92,6 +92,7 @@ pub(super) fn game_path(path: &str) -> bool {
                 | "launcher_accounts.json"
                 | "curseforge.json"
                 | "modrinth.json"
+                | "modrinth-media.json"
                 | "modpack.json"
         )
 }

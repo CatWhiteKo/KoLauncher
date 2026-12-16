@@ -5,14 +5,13 @@ edition = "2024"
 publish = false
 description = "KoLauncher 原生桌面启动器"
 
-# 桌面和 Worker 使用不同的目标平台及构建目录，服务端依赖不进入客户端。
 [dependencies]
 anyhow = "1"
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 base64 = "0.22"
 crc32fast = "1"
 dirs = "6"
-eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "wgpu", "x11", "wayland"] }
+egui = "0.33.3"
 flate2 = "1"
 hex = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "ico", "gif"] }
@@ -22,23 +21,27 @@ keyring = { version = "3.6", features = ["windows-native", "apple-native", "sync
 md-5 = "0.10"
 open = "5"
 percent-encoding = "2"
-# 项目正文统一解析成静态段落、图片与链接，桌面端不嵌入浏览器，也不执行上游脚本。
+# 项目正文只解析成静态段落、图片与链接，不执行上游 HTML。视频点击后交给专用播放器。
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 scraper = { version = "0.29", default-features = false }
 ego-tree = "0.11"
 rand = "0.8"
 rayon = "1"
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots", "gzip", "system-proxy"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots", "gzip", "system-proxy", "http2"] }
 resvg = { version = "0.45", default-features = false }
 rfd = "0.16"
 # Fabric 和 Quilt 的构建按语义版本比较，不能按字符串顺序排列 beta.9 和 beta.10。
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# Minecraft 的官方清单和部分整合包仍以 SHA-1 校验下载内容，与 SHA-2 共用分块摘要接口。
+sha1 = "0.10"
 sha2 = "0.10"
+# Minecraft 的存档与服务器列表使用 Java 修改版 UTF-8，复用已有的字符串编解码库。
+simd_cesu8 = "1.2"
 tar = "0.4"
-tokio = { version = "1", features = ["rt", "time", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"] }
 futures-util = "0.3"
 quick-xml = "0.38"
 tempfile = "3"
@@ -49,16 +52,29 @@ unicode-normalization = "0.1"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 walkdir = "2"
-# 显式启用本机图形后端。eframe 关闭默认功能后只引入 wgpu 接口。
-wgpu = "27"
 zip = { version = "2.4", default-features = false, features = ["deflate"] }
+
+# 其他桌面平台沿用原有图形后端。Windows 直接从 egui 网格绘制到窗口位图。
+[target.'cfg(not(windows))'.dependencies]
+eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "wgpu", "x11", "wayland"] }
+wgpu = "27"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# 复用原生窗口后端已使用的 X11 客户端，只对本次运行的游戏窗口发送最大化请求。
+x11rb = "0.13"
+
 [target.'cfg(windows)'.dependencies]
+# 直接调用系统 WebView2 的异步接口，与现有 winit 消息循环共用 UI 线程。
+webview2-com = "0.39.1"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com_StructuredStorage"] }
 winreg = "0.56"
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_WindowsProgramming"] }
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
+egui-winit = { version = "0.33.3", default-features = false, features = ["clipboard", "links"] }
+# RtlGetVersion 提供内核构建号，用于清单中的 os.version 和 os.versionRange。
+windows-sys = { version = "0.61", features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Memory", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_WindowsProgramming", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

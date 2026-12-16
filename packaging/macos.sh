@@ -1,27 +1,28 @@
 #!/usr/bin/env bash
-# 仅供维护者手动生成分发包。日常 CMake 构建只产生可执行文件和 MMC 动态库。
+# 仅供维护者手动生成分发包。日常 CMake 构建只同步可直接运行的主程序。
 set -euo pipefail
-qt="$(brew --prefix qtbase)"
 build="${1:-build-macos}"
-bundle="$build/KoLauncher.app"
-exe="$bundle/Contents/MacOS/KoLauncher"
-dest="$bundle/Contents/Frameworks"
-resources="$bundle/Contents/Resources"
 
-# Rust 使用宿主架构编译，CMake 用同一架构的 Homebrew Qt Core 构建原版 MMC。
+# 按当前 Mac 的架构构建，沿用本地缓存，并从同一次配置中读取版本号。
 cmake -S . -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_PREFIX_PATH="$qt" -DKO_CLIENT_ID="${KO_CLIENT_ID:-}" \
-    -DKO_CURSEFORGE_PROXY_URL="${KO_CURSEFORGE_PROXY_URL:-}"
+    -DKO_CLIENT_ID="${KO_CLIENT_ID:-}"
 cmake --build "$build" --parallel
 version=$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' "$build/CMakeCache.txt")
 test -n "$version"
 
-# 主程序已内嵌窗口资源。应用图标和原版 MMC 的授权说明仍需放进系统资源目录。
-mkdir -p "$dest" "$resources/MultiMC" "$bundle/Contents/MacOS" dist
-cp "$build/kolauncher" "$exe"
-cp "$build/libko_mmc.dylib" "$dest/libko_mmc.dylib"
-cp assets/ko.icns "$resources/"
-cp third_party/mmc/{COPYING.md,LICENSE,NOTICE.md} "$resources/MultiMC/"
+# 每次只装入新生成的文件，避免复用构建目录时把旧框架和旧签名带入应用包。
+# 退出时仅清理本次 mktemp 创建的暂存副本，构建缓存和上次分发包不受影响。
+stage=$(mktemp -d "$build/macos-package.XXXXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+bundle="$stage/KoLauncher.app"
+mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources" dist
+
+# 从 CMake 的安装清单获取本轮主程序，兼容将开发输出目录指向其他位置的构建缓存。
+cmake --install "$build" --prefix "$stage"
+cp "$stage/bin/kolauncher" "$bundle/Contents/MacOS/KoLauncher"
+cp assets/ko.icns "$bundle/Contents/Resources/"
+
+# Finder 通过这份清单定位主程序和图标，显示与 CMake 一致的版本。
 cat > "$bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -39,9 +40,8 @@ cat > "$bundle/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# 只从桥接库解析 Qt 依赖。渲染、网络、凭据和文件对话框均由 Rust 侧提供。
+# 检查应用清单，完成临时签名后验证整个应用包，校验通过才归档。
 plutil -lint "$bundle/Contents/Info.plist"
-"$qt/bin/macdeployqt" "$bundle" -executable="$dest/libko_mmc.dylib" -always-overwrite -no-plugins -no-translations
 codesign --force --deep --sign - "$bundle"
 codesign --verify --deep --strict "$bundle"
 ditto -c -k --keepParent "$bundle" "dist/KoLauncher-macOS-$(uname -m).zip"

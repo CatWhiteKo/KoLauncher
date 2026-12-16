@@ -19,6 +19,11 @@ pub use install::{Release, install, releases};
 pub use inventory::{installation_receipt, trash_installation};
 pub use runtime::{managed_path, probe};
 
+/// 官方历史客户端从 Java 8 起运行。全局下载页列出各代游戏用过的主版本，
+/// 实例则始终以版本清单为准，后续更高版本不必先等全局页增加标签才能安装。
+pub const MIN_MAJOR: u32 = 8;
+pub const GAME_MAJORS: [u32; 5] = [25, 21, 17, 16, MIN_MAJOR];
+
 /// 本地候选的快照。磁盘扫描只读 release，便携候选需在用户明确选择后执行 probe。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Runtime {
@@ -31,10 +36,10 @@ pub struct Runtime {
 }
 
 impl Runtime {
-    /// 0 表示设置页没有指定主版本，依然要求本机架构且至少能启动 1.19。
+    /// 0 仅用于全局设置页。本机架构必须匹配，指定实例时严格遵守清单，不能用高版本替代 Java 8。
     pub fn compatible(&self, required: u32) -> bool {
         !self.path.as_os_str().is_empty()
-            && self.major >= 17
+            && self.major >= MIN_MAJOR
             && (required == 0 || self.major == required)
             && self.arch == runtime::architecture(std::env::consts::ARCH)
     }

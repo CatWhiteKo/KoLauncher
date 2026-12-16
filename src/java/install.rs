@@ -280,7 +280,7 @@ async fn receive(
 
 /// 一次调用交付完整且已去重的清单。任一分页异常都会报错，不会把不完整结果交给设置页缓存。
 pub fn releases(major: u32, job: &Job) -> Result<Vec<Release>> {
-    ensure!(major >= 17, "该 Java 主版本不支持自动安装。");
+    ensure!(major >= super::MIN_MAJOR, "该 Java 主版本不支持自动安装。");
     let platform = Platform::current()?;
     let mut packages = run(job, async {
         let client = io::async_client()?;

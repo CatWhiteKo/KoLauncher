@@ -35,11 +35,42 @@ use zip::ZipArchive;
 
 const FORGE: &str = "https://maven.minecraftforge.net/net/minecraftforge/forge/";
 const NEO: &str = "https://maven.neoforged.net/releases/net/neoforged/neoforge/";
+const NEO_1201: &str = "https://maven.neoforged.net/releases/net/neoforged/forge/";
+const MOD_LAUNCHER: &str = "cpw.mods.modlauncher.Launcher";
 const PROMOTIONS: &str =
     "https://files.minecraftforge.net/net/minecraftforge/forge/promotions_slim.json";
 const PROFILE_LIMIT: u64 = 4 * 1024 * 1024;
 const JAR_LIMIT: u64 = 256 * 1024 * 1024;
 const EXTRA_LIMIT: usize = 1024;
+
+/// 仓库、组件坐标和安装器的文件名前缀必须来自同一处。1.20.1 的 NeoForge 仍以 forge 发布，
+/// 但使用 net.neoforged 组和独立的发行源，不能把它替换成同编号的 Minecraft Forge。
+#[derive(Clone, Copy)]
+struct Repository {
+    base: &'static str,
+    group: &'static str,
+    artifact: &'static str,
+}
+
+fn repository(mc: &str, forge: bool) -> Repository {
+    match (forge, mc) {
+        (true, _) => Repository {
+            base: FORGE,
+            group: "net.minecraftforge",
+            artifact: "forge",
+        },
+        (false, "1.20.1") => Repository {
+            base: NEO_1201,
+            group: "net.neoforged",
+            artifact: "forge",
+        },
+        (false, _) => Repository {
+            base: NEO,
+            group: "net.neoforged",
+            artifact: "neoforge",
+        },
+    }
+}
 
 /// 版本会进入 Maven 路径。保留官方测试版后缀，禁止路径分隔符、查询串和额外进程参数。
 fn valid_number(value: &str) -> bool {
@@ -51,16 +82,15 @@ fn valid_number(value: &str) -> bool {
 }
 
 /// Forge 构建包含完整游戏版本和连字符。NeoForge 的前缀按两代官方编号规则精确匹配。
-fn build_prefix(mc: &str, forge: bool) -> Option<String> {
+fn build_prefix(mc: &str, repo: Repository) -> Option<String> {
     if !valid_number(mc) || mc.contains('-') {
         // 安装器只支持正式游戏版本，不能把某个快照映射到同名正式版的加载器。
         return None;
     }
-    if forge {
+    if repo.artifact == "forge" {
         return Some(format!("{mc}-"));
     }
     match numeric_version(mc)?.as_slice() {
-        // 1.20.1 使用另一套旧仓库坐标 net.neoforged:forge，不能交给当前的 neoforge 安装器。
         [1, minor] if *minor >= 21 => Some(format!("{minor}.0.")),
         [1, minor, patch] if (*minor, *patch) >= (20, 2) => Some(format!("{minor}.{patch}.")),
         // 年号版的第三段是 Minecraft 热修复号，第四段才是加载器构建号。26.1 不包含 26.1.2。
@@ -118,12 +148,7 @@ fn build_key(raw: &str, prefix: &str, forge: bool) -> Option<(Vec<u32>, u8, u32,
 }
 
 /// 只读取目标 Maven 组件的 metadata/versioning/versions/version。错误页或截断的 XML 不能视为无可用版本。
-fn catalog(xml: &[u8], prefix: &str, forge: bool) -> Result<Vec<LoaderVersion>> {
-    let (group, artifact) = if forge {
-        ("net.minecraftforge", "forge")
-    } else {
-        ("net.neoforged", "neoforge")
-    };
+fn catalog(xml: &[u8], prefix: &str, repo: Repository) -> Result<Vec<LoaderVersion>> {
     let mut reader = Reader::from_str(std::str::from_utf8(xml)?);
     let (mut group_ok, mut artifact_ok, mut has_builds) = (false, false, false);
     let mut depth = 0usize;
@@ -132,14 +157,14 @@ fn catalog(xml: &[u8], prefix: &str, forge: bool) -> Result<Vec<LoaderVersion>> 
         match reader.read_event()? {
             Event::Start(tag) => match (depth, tag.name().as_ref()) {
                 (0, b"metadata") | (1, b"versioning") | (2, b"versions") => depth += 1,
-                (1, b"groupId") => group_ok = reader.read_text(tag.name())?.trim() == group,
+                (1, b"groupId") => group_ok = reader.read_text(tag.name())?.trim() == repo.group,
                 (1, b"artifactId") => {
-                    artifact_ok = reader.read_text(tag.name())?.trim() == artifact
+                    artifact_ok = reader.read_text(tag.name())?.trim() == repo.artifact
                 }
                 (3, b"version") => {
                     let value = reader.read_text(tag.name())?;
                     has_builds |= !value.trim().is_empty();
-                    if let Some(key) = build_key(value.trim(), prefix, forge) {
+                    if let Some(key) = build_key(value.trim(), prefix, repo.artifact == "forge") {
                         builds.insert(key);
                     }
                 }
@@ -172,17 +197,17 @@ fn catalog(xml: &[u8], prefix: &str, forge: bool) -> Result<Vec<LoaderVersion>> 
 
 /// 空集合表示该游戏没有兼容构建，网络和清单错误由调用者展示。仅含测试版时必须等待用户主动选择。
 pub(super) async fn versions(client: &Client, mc: &str, forge: bool) -> Result<Vec<LoaderVersion>> {
-    let Some(prefix) = build_prefix(mc, forge) else {
+    let repo = repository(mc, forge);
+    let Some(prefix) = build_prefix(mc, repo) else {
         return Ok(Vec::new());
     };
-    let repository = if forge { FORGE } else { NEO };
     let xml = download::loader(
         client,
-        &format!("{repository}maven-metadata.xml"),
+        &format!("{}maven-metadata.xml", repo.base),
         PROFILE_LIMIT,
     )
     .await?;
-    let mut list = catalog(&xml, &prefix, forge)?;
+    let mut list = catalog(&xml, &prefix, repo)?;
     if let Some(latest) = list.iter().position(|item| !item.preview) {
         // 官方推荐也必须出现在当前游戏版本的构建目录里，推荐记录滞后时再取最高稳定版。
         let preferred = if forge {
@@ -244,13 +269,17 @@ async fn fetch(mc: &str, loader: &str, version: &str) -> Result<(String, Vec<u8>
         version.to_owned()
     };
     ensure!(valid_number(&version), "加载器版本格式无效。");
-    let repository = if forge { FORGE } else { NEO };
-    let coordinate = if forge {
+    // MMC 组件只保存构建号。访问仓库时才补回属于 Maven 工件的游戏版本前缀。
+    let repo = repository(mc, forge);
+    let coordinate = if repo.artifact == "forge" {
         format!("{mc}-{version}")
     } else {
         version.clone()
     };
-    let address = format!("{repository}{coordinate}/{loader}-{coordinate}-installer.jar");
+    let address = format!(
+        "{}{coordinate}/{}-{coordinate}-installer.jar",
+        repo.base, repo.artifact
+    );
     let expected = download::maven_sha1(&client, &address).await?;
     let installer = download::loader(&client, &address, 64 * 1024 * 1024).await?;
     ensure!(
@@ -264,20 +293,63 @@ async fn fetch(mc: &str, loader: &str, version: &str) -> Result<(String, Vec<u8>
 
 /// 安装前验证嵌入的配置，启动前再验证同一份锁定配置。主类只能选用对应客户端的入口。
 fn check_entry<'a>(profile: &'a Value, mc: &str, loader: &str, version: &str) -> Result<&'a str> {
-    let expected = match loader {
-        "forge" => format!("{mc}-forge-{version}"),
-        "neoforge" => format!("neoforge-{version}"),
+    // 1.20.1 的 NeoForge 使用 Forge 风格的客户端 ID，锁中的加载器类型则始终保持 neoforge。
+    let expected = match (loader, mc) {
+        ("forge", _) | ("neoforge", "1.20.1") => format!("{mc}-forge-{version}"),
+        ("neoforge", _) => format!("neoforge-{version}"),
         _ => bail!("加载器名称无效。"),
     };
     let main = field(profile, "mainClass")?;
+    // 两家 1.20.1 客户端的 ID 和入口可能相同。以独立的 FancyModLoader 工件核对来源，
+    // 确保被改过加载器标识的本地锁既不能冒充 Forge，也不能冒充 NeoForge。
+    if mc == "1.20.1" {
+        let neo = profile["libraries"]
+            .as_array()
+            .context("缺少加载器依赖清单。")?
+            .iter()
+            .any(|lib| {
+                lib["name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("net.neoforged.fancymodloader:loader:"))
+            });
+        ensure!(
+            neo == (loader == "neoforge"),
+            "1.20.1 的加载器组件与客户端依赖不一致。"
+        );
+    }
+    // 只有 1.13 至 1.16 的 Forge 使用独立 ModLauncher。要求官方客户端和 ModLauncher 同时在清单内，
+    // 后续仍会按各自的 Maven 路径、字节数及 SHA-1 校验，不能仅凭一个可伪造的主类名放行。
+    if main == MOD_LAUNCHER {
+        let libs = profile["libraries"]
+            .as_array()
+            .context("缺少 Forge 客户端依赖。")?;
+        let client = format!("net.minecraftforge:forge:{mc}-{version}");
+        ensure!(
+            loader == "forge"
+                && matches!(
+                    numeric_version(mc).as_deref(),
+                    Some([1, 13..=16] | [1, 13..=16, _])
+                )
+                && libs.iter().any(|lib| lib["name"] == client)
+                && libs.iter().any(|lib| lib["name"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("cpw.mods:modlauncher:"))),
+            "Forge 客户端或 ModLauncher 依赖不匹配。"
+        );
+        modlauncher_jvm(&profile["arguments"])?;
+        game_arguments(&profile["arguments"], mc, version, true)?;
+    }
     ensure!(
         valid_number(mc)
             && valid_number(version)
             && profile["id"] == expected
             && profile["inheritsFrom"] == mc
-            && (main == "cpw.mods.bootstraplauncher.BootstrapLauncher"
+            && (main == MOD_LAUNCHER
+                || main == "cpw.mods.bootstraplauncher.BootstrapLauncher"
                 || (loader == "forge" && main == "net.minecraftforge.bootstrap.ForgeBootstrap")
-                || (loader == "neoforge" && main == "net.neoforged.fml.startup.Client")),
+                || (loader == "neoforge"
+                    && mc != "1.20.1"
+                    && main == "net.neoforged.fml.startup.Client")),
         "加载器版本、客户端入口与当前游戏不匹配。"
     );
     Ok(main)
@@ -528,7 +600,7 @@ fn dependencies(profile: &Value, base: &Path, job: &Job) -> Result<Vec<PathBuf>>
 }
 
 /// 限定为客户端启动目标、游戏版本和加载器信息。游戏账号、令牌以及目录仍由原版参数负责。
-fn game_arguments(args: &Value, mc: &str, version: &str) -> Result<Vec<String>> {
+fn game_arguments(args: &Value, mc: &str, version: &str, modlauncher: bool) -> Result<Vec<String>> {
     // 以键值对为单位解析，尾部没有配对的参数必须整体拒绝。
     let (pairs, remainder) = args["game"]
         .as_array()
@@ -544,6 +616,9 @@ fn game_arguments(args: &Value, mc: &str, version: &str) -> Result<Vec<String>> 
         let key = key.as_str().context("加载器参数名无效。")?;
         let value = value.as_str().context("加载器参数值无效。")?;
         let valid = match key {
+            // ModLauncher 的客户端目标不能混用 BootstrapLauncher 的目标或任意服务端目标。
+            "--launchTarget" if modlauncher => value == "fmlclient",
+            "--fml.forgeGroup" if modlauncher => value == "net.minecraftforge",
             "--fml.neoForgeVersion" | "--fml.forgeVersion" => value == version,
             "--fml.fmlVersion" | "--fml.neoFormVersion" | "--fml.mcpVersion" => {
                 value.len() <= 96 && valid_id(value)
@@ -559,7 +634,43 @@ fn game_arguments(args: &Value, mc: &str, version: &str) -> Result<Vec<String>> 
         );
         result.extend([key.to_owned(), value.to_owned()]);
     }
+    if modlauncher {
+        let required = [
+            "--launchTarget",
+            "--fml.forgeVersion",
+            "--fml.mcVersion",
+            "--fml.forgeGroup",
+            "--fml.mcpVersion",
+        ];
+        ensure!(
+            seen.len() == required.len() && required.iter().all(|key| seen.contains(key)),
+            "Forge ModLauncher 客户端参数不完整。"
+        );
+    }
     Ok(result)
+}
+
+/// 这个阶段的 Minecraft 使用 Java 8。某些 Forge 清单还附带新版 Java 的模块参数以及忽略
+/// 未知选项的开关。只认官方的四种固定字符串，不将这些 Java 8 无需的选项带入实际启动命令。
+fn modlauncher_jvm(args: &Value) -> Result<()> {
+    let Some(jvm) = args.get("jvm") else {
+        return Ok(());
+    };
+    let flags = jvm.as_array().context("ModLauncher JVM 参数格式无效。")?;
+    ensure!(
+        flags.len() <= 4
+            && flags.iter().all(|flag| matches!(
+                flag.as_str(),
+                Some(
+                    "-XX:+IgnoreUnrecognizedVMOptions"
+                        | "--add-exports=java.base/sun.security.util=ALL-UNNAMED"
+                        | "--add-exports=jdk.naming.dns/com.sun.jndi.dns=java.naming"
+                        | "--add-opens=java.base/java.util.jar=ALL-UNNAMED"
+                )
+            )),
+        "ModLauncher 包含未经支持的 JVM 选项。"
+    );
+    Ok(())
 }
 
 /// 允许官方模块开放列表，拒绝主类、额外代理以及未经校验的类路径。
@@ -590,10 +701,31 @@ pub(super) fn jvm_arguments(
             "-Djava.net.preferIPv6Addresses=system"
                 | "-XX:+UseCompactObjectHeaders"
                 | STACK_SHADOW_PAGES
-                | "-Dfml.pluginLayerLibraries="
-                | "-Dfml.gameLayerLibraries="
         ) || NAMES.is_match(&key)
         {
+            result.push(key);
+            continue;
+        }
+        // NeoForge 1.20.1 以逗号列出插件层和游戏层的 JAR 文件名。每个名称必须精确对应一个
+        // 已验证的依赖，不接收额外的绝对路径、目录跳转、通配符或 JVM 参数。
+        if let Some(names) = key
+            .strip_prefix("-Dfml.pluginLayerLibraries=")
+            .or_else(|| key.strip_prefix("-Dfml.gameLayerLibraries="))
+        {
+            ensure!(
+                names.is_empty()
+                    || (names.len() <= 4096
+                        && names.split(',').all(|name| {
+                            valid_id(name)
+                                && name.ends_with(".jar")
+                                && paths
+                                    .iter()
+                                    .filter(|path| path.file_name().is_some_and(|n| n == name))
+                                    .count()
+                                    == 1
+                        })),
+                "加载器层包含未验证的 JAR 文件。"
+            );
             result.push(key);
             continue;
         }
@@ -665,8 +797,13 @@ pub(super) fn apply(
     let base = checked_path(root, &format!("forge/{runtime}/libraries"), true)?;
     let mut libraries = dependencies(profile, &base, job)?;
     verify_generated(lock, &base, job)?;
-    parts.game = game_arguments(&profile["arguments"], mc, version)?;
-    parts.jvm = jvm_arguments(&profile["arguments"], mc, &base, &libraries)?;
+    parts.game = game_arguments(&profile["arguments"], mc, version, main == MOD_LAUNCHER)?;
+    // 老版 JVM 参数已由 check_entry 按完整字符串核验。Java 8 无需启用模块开放选项。
+    parts.jvm = if main == MOD_LAUNCHER {
+        Vec::new()
+    } else {
+        jvm_arguments(&profile["arguments"], mc, &base, &libraries)?
+    };
 
     // 加载器的同名组件优先，移除原版列表中的其他版本，避免模块重复加载。
     let vanilla = root.join("libraries");

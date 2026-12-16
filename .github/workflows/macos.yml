@@ -12,16 +12,14 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - name: 准备 Rust、CMake 和 Qt Core
+      - name: 准备 Rust、CMake 和 Ninja
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-          brew install cmake ninja qtbase
+          brew install cmake ninja
       - name: 生成应用包并校验临时签名
         env:
           KO_CLIENT_ID: ${{ vars.KO_CLIENT_ID }}
-          # 仅向客户端提供公开服务地址，项目密钥由 Cloudflare Workers 管理。
-          KO_CURSEFORGE_PROXY_URL: ${{ vars.KO_CURSEFORGE_PROXY_URL }}
         run: bash packaging/macos.sh
       - name: 保留可下载的应用包
         uses: actions/upload-artifact@v4

@@ -1,4 +1,8 @@
-//! Fabric / Quilt 的元数据和加载器锁定文件。Forge 系列需要独立安装器，交由 forge 模块处理。
+//! Fabric、Quilt 和 LaunchWrapper 直接验证客户端 JAR，需要补丁安装器的 Forge 系列交给 forge 模块。
+
+mod legacy_forge;
+pub(crate) mod liteloader;
+pub use legacy_forge::launchwrapper;
 
 use super::{
     LoaderVersion, MAX_JSON, ModLoader, checked_path, download, field, forge, launch::Parts,
@@ -131,6 +135,10 @@ pub fn loader_versions(mc: &str, kind: ModLoader, job: &Job) -> Result<Vec<Loade
                 knot.available(&client, &format!("{}{mc}", knot.metadata))
                     .await?
             }
+            // 早期 Forge 坐标带有额外分支号，由 Prism 同一份索引提供展示版本和安装依据。
+            ModLoader::Forge if launchwrapper(mc, kind.id()) => {
+                legacy_forge::versions(&client, mc).await?
+            }
             ModLoader::Forge | ModLoader::NeoForge => {
                 forge::versions(&client, mc, kind == ModLoader::Forge).await?
             }
@@ -216,10 +224,21 @@ async fn install_library(
         matches!(source, FABRIC_MAVEN | QUILT_MAVEN),
         "加载器依赖仓库无效。"
     );
-    let url = format!("{source}{relative}");
+    install_jar(client, name, lib, path, &format!("{source}{relative}"), job).await
+}
+
+/// 调用方已用对应加载器的仓库白名单和 Maven 坐标构造地址，下载和本地复用共用相同的校验。
+async fn install_jar(
+    client: &Client,
+    name: &str,
+    lib: &Value,
+    path: &Path,
+    url: &str,
+    job: &Job,
+) -> Result<Value> {
     let hash = match lib["sha1"].as_str().filter(|s| !s.is_empty()) {
         Some(value) => value.to_ascii_lowercase(),
-        None => download::maven_sha1(client, &url).await?,
+        None => download::maven_sha1(client, url).await?,
     };
     let expected = lib
         .get("size")
@@ -235,7 +254,7 @@ async fn install_library(
     {
         size
     } else {
-        let bytes = download::loader(client, &url, expected.unwrap_or(LIBRARY_LIMIT)).await?;
+        let bytes = download::loader(client, url, expected.unwrap_or(LIBRARY_LIMIT)).await?;
         let size = bytes.len() as u64;
         ensure!(
             bytes.starts_with(b"PK") && expected.is_none_or(|n| size == n) && sha1(&bytes)? == hash,
@@ -248,21 +267,20 @@ async fn install_library(
     Ok(json!({"name":name, "sha1":hash, "size":size}))
 }
 
-/// 配置始终保存在 .minecraft 上一级，不允许覆盖目录中的文件充当加载器锁定信息。
+/// 配置始终保存在游戏目录上一级，不允许覆盖目录中的文件充当加载器锁定信息。
 pub(super) fn config_path(game_dir: &Path) -> Result<PathBuf> {
-    ensure!(
-        game_dir
-            .file_name()
-            .is_some_and(|name| name == ".minecraft"),
-        "游戏目录无效。"
-    );
     let instance = game_dir.parent().context("无法定位实例目录。")?;
-    checked_path(instance, ".minecraft", true)?;
+    // 兼容 MultiMC 和 Prism 的两种目录名，始终从已审核的实例根重新拼接。
+    let folder = mmc::pack::game_folder(instance)?;
+    ensure!(
+        checked_path(instance, folder, true)? == game_dir,
+        "游戏目录已改变。"
+    );
     checked_path(instance, "loader.json", false)
 }
 
-/// 在工作线程内安装。Forge 系列返回本次独占的运行时目录，调用方在提交实例后才可 keep。
-/// Fabric 和 Quilt 使用按坐标共享的依赖缓存，不转移任何目录的所有权。
+/// 运行补丁安装器时返回独占运行目录，调用方在提交实例后才可 keep。
+/// 直接使用 JAR 的加载器按坐标共享依赖缓存，不转移任何目录的所有权。
 pub fn prepare_loader(
     root: &Path,
     game_dir: &Path,
@@ -277,6 +295,24 @@ pub fn prepare_loader(
         root.is_absolute() && valid_id(mc) && (version.is_empty() || valid_id(version)),
         "加载器安装位置或版本格式无效。"
     );
+    if loader == "liteloader" {
+        // LiteLoader 单独运行时，依赖由固定的官方构建决定，本地清单只保存版本和坐标。
+        liteloader::libraries(root, mc, version, job, true)?;
+        let libraries = lite_components(mc, version)?;
+        job.check()?;
+        write_json(
+            &config,
+            &json!({
+                "minecraft":mc, "loader":loader, "version":version, "libraries":libraries
+            }),
+        )?;
+        return Ok(None);
+    }
+    if launchwrapper(mc, loader) {
+        // 由已验证的 universal 包和固定 FMLTweaker 启动，无须在准备阶段执行 Java。
+        run(job, legacy_forge::prepare(root, &config, mc, version, job))?;
+        return Ok(None);
+    }
     if matches!(loader, "forge" | "neoforge") {
         let java = java.context("安装 Forge 或 NeoForge 需要先选择兼容的 Java。")?;
         return forge::prepare(root, &config, mc, loader, version, java, job).map(Some);
@@ -350,7 +386,55 @@ pub(super) fn apply(
     let loader = field(metadata, "koLoader")?;
     let version = field(metadata, "koLoaderVersion")?;
     let config = read_json(&path).context("无法读取加载器配置，请修复实例。")?;
-    apply_locked(root, mc, loader, version, &config, parts, job)
+    apply_locked(root, mc, loader, version, &config, parts, job)?;
+    if let Some(extra) = metadata.get("koLiteLoader") {
+        // 上游顺序为 Forge 在前、LiteLoader 在后。只接受同一游戏版本的双 Tweaker 组合。
+        ensure!(
+            launchwrapper(mc, loader),
+            "当前加载器不能与 LiteLoader 联用。"
+        );
+        let build = extra.as_str().context("LiteLoader 构建号无效。")?;
+        apply_lite(root, mc, build, parts, true, job)?;
+    }
+    Ok(())
+}
+
+/// 组件管理页和本地锁均只展示实际校验过的 JAR 坐标，外部清单不能添加额外依赖。
+fn lite_components(mc: &str, version: &str) -> Result<Vec<Value>> {
+    Ok(liteloader::coordinates(mc, version)?
+        .into_iter()
+        .map(|name| json!({"name":name}))
+        .collect())
+}
+
+fn apply_lite(
+    root: &Path,
+    mc: &str,
+    version: &str,
+    parts: &mut Parts,
+    alongside_forge: bool,
+    job: &Job,
+) -> Result<()> {
+    let mut paths = liteloader::libraries(root, mc, version, job, false)?;
+    // 联用时已有 Forge 的启动入口和 LaunchWrapper，保留优先级并避免重复添加同一文件。
+    if alongside_forge {
+        ensure!(
+            parts.main == "net.minecraft.launchwrapper.Launch",
+            "缺少 Forge 的 LaunchWrapper 入口。"
+        );
+        paths.retain(|path| !parts.classpath.contains(path));
+        parts.classpath.extend(paths);
+    } else {
+        parts.main = "net.minecraft.launchwrapper.Launch".to_owned();
+        paths.append(&mut parts.classpath);
+        parts.classpath = paths;
+    }
+    // 使用固定的客户端 Tweaker，不执行整合包给出的类名和启动参数。
+    parts.game.extend([
+        "--tweakClass".to_owned(),
+        "com.mumfrey.liteloader.launch.LiteLoaderTweaker".to_owned(),
+    ]);
+    Ok(())
 }
 
 /// 启动和修复校验同一份锁，修复时使用 MMC 记录的版本，不能从损坏的锁中猜测安装目标。
@@ -371,6 +455,16 @@ pub(super) fn apply_locked(
             && config["minecraft"] == mc,
         "加载器版本与实例不匹配。"
     );
+    if loader == "liteloader" {
+        ensure!(
+            dependencies(config)? == lite_components(mc, version)?,
+            "LiteLoader 依赖清单发生变化。"
+        );
+        return apply_lite(root, mc, version, parts, false, job);
+    }
+    if launchwrapper(mc, loader) {
+        return legacy_forge::apply(root, mc, version, config, parts, job);
+    }
     if matches!(loader, "forge" | "neoforge") {
         return forge::apply(root, mc, config, parts, job);
     }
@@ -378,6 +472,21 @@ pub(super) fn apply_locked(
     let libs = dependencies(config)?;
     let jvm = jvm_options(config.get("jvm"))?;
     let required = format!("{}{version}", knot.coordinate);
+    let mut paths = locked_paths(root, libs, job)?;
+    ensure!(
+        libs.iter().any(|entry| entry["name"] == required),
+        "加载器客户端缺失。"
+    );
+    // 加载器本体和映射表应位于原版依赖之前，只有已验证的常量主类才可以替换原版入口。
+    paths.append(&mut parts.classpath);
+    parts.classpath = paths;
+    parts.main = knot.main.into();
+    parts.jvm = jvm;
+    Ok(())
+}
+
+/// 启动及修复均重新按坐标定位共享依赖，核验实际长度和散列，不从锁定文件读取绝对路径。
+fn locked_paths(root: &Path, libs: &[Value], job: &Job) -> Result<Vec<PathBuf>> {
     let mut seen = HashSet::new();
     let mut paths = Vec::with_capacity(libs.len());
     job.progress("校验加载器依赖", 0, libs.len());
@@ -394,14 +503,5 @@ pub(super) fn apply_locked(
         paths.push(path);
         job.progress("校验加载器依赖", paths.len(), libs.len());
     }
-    ensure!(
-        libs.iter().any(|entry| entry["name"] == required),
-        "加载器客户端缺失。"
-    );
-    // 加载器本体和映射表应位于原版依赖之前，只有已验证的常量主类才可以替换原版入口。
-    paths.append(&mut parts.classpath);
-    parts.classpath = paths;
-    parts.main = knot.main.into();
-    parts.jvm = jvm;
-    Ok(())
+    Ok(paths)
 }

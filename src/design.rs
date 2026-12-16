@@ -1,7 +1,9 @@
 //! 原生界面的公共字体、插画、图标和交互控件。尺寸均以逻辑像素计，在高 DPI 下由渲染器缩放。
+#[cfg(windows)]
+mod fonts;
 mod icons;
-use eframe::egui::{
-    self,
+pub mod liquid;
+use egui::{
     epaint::{
         Mesh,
         text::{LayoutJob, TextWrapping},
@@ -10,19 +12,33 @@ use eframe::egui::{
 };
 use std::sync::Arc;
 
-pub const BG: Color32 = Color32::from_rgb(16, 30, 39);
-pub const PANEL: Color32 = Color32::from_rgb(22, 43, 54);
-pub const TEXT: Color32 = Color32::from_rgb(242, 246, 246);
-pub const MUTED: Color32 = Color32::from_rgb(168, 190, 203);
-pub const MINT: Color32 = Color32::from_rgb(144, 228, 198);
-pub const AMBER: Color32 = Color32::from_rgb(255, 205, 130);
-pub const ERROR: Color32 = Color32::from_rgb(255, 171, 145);
-pub const OUTLINE: Color32 = Color32::from_rgb(56, 80, 92);
-pub const SELECTED: Color32 = Color32::from_rgb(30, 62, 70);
-pub const HOVER: Color32 = Color32::from_rgb(27, 54, 67);
-const DARK: Color32 = Color32::from_rgb(40, 33, 23);
+// 桌面层级从底板、侧栏到前景面板逐步提亮，边界和文字分别使用独立色阶。
+pub const BG: Color32 = Color32::from_rgb(17, 22, 29);
+pub const SURFACE: Color32 = Color32::from_rgb(23, 30, 39);
+pub const PANEL: Color32 = Color32::from_rgb(30, 39, 50);
+pub const DIVIDER: Color32 = Color32::from_rgb(44, 55, 67);
+pub const TEXT: Color32 = Color32::from_rgb(237, 242, 246);
+pub const MUTED: Color32 = Color32::from_rgb(161, 177, 193);
+pub const MINT: Color32 = Color32::from_rgb(116, 225, 191);
+pub const AMBER: Color32 = Color32::from_rgb(255, 194, 113);
+pub const ERROR: Color32 = Color32::from_rgb(255, 151, 137);
+pub const OUTLINE: Color32 = Color32::from_rgb(61, 76, 91);
+pub const SELECTED: Color32 = Color32::from_rgb(31, 61, 62);
+pub const ACCENT_FILL: Color32 = Color32::from_rgb(35, 73, 72);
+pub const HOVER: Color32 = Color32::from_rgb(38, 50, 64);
+const DARK: Color32 = Color32::from_rgb(42, 30, 19);
 
 pub fn face(size: f32, bold: bool) -> FontId {
+    // 各处测量和实际排版共用字号映射。保留 12 号辅助文字下限，避免系统缩放后再次压缩。
+    let size = if size <= 12. {
+        size
+    } else if size <= 16. {
+        12. + (size - 12.) * 0.5
+    } else if size <= 18. {
+        size - 2.
+    } else {
+        16. + (size - 18.) * 0.55
+    };
     FontId::new(
         size,
         if bold {
@@ -34,41 +50,29 @@ pub fn face(size: f32, bold: bool) -> FontId {
 }
 
 pub fn configure(ctx: &Context) {
+    liquid::install(ctx);
     // 读取系统字体而不再分发字体文件。西文和中文分别按平台挑选，粗体使用真正的字形。
     let mut fonts = FontDefinitions::default();
     let defaults = fonts.families[&FontFamily::Proportional].clone();
     let mut normal = vec![];
     let mut bold = vec![];
     let mut load = |name: &str, paths: &[&str], scale: f32| -> Option<String> {
-        let bytes = paths.iter().find_map(|path| {
-            // 系统盘符可以不是 C。优先从当前 Windows 的字体目录读取，其他平台使用绝对路径。
-            #[cfg(windows)]
-            if let Some(file) = path.strip_prefix("C:/Windows/")
-                && let Some(root) = std::env::var_os("SystemRoot")
-            {
-                return std::fs::read(std::path::Path::new(&root).join(file)).ok();
-            }
-            std::fs::read(path).ok()
-        })?;
-        let mut font = FontData::from_owned(bytes);
+        // Windows 上按需映射，FontData 和实际排版器共同引用映射页。其他平台沿用系统字体路径。
+        #[cfg(windows)]
+        let mut font = paths.iter().find_map(|path| fonts::system_font(path))?;
+        #[cfg(not(windows))]
+        let mut font =
+            FontData::from_owned(paths.iter().find_map(|path| std::fs::read(path).ok())?);
         font.tweak.scale = scale;
         fonts.font_data.insert(name.to_owned(), Arc::new(font));
         Some(name.to_owned())
     };
     #[cfg(windows)]
     {
-        normal.extend(load("Segoe", &["C:/Windows/Fonts/segoeui.ttf"], 1.07));
-        bold.extend(load("Segoe Bold", &["C:/Windows/Fonts/segoeuib.ttf"], 1.07));
-        normal.extend(load(
-            "YaHei",
-            &["C:/Windows/Fonts/msyh.ttc", "C:/Windows/Fonts/Deng.ttf"],
-            1.05,
-        ));
-        bold.extend(load(
-            "YaHei Bold",
-            &["C:/Windows/Fonts/msyhbd.ttc", "C:/Windows/Fonts/Dengb.ttf"],
-            1.05,
-        ));
+        normal.extend(load("Segoe", &["segoeui.ttf"], 1.07));
+        bold.extend(load("Segoe Bold", &["segoeuib.ttf"], 1.07));
+        normal.extend(load("YaHei", &["msyh.ttc", "Deng.ttf"], 1.05));
+        bold.extend(load("YaHei Bold", &["msyhbd.ttc", "Dengb.ttf"], 1.05));
     }
     #[cfg(target_os = "macos")]
     {
@@ -138,10 +142,10 @@ pub fn configure(ctx: &Context) {
     visuals.panel_fill = BG;
     visuals.window_fill = PANEL;
     visuals.window_stroke = Stroke::new(1.0_f32, OUTLINE);
-    visuals.window_corner_radius = CornerRadius::same(16);
+    visuals.window_corner_radius = CornerRadius::same(12);
     visuals.menu_corner_radius = CornerRadius::same(10);
     visuals.faint_bg_color = HOVER;
-    visuals.extreme_bg_color = Color32::from_rgb(16, 37, 47);
+    visuals.extreme_bg_color = BG;
     visuals.hyperlink_color = MINT;
     visuals.selection.bg_fill = Color32::from_rgb(40, 96, 86);
     visuals.selection.stroke = Stroke::new(1.0_f32, MINT);
@@ -149,16 +153,8 @@ pub fn configure(ctx: &Context) {
     visuals.error_fg_color = ERROR;
     for (widget, bg, fg) in [
         (&mut visuals.widgets.noninteractive, PANEL, TEXT),
-        (
-            &mut visuals.widgets.inactive,
-            Color32::from_rgb(25, 46, 59),
-            TEXT,
-        ),
-        (
-            &mut visuals.widgets.hovered,
-            Color32::from_rgb(42, 78, 85),
-            MINT,
-        ),
+        (&mut visuals.widgets.inactive, PANEL, TEXT),
+        (&mut visuals.widgets.hovered, HOVER, MINT),
         (&mut visuals.widgets.active, SELECTED, MINT),
         (&mut visuals.widgets.open, SELECTED, MINT),
     ] {
@@ -171,10 +167,11 @@ pub fn configure(ctx: &Context) {
     }
     ctx.set_visuals(visuals);
     ctx.style_mut(|style| {
+        style.animation_time = 0.24;
         style.spacing.item_spacing = vec2(8., 8.);
-        style.spacing.button_padding = vec2(12., 7.);
+        style.spacing.button_padding = vec2(10., 6.);
         style.spacing.window_margin = Margin::same(18);
-        style.spacing.interact_size.y = 34.;
+        style.spacing.interact_size.y = 30.;
         style.spacing.scroll.floating = true;
         style.spacing.scroll.bar_width = 7.;
         style
@@ -224,9 +221,12 @@ pub fn line(
 }
 
 fn texture(ctx: &Context, name: &str, make: impl FnOnce() -> ColorImage) -> TextureHandle {
-    // GPU 贴图按资源标识复用，未访问的页面无需提前解码。缓存锁释放后才上传图片。
-    let id = Id::new(("ko-artwork", name));
-    if let Some(texture) = ctx.data(|d| d.get_temp::<TextureHandle>(id)) {
+    // 三幅互斥的全景图共用一个缓存位置，切页后释放上一幅的像素。小图标继续按名称复用。
+    let scene = matches!(name, "sky" | "forge" | "valley");
+    let id = Id::new(("ko-artwork", if scene { "current-scene" } else { name }));
+    if let Some(texture) = ctx.data(|d| d.get_temp::<TextureHandle>(id))
+        && (!scene || texture.name() == name)
+    {
         return texture;
     }
     let texture = ctx.load_texture(name, make(), TextureOptions::LINEAR);
@@ -251,10 +251,15 @@ fn svg(key: &str) -> ColorImage {
         "microsoft"=>r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill='#f35325' d='M2 2h9v9H2z'/><path fill='#81bc06' d='M13 2h9v9h-9z'/><path fill='#05a6f0' d='M2 13h9v9H2z'/><path fill='#ffba08' d='M13 13h9v9h-9z'/></svg>"#.into(),
         "release"|"snapshot"=>block_svg(key=="snapshot"),
         _=>format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='{}' stroke='white' stroke-width='1.85' stroke-linecap='round' stroke-linejoin='round' fill='{}'/></svg>",
-            icons::path(key).expect("缺少已注册的图标"),if key=="play"{"white"}else{"none"}),
+            icons::path(key).expect("缺少已注册的图标"),if matches!(key,"play"|"favorited"){"white"}else{"none"}),
     };
     let tree = resvg::usvg::Tree::from_str(&source, &Default::default()).expect("内置 SVG 无效");
-    let width = if key == "fox" { 224 } else { 120 };
+    // 常规 SVG 以三至四倍控件尺寸栅格化，避免为每个 16 像素的按钮常驻一张大图。
+    let width = match key {
+        "fox" => 224,
+        "ko" | "world" | "chest" | "camera" | "book" | "microsoft" | "release" | "snapshot" => 120,
+        _ => 72,
+    };
     let ratio = width as f32 / tree.size().width();
     let height = (tree.size().height() * ratio).round() as u32;
     let mut image = resvg::tiny_skia::Pixmap::new(width, height).expect("无法创建图标画布");
@@ -357,26 +362,10 @@ pub fn portrait(ui: &Ui, area: Rect, uuid: &str) {
     }
 }
 
+/// 首页、登录页和默认实例封面共用同一套构图和渐变，避免窗口缩放时画面偏移。
 pub fn scene(ui: &Ui, key: &str, area: Rect) {
-    panorama(ui, key, area, false)
-}
-
-pub fn panorama(ui: &Ui, key: &str, area: Rect, cover: bool) {
     // 使用原图和原构图锚点，窗口越窄越优先保留右侧的主体。裁剪只改变纹理坐标。
-    let texture = texture(ui.ctx(), key, || {
-        let data: &[u8] = match key {
-            "sky" => include_bytes!("../assets/sky.png"),
-            "forge" => include_bytes!("../assets/forge.png"),
-            _ => include_bytes!("../assets/valley.png"),
-        };
-        let image = image::load_from_memory(data)
-            .expect("无法解码内置插画")
-            .into_rgba8();
-        ColorImage::from_rgba_unmultiplied(
-            [image.width() as usize, image.height() as usize],
-            &image,
-        )
-    });
+    let texture = scenery(ui, key);
     let size = texture.size_vec2();
     let scale = (area.width() / size.x).max(area.height() / size.y);
     let span = area.size() / scale / size;
@@ -388,6 +377,28 @@ pub fn panorama(ui: &Ui, key: &str, area: Rect, cover: bool) {
         rect(left, top, span.x, span.y),
         Color32::WHITE,
     );
+    panorama_shade(ui, area);
+}
+
+/// 角色预览与实例封面共享同一份山谷纹理，各自为不同宽高比选择画面和光照。
+pub fn scenery(ui: &Ui, key: &str) -> TextureHandle {
+    texture(ui.ctx(), key, || {
+        let data: &[u8] = match key {
+            "sky" => include_bytes!("../assets/sky.png"),
+            _ => include_bytes!("../assets/valley.png"),
+        };
+        let image = image::load_from_memory(data)
+            .expect("无法解码内置插画")
+            .into_rgba8();
+        ColorImage::from_rgba_unmultiplied(
+            [image.width() as usize, image.height() as usize],
+            &image,
+        )
+    })
+}
+
+/// 本地照片与内置插画使用相同的标题对比度，覆盖层只绘制少量顶点。
+pub fn panorama_shade(ui: &Ui, area: Rect) {
     // 三组渐变分别保护标题、窗口栏和画布接缝，不遮暗右侧灯光和天空。
     let shade = |vertical: bool, a: f32, b: f32, col: [u8; 3], alpha: u8, beta: u8| {
         let mut mesh = Mesh::default();
@@ -408,7 +419,8 @@ pub fn panorama(ui: &Ui, key: &str, area: Rect, cover: bool) {
     };
     let w = area.width();
     let h = area.height();
-    let (near, far) = if cover { (212, 100) } else { (164, 46) };
+    // 相邻渐变段共用端点透明度，保证标题侧和底部过渡连续。
+    let (near, far) = (164, 46);
     shade(false, 0., w * 0.27, [7, 22, 32], 229, near);
     shade(false, w * 0.27, w * 0.53, [8, 24, 36], near, far);
     shade(false, w * 0.53, w * 0.77, [9, 25, 36], far, 0);
@@ -416,16 +428,9 @@ pub fn panorama(ui: &Ui, key: &str, area: Rect, cover: bool) {
     shade(true, 0., top * 0.43, [7, 20, 31], 208, 138);
     shade(true, top * 0.43, top, [7, 20, 31], 138, 0);
     let edge = (h * 0.31).min(165.);
-    let mid = if cover { 50 } else { 117 };
-    shade(true, h - edge, h - edge * 0.5, [16, 30, 39], 0, mid);
-    shade(
-        true,
-        h - edge * 0.5,
-        h,
-        [16, 30, 39],
-        mid,
-        if cover { 125 } else { 255 },
-    );
+    let mid = 117;
+    shade(true, h - edge, h - edge * 0.5, [17, 22, 29], 0, mid);
+    shade(true, h - edge * 0.5, h, [17, 22, 29], mid, 255);
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -437,6 +442,8 @@ pub enum Tone {
     Link,
     Tab,
     Active,
+    // 该分组在文字下方共用一块滑动底色，按钮本身只画前景。
+    Selected,
     Caption,
     Quit,
     Nav,
@@ -455,90 +462,111 @@ pub fn hit(ui: &Ui, area: Rect, key: impl std::hash::Hash, tip: &str) -> Respons
     }
 }
 
+/// 列表项直接绘制当帧底色，滚动、筛选或改变选择时无需记录上一行的视觉状态。
+pub fn row_highlight(ui: &Ui, area: Rect, active: bool, color: Color32) {
+    if active && ui.is_rect_visible(area) {
+        ui.painter().rect_filled(area, 10, color);
+    }
+}
+
+/// 所有设置和模组开关共用静态绘制，滑块始终在当前状态对应的端点。
+pub fn paint_switch(ui: &Ui, track: Rect, on: bool, enabled: bool) {
+    if !ui.is_rect_visible(track) {
+        return;
+    }
+    let alpha = if enabled { 1. } else { 0.5 };
+    let r = track.height() * 0.5;
+    let (fill, knob, x) = if on {
+        (MINT, PANEL, track.right() - r)
+    } else {
+        (Color32::from_rgb(62, 89, 103), TEXT, track.left() + r)
+    };
+    ui.painter()
+        .rect_filled(track, r, fill.gamma_multiply(alpha));
+    ui.painter().circle_filled(
+        pos2(x, track.center().y),
+        (r - 3.).max(1.),
+        knob.gamma_multiply(alpha),
+    );
+}
+
 fn render_button(ui: &Ui, r: &Response, key: &str, text: &str, tone: Tone) {
     let area = r.rect;
-    let hover = r.hovered() || r.has_focus();
-    let pressed = r.is_pointer_button_down_on();
-    let soft = Color32::from_rgba_unmultiplied(240, 250, 255, 22);
+    if !ui.is_rect_visible(area) {
+        return;
+    }
+    // 保持排版宽度和命中范围恒定，动画只影响表面和图标，避免文字在按压时换行。
+    let heat = liquid::ease(ui.ctx(), r.id.with("heat"), r.hovered() || r.has_focus());
+    let down = liquid::press(ui.ctx(), r.id, r.is_pointer_button_down_on());
+    // 按压时略微压扁，松开回弹不超过一像素，避免挤到相邻按钮。
+    let surface = area.shrink2(vec2(2.2, 2.6) * down);
+    let soft = Color32::from_rgba_unmultiplied(240, 250, 255, 22).gamma_multiply(heat);
+    let tint = |a, b| liquid::mix(a, b, heat);
     let (bg, fg, outline) = match tone {
         Tone::Primary => (
             if !ui.is_enabled() {
                 Color32::from_rgb(148, 166, 169)
-            } else if pressed {
-                Color32::from_rgb(238, 183, 106)
-            } else if hover {
-                Color32::from_rgb(255, 218, 155)
             } else {
-                AMBER
+                liquid::mix(
+                    tint(AMBER, Color32::from_rgb(255, 218, 155)),
+                    Color32::from_rgb(238, 183, 106),
+                    down,
+                )
             },
             DARK,
             false,
         ),
         Tone::Login => (
-            if hover {
-                Color32::from_rgb(223, 235, 233)
-            } else {
-                Color32::from_rgb(248, 251, 250)
-            },
+            tint(
+                Color32::from_rgb(248, 251, 250),
+                Color32::from_rgb(223, 235, 233),
+            ),
             PANEL,
             false,
         ),
         Tone::Glass => (
-            if hover {
-                Color32::from_rgba_unmultiplied(48, 73, 83, 225)
-            } else {
-                Color32::from_rgba_unmultiplied(12, 30, 41, 160)
-            },
+            tint(Color32::from_rgba_unmultiplied(18, 25, 33, 225), HOVER),
             TEXT,
             true,
         ),
-        Tone::Plain => (
-            if hover {
-                HOVER
-            } else {
-                Color32::from_rgb(23, 43, 55)
-            },
-            TEXT,
-            true,
-        ),
-        Tone::Active => (
-            Color32::from_rgb(40, 82, 87),
+        Tone::Plain => (tint(PANEL, HOVER), TEXT, true),
+        Tone::Active => (ACCENT_FILL, Color32::from_rgb(187, 244, 226), false),
+        Tone::Selected => (
+            Color32::TRANSPARENT,
             Color32::from_rgb(187, 244, 226),
             false,
         ),
-        Tone::Quit if hover => (Color32::from_rgb(187, 63, 61), TEXT, false),
-        Tone::Link => (if hover { soft } else { Color32::TRANSPARENT }, MINT, false),
-        Tone::NavOn => (
-            Color32::TRANSPARENT,
-            Color32::from_rgb(255, 218, 152),
+        Tone::Quit => (
+            Color32::from_rgb(187, 63, 61).gamma_multiply(heat),
+            TEXT,
             false,
         ),
-        _ => (if hover { soft } else { Color32::TRANSPARENT }, TEXT, false),
+        Tone::Link => (soft, MINT, false),
+        Tone::NavOn => (Color32::TRANSPARENT, MINT, false),
+        _ => (soft, TEXT, false),
     };
-    let radius = if area.height() >= 42. { 12 } else { 8 };
+    let radius = if area.height() >= 42. { 9. } else { 7. };
     let stroke = if r.has_focus() {
         Stroke::new(1.5_f32, MINT)
     } else if outline {
         Stroke::new(
             1.0_f32,
             if tone == Tone::Glass {
-                Color32::from_rgba_unmultiplied(235, 249, 255, if hover { 126 } else { 70 })
+                Color32::from_rgba_unmultiplied(235, 249, 255, (70. + heat * 56.) as u8)
             } else {
-                OUTLINE
+                tint(OUTLINE, Color32::from_rgb(82, 120, 132))
             },
         )
     } else {
         Stroke::NONE
     };
-    ui.painter()
-        .rect(area, radius, bg, stroke, StrokeKind::Inside);
-    if tone == Tone::NavOn {
-        ui.painter().rect_filled(
-            rect(area.left(), area.bottom() - 3., area.width(), 3.),
-            1,
-            AMBER,
-        );
-    }
+    ui.painter().rect(
+        surface,
+        radius + heat * 1.5 + down * 2.,
+        bg,
+        stroke,
+        StrokeKind::Inside,
+    );
     let nav = matches!(tone, Tone::Nav | Tone::NavOn);
     let large = area.height() >= 45. && !nav;
     let size = if large {
@@ -548,7 +576,7 @@ fn render_button(ui: &Ui, r: &Response, key: &str, text: &str, tone: Tone) {
     } else {
         14.
     };
-    let font = face(size, nav || matches!(tone, Tone::Primary | Tone::Login));
+    let font = face(size, matches!(tone, Tone::Primary | Tone::Login));
     let icon_size = if key.is_empty() {
         0.
     } else if key == "microsoft" {
@@ -558,7 +586,7 @@ fn render_button(ui: &Ui, r: &Response, key: &str, text: &str, tone: Tone) {
     } else if large && !text.is_empty() {
         21.
     } else {
-        19.
+        17.
     };
     let gap = if !text.is_empty() && !key.is_empty() {
         8.
@@ -574,7 +602,10 @@ fn render_button(ui: &Ui, r: &Response, key: &str, text: &str, tone: Tone) {
         glyph(
             ui,
             key,
-            centered(pos2(start + icon_size * 0.5, center.y), icon_size),
+            centered(
+                pos2(start + icon_size * 0.5, center.y - heat + down),
+                icon_size * (1. + heat * 0.09 - down * 0.18),
+            ),
             fg,
         );
     }
@@ -609,7 +640,7 @@ fn inline_button(
     tip: &str,
     tone: Tone,
 ) -> Response {
-    let (_, response) = ui.allocate_exact_size(vec2(width, 38.), Sense::click());
+    let (_, response) = ui.allocate_exact_size(vec2(width, 34.), Sense::click());
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
     response.widget_info(|| {
         WidgetInfo::labeled(
@@ -627,7 +658,7 @@ fn inline_button(
 }
 
 pub fn icon(ui: &mut Ui, key: &str, tip: &str) -> Response {
-    inline_button(ui, 38., key, "", tip, Tone::Tab)
+    inline_button(ui, 34., key, "", tip, Tone::Tab)
 }
 
 pub fn button(ui: &mut Ui, key: &str, text: &str, primary: bool) -> Response {
@@ -636,7 +667,7 @@ pub fn button(ui: &mut Ui, key: &str, text: &str, primary: bool) -> Response {
         .layout_no_wrap(text.to_owned(), face(15., primary), TEXT)
         .size()
         .x
-        + if key.is_empty() { 36. } else { 65. };
+        + if key.is_empty() { 30. } else { 56. };
     inline_button(
         ui,
         width,
@@ -663,26 +694,29 @@ pub fn accepts_shortcuts(ui: &Ui) -> bool {
 
 /// 标准搜索框：内嵌查找、清空图标，Ctrl+F 在当前页面聚焦并选中已有内容。
 pub fn search(ui: &mut Ui, area: Rect, id: &str, value: &mut String, hint: &str) -> Response {
+    search_field(ui, area, id, value, hint, true)
+}
+
+/// 同屏有两个搜索框时，Ctrl+F 由当前右侧工作区接收。鼠标始终可以直接操作实例筛选。
+pub fn search_field(
+    ui: &mut Ui,
+    area: Rect,
+    id: &str,
+    value: &mut String,
+    hint: &str,
+    shortcut: bool,
+) -> Response {
     let edit_id = ui.id().with(id);
-    let focus =
-        accepts_shortcuts(ui) && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F));
-    let border = if focus || ui.memory(|m| m.has_focus(edit_id)) {
-        MINT
-    } else {
-        OUTLINE
-    };
-    ui.painter().rect(
-        area,
-        10,
-        Color32::from_rgb(20, 41, 53),
-        Stroke::new(1.0_f32, border),
-        StrokeKind::Inside,
-    );
+    let focus = shortcut
+        && accepts_shortcuts(ui)
+        && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F));
+    let focused = focus || ui.memory(|m| m.has_focus(edit_id));
+    let heat = liquid::field(ui, edit_id, area, focused);
     glyph(
         ui,
         "search",
-        centered(area.left_center() + vec2(19., 0.), 18.),
-        MUTED,
+        centered(area.left_center() + vec2(19., -heat), 18.),
+        liquid::mix(MUTED, MINT, heat),
     );
     let inside = area.shrink2(vec2(34., 2.));
     let mut response = ui.place(
@@ -713,7 +747,11 @@ pub fn search(ui: &mut Ui, area: Rect, id: &str, value: &mut String, hint: &str)
             ui,
             "close",
             centered(clear.center(), 16.),
-            if r.hovered() { TEXT } else { MUTED },
+            liquid::mix(
+                MUTED,
+                TEXT,
+                liquid::ease(ui.ctx(), r.id.with("clear"), r.hovered()),
+            ),
         );
         if r.clicked() {
             value.clear();

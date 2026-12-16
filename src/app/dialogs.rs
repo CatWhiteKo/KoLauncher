@@ -5,39 +5,56 @@ use super::{browser::bytes_text, home::loader_title};
 pub(super) fn modal(key: &str) -> Modal {
     Modal::new(Id::new(key)).frame(
         Frame::new()
-            .fill(PANEL)
-            .inner_margin(Margin::same(22))
+            .fill(SURFACE)
+            .inner_margin(Margin::same(18))
             .stroke(Stroke::new(1.0_f32, OUTLINE))
-            .corner_radius(15),
+            .corner_radius(11),
     )
+}
+
+/// 固定图标列与标题基线，长名称只在本行截断，悬停保留完整文本。
+pub(super) fn heading(ui: &mut Ui, key: &str, title: &str, tint: Color32) {
+    let (_, row) = ui.allocate_space(vec2(ui.available_width(), 32.));
+    glyph(
+        ui,
+        key,
+        centered(row.left_center() + vec2(11., 0.), 20.),
+        tint,
+    );
+    let area = rect(row.left() + 31., row.top(), row.width() - 31., row.height());
+    if line(ui, area, title, 19., true, TEXT, Align::Min) >= area.width() - 3. {
+        ui.interact(area, ui.id().with(("heading", key)), Sense::hover())
+            .on_hover_text(title);
+    }
+    ui.painter().hline(
+        row.x_range(),
+        row.bottom() + 3.,
+        Stroke::new(1.0_f32, DIVIDER),
+    );
+    ui.add_space(5.);
 }
 
 /// 只在创建新实例时显示。保留原始版本或项目标题，输入框为空时沿用这个标题。
 pub(super) fn instance_name_field(ui: &mut Ui, name: &mut String, default: &str) -> bool {
-    let (_, area) = ui.allocate_space(vec2(ui.available_width(), 40.));
+    let (_, area) = ui.allocate_space(vec2(ui.available_width(), 36.));
     let id = ui.id().with("new-instance-name");
     let focused = ui.memory(|memory| memory.has_focus(id));
     // 留出独立的铅笔图标区域，长名称在输入框内横向滚动，不挤占右侧边距。
-    ui.painter().rect(
-        area,
-        10,
-        Color32::from_rgb(20, 41, 53),
-        Stroke::new(1.0_f32, if focused { MINT } else { OUTLINE }),
-        StrokeKind::Inside,
-    );
+    let heat = liquid::field(ui, id, area, focused);
     glyph(
         ui,
         "edit",
-        centered(area.left_center() + vec2(20., 0.), 18.),
-        MUTED,
+        centered(area.left_center() + vec2(20., -heat), 18.),
+        liquid::mix(MUTED, MINT, heat),
     );
     let field = Rect::from_min_max(area.min + vec2(36., 2.), area.max - vec2(12., 2.));
+    // 空白时直接展示创建后采用的真实名称，输入后只保留用户的草稿。
     ui.place(
         field,
         TextEdit::singleline(name)
             .id(id)
             .font(face(15., false))
-            .hint_text("自定义实例名称（可选）")
+            .hint_text(format!("实例名称    {default}"))
             .frame(false)
             .margin(Margin::ZERO)
             .vertical_align(Align::Center)
@@ -69,6 +86,18 @@ impl Launcher {
             manual.add(paths);
             return;
         }
+        // 衣柜仅接收预览用的 PNG 文件，禁止拖入时产生网络写入或启动整合包导入。
+        if self.wardrobe.open {
+            if self.login.is_none() && self.warnings.is_empty() && !self.closing {
+                self.wardrobe_drop(&paths);
+            }
+            return;
+        }
+        // 实例管理中由各栏目自己的文件选择器校验输入，避免世界 ZIP 误入整合包安装流程。
+        if self.settings.managing_instance() {
+            self.warn("请在实例侧栏选择对应栏目，使用导入图标选择文件。");
+            return;
+        }
         if self.login.is_some()
             || self.before_download.is_some()
             || self.preview.is_some()
@@ -80,14 +109,11 @@ impl Launcher {
         {
             return;
         }
-        if paths.len() == 1
-            && paths[0]
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
-        {
-            self.local_zip(paths[0].clone());
+        if let [path] = paths.as_slice() {
+            // 直接拖入 MMC 实例目录、入口文件或本地整合包均走后台预览，不在窗口线程扫描文件。
+            self.local_pack(path.clone());
         } else {
-            self.warn("请一次拖入一个 CurseForge ZIP 文件。");
+            self.warn("请一次拖入一个整合包或实例目录。");
         }
     }
 
@@ -98,12 +124,7 @@ impl Launcher {
         if let Some(text) = self.warnings.front() {
             let result = modal("notice").show(ctx, |ui| {
                 ui.set_width(390.);
-                ui.horizontal(|ui| {
-                    let (area, _) = ui.allocate_exact_size(Vec2::splat(24.), Sense::hover());
-                    glyph(ui, "notice", area, AMBER);
-                    ui.label(RichText::new("KoLauncher").font(face(18., true)));
-                });
-                ui.add_space(4.);
+                heading(ui, "notice", "操作提示", AMBER);
                 ScrollArea::vertical().max_height(210.).show(ui, |ui| {
                     ui.add(Label::new(text).wrap().selectable(true));
                 });
@@ -133,8 +154,10 @@ impl Launcher {
             self.confirm_preview(ctx);
         } else if self.loader_picker.is_some() {
             self.choose_loader(ctx);
+        } else if self.wardrobe.confirming() && self.login.is_none() {
+            self.wardrobe_dialog(ctx);
         } else if self.login.is_none()
-            && self.transfer.is_none()
+            && (self.wardrobe.open || self.transfer.is_none())
             && ctx.input(|i| !i.raw.hovered_files.is_empty())
         {
             // 只在窗口接收拖入时显示目标，平时不重复占用主界面空间。
@@ -150,7 +173,11 @@ impl Launcher {
             painter.text(
                 area.center(),
                 Align2::CENTER_CENTER,
-                "松开以预览整合包",
+                if self.wardrobe.open {
+                    "松开以试穿 PNG 皮肤"
+                } else {
+                    "松开以预览整合包"
+                },
                 face(22., true),
                 TEXT,
             );
@@ -165,7 +192,7 @@ impl Launcher {
         let mut confirm = false;
         let dialog = modal("rename").show(ctx, |ui| {
             ui.set_width(360.);
-            ui.label(RichText::new("重命名实例").font(face(18., true)));
+            heading(ui, "edit", "重命名实例", MINT);
             let edit = ui.add(
                 TextEdit::singleline(name)
                     .desired_width(f32::INFINITY)
@@ -174,7 +201,7 @@ impl Launcher {
             if std::mem::take(focus) {
                 edit.request_focus();
                 if let Some(mut state) = TextEdit::load_state(ctx, edit.id) {
-                    use eframe::egui::text::{CCursor, CCursorRange};
+                    use egui::text::{CCursor, CCursorRange};
                     state.cursor.set_char_range(Some(CCursorRange::two(
                         CCursor::new(0),
                         CCursor::new(name.chars().count()),
@@ -190,7 +217,7 @@ impl Launcher {
             confirm = valid && edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_enabled_ui(valid, |ui| {
-                    confirm |= button(ui, "", "确定", true).clicked();
+                    confirm |= button(ui, "", "重命名", true).clicked();
                 });
                 cancel = button(ui, "", "取消", false).clicked();
             });
@@ -223,7 +250,7 @@ impl Launcher {
                 self.sources.retain(|_, source| !source.targets(&item.id));
                 // 清除针对旧名称的检索，改名排序后仍滚动到同一个实例。
                 self.filter.clear();
-                self.catalog.reset_scroll = true;
+                self.sidebar.reveal = true;
                 self.select_instance(&id);
                 self.rename = None;
                 self.instances_changed();
@@ -240,8 +267,7 @@ impl Launcher {
         let dialog = modal("download-zip").show(ctx, |ui| {
             ui.set_width(410.);
             let name = &project.name;
-            ui.add(Label::new(RichText::new(name).font(face(19., true))).truncate())
-                .on_hover_text(name);
+            heading(ui, "package", name, MINT);
             let info = release.size().map_or_else(
                 || "CurseForge".to_owned(),
                 |n| format!("CurseForge   ·   {}", bytes_text(n)),
@@ -278,8 +304,12 @@ impl Launcher {
         let dialog = modal("preview").show(ctx, |ui| {
             ui.set_width(432.);
             let package = current.pack.kind == Kind::Pack;
-            ui.add(Label::new(RichText::new(&current.pack.name).font(face(19., true))).truncate())
-                .on_hover_text(&current.pack.name);
+            heading(
+                ui,
+                if package { "package" } else { "download" },
+                &current.pack.name,
+                MINT,
+            );
             let pack = &current.pack;
             let mut details = vec![format!("Minecraft {}", pack.mc)];
             if !pack.loader.is_empty() {
@@ -289,16 +319,44 @@ impl Launcher {
                         .to_owned(),
                 );
             }
+            if let Some(version) = pack.extra_lite() {
+                details.push(format!("LiteLoader {version}"));
+            }
             if !pack.version.is_empty() {
                 details.push(pack.version.clone());
             }
-            ui.add(Label::new(RichText::new(details.join("   ·   ")).color(MUTED)).truncate());
+            let info = details.join("   ·   ");
+            ui.add(Label::new(RichText::new(&info).color(MUTED)).truncate())
+                .on_hover_text(info);
             // 在线整合包、本地 ZIP 和目录导入共用此处。给现有实例添加内容时不提供改名入口。
             let valid_name = !package
                 || instance_name_field(ui, &mut current.pack.instance_name, &current.pack.name);
             let pack = &current.pack;
             if let Some(inst) = &current.target {
-                ui.add(Label::new(format!("安装到  {}", inst.label())).truncate())
+                // 安装现有实例内容时，以高对比目标栏标出实际接收文件的实例。
+                let (_, area) = ui.allocate_space(vec2(ui.available_width(), 34.));
+                ui.painter().rect_filled(area, 7, PANEL);
+                glyph(
+                    ui,
+                    "cube",
+                    centered(area.left_center() + vec2(17., 0.), 17.),
+                    MINT,
+                );
+                line(
+                    ui,
+                    rect(
+                        area.left() + 33.,
+                        area.top(),
+                        area.width() - 45.,
+                        area.height(),
+                    ),
+                    &format!("安装到  {}", inst.label()),
+                    15.,
+                    true,
+                    TEXT,
+                    Align::Min,
+                );
+                ui.interact(area, ui.id().with("pack-target"), Sense::hover())
                     .on_hover_text(inst.path.display().to_string());
                 match pack.kind {
                     Kind::Mod => {
@@ -318,7 +376,14 @@ impl Launcher {
                 }
             } else {
                 // 预览显示真实清单数量。导入已有实例时明确排除原存档和账号。
-                let summary = if pack.source == Source::AtLauncher {
+                let summary = if pack.mmc_folder() {
+                    format!(
+                        "MultiMC / Prism   ·   复制 {} 个文件，不含存档",
+                        pack.required
+                    )
+                } else if pack.source.is_none() {
+                    format!("MultiMC / Prism   ·   {} 个游戏文件", pack.required)
+                } else if pack.source == Some(Source::AtLauncher) {
                     format!("复制 {} 个文件，不含存档", pack.required)
                 } else {
                     let mut parts = vec![];
@@ -328,7 +393,7 @@ impl Launcher {
                     if pack.overlays() > 0 {
                         parts.push(format!("{} 个配置包", pack.overlays()));
                     }
-                    if pack.source != Source::CurseForge && pack.optional > 0 {
+                    if pack.source != Some(Source::CurseForge) && pack.optional > 0 {
                         parts.push(format!("跳过 {} 个可选文件", pack.optional));
                     }
                     parts.join("   ·   ")
@@ -337,18 +402,12 @@ impl Launcher {
                     ui.add(Label::new(summary).wrap());
                 }
             }
-            if pack.source == Source::CurseForge && pack.optional > 0 && packs::proxy_ready() {
+            // 在线整合包和本地 ZIP 使用同一份清单，是否可选由各文件的核验结果决定。
+            if pack.source == Some(Source::CurseForge) && pack.optional > 0 {
                 choices(ui, current);
             }
-            let picked = current.chosen.iter().copied().collect::<Vec<_>>();
-            let blocked = !packs::proxy_ready() && current.pack.requires_proxy(&picked);
             ui.add_space(3.);
-            if blocked {
-                ui.colored_label(
-                    ERROR,
-                    "此包需要核对远程文件，当前未配置 CurseForge 目录服务。",
-                );
-            } else if matches!(current.pack.kind, Kind::Pack | Kind::Mod) {
+            if matches!(current.pack.kind, Kind::Pack | Kind::Mod) {
                 ui.add(
                     Label::new(
                         RichText::new("模组和加载器可以运行第三方代码，请确认来源可信。")
@@ -360,28 +419,25 @@ impl Launcher {
             }
             ui.add_space(5.);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if !blocked {
-                    let local = current.pack.source == Source::AtLauncher;
-                    let action = if local {
-                        "导入为新实例"
-                    } else if package {
-                        "安装为新实例"
-                    } else {
-                        "安装"
-                    };
-                    let ready =
-                        valid_name && (!self.settings.removing() || !current.pack.needs_java());
-                    ui.add_enabled_ui(ready, |ui| {
-                        accept = button(
-                            ui,
-                            if local { "folderAdd" } else { "download" },
-                            action,
-                            true,
-                        )
-                        .clicked();
-                    });
-                }
-                cancel = button(ui, "", if blocked { "关闭" } else { "取消" }, false).clicked();
+                let local = matches!(current.pack.source, None | Some(Source::AtLauncher));
+                let action = if local {
+                    "导入为新实例"
+                } else if package {
+                    "安装为新实例"
+                } else {
+                    "安装"
+                };
+                let ready = valid_name && (!self.settings.removing() || !current.pack.needs_java());
+                ui.add_enabled_ui(ready, |ui| {
+                    accept = button(
+                        ui,
+                        if local { "folderAdd" } else { "download" },
+                        action,
+                        true,
+                    )
+                    .clicked();
+                });
+                cancel = button(ui, "", "取消", false).clicked();
             });
         });
         if cancel || dialog.should_close() {
@@ -435,10 +491,15 @@ impl Launcher {
                 });
             });
             ui.colored_label(MUTED, "点击文件前往 CurseForge 下载，全部匹配后自动继续。");
-            ui.add(
-                ProgressBar::new((total - left.len()) as f32 / total.max(1) as f32)
-                    .fill(MINT)
-                    .desired_height(4.),
+            // 已匹配文件数量变化时平滑移动，不为静止的人工下载列表持续重绘。
+            let (id, track) = ui.allocate_space(vec2(ui.available_width(), 4.));
+            ui.painter().rect_filled(track, 2, OUTLINE);
+            liquid::progress(
+                ui,
+                id,
+                track,
+                Some((total - left.len()) as f32 / total.max(1) as f32),
+                MINT,
             );
             let status = request.status();
             if !status.is_empty() {
@@ -454,9 +515,7 @@ impl Launcher {
                         let found = matched.contains(&item.sha1);
                         let (area, r) =
                             ui.allocate_exact_size(vec2(ui.available_width(), 43.), Sense::click());
-                        if r.hovered() {
-                            ui.painter().rect_filled(area, 8, HOVER);
-                        }
+                        row_highlight(ui, area, r.hovered(), HOVER);
                         glyph(
                             ui,
                             if found { "check" } else { "package" },
@@ -497,7 +556,14 @@ impl Launcher {
                     area,
                     10,
                     SELECTED,
-                    Stroke::new(1.0_f32, if r.hovered() { MINT } else { OUTLINE }),
+                    Stroke::new(
+                        1.0_f32,
+                        liquid::mix(
+                            OUTLINE,
+                            MINT,
+                            liquid::ease(ui.ctx(), r.id.with("edge"), r.hovered()),
+                        ),
+                    ),
                     StrokeKind::Inside,
                 );
                 line(
@@ -580,7 +646,7 @@ fn choices(ui: &mut Ui, current: &mut Confirmation) {
         return;
     }
     if current.loading.is_some() {
-        ui.spinner();
+        liquid::waiting(ui);
         return;
     }
     if !current.error.is_empty() {

@@ -2,8 +2,8 @@
 
 use super::{
     Artifact, Content, Kind, Origin, Overlay, Page, Profile, Project, Query, Release, Source,
-    archive::Archive, files, fixed_version, modern, network, rows, supported_loader, text,
-    valid_text,
+    archive::Archive, files, fixed_version, minecraft_version, network, rows, supported_loader,
+    text, valid_text,
 };
 use crate::job::Job;
 use anyhow::{Context, Result, bail, ensure};
@@ -13,6 +13,16 @@ use url::Url;
 
 pub(super) fn id(value: &str) -> bool {
     value.len() == 8 && value.bytes().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// 搜索、项目正文和版本链接必须对应同一类别，资源包或光影包不能被当作整合包。
+pub(super) fn category(kind: Kind) -> &'static str {
+    match kind {
+        Kind::Pack => "modpack",
+        Kind::Mod => "mod",
+        Kind::Resource => "resourcepack",
+        Kind::Shader => "shader",
+    }
 }
 
 fn file_url(raw: &str, manifest: bool) -> Option<Url> {
@@ -86,14 +96,10 @@ fn package(items: &[Value]) -> Option<&Value> {
     chosen
 }
 
-pub(super) fn search(query: &Query, job: &Job) -> Result<Page<Project>> {
+/// 所有条件在远端分页前生效。组间取交集，同组的多个运行环境取并集。
+fn search_url(query: &Query, category: &str) -> Result<Url> {
     let mut url = Url::parse("https://api.modrinth.com/v2/search")?;
     let term = query.term.trim();
-    let category = if query.kind == Kind::Mod {
-        "mod"
-    } else {
-        "modpack"
-    };
     {
         // 模组与整合包共用官方搜索，版本和加载器分别放入独立条件组，要求同时满足。
         // 专用服务端版本不可装入客户端，支持单人模式的服务端逻辑模组仍然保留。
@@ -101,9 +107,58 @@ pub(super) fn search(query: &Query, job: &Job) -> Result<Page<Project>> {
             vec![format!("project_type:{category}")],
             vec!["environment!=dedicated_server_only".to_owned()],
         ];
-        if query.kind == Kind::Mod {
+        if !query.mc.is_empty() {
             facets.push(vec![format!("versions:{}", query.mc)]);
+        }
+        if !query.loader.is_empty() {
             facets.push(vec![format!("categories:{}", query.loader)]);
+        }
+        let filters = &query.filters;
+        for key in &filters.categories {
+            facets.push(vec![format!("categories:{key}")]);
+        }
+        // 只查询所选项目被打包的整合包，忽略仅标记为冲突的依赖关系。
+        for (id, _) in &filters.included {
+            facets.push(vec![format!("embedded_dependency_project_ids:{id}")]);
+        }
+        if filters.open_source {
+            facets.push(vec!["open_source:true".into()]);
+        }
+        for key in &filters.exclude {
+            facets.push(vec![format!("disclosure_types!={key}")]);
+        }
+        // 同时勾选两端时要求两者均可使用。安装器仍只处理可供客户端安装的文件。
+        for (enabled, extra) in [
+            (
+                filters.client,
+                [
+                    "client_only",
+                    "client_only_server_optional",
+                    "singleplayer_only",
+                ],
+            ),
+            (
+                filters.server,
+                [
+                    "server_only",
+                    "server_only_client_optional",
+                    "client_only_server_optional",
+                ],
+            ),
+        ] {
+            if enabled {
+                facets.push(
+                    [
+                        "client_and_server",
+                        "client_or_server",
+                        "client_or_server_prefers_both",
+                    ]
+                    .into_iter()
+                    .chain(extra)
+                    .map(|value| format!("environment:{value}"))
+                    .collect(),
+                );
+            }
         }
         let mut params = url.query_pairs_mut();
         params.append_pair("facets", &serde_json::to_string(&facets)?);
@@ -113,18 +168,100 @@ pub(super) fn search(query: &Query, job: &Job) -> Result<Page<Project>> {
         params
             .append_pair(
                 "index",
-                if query.kind == Kind::Mod && query.sort == 3 {
-                    "updated"
-                } else if term.is_empty() || query.kind == Kind::Mod && query.sort == 6 {
-                    "downloads"
-                } else {
-                    "relevance"
+                match query.sort {
+                    0 => "relevance",
+                    2 if term.is_empty() => "downloads",
+                    2 => "relevance",
+                    3 => "updated",
+                    6 => "downloads",
+                    7 => "follows",
+                    11 => "newest",
+                    _ => bail!("Modrinth 排序方式无效。"),
                 },
             )
             .append_pair("offset", &query.offset.to_string())
             .append_pair("limit", &query.limit.to_string());
     }
-    let value = network::catalog(Source::Modrinth, url, job)?;
+    Ok(url)
+}
+
+#[test]
+fn pack_filters_keep_search_and_pagination() -> Result<()> {
+    // 两个平台共用搜索条件，但分类、排序和包含项目的参数按各自协议编码。
+    let mut query = Query {
+        source: Source::Modrinth,
+        term: "A & B".into(),
+        offset: 20,
+        mc: "1.21.1".into(),
+        loader: "fabric".into(),
+        sort: 7,
+        ..Default::default()
+    };
+    query.filters.categories.push("optimization");
+    query
+        .filters
+        .included
+        .push(("AANobbMI".into(), "Sodium".into()));
+    query.filters.open_source = true;
+    query.filters.exclude.push("advertisements");
+    query.validate()?;
+    let url = search_url(&query, "modpack")?;
+    let args: std::collections::HashMap<_, _> = url.query_pairs().collect();
+    assert_eq!(args["index"], "follows");
+    assert_eq!(args["offset"], "20");
+    assert_eq!(args["query"], "A & B");
+    let values: Vec<Vec<String>> = serde_json::from_str(&args["facets"])?;
+    for facet in [
+        "versions:1.21.1",
+        "categories:fabric",
+        "categories:optimization",
+        "embedded_dependency_project_ids:AANobbMI",
+        "open_source:true",
+        "disclosure_types!=advertisements",
+    ] {
+        assert!(values.contains(&vec![facet.to_owned()]));
+    }
+    query.source = Source::CurseForge;
+    assert!(query.validate().is_err());
+    query.filters = Default::default();
+    query.filters.categories = vec!["magic", "tech"];
+    query.sort = 3;
+    let url = super::search_website(&query)?;
+    let args: std::collections::HashMap<_, _> = url.query_pairs().collect();
+    assert_eq!(args["gameVersionTypeId"], "4");
+    assert_eq!(args["categories"], "magic,tech");
+    assert_eq!(args["sortBy"], "latest update");
+    assert_eq!(args["search"], "A & B");
+    Ok(())
+}
+
+/// 在“包含内容”选择器里查找官方项目。与整合包主列表分开请求，不影响主列表页码。
+pub fn content(term: &str, job: &Job) -> Result<Vec<(String, String)>> {
+    let mut url = Url::parse("https://api.modrinth.com/v2/search")?;
+    url.query_pairs_mut()
+        .append_pair("query", term.trim())
+        .append_pair("facets", r#"[["project_type:mod","project_type:resourcepack","project_type:shader","project_type:datapack"]]"#)
+        .append_pair("limit","10");
+    let data = network::catalog(Source::Modrinth, url, job)?;
+    let hits = data["hits"]
+        .as_array()
+        .filter(|v| v.len() <= 10)
+        .context("Modrinth 内容列表无效。")?;
+    Ok(hits
+        .iter()
+        .filter_map(|hit| {
+            let key = text(&hit["project_id"]);
+            let title = text(&hit["title"]).trim();
+            let author = text(&hit["author"]).trim();
+            (id(key) && valid_text(title, 256) && valid_text(author, 128))
+                .then(|| (key.to_owned(), format!("{title} · {author}")))
+        })
+        .collect())
+}
+
+pub(super) fn search(query: &Query, job: &Job) -> Result<Page<Project>> {
+    let category = category(query.kind);
+    let value = network::listing(query, search_url(query, category)?, job)?;
     let hits = value["hits"]
         .as_array()
         .context("Modrinth 项目列表无效。")?;
@@ -186,6 +323,12 @@ pub(super) fn search(query: &Query, job: &Job) -> Result<Page<Project>> {
 
 /// 优先按项目编号查询。遇到节点暂时无响应时，复用同一次重试机会按官方短名称查询。
 pub(super) fn project_data(project: &Project, versions: bool, job: &Job) -> Result<Value> {
+    fetch_project(project, versions, None, job)
+}
+
+/// 安装到指定实例时由服务端先筛选适用版本，避免把项目所有历史附件拉入内存。
+/// 两种寻址方式都携带相同的筛选参数，客户端仍须逐个核对版本和项目身份。
+fn fetch_project(project: &Project, versions: bool, mc: Option<&str>, job: &Job) -> Result<Value> {
     ensure!(id(&project.id), "Modrinth 项目编号无效。");
     let endpoint = |key: &str| -> Result<Url> {
         let mut url = Url::parse("https://api.modrinth.com/v2/project")?;
@@ -196,6 +339,10 @@ pub(super) fn project_data(project: &Project, versions: bool, job: &Job) -> Resu
                 .push("version");
             url.query_pairs_mut()
                 .append_pair("include_changelog", "false");
+            if let Some(mc) = mc {
+                url.query_pairs_mut()
+                    .append_pair("game_versions", &serde_json::to_string(&[mc])?);
+            }
         }
         Ok(url)
     };
@@ -209,11 +356,7 @@ pub(super) fn project_data(project: &Project, versions: bool, job: &Job) -> Resu
 /// 读取作者维护的完整 Markdown 和图库。项目改名、短名称被重新占用时拒绝展示别人的正文。
 pub(super) fn details(project: &Project, job: &Job) -> Result<Value> {
     let data = project_data(project, false, job)?;
-    let category = if project.kind == Kind::Mod {
-        "mod"
-    } else {
-        "modpack"
-    };
+    let category = category(project.kind);
     ensure!(
         data["id"] == project.id && data["project_type"] == category,
         "Modrinth 介绍与当前项目不符。"
@@ -221,9 +364,15 @@ pub(super) fn details(project: &Project, job: &Job) -> Result<Value> {
     Ok(data)
 }
 
-pub(super) fn versions(project: &Project, job: &Job) -> Result<Vec<Release>> {
+pub(super) fn versions(query: &Query, project: &Project, job: &Job) -> Result<Vec<Release>> {
     // 后续逐条比对 project_id，任何一个版本归属不同都不能进入安装页。
-    let value = project_data(project, true, job)?;
+    let media = matches!(project.kind, Kind::Resource | Kind::Shader);
+    let value = fetch_project(project, true, media.then_some(query.mc.as_str()), job)?;
+    releases(query, project, &value, job)
+}
+
+/// 首次加载与本地校验共用同一份解析规则。整合包读取 mrpack，资源类只接受 ZIP。
+fn releases(query: &Query, project: &Project, value: &Value, job: &Job) -> Result<Vec<Release>> {
     let entries = value
         .as_array()
         .filter(|rows| rows.len() <= 4096)
@@ -255,14 +404,23 @@ pub(super) fn versions(project: &Project, job: &Job) -> Result<Vec<Release>> {
         // 排除专用服务端发行物。相同发布可能标有多个游戏版本，预览时再以包内配置锁定。
         if !matches!(text(&entry["status"]), "" | "listed" | "archived")
             || entry["environment"] == "dedicated_server_only"
-            || package(rows(&entry["files"])).is_none()
         {
+            continue;
+        }
+        // 资源版本绑定目标游戏版本，不能套用模组加载器或 mrpack 的选择规则。
+        if matches!(project.kind, Kind::Resource | Kind::Shader) {
+            if let Some(row) = super::modrinth_media::release(query, project, entry, name) {
+                releases.push(row);
+            }
+            continue;
+        }
+        if package(rows(&entry["files"])).is_none() {
             continue;
         }
         let games: Vec<_> = rows(&entry["game_versions"])
             .iter()
             .map(text)
-            .filter(|id| modern(id))
+            .filter(|id| minecraft_version(id))
             .collect();
         let loaders: Vec<_> = rows(&entry["loaders"])
             .iter()
@@ -298,8 +456,8 @@ pub(super) fn versions(project: &Project, job: &Job) -> Result<Vec<Release>> {
         });
     }
     ensure!(
-        !releases.is_empty(),
-        "此项目没有适用于 Minecraft 1.19 起的客户端整合包。"
+        project.kind != Kind::Pack || !releases.is_empty(),
+        "此项目没有可安装的 Minecraft 客户端整合包。"
     );
     Ok(releases)
 }
@@ -388,8 +546,11 @@ pub(super) fn resolve(
     let attachments = rows(&release.data["files"]);
     let package = attachment(package(attachments).context("所选版本没有唯一的 .mrpack 主文件。")?)?;
     job.progress("核验 Modrinth 整合包", 0, 0);
-    let path = network::download(root, Source::Modrinth, &package, job)?;
-    let mut zip = Archive::open(&path, Some((&package.hash, package.size)), job)?;
+    // ZIP 打开时核对发布者声明的完整大小和摘要。已缓存的大包直接在这一步复核，
+    // 下载器无需先做一遍相同的全量读取，损坏时仍从原来的受信任地址重新下载。
+    let mut zip = network::download_verified(root, Source::Modrinth, &package, job, |path| {
+        Archive::open(path, Some((&package.hash, package.size)), job)
+    })?;
     let prefixes = vec!["overrides".to_owned(), "client-overrides".to_owned()];
     zip.audit(&prefixes, job)?;
     let data = zip.member("modrinth.index.json", 8 * files::MIB, job)?;
@@ -450,4 +611,132 @@ pub(super) fn resolve(
         prefixes,
     });
     Ok((profile, content))
+}
+
+/// 在独立实例中验证从版本筛选到 ZIP 提交的完整流程。缓存预置本地生成的内容，绝不联网或操作真实存档。
+#[cfg(test)]
+#[test]
+fn modrinth_media_installs_verified_zips() -> Result<()> {
+    use crate::{
+        io, library,
+        mmc::Digest,
+        packs::{self, Options, Target},
+    };
+    use std::{
+        fs,
+        io::{Cursor, Write},
+    };
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let job = || Job::new(&egui::Context::default(), "测试资源安装");
+    for (kind, mc, folder, entry, contents) in [
+        (
+            Kind::Resource,
+            "1.21.1",
+            "resourcepacks",
+            "pack.mcmeta",
+            r#"{"pack":{"pack_format":34}}"#,
+        ),
+        (
+            Kind::Shader,
+            "1.21.1",
+            "shaderpacks",
+            "shaders/basic.fsh",
+            "void main() {}",
+        ),
+        (
+            Kind::Resource,
+            "1.5.2",
+            "texturepacks",
+            "terrain.png",
+            "texture",
+        ),
+    ] {
+        // 三种目标分别使用独立的原版实例，确保光影安装也不会要求安装模组加载器。
+        let dir = root.join("instances").join(folder);
+        let game = dir.join(".minecraft");
+        fs::create_dir_all(&game)?;
+        let vanilla = json!({"id":mc});
+        io::write_json(&dir.join("version.json"), &vanilla)?;
+        library::stage_instance(&dir, folder, mc)?;
+        let target = Target {
+            game_folder: ".minecraft",
+            path: dir.clone(),
+            mc: mc.to_owned(),
+            loader: String::new(),
+            loader_version: String::new(),
+        };
+        let query = Query {
+            source: Source::Modrinth,
+            kind,
+            mc: mc.to_owned(),
+            ..Default::default()
+        };
+        query.validate()?;
+        let project = Project {
+            source: query.source,
+            kind,
+            id: "Project1".into(),
+            name: folder.into(),
+            author: String::new(),
+            description: String::new(),
+            website: String::new(),
+            icon: String::new(),
+            data: Arc::new(Value::Null),
+        };
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        zip.start_file(entry, SimpleFileOptions::default())?;
+        zip.write_all(contents.as_bytes())?;
+        let bytes = zip.finish()?.into_inner();
+        let mut digest = Digest::new(512)?;
+        digest.update(&bytes);
+        let hash = digest.finish();
+        fs::write(files::cached(&root, &hash)?, &bytes)?;
+
+        // 伪造一个不兼容的发布和一个非 ZIP 主附件，只允许选择匹配实例的那一个。
+        let row = json!({
+            "project_id":"Project1","id":"Release1","game_versions":[mc],"name":"Edition","status":"listed",
+            "version_type":"release","loaders":["minecraft"],"files":[{"filename":"local.zip","size":bytes.len(),
+            "primary":true,"hashes":{"sha512":hash},"url":"https://cdn.modrinth.com/data/Project1/versions/Release1/local.zip"}]
+        });
+        let mut other = row.clone();
+        other["id"] = json!("Release2");
+        other["game_versions"] = json!(["1.18"]);
+        let mut jar = row.clone();
+        jar["id"] = json!("Release3");
+        jar["files"][0]["filename"] = json!("wrong.jar");
+        let available = releases(&query, &project, &json!([other, jar, row]), &job())?;
+        assert_eq!(available.len(), 1);
+        assert_eq!(available[0].file_name(), "local.zip");
+        let options = Options::default();
+        let prompt = |_| panic!("Modrinth 不应请求手动补齐");
+        let plan = packs::preview(
+            &root,
+            &project,
+            &available[0],
+            None,
+            Some(&target),
+            "",
+            &options,
+            &prompt,
+            &job(),
+        )?;
+        assert!(!plan.needs_java());
+        let install =
+            || packs::install(&root, &plan, &[], &vanilla, None, &options, &prompt, &job());
+        assert_eq!(install()?, dir);
+        let path = game.join(folder).join("local.zip");
+        assert_eq!(fs::read(&path)?, bytes);
+        assert!(!game.join("options.txt").exists() && !dir.join("loader.json").exists());
+        // 同内容再次安装应复用原文件。玩家改写同名文件后不再接管。
+        let identity = files::identity(&path)?;
+        install()?;
+        assert!(identity == files::identity(&path)?);
+        fs::write(&path, b"local changes")?;
+        assert!(install().is_err());
+        assert_eq!(fs::read(&path)?, b"local changes");
+    }
+    Ok(())
 }

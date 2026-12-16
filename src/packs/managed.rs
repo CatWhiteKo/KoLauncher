@@ -22,8 +22,8 @@ use std::{
 pub struct Item {
     pub name: String,
     pub version: String,
-    // 列表、更新检查和批量操作共用缩略图，复制快照时不再复制像素。
-    pub icon: Option<Arc<image::RgbaImage>>,
+    // 扫描快照和可见行的纹理共享同一份预乘透明度像素，滚动列表时不再逐张复制。
+    pub icon: Option<Arc<egui::ColorImage>>,
     pub file: String,
     pub enabled: bool,
     pub size: u64,
@@ -70,7 +70,7 @@ fn locate(root: &Path, target: &Target) -> Result<Option<Location>> {
                 .is_some_and(files::relative),
         "目标不属于此实例库。"
     );
-    let game = target.path.join(".minecraft");
+    let game = target.game_dir();
     let mods = game.join("mods");
     // 一级一级检查父目录，不能通过联接、符号链接或云端占位目录间接进入其他实例。
     let mut directories = Vec::new();
@@ -382,7 +382,14 @@ pub fn rescan(root: &Path, target: &Target, previous: &[Item], job: &Job) -> Res
         result.push(Item {
             name,
             version: info.version,
-            icon: icon.map(Arc::new),
+            // 后台完成颜色格式转换，转换后立即释放未预乘的原始缩略图。
+            icon: icon.map(|image| {
+                let size = [image.width() as usize, image.height() as usize];
+                Arc::new(egui::ColorImage::from_rgba_unmultiplied(
+                    size,
+                    image.as_raw(),
+                ))
+            }),
             file: file.clone(),
             enabled,
             size,
@@ -755,12 +762,13 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
         let target = Target {
+            game_folder: ".minecraft",
             path: root.join("instances").join("one"),
             mc: "1.21.1".into(),
             loader: String::new(),
             loader_version: String::new(),
         };
-        let game = target.path.join(".minecraft");
+        let game = target.game_dir();
         fs::create_dir_all(&game)?;
         io::write_json(
             &target.path.join("mmc-pack.json"),
@@ -769,7 +777,7 @@ mod tests {
             }),
         )?;
         io::write_json(&target.path.join("version.json"), &json!({"id":target.mc}))?;
-        let context = eframe::egui::Context::default();
+        let context = egui::Context::default();
         let job = || Job::new(&context, "临时模组");
         let list = || scan(root, &target, &job());
         let mods = game.join("mods");

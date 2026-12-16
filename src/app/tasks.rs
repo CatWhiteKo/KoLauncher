@@ -1,5 +1,7 @@
 //! 安装、启动和 Java 补选之间的事务边界。每次请求独立持有目标、偏好和结果通道。
 use super::*;
+use crate::global::Global;
+use std::{process::ExitStatus, sync::Arc};
 
 pub(super) enum Prompt {
     Java {
@@ -9,7 +11,8 @@ pub(super) enum Prompt {
         job: Job,
     },
     Manual(packs::Manual),
-    Playing(Job),
+    Playing(Job, Instant),
+    WindowReady(Job),
 }
 
 #[derive(Clone)]
@@ -41,6 +44,56 @@ impl Selection {
             preferred: app.lib.preferred(id),
             hooks: app.hooks.clone(),
         }
+    }
+
+    /// 首次启动与手动修复走同一套加载器校验。只有首次启动会复用安装阶段选中的 Java。
+    fn repair(
+        &self,
+        root: &Path,
+        inst: &Instance,
+        version: &Value,
+        first_launch: bool,
+        job: &Job,
+    ) -> Result<(String, Option<java::Runtime>)> {
+        inst.check_repair_target(root)?;
+        // 双加载器的附加组件使用独立的固定摘要，修复原有 Forge 时也要核对它。
+        if let Some(build) = &inst.extra_lite {
+            game::liteloader::libraries(root, &inst.version, build, job, true)?;
+        }
+        let mut selected = None;
+        let pending = game::repair_loader(
+            root,
+            &inst.game_dir(),
+            version,
+            &inst.loader,
+            &inst.loader_version,
+            || {
+                // Forge 安装器可能需要用户手选运行时。同一次启动只应弹出一次选择框。
+                let runtime = self.resolve(version, job)?.0;
+                let path = runtime.path.clone();
+                selected = Some(runtime);
+                Ok(path)
+            },
+            job,
+        )?;
+        // 从其他启动器直接拷入的实例只创建缺失的运行记录。在网络请求期间，外部写入优先。
+        let _guard = inst.cover_guard()?;
+        if first_launch {
+            ensure!(
+                inst.needs_preparation()?,
+                "准备期间实例记录已变化，请刷新后再启动。"
+            );
+            // 保护这一步写盘，同时保留父任务的取消能力，之后仍可取消 Java 探测或游戏启动。
+            job.batch_item(1, 1, "登记实例").commit()?;
+        } else {
+            job.commit()?;
+        }
+        job.progress("登记实例", 0, 0);
+        let id = library::publish_repair(root, version, inst)?;
+        if let Some(loader) = pending {
+            loader.publish()?;
+        }
+        Ok((id, selected))
     }
 
     fn resolve(&self, version: &Value, job: &Job) -> Result<(java::Runtime, bool)> {
@@ -75,11 +128,19 @@ impl Selection {
 
 pub(super) struct Play {
     pub item: Instance,
-    pub playing: bool,
-    metadata: Value,
+    pub started: Option<Instant>,
+    pub options: Arc<Global>,
+    // 退出后命令可独立取消，不能把它的耗时计入游戏，或把命令失败当作游戏崩溃。
+    pub finishing: bool,
+    quit: bool,
     jvm: Vec<String>,
     selection: Selection,
-    task: Option<Task<()>>,
+    task: Option<Task<PlayResult>>,
+}
+
+enum PlayResult {
+    Exited(ExitStatus, Duration, Box<game::Commands>),
+    Cleaned,
 }
 
 impl Play {
@@ -95,7 +156,10 @@ impl Play {
     }
 
     pub(super) fn label(&self) -> &'static str {
-        if self.playing {
+        if self.finishing {
+            return "退出处理中";
+        }
+        if self.started.is_some() {
             return "游戏运行中";
         }
         if let Some(task) = &self.task
@@ -145,6 +209,12 @@ pub(super) enum GameRequest {
         loader: Option<game::LoaderSelection>,
     },
     Repair(Instance),
+    // 更换版本只操作发起请求的原实例。保留旧组件快照，以便提交时重新核验。
+    Change {
+        inst: Instance,
+        mc: String,
+        loader: Option<game::LoaderSelection>,
+    },
 }
 
 pub(super) enum ModChange {
@@ -165,6 +235,9 @@ enum Completed {
     ModChanged,
     ModBatch(String, Vec<String>),
     Preview(Box<Confirmation>),
+    Exported,
+    // 单独的资源包和光影包只更新一个本地目录，无需重建实例库、加载器列表或 Java 选择。
+    Media(Kind),
     Published { id: String, java: Option<PathBuf> },
 }
 
@@ -211,7 +284,8 @@ impl Launcher {
 
     pub(super) fn can_repair(&self, item: &Instance) -> bool {
         self.transfer.is_none()
-            && !(self.settings.removing() && matches!(item.loader.as_str(), "forge" | "neoforge"))
+            && !(self.settings.removing()
+                && game::installer_needs_java(&item.version, &item.loader))
             && !self
                 .runs
                 .values()
@@ -222,20 +296,25 @@ impl Launcher {
     pub(super) fn start_play(&mut self, item: Instance) -> Result<()> {
         ensure!(self.can_launch(&item), "当前实例正在使用或更新。");
         let account = self.lib.accounts.first().context("请先选择账号。")?.clone();
-        // 启动前先提交设置窗口中仍在等待合并写入的有效草稿，避免取到上一次输入。
-        self.settings.flush_jvm(&mut self.lib)?;
+        // 启动前只提交全局和目标实例的待写入草稿，其他实例尚未填完的变量不影响本次启动。
+        self.settings.flush_for_launch(&mut self.lib, &item.id)?;
         // 点击时即截取启动参数。后续登录、查找或补选过程中修改设置只影响下一次启动。
         let jvm = self
             .lib
             .jvm(&item.id)?
             .effective(&self.lib.jvm("")?)
             .build()?;
-        let metadata = item.metadata()?;
+        // 在主线程按启动目标合并逐项覆盖。后续命令、窗口、控制台和时长结算共用这一份快照，
+        // 切换当前选中的实例或同时启动另一个游戏都不能改变本次运行的设置。
+        let options = Arc::new(self.lib.game_options(&item.id));
+        options.validate_env()?;
         let selection = Selection::new(self, &item.id);
         self.authorizing = Some(Play {
             item,
-            playing: false,
-            metadata,
+            started: None,
+            options,
+            finishing: false,
+            quit: false,
             jvm,
             selection,
             task: None,
@@ -248,7 +327,7 @@ impl Launcher {
                 xuid: String::new(),
             });
         } else {
-            let mut login = Login::for_launch(account);
+            let mut login = Login::for_account(account);
             login.begin(&self.ctx, Method::Resume, self.player.clone());
             self.login = Some(login);
         }
@@ -264,15 +343,17 @@ impl Launcher {
         let last = self.lib.set_last(&id);
         self.report(last);
         let root = self.lib.root.clone();
+        let mirror = self.lib.mirror();
         let game_dir = play.item.game_dir();
-        let metadata = std::mem::take(&mut play.metadata);
+        let item = play.item.clone();
+        let options = Arc::clone(&play.options);
         let jvm = std::mem::take(&mut play.jvm);
         let selection = play.selection.clone();
         // 每次启动都建立新的内存缓冲，旧实例的输出和退出通知不会被路由到当前选中的实例。
         let console = game::Console::default();
         self.consoles.insert(id.clone(), console.clone());
-        if let Some(view) = self.log_view.as_mut().filter(|v| v.id == id) {
-            *view = instances::LogView::new(&id);
+        if options.show_console || self.log_view.as_ref().is_some_and(|v| v.id == id) {
+            self.open_console(&id);
         }
         console.push(
             &format!(
@@ -282,22 +363,53 @@ impl Launcher {
             ),
             false,
         );
-        play.task = Some(Task::start(&self.ctx, "查找 Java", move |job| {
-            let (java, _) = selection.resolve(&metadata, job)?;
+        play.task = Some(Task::start(&self.ctx, "加载实例", move |job| {
+            // 身份验证完成后执行本机加载前命令，然后才读取 version.json 和锁定的加载器组件。
+            let mut commands = game::Commands::new(&options, &item, &root, &jvm)?;
+            commands.before_load(job)?;
+            // 标准 MMC 目录只提供组件清单。第一次启动时从可信版本目录补齐到本机，
+            // 不借用其他启动器的命令、Java 路径、下载地址或账号。已经准备的实例仍可离线启动。
+            let prepared = if item.needs_preparation()? {
+                item.check_repair_target(&root)?;
+                let version = game::install(&root, &json!({"id":item.version}), mirror, job)?;
+                selection.repair(&root, &item, &version, true, job)?.1
+            } else {
+                None
+            };
+            job.check()?;
+            let metadata = item.metadata()?;
+            let java = match prepared {
+                Some(runtime) => runtime,
+                None => selection.resolve(&metadata, job)?.0,
+            };
             let mut child = game::launch(
-                &root, &game_dir, &metadata, &java, &player, &jvm, job, &console,
+                &root,
+                &game_dir,
+                &metadata,
+                &java,
+                &player,
+                &jvm,
+                &options,
+                &mut commands,
+                job,
+                &console,
             )?;
+            let started = Instant::now();
             console.push("已启动游戏进程", false);
-            selection.hooks.send(Prompt::Playing(job.clone()));
-            let status = child.wait().context("无法获取游戏退出状态。")?;
-            ensure!(
-                status.success(),
-                "游戏异常退出（{}），可打开实例的实时日志查看输出。",
-                status
-                    .code()
-                    .map_or_else(|| "未知代码".to_owned(), |n| n.to_string())
-            );
-            Ok(())
+            selection.hooks.send(Prompt::Playing(job.clone(), started));
+            let status = child
+                .wait(|| {
+                    if options.hide_launcher {
+                        selection.hooks.send(Prompt::WindowReady(job.clone()));
+                    }
+                })
+                .context("无法获取游戏退出状态。")?;
+            // 用工作线程的单调时钟结算。即使主窗口暂时没有绘制，也不会把等待重绘的时间算进去。
+            Ok(PlayResult::Exited(
+                status,
+                started.elapsed(),
+                Box::new(commands),
+            ))
         }));
         self.runs.insert(id, play);
     }
@@ -311,7 +423,7 @@ impl Launcher {
             GameRequest::Install { mc, name, loader } => {
                 let uses_java = loader
                     .as_ref()
-                    .is_some_and(|selected| selected.kind.needs_java());
+                    .is_some_and(|selected| game::installer_needs_java(mc, selected.kind.id()));
                 if uses_java && self.settings.removing() {
                     self.warn("正在移除 Java，请稍后再安装此加载器。");
                     return;
@@ -332,6 +444,28 @@ impl Launcher {
                 }
                 (mc.clone(), title, String::new(), uses_java)
             }
+            GameRequest::Change { inst, mc, loader } => {
+                let uses_java = loader
+                    .as_ref()
+                    .is_some_and(|selected| game::installer_needs_java(mc, selected.kind.id()));
+                if !self.can_repair(inst)
+                    || (uses_java && self.settings.removing())
+                    || self
+                        .runs
+                        .values()
+                        .chain(self.authorizing.iter())
+                        .any(|play| &play.item.version == mc)
+                {
+                    self.warn("请先退出使用原版本或目标版本的游戏，并等待当前安装任务完成。");
+                    return;
+                }
+                (
+                    mc.clone(),
+                    format!("更换版本 · {}", inst.label()),
+                    inst.id.clone(),
+                    uses_java,
+                )
+            }
             GameRequest::Repair(item) => {
                 if !self.can_repair(item) {
                     return;
@@ -340,7 +474,7 @@ impl Launcher {
                     item.version.clone(),
                     format!("修复 {}", item.label()),
                     item.id.clone(),
-                    matches!(item.loader.as_str(), "forge" | "neoforge"),
+                    game::installer_needs_java(&item.version, &item.loader),
                 )
             }
         };
@@ -352,45 +486,44 @@ impl Launcher {
             // 所有加载器共享已核验的原版文件。安装需要 Java 时只使用本次清单所要求的主版本。
             let version = game::install(&root, &entry, mirror, job)?;
             match request {
-                GameRequest::Install { name, loader, .. } => {
+                GameRequest::Install { .. } | GameRequest::Change { .. } => {
                     let (java, picked) = if uses_java {
                         let (runtime, explicit) = selection.resolve(&version, job)?;
                         (Some(runtime.path), explicit)
                     } else {
                         (None, false)
                     };
-                    let id = library::publish_game(
-                        &root,
-                        &version,
-                        &name,
-                        loader.as_ref(),
-                        java.as_deref(),
-                        job,
-                    )?;
-                    // 用户补选过的 Java 仅关联新实例，自动找到的路径继续跟随全局偏好。
+                    // 先完成下载及运行时补选，再按请求类型在各自的事务中提交。
+                    let id = match request {
+                        GameRequest::Install { name, loader, .. } => library::publish_game(
+                            &root,
+                            &version,
+                            &name,
+                            loader.as_ref(),
+                            java.as_deref(),
+                            job,
+                        )?,
+                        GameRequest::Change { inst, loader, .. } => {
+                            crate::settings::components::publish_change(
+                                &root,
+                                &version,
+                                &inst,
+                                loader.as_ref(),
+                                java.as_deref(),
+                                job,
+                            )?
+                        }
+                        GameRequest::Repair(_) => unreachable!("修复沿用原组件"),
+                    };
+                    // 仅当用户在安装期间手动补选 Java，才把该路径写入操作目标。
                     Ok(Completed::Published {
                         id,
                         java: java.filter(|_| picked),
                     })
                 }
                 GameRequest::Repair(inst) => {
-                    // 仅修复原实例已经登记的加载器。依赖完好时不需要额外查找 Java。
-                    inst.check_repair_target(&root)?;
-                    let pending = game::repair_loader(
-                        &root,
-                        &inst.game_dir(),
-                        &version,
-                        &inst.loader,
-                        &inst.loader_version,
-                        || Ok(selection.resolve(&version, job)?.0.path),
-                        job,
-                    )?;
-                    job.commit()?;
-                    job.progress("登记实例", 0, 0);
-                    let id = library::publish_repair(&root, &version, &inst)?;
-                    if let Some(loader) = pending {
-                        loader.publish()?;
-                    }
+                    // 显式修复沿用已登记的组件，在用户可取消的下载完成后统一提交。
+                    let (id, _) = selection.repair(&root, &inst, &version, false, job)?;
                     Ok(Completed::Published { id, java: None })
                 }
             }
@@ -404,7 +537,30 @@ impl Launcher {
         self.transfer = Some(transfer);
     }
 
-    pub(super) fn local_zip(&mut self, path: PathBuf) {
+    /// 导出复用主窗口的后台进度与取消通道。只读源实例，保存位置由用户明确选择。
+    pub(super) fn export_mmc(&mut self, item: &Instance) {
+        let Some(destination) = rfd::FileDialog::new()
+            .set_title("导出 MMC 整合包，分享前请检查模组配置中的个人信息")
+            .add_filter("MultiMC / Prism ZIP", &["zip"])
+            .set_file_name(format!("{}.zip", packs::instance_stem(item.label())))
+            .save_file()
+        else {
+            return;
+        };
+        let root = self.lib.root.clone();
+        let item = item.clone();
+        let id = item.id.clone();
+        let title = format!("导出 {}", item.label());
+        let task = Task::start(&self.ctx, "检查实例内容", move |job| {
+            packs::export_mmc(&root, &item, &destination, job)?;
+            Ok(Completed::Exported)
+        });
+        let mut transfer = Transfer::new(title, task);
+        transfer.target = id;
+        self.transfer = Some(transfer);
+    }
+
+    pub(super) fn local_pack(&mut self, path: PathBuf) {
         if self.transfer.is_some() || self.preview.is_some() {
             return;
         }
@@ -414,7 +570,7 @@ impl Launcher {
             .to_string_lossy()
             .into_owned();
         let task = Task::start(&self.ctx, "读取整合包", move |job| {
-            let preview = packs::local_zip(&path, job)?;
+            let preview = packs::local_pack(&path, job)?;
             Ok(Completed::Preview(Box::new(Confirmation::new(
                 preview, None,
             ))))
@@ -474,6 +630,12 @@ impl Launcher {
         } = confirmation;
         let target_id = target.as_ref().map(|i| i.id.clone()).unwrap_or_default();
         ensure!(
+            target
+                .as_ref()
+                .is_none_or(|item| self.lib.instance(&item.id) == Some(item)),
+            "实例已变化，请重新选择下载项目。"
+        );
+        ensure!(
             target.is_none() || !self.in_use(&target_id),
             "目标实例正在启动或运行。"
         );
@@ -489,6 +651,13 @@ impl Launcher {
         let mirror = self.lib.mirror();
         let options = self.lib.options();
         let task = Task::start(&self.ctx, "准备安装", move |job| {
+            // ZIP 安装要求目标与确认时为同一个实体目录。持有目录句柄直到本轮发布或回退结束。
+            let media = matches!(pack.kind, Kind::Resource | Kind::Shader);
+            let _guard = if media {
+                Some(target.as_ref().context("请选择安装目标。")?.cover_guard()?)
+            } else {
+                None
+            };
             // 整合包先取得匹配的原版文件。向既有实例添加内容只读取本地版本，不重新安装游戏。
             let vanilla = match &target {
                 Some(inst) => inst.metadata()?,
@@ -510,6 +679,9 @@ impl Launcher {
                 &|manual| selection.hooks.send(Prompt::Manual(manual)),
                 job,
             )?;
+            if media {
+                return Ok(Completed::Media(pack.kind));
+            }
             // 到达这里时，整合包和 MMC 索引已一起发布，UI 只需重新读取实例目录。
             let id = path
                 .file_name()
@@ -694,17 +866,44 @@ impl Launcher {
             return Ok(());
         };
         let transfer = self.transfer.take().expect("有完成结果的安装任务");
-        // 操作失败也重新扫描，避免外部移动或替换之后还显示过期的文件状态。
-        if self.page == Page::Mods(None)
-            && let Some(work) = &mut self.mods
-            && work.id == transfer.target
-            && let Some(target) = self.lib.instance(&work.id)
-        {
-            work.installed
-                .after_change(&self.ctx, &self.lib.root, target);
+        // 预览及单独的 ZIP 安装不会改动模组。避免每次打开文件详情都重复扫描整个 mods 目录。
+        if !matches!(
+            &result,
+            Ok(Completed::Preview(_) | Completed::Media(_) | Completed::Exported)
+        ) {
+            self.settings
+                .refresh_mods(&self.ctx, &self.lib, &transfer.target);
+            // 模组操作失败也重新扫描，避免外部移动或替换后还显示过期的文件状态。
+            if self.page == Page::Mods(None)
+                && let Some(work) = &mut self.mods
+                && work.id == transfer.target
+                && let Some(target) = self.lib.instance(&work.id)
+            {
+                work.installed
+                    .after_change(&self.ctx, &self.lib.root, target);
+            }
         }
         match result? {
             Completed::ModChanged => {}
+            Completed::Exported => {
+                // 导出不会切换当前实例或重载模组列表。
+                let duration = Duration::from_secs(3);
+                self.notice = Some((
+                    format!("{}   ·   已完成", transfer.title),
+                    Instant::now() + duration,
+                ));
+                self.ctx.request_repaint_after(duration);
+            }
+            Completed::Media(kind) => {
+                // 确认后允许用户继续浏览，不抢回主窗口选择。只标记实际接收文件的实例需要刷新。
+                self.settings.refresh_media(&transfer.target, kind);
+                let duration = Duration::from_secs(3);
+                self.notice = Some((
+                    format!("{}   ·   已安装", transfer.title),
+                    Instant::now() + duration,
+                ));
+                self.ctx.request_repaint_after(duration);
+            }
             Completed::ModBatch(summary, failed) => {
                 // 成功时仅短暂显示汇总，出现失败时保留可滚动的逐文件错误供核对。
                 if failed.is_empty() {
@@ -736,6 +935,7 @@ impl Launcher {
                 self.lib
                     .scan()
                     .context("文件已写入，但无法刷新实例列表。")?;
+                self.settings.refresh_version(&self.lib, &id);
                 ensure!(
                     self.lib.instance(&id).is_some(),
                     "文件已写入，但实例索引未通过检查，请检查实例目录。"
@@ -755,7 +955,7 @@ impl Launcher {
                 {
                     self.switch(Page::Library);
                     self.filter.clear();
-                    self.catalog.reset_scroll = true;
+                    self.sidebar.reveal = true;
                     self.select_instance(&id);
                 } else {
                     // 用户已经在别的页面或切换了实例，保留当前搜索条件和选中项。
@@ -788,14 +988,31 @@ impl Launcher {
                 } => self
                     .settings
                     .request(&self.ctx, &self.lib, &id, major, reply, job),
-                Prompt::Playing(job) => {
+                Prompt::Playing(job, started) => {
                     if let Some(play) = self
                         .runs
                         .values_mut()
                         .find(|p| p.task.as_ref().is_some_and(|t| t.job.same_task(&job)))
                     {
-                        play.playing = true;
-                        // 保留启动器可见，便于继续启动另一实例或查看输出。
+                        play.started = Some(started);
+                    }
+                }
+                Prompt::WindowReady(job) => {
+                    // 只有本轮游戏真正显示窗口才隐藏。另一实例若正在等待用户补选，保留可交互窗口。
+                    if self
+                        .runs
+                        .values()
+                        .any(|play| play.task.as_ref().is_some_and(|t| t.job.same_task(&job)))
+                        && self
+                            .runs
+                            .values()
+                            .all(|play| play.started.is_some() || play.finishing)
+                        && self.login.is_none()
+                        && self.transfer.is_none()
+                        && self.warnings.is_empty()
+                    {
+                        self.hidden_for_games = true;
+                        self.ctx.send_viewport_cmd(ViewportCommand::Visible(false));
                     }
                 }
             }
@@ -805,6 +1022,8 @@ impl Launcher {
             match result {
                 Ok(items) => {
                     self.catalog.items = items;
+                    // 目录换代后，下帧按当前分组和关键词重新生成可见版本。
+                    self.catalog.cached = None;
                     self.catalog.reset_scroll = true;
                 }
                 Err(e) if self.catalog.items.is_empty() => self.catalog.error = format!("{e:#}"),
@@ -815,27 +1034,114 @@ impl Launcher {
         self.report(update);
         // 先收集已结束的任务再更新界面，任何一个进程退出都不改变其他实例的选择与运行状态。
         let mut finished = Vec::new();
-        self.runs.retain(|id, play| {
-            let Some(result) = Task::take(&mut play.task) else {
-                return true;
-            };
-            finished.push((id.clone(), play.item.label().to_owned(), result));
-            false
-        });
-        for (id, name, result) in finished {
-            let text = match &result {
-                Ok(()) => "游戏已退出".to_owned(),
-                Err(error) => format!("{error:#}"),
-            };
-            if let Some(console) = self.consoles.get(&id) {
-                console.push(&text, result.is_err());
+        for (id, play) in &mut self.runs {
+            if let Some(result) = Task::take(&mut play.task) {
+                finished.push((id.clone(), result));
             }
-            if result.is_err() && text != "任务已取消。" {
-                self.warn(format!("{name}\n{text}"));
-            }
+        }
+        for (id, result) in finished {
+            self.finish_play(&id, result);
         }
         // 只有用户关窗触发的后台托管需要还原窗口。正常游戏退出不打断其他窗口。
         if self.runs.is_empty() && std::mem::take(&mut self.minimized_for_games) {
+            self.ctx
+                .send_viewport_cmd(ViewportCommand::Minimized(false));
+        }
+    }
+
+    /// 进程停止后立即恢复界面、结算时长和处理日志。退出后命令在独立任务内继续占用原实例。
+    fn finish_play(&mut self, id: &str, result: Result<PlayResult>) {
+        let Some(mut play) = self.runs.remove(id) else {
+            return;
+        };
+        let options = &play.options;
+        let name = play.item.label();
+        match result {
+            Ok(PlayResult::Exited(status, elapsed, commands)) => {
+                let crashed = !status.success();
+                // 另一实例仍有窗口时保持隐藏，崩溃提示则应当立即可见。
+                if self.hidden_for_games
+                    && (crashed
+                        || !self
+                            .runs
+                            .values()
+                            .any(|p| p.started.is_some() && p.options.hide_launcher))
+                {
+                    self.restore_launcher();
+                }
+                if options.record_time {
+                    let saved = self.lib.record_play(&play.item, elapsed.as_secs());
+                    self.report(saved);
+                }
+                let message = if crashed {
+                    format!(
+                        "游戏异常退出（{}）",
+                        status
+                            .code()
+                            .map_or_else(|| "未知代码".to_owned(), |v| v.to_string())
+                    )
+                } else {
+                    "游戏已退出".to_owned()
+                };
+                if let Some(console) = self.consoles.get(id) {
+                    console.push(&message, crashed);
+                }
+                if crashed && options.crash_console {
+                    // 崩溃日志优先于退出时收起控制台，避免自动退出将诊断一起关闭。
+                    self.restore_launcher();
+                    self.open_console(id);
+                } else {
+                    if options.hide_console && self.log_view.as_ref().is_some_and(|v| v.id == id) {
+                        self.log_view = None;
+                    }
+                    if crashed {
+                        self.warn(format!("{name}\n{message}，可打开实例的实时日志查看输出。"));
+                    }
+                }
+                play.quit = !crashed && options.quit_launcher;
+                if !options.post_exit.trim().is_empty() {
+                    play.started = None;
+                    play.finishing = true;
+                    play.task = Some(Task::start(&self.ctx, "退出后命令", move |job| {
+                        commands.after_exit(job)?;
+                        Ok(PlayResult::Cleaned)
+                    }));
+                    self.runs.insert(id.to_owned(), play);
+                    return;
+                }
+            }
+            Ok(PlayResult::Cleaned) => {}
+            Err(error) => {
+                // 启动或脚本失败时不误计时长，不触发正常退出策略。
+                let text = format!("{error:#}");
+                if let Some(console) = self.consoles.get(id) {
+                    console.push(&text, true);
+                }
+                if text != "任务已取消。" {
+                    self.restore_launcher();
+                    self.warn(format!("{name}\n{text}"));
+                }
+                return;
+            }
+        }
+        // 自动退出只发生在最后一个实例干净结束时，不能取消正在进行的安装、登录或其他实例。
+        if play.quit
+            && self.runs.is_empty()
+            && self.authorizing.is_none()
+            && self.login.is_none()
+            && self.transfer.is_none()
+            && !self.settings.active()
+            && self.warnings.is_empty()
+        {
+            self.ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+
+    fn restore_launcher(&mut self) {
+        if std::mem::take(&mut self.hidden_for_games) {
+            self.ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        }
+        if std::mem::take(&mut self.minimized_for_games) {
             self.ctx
                 .send_viewport_cmd(ViewportCommand::Minimized(false));
         }
@@ -862,14 +1168,19 @@ impl Launcher {
                 return;
             }
             // 合并保存尚未到期的设置，写入失败时保留可编辑窗口，用户仍能修正问题。
-            if let Err(error) = self.settings.flush_jvm(&mut self.lib) {
+            if let Err(error) = self.settings.flush(&mut self.lib) {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.closing = false;
                 self.warn(error);
                 return;
             }
             self.authorizing = None;
-            if !self.runs.is_empty() || self.transfer.is_some() || self.settings.active() {
+            if !self.runs.is_empty()
+                || self.transfer.is_some()
+                || self.settings.active()
+                || self.covers.busy()
+                || self.wardrobe.writing()
+            {
                 // 等待已经进入不可中断阶段的后台发布。启动器退出前完成凭据回写和暂存区释放。
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.closing = true;
@@ -884,6 +1195,8 @@ impl Launcher {
             && self.runs.is_empty()
             && self.transfer.is_none()
             && !self.settings.active()
+            && !self.covers.busy()
+            && !self.wardrobe.writing()
         {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }

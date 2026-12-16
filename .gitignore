@@ -2,6 +2,11 @@
 /AGENTS.md
 /assets/ARTWORK.md
 
+# 本机设计工具的工作记录和上下文文档。
+/.impeccable/
+/DESIGN.md
+/PRODUCT.md
+
 # 本地构建、打包与工具缓存。
 /CMakeCache.txt
 /CMakeFiles/
@@ -23,7 +28,7 @@ __pycache__/
 *.user.*
 .DS_Store
 
-# Worker 本地凭据、开发会话与工具依赖不能进入仓库。
+# 本地凭据、开发会话与工具依赖不能进入仓库。
 .dev.vars
 .dev.vars.*
 .env
@@ -31,7 +36,5 @@ __pycache__/
 .wrangler/
 node_modules/
 
-# Rust 编译缓存和 Worker 的本地 Wasm 输出。
+# Rust 编译缓存。
 /target/
-/server/curseforge/target/
-/server/curseforge/build/

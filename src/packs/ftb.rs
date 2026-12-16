@@ -1,20 +1,15 @@
 //! FTB 公开目录与按文件发布的客户端清单。
 //!
-//! FTB 自有 HTTPS 文件和 CurseForge 双编号引用有明确的边界，后者只经目录服务解析。
+//! FTB 自有 HTTPS 文件和 CurseForge 双编号引用有明确的边界，后者按项目和文件号核对目录。
 
 use super::{
     Artifact, Content, Kind, Origin, Page, Profile, Project, Query, Release, Source, curse, files,
-    modern, network, rows, supported_loader, text, valid_text, valid_version,
+    minecraft_version, network, rows, supported_loader, text, valid_text, valid_version,
 };
 use crate::job::Job;
 use anyhow::{Context, Result, bail, ensure};
-use regex::Regex;
 use serde_json::{Value, json};
-use std::{
-    cmp::Reverse,
-    collections::HashSet,
-    sync::{Arc, LazyLock},
-};
+use std::{cmp::Reverse, collections::HashSet, sync::Arc};
 use url::Url;
 
 const BASE: &str = "https://api.feed-the-beast.com/v1/modpacks/public/modpack/";
@@ -37,7 +32,11 @@ fn visible(row: &Value) -> bool {
 }
 
 fn request(url: Url, job: &Job) -> Result<Value> {
-    let result = network::catalog(Source::Ftb, url, job)?;
+    checked(network::catalog(Source::Ftb, url, job)?)
+}
+
+/// 列表和详情共用状态校验，只有列表能在超时后换用备用索引。
+fn checked(result: Value) -> Result<Value> {
     ensure!(
         result["status"] == "success",
         "FTB 没有返回有效数据，请稍后重试。"
@@ -54,23 +53,6 @@ fn asset(raw: &str, icon: bool) -> Option<Url> {
         .then_some(url)
 }
 
-fn obsolete(tags: &[Value]) -> bool {
-    static OLD: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\A1\.(?:[0-9]|1[0-8])(?:\.[0-9]{1,3})?\z")
-            .expect("内置游戏版本过滤模式应当有效")
-    });
-    // 只有全部已识别游戏版本都早于支持范围时才过滤，未标游戏的项目继续看具体发行版。
-    let mut found = false;
-    for tag in tags {
-        let name = text(&tag["name"]);
-        if modern(name) {
-            return false;
-        }
-        found |= OLD.is_match(name);
-    }
-    found
-}
-
 pub(super) fn search(query: &Query, job: &Job) -> Result<Page<Project>> {
     let term = query.term.trim();
     let mut limit = 100;
@@ -79,7 +61,7 @@ pub(super) fn search(query: &Query, job: &Job) -> Result<Page<Project>> {
         let mut url = Url::parse(&format!("{BASE}search/{limit}/detailed"))?;
         url.query_pairs_mut()
             .append_pair("term", if term.is_empty() { "*" } else { term });
-        let response = request(url, job)?;
+        let response = checked(network::listing(query, url, job)?)?;
         let packs = response["packs"].as_array().context("FTB 项目列表无效。")?;
         ensure!(
             packs.len() <= limit && response["count"] == packs.len(),
@@ -106,7 +88,8 @@ pub(super) fn search(query: &Query, job: &Job) -> Result<Page<Project>> {
             tags.len() <= 128 && valid_text(name, 256),
             "FTB 项目信息无效。"
         );
-        if obsolete(tags) || !seen.insert(number) {
+        // 项目标签不一定列出全部历史版本。具体客户端版本由发行清单的 targets 决定。
+        if !seen.insert(number) {
             continue;
         }
         let authors = rows(&row["authors"]);
@@ -164,7 +147,7 @@ fn targets(values: &Value) -> Result<Profile> {
         match text(&item["type"]).to_ascii_lowercase().as_str() {
             "game" => {
                 ensure!(
-                    name == "minecraft" && profile.mc.is_empty() && modern(version),
+                    name == "minecraft" && profile.mc.is_empty() && minecraft_version(version),
                     "FTB 游戏版本不受支持或重复。"
                 );
                 profile.mc = version.to_owned();
@@ -240,7 +223,7 @@ pub(super) fn versions(project: &Project, job: &Job) -> Result<Vec<Release>> {
     }
     // 降序使用清单发布时间及稳定编号，不猜测版本名称的语义。
     items.sort_by_key(|(date, number, _)| Reverse((*date, *number)));
-    ensure!(!items.is_empty(), "此 FTB 项目没有受支持的现代客户端版本。");
+    ensure!(!items.is_empty(), "此 FTB 项目没有可安装的客户端版本。");
     Ok(items.into_iter().map(|(_, _, release)| release).collect())
 }
 
@@ -436,7 +419,8 @@ pub(super) fn resolve(
                     "CurseForge 文件身份与 FTB 清单不符。"
                 );
                 if restricted {
-                    file.ticket.clear();
+                    // FTB 清单明确禁止分发时，即便目录返回地址，也不向官方或镜像发起文件请求。
+                    file.download = None;
                 }
                 // 同时保留强摘要与官方 SHA-1，复制到实例时做双重校验。
                 let hash = hash.unwrap_or_else(|| file.sha1.clone());

@@ -1,10 +1,10 @@
 //! 设置页公共绘制单元。滚动、文字输入和列表拥有各自的剪裁区与稳定 ID，不因其他窗口重排而串焦点。
 
 use crate::design::{
-    self, HOVER, MINT, MUTED, OUTLINE, PANEL, TEXT, Tone, centered, face, glyph, line, rect,
+    self, DIVIDER, HOVER, MINT, MUTED, TEXT, Tone, centered, face, glyph, line, liquid, rect,
 };
-use eframe::egui::*;
-use std::{hash::Hash, time::Duration};
+use egui::*;
+use std::hash::Hash;
 
 /// 建立严格受父容器限制的独立区域。子元素即使有很长的文本，也不能撑开整个固定大小的窗口。
 pub(super) fn pane(ui: &mut Ui, area: Rect, key: impl Hash) -> Ui {
@@ -78,31 +78,10 @@ pub(super) fn path_line(ui: &Ui, area: Rect, text: &str, size: f32, color: Color
     line(ui, area, &compact(lo), size, false, color, Align::Min);
 }
 
-/// 当前下载与本地搜索共用同一进度颜色。未知总量只显示滑动短条，不伪造百分比。
-pub(super) fn progress(ui: &Ui, area: Rect, ratio: Option<f32>) {
-    let painter = ui.painter();
-    painter.rect_filled(area, 3, OUTLINE);
-    let band = if let Some(value) = ratio {
-        rect(
-            area.left(),
-            area.top(),
-            area.width() * value.clamp(0.0, 1.0),
-            area.height(),
-        )
-    } else {
-        let time = ui.input(|i| i.time);
-        let x = (1.0 - (time * 3.7).cos()) as f32 * 0.5;
-        ui.ctx().request_repaint_after(Duration::from_millis(33));
-        rect(
-            area.left() + area.width() * 0.70 * x,
-            area.top(),
-            area.width() * 0.30,
-            area.height(),
-        )
-    };
-    if band.width() > 0.0 {
-        painter.rect_filled(band, 3, MINT);
-    }
+/// Java 的扫描、目录请求与下载各自拥有独立进度，避免切换页面时继承另一个任务的进度。
+pub(super) fn progress(ui: &Ui, key: &str, area: Rect, ratio: Option<f32>) {
+    ui.painter().rect_filled(area, 3, DIVIDER);
+    liquid::progress(ui, ui.id().with(key), area, ratio, MINT);
 }
 
 /// CurseForge 开关与目录整行可点。只用固定的右侧操作区绘制开关或文件夹，保留左右边距。
@@ -125,28 +104,27 @@ pub(super) fn setting_row(
         Some(on) => WidgetInfo::selected(WidgetType::Checkbox, enabled, on, title),
         None => WidgetInfo::labeled(WidgetType::Button, enabled, title),
     });
-    let active = enabled && (response.hovered() || response.has_focus());
+    // 行与开关均以当前状态立即绘制，不保留滑动中间态。
+    let hover = enabled && (response.hovered() || response.has_focus());
     let painter = ui.painter();
-    painter.rect(
-        area.shrink(1.0),
-        12,
-        if active {
-            HOVER
-        } else {
-            Color32::from_rgb(26, 50, 62)
-        },
-        Stroke::new(
-            1.0_f32,
-            if response.has_focus() {
-                MINT
-            } else if active {
-                Color32::from_rgb(83, 119, 128)
-            } else {
-                OUTLINE
-            },
-        ),
-        StrokeKind::Inside,
-    );
+    // 同组开关共享背景，仅用一条分隔线区别各项，键盘焦点保留独立轮廓。
+    if hover {
+        painter.rect_filled(area.shrink(1.0), 8, HOVER);
+    } else {
+        painter.hline(
+            area.left() + 46. ..=area.right() - 8.,
+            area.bottom(),
+            Stroke::new(1.0_f32, DIVIDER),
+        );
+    }
+    if response.has_focus() {
+        painter.rect_stroke(
+            area.shrink(1.0),
+            8,
+            Stroke::new(1.0_f32, MINT),
+            StrokeKind::Inside,
+        );
+    }
     let mid = area.center().y;
     let color = if !enabled {
         MUTED.gamma_multiply(0.65)
@@ -158,10 +136,10 @@ pub(super) fn setting_row(
     glyph(
         ui,
         symbol,
-        centered(pos2(area.left() + 29.0, mid), 24.0),
+        centered(pos2(area.left() + 21.0, mid), 20.0),
         color,
     );
-    let x = area.left() + 55.0;
+    let x = area.left() + 46.0;
     let w = area.width() - if toggle.is_some() { 130.0 } else { 110.0 };
     line(
         ui,
@@ -175,21 +153,8 @@ pub(super) fn setting_row(
     let secondary = rect(x, mid + 1.0, w, 22.0);
     if let Some(on) = toggle {
         line(ui, secondary, detail, 13.0, false, MUTED, Align::Min);
-        let track = rect(area.right() - 59.0, mid - 11.0, 41.0, 22.0);
-        painter.rect_filled(
-            track,
-            11,
-            if on {
-                MINT
-            } else {
-                Color32::from_rgb(62, 89, 103)
-            },
-        );
-        painter.circle_filled(
-            pos2(track.left() + if on { 30.0 } else { 11.0 }, mid),
-            8.0,
-            if on { PANEL } else { TEXT },
-        );
+        let track = rect(area.right() - 48.0, mid - 9.5, 35.0, 19.0);
+        design::paint_switch(ui, track, on, enabled);
     } else {
         path_line(
             ui,
@@ -201,7 +166,7 @@ pub(super) fn setting_row(
         glyph(
             ui,
             "folder",
-            centered(pos2(area.right() - 30.0, mid), 22.0),
+            centered(pos2(area.right() - 24.0, mid), 19.0),
             color,
         );
     }

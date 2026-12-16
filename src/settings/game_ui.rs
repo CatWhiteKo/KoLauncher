@@ -1,0 +1,1227 @@
+//! 全局和实例共用同一套游戏控件。实例只保存玩家明确修改的字段，每帧从最新全局值补齐其余项。
+use super::{Dialog, widgets};
+use crate::{
+    design::{
+        ACCENT_FILL, AMBER, DIVIDER, HOVER, MINT, MUTED, TEXT, Tone, btn, centered, face, glyph,
+        hit, line, paint_switch, rect, row_highlight,
+    },
+    global::{Global, NativeLib, NativeOverride, Overrides, Variable, VariableSource},
+    job::Task,
+    library::Library,
+};
+use anyhow::{Context as _, Result};
+use egui::*;
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
+enum Section {
+    #[default]
+    General,
+    Tweaks,
+    Commands,
+    Environment,
+}
+
+/// 路径选择器与打开时的目标绑定，切页和切换实例都不能把文件填到另一项。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LibraryKind {
+    Glfw,
+    OpenAl,
+    Sdl,
+}
+
+impl LibraryKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Glfw => "GLFW",
+            Self::OpenAl => "OpenAL",
+            Self::Sdl => "SDL",
+        }
+    }
+
+    fn field(self, options: &mut Global) -> &mut NativeLib {
+        match self {
+            Self::Glfw => &mut options.glfw,
+            Self::OpenAl => &mut options.openal,
+            Self::Sdl => &mut options.sdl,
+        }
+    }
+
+    /// 三个库的启用状态和路径分别继承，不能在选中某个文件时冻结其他库的设置。
+    fn local(self, options: &mut Overrides) -> &mut NativeOverride {
+        match self {
+            Self::Glfw => &mut options.glfw,
+            Self::OpenAl => &mut options.openal,
+            Self::Sdl => &mut options.sdl,
+        }
+    }
+}
+
+/// 两种窗口分别持有完整的全局草稿和只含独立项的实例草稿。
+/// 不按“与全局是否相等”反推继承关系，因而能独立保留 false、空命令及与全局相同的值。
+#[derive(Clone, PartialEq, Eq)]
+enum Draft {
+    Global(Global),
+    Instance(Overrides),
+}
+
+type LibraryPicker = Option<Task<Option<(LibraryKind, PathBuf)>>>;
+
+pub(super) struct Editor {
+    section: Section,
+    draft: Draft,
+    picker: LibraryPicker,
+    pending: bool,
+    deadline: Option<Instant>,
+}
+
+impl Editor {
+    // 首页“游戏窗口”入口定向到常规，保留之前各分区的编辑草稿。
+    pub(super) fn show_general(&mut self) {
+        self.section = Section::General;
+    }
+
+    fn new(lib: &Library, id: &str) -> Self {
+        let draft = if id.is_empty() {
+            Draft::Global(lib.global().clone())
+        } else {
+            Draft::Instance(lib.game_overrides(id).cloned().unwrap_or_default())
+        };
+        Self {
+            section: Section::General,
+            draft,
+            picker: None,
+            pending: false,
+            deadline: None,
+        }
+    }
+
+    /// 无效输入或磁盘写入失败时保留草稿，仅在玩家修改、离页或启动时重试。
+    pub(super) fn write_failed(&self) -> bool {
+        self.pending && self.deadline.is_none()
+    }
+}
+
+/// 只有此处提交整组偏好。快速键入合并写盘，启动和关闭窗口会同步刷新。
+pub(super) fn flush(dialog: &mut Dialog, lib: &mut Library) -> Result<()> {
+    let Some(editor) = dialog.game.as_mut().filter(|e| e.pending) else {
+        return Ok(());
+    };
+    editor.deadline = None;
+    // 配置层先核对变量名，再提交草稿。将具体行号直接显示在错误栏，方便定位输入框。
+    match &editor.draft {
+        Draft::Global(value) => lib.set_global(value)?,
+        Draft::Instance(local) => lib.set_game_overrides(&dialog.scope, local)?,
+    }
+    editor.pending = false;
+    dialog.error.clear();
+    Ok(())
+}
+
+pub(super) fn poll_file(dialog: &mut Dialog, lib: &mut Library) -> Result<()> {
+    let Some(editor) = dialog.game.as_mut() else {
+        return Ok(());
+    };
+    if let Some(result) = Task::take(&mut editor.picker)
+        && let Some((kind, path)) = result?
+    {
+        let path = path
+            .to_str()
+            .context("所选库文件路径无法转换为 UTF-8。")?
+            .to_owned();
+        // 选择按钮只在库已启用时可用。返回的文件只改路径，开关仍可独立跟随全局。
+        match &mut editor.draft {
+            Draft::Global(value) => kind.field(value).path = path,
+            Draft::Instance(local) => kind.local(local).path = Some(path),
+        }
+        editor.pending = true;
+        flush(dialog, lib)?;
+    }
+    Ok(())
+}
+
+pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog) -> Result<()> {
+    let editor = dialog
+        .game
+        .get_or_insert_with(|| Editor::new(lib, &dialog.scope));
+    let original = editor.draft.clone();
+    let previous = editor.section;
+    // 实例管理自带功能侧栏。四个游戏子页在这里改用横向标签，避免嵌套两列侧栏挤压编辑区。
+    let instance = matches!(editor.draft, Draft::Instance(_));
+    let (rail, body) = if instance {
+        let tabs = rect(area.left(), area.top() + 7., area.width() - 124., 36.);
+        ui.painter().hline(
+            area.x_range(),
+            area.top() + 49.,
+            Stroke::new(1_f32, DIVIDER),
+        );
+        (tabs, Rect::from_min_max(area.min + vec2(0., 50.), area.max))
+    } else {
+        // 全局窗口仍固定左侧分类，避免改变其他设置的操作习惯。
+        let tabs = rect(area.left(), area.top() + 12., 132., area.height() - 20.);
+        ui.painter().vline(
+            tabs.right() + 8.,
+            tabs.y_range(),
+            Stroke::new(1_f32, DIVIDER),
+        );
+        (
+            tabs,
+            Rect::from_min_max(pos2(tabs.right() + 24., area.top()), area.max),
+        )
+    };
+    if let Draft::Instance(local) = &mut editor.draft {
+        let mode = rect(area.right() - 117., rail.top() + 1., 117., 34.);
+        if inheritance_menu(ui, mode, local) {
+            // 整组复位后忽略之前打开的文件选择器，防止旧路径再次覆盖当前值。
+            editor.picker = None;
+        }
+    }
+    let sections = [
+        (Section::General, "settings", "常规"),
+        (Section::Tweaks, "repair", "微调"),
+        (Section::Commands, "terminal", "自定义命令"),
+        (Section::Environment, "variable", "环境变量"),
+    ];
+    for (i, (section, symbol, title)) in sections.into_iter().enumerate() {
+        let tab = if instance {
+            let step = rail.width() / 4.;
+            rect(
+                rail.left() + step * i as f32,
+                rail.top(),
+                step - 1.,
+                rail.height(),
+            )
+        } else {
+            rect(rail.left(), rail.top() + i as f32 * 42., rail.width(), 36.)
+        };
+        let r = hit(ui, tab, ("game-tab", section), "");
+        let selected = previous == section;
+        if r.clicked() && !selected {
+            editor.section = section;
+            ui.ctx().request_repaint();
+        }
+        r.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, title));
+        // 分类仅在切换时弹性展开选中底色，图标和文字位置固定，列表与开关依旧即时响应。
+        let hover = r.hovered() || r.has_focus();
+        if !selected && hover {
+            ui.painter().rect_filled(tab, 8, HOVER);
+        }
+        let scale = ui.ctx().animate_bool_with_time_and_easing(
+            r.id.with("section"),
+            selected,
+            0.40,
+            emath::easing::back_out,
+        );
+        if scale > 0. {
+            ui.painter().rect_filled(
+                tab.shrink2(vec2(10., 3.) * (1. - scale)),
+                8,
+                ACCENT_FILL.gamma_multiply(scale.min(1.)),
+            );
+        }
+        let color = if selected {
+            MINT
+        } else if hover {
+            TEXT
+        } else {
+            MUTED
+        };
+        // 横排时按实际字宽居中图标和标题，最窄窗口也保留五字标签的完整宽度。
+        let icon_x = if instance {
+            let text_width = ui
+                .painter()
+                .layout_no_wrap(title.to_owned(), face(14., selected), color)
+                .size()
+                .x;
+            (tab.center().x - (text_width + 8.) * 0.5).max(tab.left() + 11.)
+        } else {
+            tab.left() + 20.
+        };
+        let text_x = icon_x + 18.;
+        glyph(
+            ui,
+            symbol,
+            centered(pos2(icon_x, tab.center().y), 17.),
+            color,
+        );
+        line(
+            ui,
+            rect(text_x, tab.top(), tab.right() - text_x - 3., tab.height()),
+            title,
+            14.,
+            selected,
+            color,
+            Align::Min,
+        );
+    }
+    let mut pane = widgets::pane(ui, body, ("game-options", editor.section));
+    pane.spacing_mut().item_spacing.y = 0.;
+    // 实例画面中的有效值只用一帧。改动全局时，即便实例正在编辑其他字段也能即时跟随。
+    let mut resolved;
+    let (value, local) = match &mut editor.draft {
+        Draft::Global(value) => (value, None),
+        Draft::Instance(local) => {
+            resolved = local.effective(lib.global());
+            (&mut resolved, Some(local))
+        }
+    };
+    ScrollArea::vertical()
+        .id_salt(editor.section)
+        .auto_shrink([false, false])
+        .show(&mut pane, |ui| match editor.section {
+            Section::General => general(ui, value, local, body.height()),
+            Section::Tweaks => tweaks(ui, value, local, &mut editor.picker),
+            Section::Commands => commands(ui, value, local, &lib.root),
+            Section::Environment => environment(ui, value, local, lib.global()),
+        });
+    let now = Instant::now();
+    // 只比较真正要写入磁盘的部分。上游全局值变化不会触发实例写盘。
+    let edited = original != editor.draft;
+    if edited {
+        if editor.write_failed() {
+            dialog.error.clear();
+        }
+        editor.pending = match &editor.draft {
+            Draft::Global(value) => value != lib.global(),
+            Draft::Instance(local) => lib
+                .game_overrides(&dialog.scope)
+                .map_or_else(|| local != &Overrides::default(), |saved| saved != local),
+        };
+        editor.deadline = editor.pending.then_some(now + Duration::from_millis(320));
+        ui.ctx().request_repaint();
+    }
+    if editor.pending
+        && (previous != editor.section
+            || (edited && !ui.ctx().wants_keyboard_input())
+            || editor.deadline.is_some_and(|until| now >= until))
+    {
+        // 有错误时定位回产生这份草稿的页面，保留输入框和修正入口。
+        if let Err(error) = flush(dialog, lib) {
+            dialog.game.as_mut().expect("游戏草稿已建立").section = previous;
+            return Err(error);
+        }
+        // 可能先绘制实例窗口，再由全局窗口完成延时写入。下一帧让已打开的实例同步继承值。
+        ui.ctx().request_repaint();
+    } else if let Some(when) = editor.deadline {
+        ui.ctx()
+            .request_repaint_after(when.saturating_duration_since(now));
+    }
+    Ok(())
+}
+
+/// 左下角状态覆盖四个游戏页签。整组恢复需要先展开菜单，避免一次误点清空命令或变量。
+fn inheritance_menu(ui: &Ui, area: Rect, local: &mut Overrides) -> bool {
+    if *local == Overrides::default() {
+        glyph(
+            ui,
+            "inherit",
+            centered(area.left_center() + vec2(19., 0.), 17.),
+            MINT,
+        );
+        line(
+            ui,
+            rect(
+                area.left() + 35.,
+                area.top(),
+                area.width() - 35.,
+                area.height(),
+            ),
+            "跟随全局",
+            14.,
+            false,
+            MINT,
+            Align::Min,
+        );
+        ui.interact(area, ui.id().with("all-inherited"), Sense::hover())
+            .on_hover_text("直接修改任意一项，即可单独设置此实例");
+        return false;
+    }
+    let response = btn(
+        ui,
+        area,
+        "reset",
+        "独立设置",
+        "恢复此实例的游戏设置",
+        Tone::Plain,
+    );
+    let mut reset = false;
+    Popup::menu(&response).show(|ui| {
+        if ui.button("全部游戏设置恢复跟随全局")
+            .on_hover_text("仅清除此实例在四个游戏页签的独立设置，包括自定义命令和环境变量。保留游戏时长、Java 和 JVM 设置。")
+            .clicked() {
+            *local = Overrides::default();
+            reset = true;
+            ui.close();
+        }
+    });
+    reset
+}
+
+/// 继承中的链条只作轻量提示。改动后用高亮回转箭头标出可以逐项恢复的位置。
+/// 图标始终保留独立的点击区域，按下时不会顺带切换旁边的游戏选项。
+fn source_icon(ui: &Ui, area: Rect, title: &str, independent: bool) -> bool {
+    let (icon, tip) = if independent {
+        ("reset", format!("「{title}」已独立设置，点击恢复跟随全局"))
+    } else {
+        ("inherit", format!("「{title}」跟随全局，点击固定当前值"))
+    };
+    let r = hit(ui, area, ("game-source", title), &tip);
+    r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, tip.as_str()));
+    let hover = r.hovered() || r.has_focus();
+    row_highlight(ui, area, hover, HOVER);
+    let color = if independent || hover {
+        MINT
+    } else {
+        MUTED.gamma_multiply(0.72)
+    };
+    glyph(
+        ui,
+        icon,
+        centered(area.center(), if independent { 18. } else { 16. }),
+        color,
+    );
+    r.clicked()
+}
+
+/// 字段同时绑定当前显示值与实例中的对应覆盖项。全局窗口只绘制原控件，不占用图标列。
+/// 玩家直接改动时自动独立；即使没有改动，也可点击链条固定与当前全局相同的值。
+struct Field<'a, T> {
+    value: &'a mut T,
+    local: Option<&'a mut Option<T>>,
+}
+
+impl<T: Clone + PartialEq> Field<'_, T> {
+    fn edit(
+        self,
+        ui: &mut Ui,
+        mut area: Rect,
+        title: &str,
+        draw: impl FnOnce(&mut Ui, Rect, &mut T),
+    ) {
+        let Some(local) = self.local else {
+            draw(ui, area, self.value);
+            return;
+        };
+        let icon = centered(area.right_center() - vec2(16., 0.), 30.);
+        area.max.x -= 37.;
+        let before = self.value.clone();
+        draw(ui, area, self.value);
+        if before != *self.value {
+            *local = Some(self.value.clone());
+        }
+        if source_icon(ui, icon, title, local.is_some()) {
+            *local = local.is_none().then(|| self.value.clone());
+        }
+    }
+}
+
+/// 同一字段名分别定位有效值与可选覆盖值，避免将一个选项的修改写入另一个设置。
+macro_rules! field {
+    ($value:ident, $local:ident, $name:ident) => {
+        Field {
+            value: &mut $value.$name,
+            local: $local.as_deref_mut().map(|overrides| &mut overrides.$name),
+        }
+    };
+}
+
+/// 组标题、字段和开关对齐到三条纵线。横向分隔只用在组之间，避免每个选项各占一张卡片。
+fn group(ui: &Ui, row: Rect, icon: &str, title: &str) {
+    glyph(
+        ui,
+        icon,
+        centered(row.left_center() + vec2(11., 0.), 18.),
+        MINT,
+    );
+    line(
+        ui,
+        rect(row.left() + 27., row.top(), 94., row.height()),
+        title,
+        16.,
+        true,
+        TEXT,
+        Align::Min,
+    );
+}
+
+fn divider(ui: &mut Ui, gap: f32) {
+    let row = widgets::slot(ui, gap);
+    ui.painter()
+        .hline(row.x_range(), row.center().y, Stroke::new(1.0_f32, DIVIDER));
+}
+
+/// 整行支持键盘与鼠标操作。禁用时只响应悬浮提示，仍可查看依赖关系。
+fn switch(
+    ui: &Ui,
+    row: Rect,
+    key: impl std::hash::Hash,
+    title: &str,
+    on: &mut bool,
+    enabled: bool,
+    tip: &str,
+) {
+    let response = if enabled {
+        hit(ui, row, key, tip)
+    } else {
+        ui.interact(row, ui.id().with(key), Sense::hover())
+            .on_hover_text(tip)
+    };
+    if enabled && response.clicked() {
+        *on = !*on;
+    }
+    // 环境变量行只绘制开关，辅助功能仍需要对应的名称和切换后的状态。
+    let label = if title.is_empty() { tip } else { title };
+    response.widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, enabled, *on, label));
+    // 滚出视口的变量行仅保留交互信息，跳过绘制。
+    if !ui.is_rect_visible(row) {
+        return;
+    }
+    row_highlight(
+        ui,
+        row.shrink2(vec2(0., 1.)),
+        enabled && (response.hovered() || response.has_focus()),
+        HOVER,
+    );
+    let text = if enabled {
+        TEXT
+    } else {
+        MUTED.gamma_multiply(0.65)
+    };
+    if !title.is_empty() {
+        line(
+            ui,
+            rect(row.left() + 10., row.top(), row.width() - 70., row.height()),
+            title,
+            14.,
+            false,
+            text,
+            Align::Min,
+        );
+    }
+    let track = Rect::from_center_size(row.right_center() - vec2(27., 0.), vec2(35., 19.));
+    paint_switch(ui, track, *on, enabled);
+}
+
+/// 使用数值控件原有的拖动微调与点击输入，受约束的整数直接进入本机窗口参数。
+fn dimension(ui: &mut Ui, field: Rect, value: Field<'_, u16>, name: &str) {
+    value.edit(ui, field, name, |ui, area, number| {
+        let mut pane = widgets::pane(ui, area, name);
+        pane.spacing_mut().interact_size = area.size();
+        pane.put(area, DragValue::new(number).range(1..=u16::MAX).speed(1.0))
+            .on_hover_text(format!("{name}，点击输入或左右拖动"));
+    });
+}
+
+fn general(ui: &mut Ui, value: &mut Global, mut local: Option<&mut Overrides>, height: f32) {
+    // 常规页在最低支持高度收紧行距，仍不足时自然滚动，数值输入框保持足够宽度。
+    let gap = if height < 432. { 11. } else { 17. };
+    let h = ((height - 2. * gap - 18.) / 11.).clamp(32., 38.);
+    let width = (ui.available_width() * 0.21).clamp(110., 128.);
+    let body = |mut row: Rect| {
+        row.min.x += width;
+        row
+    };
+    ui.add_space(9.);
+    let row = widgets::slot(ui, h);
+    group(ui, row, "screen", "游戏窗口");
+    let field = body(row);
+    // 宽和高可以分别继承。为两个独立图标留出空间，数字控件仍保持原有的编辑宽度。
+    let instance = local.is_some();
+    let extra = if instance { 37. } else { 0. };
+    line(
+        ui,
+        rect(
+            field.left() + 10.,
+            field.top(),
+            field.width() - 243. - 2. * extra,
+            h,
+        ),
+        "窗口大小",
+        14.,
+        false,
+        TEXT,
+        Align::Min,
+    );
+    let right = field.right();
+    let y = field.center().y - 14.;
+    dimension(
+        ui,
+        rect(right - 225. - 2. * extra, y, 77. + extra, 28.),
+        field!(value, local, width),
+        "宽度（像素）",
+    );
+    glyph(
+        ui,
+        "exit",
+        centered(pos2(right - 132. - extra, y + 14.), 14.),
+        MUTED,
+    );
+    dimension(
+        ui,
+        rect(right - 116. - extra, y, 77. + extra, 28.),
+        field!(value, local, height),
+        "高度（像素）",
+    );
+    line(
+        ui,
+        rect(right - 33., y, 27., 28.),
+        "px",
+        13.,
+        false,
+        MUTED,
+        Align::Center,
+    );
+
+    // 依赖原生桌面能力的选项按平台开放，无法识别窗口时不把进程创建当作窗口出现。
+    let available = !cfg!(target_os = "linux") || std::env::var_os("DISPLAY").is_some();
+    let toggle =
+        |ui: &mut Ui, key: &str, title: &str, on: Field<'_, bool>, enabled: bool, tip: &str| {
+            let row = body(widgets::slot(ui, h));
+            on.edit(ui, row, title, |ui, area, on| {
+                switch(ui, area, key, title, on, enabled, tip)
+            });
+        };
+    toggle(
+        ui,
+        "maximize",
+        "启动时最大化游戏窗口",
+        field!(value, local, maximize),
+        available && !cfg!(target_os = "macos"),
+        if cfg!(target_os = "macos") {
+            "macOS 不支持自动最大化"
+        } else if cfg!(target_os = "linux") {
+            "需要 X11 或 XWayland"
+        } else {
+            "还原后使用上方窗口大小"
+        },
+    );
+    toggle(
+        ui,
+        "hide-launcher",
+        "游戏窗口出现时隐藏启动器",
+        field!(value, local, hide_launcher),
+        available,
+        if cfg!(target_os = "linux") {
+            "需要 X11 或 XWayland"
+        } else {
+            "游戏结束后恢复启动器"
+        },
+    );
+    toggle(
+        ui,
+        "quit-launcher",
+        "游戏关闭时退出启动器",
+        field!(value, local, quit_launcher),
+        true,
+        "最后一个游戏正常结束并完成退出后命令后自动退出，崩溃时保留诊断",
+    );
+    divider(ui, gap);
+    let row = widgets::slot(ui, h);
+    group(ui, row, "terminal", "控制台");
+    let title = "游戏启动时显示控制台";
+    field!(value, local, show_console).edit(ui, body(row), title, |ui, area, on| {
+        switch(
+            ui,
+            area,
+            "console",
+            title,
+            on,
+            true,
+            "自动打开该实例的实时日志",
+        );
+    });
+    toggle(
+        ui,
+        "crash",
+        "游戏崩溃时显示控制台",
+        field!(value, local, crash_console),
+        true,
+        "崩溃时优先保留诊断日志",
+    );
+    toggle(
+        ui,
+        "close-log",
+        "游戏退出时隐藏控制台",
+        field!(value, local, hide_console),
+        true,
+        "只关闭对应实例的日志窗口",
+    );
+    divider(ui, gap);
+    let row = widgets::slot(ui, h);
+    group(ui, row, "clock", "游戏时长");
+    let title = if instance {
+        "显示此实例的游戏时长"
+    } else {
+        "显示单个实例的游戏时长"
+    };
+    field!(value, local, show_time).edit(ui, body(row), title, |ui, area, on| {
+        switch(ui, area, "show-time", title, on, true, "");
+    });
+    toggle(
+        ui,
+        "record",
+        if instance {
+            "记录此实例的游戏时长"
+        } else {
+            "记录每个实例的游戏时长"
+        },
+        field!(value, local, record_time),
+        true,
+        "关闭后保留已有记录，下次启动起生效",
+    );
+    toggle(
+        ui,
+        "total",
+        "显示所有实例的总时长",
+        field!(value, local, show_total),
+        true,
+        if instance {
+            "选中此实例时，显示整个实例库的总时长"
+        } else {
+            "包含实例库中的所有实例"
+        },
+    );
+    toggle(
+        ui,
+        "hours",
+        "始终以小时为单位显示",
+        field!(value, local, hours_only),
+        value.show_time || value.show_total,
+        "小时数保留两位小数",
+    );
+    ui.add_space(8.);
+}
+
+/// 单行输入使用稳定的局部标识，路径和命令过长时在文本框内横向滚动。
+fn input(
+    ui: &mut Ui,
+    area: Rect,
+    key: impl std::hash::Hash,
+    text: &mut String,
+    hint: &str,
+    enabled: bool,
+) -> Response {
+    let mut pane = widgets::pane(ui, area, key);
+    if !enabled {
+        pane.disable();
+    }
+    pane.put(
+        area,
+        TextEdit::singleline(text)
+            .id(pane.id().with("edit"))
+            .font(face(14., false))
+            .margin(Margin::symmetric(10, 6))
+            .desired_width((area.width() - 20.).max(1.))
+            .min_size(area.size())
+            .hint_text(hint),
+    )
+}
+
+fn tweaks(
+    ui: &mut Ui,
+    value: &mut Global,
+    mut local: Option<&mut Overrides>,
+    picker: &mut LibraryPicker,
+) {
+    ui.add_space(14.);
+    let row = widgets::slot(ui, 36.);
+    group(ui, row, "globe", "旧版服务");
+    let mut field = row;
+    field.min.x += 116.;
+    let title = "模拟旧版在线服务";
+    field!(value, local, legacy_online).edit(ui, field, title, |ui, area, on| {
+        switch(
+            ui,
+            area,
+            "legacy",
+            title,
+            on,
+            true,
+            "只应用于使用早期在线服务的客户端",
+        );
+    });
+    line(
+        ui,
+        rect(field.left() + 147., field.top(), 80., 36.),
+        "实验性",
+        13.,
+        false,
+        AMBER,
+        Align::Min,
+    );
+    let note = widgets::slot(ui, 25.);
+    line(
+        ui,
+        rect(field.left() + 10., note.top(), field.width() - 15., 25.),
+        "首次使用会下载 LegacyFix，用于旧版皮肤、披风和服务器登录。",
+        13.,
+        false,
+        MUTED,
+        Align::Min,
+    );
+    divider(ui, 30.);
+    let header = widgets::slot(ui, 33.);
+    group(ui, header, "cube", "本地库");
+    line(
+        ui,
+        rect(field.left() + 10., header.top(), field.width() - 10., 33.),
+        "路径留空时自动查找系统库",
+        13.,
+        false,
+        MUTED,
+        Align::Min,
+    );
+
+    // 文件按钮和可编辑路径共用同一个字段。取消选择时保留原路径，没有额外的保存按钮。
+    let suffix = if cfg!(windows) {
+        "dll"
+    } else if cfg!(target_os = "macos") {
+        "dylib"
+    } else {
+        "so"
+    };
+    for kind in [LibraryKind::Glfw, LibraryKind::OpenAl, LibraryKind::Sdl] {
+        let label = kind.label();
+        let library = kind.field(value);
+        let mut preference = local.as_deref_mut().map(|options| kind.local(options));
+        let title = format!("使用系统 {label}");
+        let row = widgets::slot(ui, 38.);
+        let mut control = row;
+        control.min.x += 116.;
+        field!(library, preference, enabled).edit(ui, control, &title, |ui, area, on| {
+            switch(ui, area, label, &title, on, true, "关闭时使用游戏附带的库");
+        });
+        let entry = widgets::slot(ui, 42.);
+        let field = rect(
+            control.left() + 10.,
+            entry.top() + 2.,
+            control.width() - 10.,
+            35.,
+        );
+        let hint = if cfg!(windows) {
+            match kind {
+                LibraryKind::Glfw => "glfw3.dll",
+                LibraryKind::OpenAl => "OpenAL32.dll",
+                LibraryKind::Sdl => "SDL3.dll",
+            }
+        } else if cfg!(target_os = "macos") {
+            match kind {
+                LibraryKind::Glfw => "libglfw.dylib",
+                LibraryKind::OpenAl => "libopenal.dylib",
+                LibraryKind::Sdl => "libSDL3.dylib",
+            }
+        } else {
+            match kind {
+                LibraryKind::Glfw => "libglfw.so",
+                LibraryKind::OpenAl => "libopenal.so",
+                LibraryKind::Sdl => "libSDL3.so",
+            }
+        };
+        // 库路径与右侧的文件选择器共享一个继承按钮。关闭库之后也允许单独恢复路径。
+        let enabled = library.enabled;
+        field!(library, preference, path).edit(
+            ui,
+            field,
+            &format!("{label} 库路径"),
+            |ui, area, path| {
+                let mut text = area;
+                text.max.x -= 46.;
+                input(ui, text, ("library", label), path, hint, enabled);
+                let choose = centered(area.right_center() - vec2(25., 0.), 33.);
+                if widgets::tool(
+                    ui,
+                    choose,
+                    "folder",
+                    &format!("选择 {label} 库文件"),
+                    Tone::Tab,
+                    enabled && picker.is_none(),
+                ) {
+                    *picker = Some(Task::start(ui.ctx(), "选择本地库", move |job| {
+                        let path = rfd::FileDialog::new()
+                            .set_title(format!("选择 {label} 库"))
+                            .add_filter("动态库", &[suffix])
+                            .add_filter("所有文件", &["*"])
+                            .pick_file();
+                        job.check()?;
+                        Ok(path.map(|path| (kind, path)))
+                    }));
+                }
+            },
+        );
+        ui.add_space(12.);
+    }
+}
+
+/// 命令在后台直接运行，不把 Shell 语法当作动态模板。单击变量名可复制完整占位符。
+fn commands(
+    ui: &mut Ui,
+    value: &mut Global,
+    mut local: Option<&mut Overrides>,
+    root: &std::path::Path,
+) {
+    ui.add_space(12.);
+    let mut command_row = |key: &str, title: &str, hint: &str, command: Field<'_, String>| {
+        let row = widgets::slot(ui, 46.);
+        line(
+            ui,
+            rect(row.left() + 4., row.top(), 104., row.height()),
+            title,
+            14.,
+            true,
+            TEXT,
+            Align::Min,
+        );
+        let field = rect(row.left() + 110., row.top() + 6., row.width() - 114., 34.);
+        // 显式清空命令可以在此实例跳过全局脚本。点击还原图标才重新启用继承。
+        let overridden = command
+            .local
+            .as_deref()
+            .is_some_and(|custom| custom.is_some());
+        command.edit(ui, field, title, |ui, area, text| {
+            input(
+                ui,
+                area,
+                key,
+                text,
+                if overridden {
+                    "此实例不执行该命令"
+                } else {
+                    hint
+                },
+                true,
+            )
+            .on_hover_text("填写程序路径和参数，含空格的路径用引号括起");
+        });
+    };
+    command_row(
+        "pre-load",
+        "加载前命令",
+        "读取实例元数据之前运行",
+        field!(value, local, pre_load),
+    );
+    command_row(
+        "pre-launch",
+        "启动前命令",
+        "Java 和游戏文件就绪后运行",
+        field!(value, local, pre_launch),
+    );
+    command_row(
+        "wrapper",
+        "包装器命令",
+        "程序及参数后自动追加 Java 路径和游戏参数",
+        field!(value, local, wrapper),
+    );
+    command_row(
+        "post-exit",
+        "退出后命令",
+        "游戏正常退出或崩溃后运行",
+        field!(value, local, post_exit),
+    );
+    divider(ui, 24.);
+    let header = widgets::slot(ui, 34.);
+    group(ui, header, "variable", "命令变量");
+    let info = rect(
+        header.left() + 160.,
+        header.top(),
+        header.width() - 166.,
+        34.,
+    );
+    line(ui, info, "点击变量名复制", 13., false, MUTED, Align::Max);
+    for pair in [
+        [("$INST_NAME", "实例名称"), ("$INST_ID", "实例目录名")],
+        [
+            ("$INST_DIR", "实例绝对路径"),
+            ("$INST_MC_DIR", "游戏绝对路径"),
+        ],
+        [
+            ("$INST_JAVA", "Java 程序路径"),
+            ("$INST_JAVA_ARGS", "已脱敏的启动参数"),
+        ],
+    ] {
+        let row = widgets::slot(ui, 32.);
+        for (index, (name, detail)) in pair.into_iter().enumerate() {
+            let half = row.width() / 2.;
+            let slot = rect(
+                row.left() + index as f32 * half,
+                row.top(),
+                half - 4.,
+                row.height(),
+            );
+            let response = hit(ui, slot, name, "复制为独立命令参数");
+            // 复制图标只在当前行获得焦点或悬停时显示。
+            if response.hovered() || response.has_focus() {
+                ui.painter().rect_filled(slot, 7, HOVER);
+                glyph(
+                    ui,
+                    "copy",
+                    centered(slot.right_center() - vec2(13., 0.), 15.),
+                    MINT,
+                );
+            }
+            line(
+                ui,
+                rect(slot.left() + 6., slot.top(), 133., 32.),
+                name,
+                13.,
+                true,
+                MINT,
+                Align::Min,
+            );
+            line(
+                ui,
+                rect(slot.left() + 143., slot.top(), slot.width() - 168., 32.),
+                detail,
+                13.,
+                false,
+                MUTED,
+                Align::Min,
+            );
+            if response.clicked() {
+                ui.ctx().copy_text(name.to_owned());
+            }
+        }
+    }
+    ui.add_space(10.);
+    let path = root.display().to_string();
+    let line_area = widgets::slot(ui, 24.);
+    line(
+        ui,
+        line_area,
+        "加载前仅提供已设的 JVM 参数，Java 路径尚未确定。包装器在游戏目录运行。",
+        13.,
+        false,
+        MUTED,
+        Align::Min,
+    );
+    let work = widgets::slot(ui, 24.);
+    let label = line(
+        ui,
+        work,
+        "其余命令的工作目录",
+        13.,
+        false,
+        MUTED,
+        Align::Min,
+    );
+    widgets::path_line(
+        ui,
+        rect(
+            work.left() + label + 10.,
+            work.top(),
+            work.width() - label - 14.,
+            24.,
+        ),
+        &path,
+        13.,
+        MUTED,
+    );
+    ui.interact(work, ui.id().with("command-root"), Sense::hover())
+        .on_hover_text(path);
+    ui.add_space(8.);
+}
+
+/// 变量按名称独立继承。只将实际编辑过的行写回实例，其他行仍能接收全局修改。
+fn environment(
+    ui: &mut Ui,
+    value: &mut Global,
+    mut local: Option<&mut Overrides>,
+    global: &Global,
+) {
+    // 与生效时共用合并顺序。显示行号会受全局增删影响，绝不能把它直接当作实例行号。
+    let sources = local
+        .as_deref()
+        .map(|overrides| overrides.variable_sources(global));
+    ui.add_space(18.);
+    let header = widgets::slot(ui, 30.);
+    group(ui, header, "variable", "自定义变量");
+    let note = rect(
+        header.left() + 160.,
+        header.top(),
+        header.width() - 166.,
+        30.,
+    );
+    line(
+        ui,
+        note,
+        if local.is_some() {
+            "停用继承的变量仅对此实例生效"
+        } else {
+            "仅传给游戏与自定义命令，不修改系统环境"
+        },
+        13.,
+        false,
+        MUTED,
+        Align::Max,
+    );
+    ui.add_space(10.);
+    let labels = widgets::slot(ui, 30.);
+    let left = labels.left() + 57.;
+    let span = (labels.width() - 118.) * 0.38;
+    let right = left + span + 10.;
+    for (offset, w, title) in [
+        (left, span, "变量名"),
+        (right, labels.right() - right - 45., "值"),
+    ] {
+        line(
+            ui,
+            rect(offset + 8., labels.top(), w, 30.),
+            title,
+            13.,
+            true,
+            MUTED,
+            Align::Min,
+        );
+    }
+    let mut remove = None;
+    let mut empty = Variable {
+        enabled: true,
+        name: String::new(),
+        value: String::new(),
+    };
+    let count = value.environment.len();
+    let new_index = local
+        .as_deref()
+        .map_or(count, |overrides| overrides.environment.len());
+    for (i, variable) in value
+        .environment
+        .iter_mut()
+        .chain(std::iter::once(&mut empty))
+        .enumerate()
+    {
+        let row = widgets::slot(ui, 43.);
+        let blank = i == count;
+        let source = sources.as_ref().and_then(|items| items.get(i)).copied();
+        let (parent, index) = match source {
+            Some(VariableSource::Inherited(g)) => (Some(g), None),
+            Some(VariableSource::Replaced(g, own)) => (Some(g), Some(own)),
+            Some(VariableSource::Added(own)) => (None, Some(own)),
+            None if blank => (None, None),
+            None => (None, Some(i)),
+        };
+        // 同一全局名称从继承切换到独立后，值输入框继续沿用原标识，输入焦点和光标不丢失。
+        let key = if let Some(parent) = parent {
+            Id::new(("inherited-variable", &global.environment[parent].name))
+        } else {
+            Id::new(("own-variable", index.unwrap_or(new_index)))
+        };
+        let original = variable.clone();
+        let toggle = rect(row.left(), row.top(), 54., row.height());
+        if blank {
+            glyph(ui, "add", centered(toggle.center(), 17.), MINT);
+        } else {
+            let enabled = variable.enabled;
+            switch(
+                ui,
+                toggle,
+                ("enable", key),
+                "",
+                &mut variable.enabled,
+                true,
+                if enabled {
+                    "停用变量"
+                } else {
+                    "启用变量"
+                },
+            );
+        }
+        let y = row.center().y - 18.;
+        let field = rect(left, y, span, 36.);
+        // 全局名称负责标识覆盖对象，实例可修改其值和开关。自建行可自由改名；
+        // 输入过程暂时与父项同名时沿用本地编号，允许继续输入更长的名称。
+        let name_focus = if parent.is_some() && index.is_none() {
+            let text = field.shrink2(vec2(10., 0.));
+            widgets::path_line(ui, text, &variable.name, 14., MUTED);
+            ui.interact(field, ui.id().with(("name", key)), Sense::hover())
+                .on_hover_text(format!(
+                    "继承全局变量 {}，可直接修改右侧的值",
+                    variable.name
+                ));
+            false
+        } else {
+            input(
+                ui,
+                field,
+                ("name", index.unwrap_or(new_index)),
+                &mut variable.name,
+                if blank { "添加变量" } else { "变量名" },
+                true,
+            )
+            .gained_focus()
+        };
+        let content = input(
+            ui,
+            rect(right, y, row.right() - right - 45., 36.),
+            ("value", key),
+            &mut variable.value,
+            if blank { "输入变量值" } else { "" },
+            true,
+        );
+        // 仅在键盘焦点刚移入时滚动到目标，用户随后仍可自由滚动检查其他行。
+        if name_focus || content.gained_focus() {
+            content.scroll_to_me(None);
+        }
+        if blank {
+            continue;
+        }
+        let action = centered(row.right_center() - vec2(20., 0.), 33.);
+        if let Some(local) = local.as_deref_mut() {
+            // 全局行的末列是继承切换。关闭开关会覆盖为停用，点击还原则只移除本地覆盖。
+            if parent.is_some() && source_icon(ui, action, &original.name, index.is_some()) {
+                if let Some(index) = index {
+                    remove = Some(index);
+                } else {
+                    local.environment.push(original);
+                }
+                continue;
+            }
+            if original != *variable {
+                if let Some(index) = index {
+                    local.environment[index] = variable.clone();
+                } else {
+                    local.environment.push(variable.clone());
+                }
+            }
+        }
+        if parent.is_none()
+            && btn(
+                ui,
+                action,
+                "trash",
+                "",
+                &format!("移除第 {} 行变量", i + 1),
+                Tone::Tab,
+            )
+            .clicked()
+        {
+            remove = index;
+        }
+    }
+    // 只有编辑过的行进入偏好。清空变量值表示传递空字符串，移除整行才恢复系统默认。
+    let rows = if let Some(local) = local {
+        &mut local.environment
+    } else {
+        &mut value.environment
+    };
+    if let Some(index) = remove {
+        rows.remove(index);
+    }
+    if !empty.name.is_empty() || !empty.value.is_empty() {
+        rows.push(empty);
+        ui.ctx().request_repaint();
+    }
+    ui.add_space(10.);
+    let hint = widgets::slot(ui, 26.);
+    line(
+        ui,
+        hint,
+        "变量值保存在本机配置文件中，请勿填写密码或访问令牌。",
+        13.,
+        false,
+        MUTED,
+        Align::Min,
+    );
+    ui.add_space(8.);
+}

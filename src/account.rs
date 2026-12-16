@@ -10,15 +10,19 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     io::Read,
+    sync::Mutex,
     time::{Duration, Instant},
 };
 use url::Url;
 use uuid::Uuid;
 
+pub mod profile;
+
 const OAUTH: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/";
 const MC: &str = "https://api.minecraftservices.com";
 const SCOPES: &str = "XboxLive.signin offline_access";
 
+// 本机应用只编入公开的应用程序 ID。浏览器登录的身份校验材料是每次生成的 PKCE 验证串。
 pub fn client_id() -> &'static str {
     env!("KO_CLIENT_ID")
 }
@@ -73,7 +77,8 @@ impl Account {
     }
 }
 
-fn valid_name(name: &str) -> bool {
+/// 离线角色、正版改名表单和发送请求前的最后一次检查共用同一组字符限制。
+pub fn valid_name(name: &str) -> bool {
     (3..=16).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
@@ -97,9 +102,29 @@ fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
         .context("登录服务返回的身份资料不完整。")
 }
 
-fn token_storage(uuid: &str) -> keyring::Result<keyring::Entry> {
+// 本机明确移除账号时会先取消该账号的刷新任务。让最后一次取消检查和凭据写入在同一
+// 临界区完成，防止先前尚未结束的刷新任务在移除完成后重新写回凭据。网络请求不持锁。
+static CREDENTIAL_WRITE: Mutex<()> = Mutex::new(());
+
+fn token_storage(app: &str, uuid: &str) -> keyring::Result<keyring::Entry> {
     // 一个角色配一个应用注册，系统密钥环不可用时不回退到磁盘明文。
-    keyring::Entry::new("KoLauncher", &format!("{}/{uuid}", client_id()))
+    keyring::Entry::new("KoLauncher", &format!("{app}/{uuid}"))
+}
+
+/// 只在用户确认移除本地记录后调用。离线角色没有密钥环记录，重复清除也视为成功。
+pub fn forget(account: &Account) -> Result<()> {
+    if account.offline() {
+        return Ok(());
+    }
+    // 以待移除记录上的注册 ID 为准，避免切换构建时误删其他应用注册下的同一玩家。
+    ensure!(account.valid(), "账号资料无效，无法确定要移除的凭据。");
+    let _guard = CREDENTIAL_WRITE.lock().expect("凭据写入锁异常");
+    match token_storage(&account.client_id, &account.uuid).and_then(|e| e.delete_credential()) {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(_) => Err(anyhow!(
+            "无法从系统密钥环移除微软凭据，请解锁密钥环后重试。"
+        )),
+    }
 }
 
 fn failure(label: &str, status: u16, body: &Value) -> anyhow::Error {
@@ -155,15 +180,26 @@ fn failure(label: &str, status: u16, body: &Value) -> anyhow::Error {
 struct Session<'a> {
     client: Client,
     job: &'a Job,
-    notify: &'a dyn Fn(AuthEvent),
+    // 只有进入登录界面后才传入通知回调。账号中心的后台刷新不允许自行打开浏览器。
+    notify: Option<&'a dyn Fn(AuthEvent)>,
 }
 
 impl Session<'_> {
     fn request(&self, req: RequestBuilder, label: &str) -> Result<(u16, Value)> {
+        self.request_timed(req, label, Duration::from_secs(30))
+    }
+
+    /// 身份交换需要较长超时，资料页的附加查询可单独缩短等待。两者共用响应上限和错误脱敏。
+    fn request_timed(
+        &self,
+        req: RequestBuilder,
+        label: &str,
+        timeout: Duration,
+    ) -> Result<(u16, Value)> {
         self.job.check()?;
         // 认证只与官方端点直连，不使用游戏镜像、Cookie 或下载缓存。限制每阶段大小和时长。
         let response = req
-            .timeout(Duration::from_secs(30))
+            .timeout(timeout)
             .header("Accept", "application/json")
             .header("Cache-Control", "no-store")
             .send()
@@ -180,9 +216,10 @@ impl Session<'_> {
         response
             .take(1024 * 1024 + 1)
             .read_to_end(&mut data)
-            .context("接收登录响应失败。")?;
+            // 网络库的底层错误链可能包含请求地址。只对界面和日志提供受控的操作名。
+            .map_err(|_| anyhow!("接收{label}响应失败。"))?;
         self.job.check()?;
-        ensure!(data.len() <= 1024 * 1024, "登录响应超过大小限制。");
+        ensure!(data.len() <= 1024 * 1024, "{label}响应超过大小限制。");
         let value = serde_json::from_slice::<Value>(&data).unwrap_or(Value::Null);
         ensure!(
             status != 200 || value.is_object(),
@@ -200,6 +237,8 @@ impl Session<'_> {
     }
 
     fn browser(&self) -> Result<Value> {
+        // 静默会话无凭据或授权已失效时立即返回，不绑定端口，也不等待不可见的登录回调。
+        let notify = self.notify.context("请先重新登录此微软账号。")?;
         // state 与 PKCE 验证串独立取样。浏览器只拿到 S256 挑战值和本次随机回环端口。
         let random = || {
             let mut bytes = [0u8; 32];
@@ -223,12 +262,12 @@ impl Session<'_> {
             ("code_challenge", &challenge),
         ]);
         self.job.check()?;
-        (self.notify)(AuthEvent::Open {
+        notify(AuthEvent::Open {
             url: url.into(),
             code: String::new(),
         });
         let code = listener.wait(&state, self.job)?;
-        (self.notify)(AuthEvent::Checking);
+        notify(AuthEvent::Checking);
         self.send(
             self.client.post(format!("{OAUTH}token")).form(&[
                 ("client_id", client_id()),
@@ -243,6 +282,7 @@ impl Session<'_> {
     }
 
     fn device(&self) -> Result<Value> {
+        let notify = self.notify.context("请先重新登录此微软账号。")?;
         // 仅允许微软 HTTPS 验证页，短码可复制，长票据不能通过浏览器地址、界面或日志离开进程。
         let info = self.send(
             self.client
@@ -289,7 +329,7 @@ impl Session<'_> {
             .filter(|page| verification_page(page) && page.origin() == uri.origin())
             .unwrap_or(uri);
         let deadline = Instant::now() + Duration::from_secs(lifetime);
-        (self.notify)(AuthEvent::Open {
+        notify(AuthEvent::Open {
             url: uri.into(),
             code: user.to_owned(),
         });
@@ -320,7 +360,7 @@ impl Session<'_> {
                 other => other?,
             };
             if status == 200 {
-                (self.notify)(AuthEvent::Checking);
+                notify(AuthEvent::Checking);
                 return Ok(data);
             }
             match data["error"].as_str() {
@@ -364,7 +404,7 @@ impl Session<'_> {
         Ok(true)
     }
 
-    fn exchange(&self, token: &Value) -> Result<Player> {
+    fn exchange(&self, token: &Value) -> Result<(Player, Value)> {
         // 先取得 Xbox 用户票据，再分别请求 XUID 与 Minecraft 接受的 XSTS 票据。
         let xbox = self.send(
             self.client
@@ -416,11 +456,15 @@ impl Session<'_> {
             client_id: client_id().into(),
         };
         ensure!(account.valid(), "Minecraft 返回的玩家档案不完整。");
-        Ok(Player {
-            account,
-            access_token: access.to_owned(),
-            xuid: xuid.to_owned(),
-        })
+        // 换票时已经读取了最新正版资料，衣柜可以直接使用，避免重复发送一次档案请求。
+        Ok((
+            Player {
+                account,
+                access_token: access.to_owned(),
+                xuid: xuid.to_owned(),
+            },
+            profile,
+        ))
     }
 }
 
@@ -434,8 +478,19 @@ pub fn authenticate(
     let session = Session {
         client: io::client()?,
         job,
-        notify: &notify,
+        notify: Some(&notify),
     };
+    authorize(&session, method, expected, cached).map(|(player, _)| player)
+}
+
+/// 登录界面与账号中心复用同一个凭据续期入口，只有实际换票时才附带刚读取的角色资料。
+fn authorize(
+    session: &Session<'_>,
+    method: Method,
+    expected: Option<Account>,
+    cached: Option<Player>,
+) -> Result<(Player, Option<Value>)> {
+    session.job.check()?;
     // 可用的内存会话只需重新确认许可。其他情况优先尝试系统密钥环中的刷新令牌。
     let mut previous = None;
     if matches!(method, Method::Resume) {
@@ -445,9 +500,9 @@ pub fn authenticate(
             cached.filter(|p| p.account == *selected && p.account.client_id == client_id())
             && session.license(&player.access_token)?
         {
-            return Ok(player);
+            return Ok((player, None));
         }
-        previous = token_storage(&selected.uuid)
+        previous = token_storage(client_id(), &selected.uuid)
             .and_then(|e| e.get_password())
             .ok()
             .filter(|s| !s.is_empty());
@@ -484,20 +539,21 @@ pub fn authenticate(
         .filter(|s| !s.is_empty() && !s.contains(char::is_control))
         .or(previous.as_deref())
         .context("微软未返回完整授权，请重新登录。")?;
-    let player = session.exchange(&token)?;
+    let (player, profile) = session.exchange(&token)?;
     ensure!(
         expected
             .as_ref()
             .is_none_or(|a| a.uuid.eq_ignore_ascii_case(&player.account.uuid)),
         "登录的玩家不一致，请返回后添加新账号。"
     );
-    job.check()?;
+    let _guard = CREDENTIAL_WRITE.lock().expect("凭据写入锁异常");
+    session.job.check()?;
     // 刷新令牌与玩家身份严格对应，绝不把密钥环错误原文、令牌或完整地址送入日志。
-    if token_storage(&player.account.uuid)
+    if token_storage(&player.account.client_id, &player.account.uuid)
         .and_then(|e| e.set_password(refresh))
         .is_err()
     {
         eprintln!("系统密钥环不可用，微软凭据仅在本次运行有效。");
     }
-    Ok(player)
+    Ok((player, Some(profile)))
 }

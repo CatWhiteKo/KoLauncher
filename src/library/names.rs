@@ -73,6 +73,13 @@ impl Config {
         if let Some(path) = self.java.instances.remove(old) {
             self.java.instances.insert(new.to_owned(), path);
         }
+        // 显示名触发目录改名时，游戏偏好与时长迁移到新键，不复制继承中的全局设置。
+        if let Some(game) = self.game_overrides.remove(old) {
+            self.game_overrides.insert(new.to_owned(), game);
+        }
+        if let Some(seconds) = self.play_seconds.remove(old) {
+            self.play_seconds.insert(new.to_owned(), seconds);
+        }
         if let Some(items) = self
             .jvm
             .get_mut("instances")
@@ -91,7 +98,9 @@ impl Library {
             .instances
             .iter()
             .filter(|item| {
+                // 外部启动器也会使用 UUID。没有本机运行记录的目录不能因扫描自动改名。
                 item.id.len() == 32
+                    && item.path.join("version.json").is_file()
                     && item.id != item.name
                     && Uuid::parse_str(&item.id).is_ok_and(|id| {
                         id.get_version_num() == 4 && id.simple().to_string() == item.id
@@ -138,6 +147,8 @@ impl Library {
             // 外部移出的实例可能留下独立偏好，不能让改名覆盖它。
             ensure!(
                 !self.config.java.instances.contains_key(&id)
+                    && !self.config.game_overrides.contains_key(&id)
+                    && !self.config.play_seconds.contains_key(&id)
                     && self.config.jvm["instances"].get(&id).is_none(),
                 "目标名称已有独立实例设置，请换一个名称。"
             );
@@ -201,6 +212,7 @@ mod tests {
             &json!({
                 "lastInstance": old,
                 "java":{"instances":{(old.clone()):"runtime"}},
+                "gameOverrides":{(old.clone()):{"width":1280}},
                 "jvm":{"instances":{(old.clone()):{"arguments":"-ea"}}}
             }),
         )?;
@@ -215,6 +227,9 @@ mod tests {
         assert_eq!(lib.last(), new);
         assert_eq!(lib.choice(&new), Some(Path::new("runtime")));
         assert_eq!(lib.jvm(&new)?.arguments.as_deref(), Some("-ea"));
+        // 自动整理目录和手动改名各迁移一次，只有最终目录名保留独立配置。
+        assert!(lib.game_overrides(&old).is_none() && lib.game_overrides(&item.id).is_none());
+        assert_eq!(lib.game_options(&new).width, 1280);
         let item = lib.instance(&new).unwrap();
         assert_eq!(item.name, "生存:测试/二");
         assert!(item.directory_id == Some(identity) && item.game_dir().join("saves").is_dir());

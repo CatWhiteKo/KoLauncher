@@ -1,12 +1,13 @@
-//! 所有目录和文件传输都经过这里。工作线程复用 HTTPS 客户端，不缓存票据、Cookie 或认证材料。
+//! 所有目录和文件传输都经过这里。工作线程复用 HTTPS 客户端，认证头由各来源独立附加。
+mod curseforge;
+pub(super) use curseforge::{authorized, curse_api, file_source, official_api};
 
 use super::{Artifact, Origin, Project, Source, files};
 use crate::{io::async_client, job::Job, mmc::Digest};
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, Response, header};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
-    cell::RefCell,
     collections::VecDeque,
     fmt,
     future::Future,
@@ -22,45 +23,55 @@ use url::Url;
 const METADATA_LIMIT: usize = 24 * 1024 * 1024;
 const API_LIMIT: usize = 4 * 1024 * 1024;
 const ICON_LIMIT: usize = 2 * 1024 * 1024;
-const CACHE_LIMIT: usize = 32 * 1024 * 1024;
+// 只为频繁切换的目录页暂存最多 2 MiB 原始响应。大清单仍按原有限额校验、解析，但不驻留。
+const CACHE_LIMIT: usize = 2 * 1024 * 1024;
+// 缩略图与目录分开计量，连续翻页加载封面不会把刚读过的版本清单挤出缓存。
+const ICON_CACHE_LIMIT: usize = 8 * 1024 * 1024;
+const INDEX_HOST: &str = "www.modpackindex.com";
+const VIDEO_COVER_HOST: &str = "i.ytimg.com";
 
-// 每个传输线程一套运行时和连接池。任务结束时请求被丢弃，不需要等读超时才能取消。
-thread_local! {
-    static NETWORK: RefCell<Option<(Runtime, Client)>> = const { RefCell::new(None) };
-}
+// 后台任务通常只存活到本次翻页、解码或下载结束。所有任务共用长期存活的网络运行时，
+// 这样切换页面不会销毁连接池，上一页的 TLS 连接还可继续承载同站点的 HTTP/2 请求。
+// 创建客户端时不附加凭据。目录密钥仍只加到单独的官方请求，不会随连接转发。
+static NETWORK: LazyLock<Result<(Runtime, Client)>> = LazyLock::new(|| {
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("ko-pack-io")
+        .enable_all()
+        .build()?;
+    let client = {
+        let _guard = runtime.enter();
+        async_client()?
+    };
+    Ok((runtime, client))
+});
 
-fn run<T, F: Future<Output = Result<T>>>(
+/// 同步工作线程仅等待自己的请求。套接字始终由公共运行时驱动，图片解码、哈希与磁盘写入
+/// 仍然在调用线程执行；取消一个任务只丢弃它的请求，不影响其他页面和正在安装的文件。
+pub(super) fn run<T, F: Future<Output = Result<T>>>(
     job: &Job,
     request: impl FnOnce(Client) -> F,
 ) -> Result<T> {
     job.check()?;
-    NETWORK.with(|slot| {
-        let mut local = slot
-            .try_borrow_mut()
-            .context("整合包网络请求不能嵌套执行。")?;
-        if local.is_none() {
-            let runtime = Builder::new_current_thread().enable_all().build()?;
-            let client = {
-                let _guard = runtime.enter();
-                async_client()?
-            };
-            *local = Some((runtime, client));
-        }
-        let (runtime, client) = local.as_ref().context("网络线程未能初始化。")?;
-        runtime.block_on(async {
-            // 与 DNS、连接协商及每次分块读取同时监听取消。释放请求时同步丢弃尚未发布的临时文件。
-            tokio::select! {
-                value = request(client.clone()) => value,
-                error = async {
-                    loop {
-                        tokio::time::sleep(Duration::from_millis(60)).await;
-                        if let Err(error) = job.check() {
-                            break error;
-                        }
+    ensure!(
+        tokio::runtime::Handle::try_current().is_err(),
+        "整合包网络请求不能嵌套执行。"
+    );
+    let (runtime, client) = NETWORK
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("初始化整合包网络失败。{e:#}"))?;
+    runtime.block_on(async {
+        tokio::select! {
+            value = request(client.clone()) => value,
+            error = async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    if let Err(error) = job.check() {
+                        break error;
                     }
-                } => Err(error),
-            }
-        })
+                }
+            } => Err(error),
+        }
     })
 }
 
@@ -71,13 +82,14 @@ struct Cached {
 }
 
 #[derive(Default)]
-struct Metadata {
+struct Metadata<const BUDGET: usize> {
     entries: VecDeque<Cached>,
     bytes: usize,
     revision: u64,
 }
 
-static CACHE: LazyLock<Mutex<Metadata>> = LazyLock::new(Mutex::default);
+static CACHE: LazyLock<Mutex<Metadata<CACHE_LIMIT>>> = LazyLock::new(Mutex::default);
+static ICONS: LazyLock<Mutex<Metadata<ICON_CACHE_LIMIT>>> = LazyLock::new(Mutex::default);
 
 pub(super) fn revision() -> u64 {
     CACHE.lock().unwrap_or_else(|e| e.into_inner()).revision
@@ -85,13 +97,17 @@ pub(super) fn revision() -> u64 {
 
 pub(super) fn refresh() {
     // 主动刷新会废弃已发出但未完成的旧响应，不让其回填刚清空的缓存。
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache.entries.clear();
-    cache.bytes = 0;
-    cache.revision = cache.revision.wrapping_add(1);
+    CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    ICONS.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
-impl Metadata {
+impl<const BUDGET: usize> Metadata<BUDGET> {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.bytes = 0;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     fn get(&mut self, url: &Url) -> Option<Arc<[u8]>> {
         // 按插入时间淘汰，目录最多缓存三分钟，内存中不长期保留来源数据。
         while self
@@ -115,10 +131,14 @@ impl Metadata {
     }
 
     fn insert(&mut self, url: Url, data: Arc<[u8]>, revision: u64) {
-        if self.revision != revision || data.len() > CACHE_LIMIT {
+        if self.revision != revision || data.len() > BUDGET {
             return;
         }
-        while self.bytes + data.len() > CACHE_LIMIT || self.entries.len() >= 512 {
+        // 同时完成的相同请求只存一份，不重复消耗内存预算。
+        if self.get(&url).is_some() {
+            return;
+        }
+        while self.bytes + data.len() > BUDGET || self.entries.len() >= 128 {
             self.evict();
         }
         self.bytes += data.len();
@@ -130,7 +150,7 @@ impl Metadata {
     }
 }
 
-/// 上层只需要区分暂时故障、票据失效和限流，不返回错误响应正文或包含令牌的地址。
+/// 上层只需要区分暂时故障、资源失效和限流，不返回错误响应正文或包含令牌的地址。
 #[derive(Debug)]
 pub(super) struct Failure {
     pub(super) status: u16,
@@ -142,12 +162,13 @@ impl fmt::Display for Failure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.status {
             0 => formatter.write_str("无法连接下载服务或连接已中断，请检查网络。"),
+            200 => formatter.write_str("服务返回了网页或错误信息，未取得文件。"),
             300..=399 => formatter.write_str("服务返回了不允许的重定向。"),
             400 | 413 | 422 => formatter.write_str("查询参数或文件编号无效。"),
             401 | 403 => formatter.write_str("服务未开放访问或授权已失效。"),
             404 => formatter.write_str("未找到对应的项目或文件。"),
             408 | 504 => formatter.write_str("服务响应超时，请稍后重试。"),
-            410 => formatter.write_str("文件票据已经失效，请重试。"),
+            410 => formatter.write_str("文件已失效，请重新选择。"),
             429 => formatter.write_str("请求过于频繁，请稍后重试。"),
             503 => formatter.write_str("服务暂不可用，请检查配置或稍后重试。"),
             status => write!(formatter, "来源请求失败（HTTP {status}）。"),
@@ -262,9 +283,24 @@ fn allowed(source: Source, purpose: Purpose, url: &Url) -> bool {
     let host = url.host_str().unwrap_or_default();
     // API、缩略图和文件各自使用完整域名白名单。ForgeCDN 图片不能充当游戏文件直链。
     match (purpose, source) {
+        // 聚合服务仅能访问公开的整合包列表，不作为图片代理、安装来源或版本接口。
+        (Purpose::Catalog { .. }, Source::CurseForge | Source::Modrinth | Source::Ftb)
+            if host == INDEX_HOST =>
+        {
+            url.path() == "/api/v1/modpacks"
+        }
         (Purpose::Catalog { .. }, Source::Modrinth) => host == "api.modrinth.com",
         (Purpose::Catalog { .. }, Source::Ftb) => host == "api.feed-the-beast.com",
         (Purpose::Catalog { .. }, Source::AtLauncher) => host == "api.atlauncher.com",
+        // CFWidget 只从公开的数字项目编号读取正文。它与带密钥的官方请求、镜像下载完全分开。
+        // 每次重定向也要核对路径，不能把查询参数、作者链接或文件地址带到其他请求中。
+        (Purpose::Catalog { .. }, Source::CurseForge) => {
+            let id = &url.path()[1..];
+            host == "api.cfwidget.com"
+                && url.query().is_none()
+                && id.bytes().all(|c| c.is_ascii_digit())
+                && id.parse::<i32>().is_ok_and(|n| n > 0)
+        }
         (Purpose::File, Source::Modrinth) => matches!(
             host,
             "cdn.modrinth.com"
@@ -281,6 +317,43 @@ fn allowed(source: Source, purpose: Purpose, url: &Url) -> bool {
                 | "api.feed-the-beast.com"
                 | "dist.modpacks.ch"
         ),
+        // 部分整合包用 BisectHosting 的横幅作为章节标题。仅开放作者配图所在的静态目录，
+        // 不让同站购买页、跳转页或其他资源进入图片加载器。
+        (Purpose::Illustration, Source::CurseForge)
+            if matches!(
+                host,
+                "bisecthosting.com" | "www.bisecthosting.com" | "cdn.ko-fi.com"
+            ) =>
+        {
+            let prefix = if host == "cdn.ko-fi.com" {
+                "/cdn/"
+            } else {
+                "/images/"
+            };
+            url.path().starts_with(prefix)
+                && url.path().rsplit_once('.').is_some_and(|(_, ext)| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "png" | "jpg" | "jpeg" | "webp" | "gif"
+                    )
+                })
+        }
+        // 视频封面使用和插图相同的解码、大小及重定向检查，禁止在此通道加载播放器本身。
+        (Purpose::Illustration, _) if host == VIDEO_COVER_HOST => {
+            url.path().starts_with("/vi/") && url.path().ends_with(".jpg") && url.query().is_none()
+        }
+        // 只接受作者已提供的哔哩哔哩视频封面，避免额外请求视频信息接口或加载用户空间内容。
+        (Purpose::Illustration, _)
+            if matches!(host, "i0.hdslb.com" | "i1.hdslb.com" | "i2.hdslb.com") =>
+        {
+            url.path().starts_with("/bfs/archive/")
+                && url.path().rsplit_once('.').is_some_and(|(_, ext)| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "jpeg" | "jpg" | "png" | "webp"
+                    )
+                })
+        }
         // 项目正文只能自动读取公开静态图床，不能把任意地址、文件分发或代理端点当作图片。
         (Purpose::Illustration, _) => {
             matches!(
@@ -296,7 +369,9 @@ fn allowed(source: Source, purpose: Purpose, url: &Url) -> bool {
             ) || host.ends_with(".forgecdn.net")
         }
         (Purpose::Icon, Source::Modrinth) => host == "cdn.modrinth.com",
-        (Purpose::Icon, Source::Ftb) => host == "cdn.feed-the-beast.com",
+        (Purpose::Icon, Source::Ftb) => {
+            host == "cdn.feed-the-beast.com" || host.ends_with(".forgecdn.net")
+        }
         (Purpose::Icon, Source::CurseForge) => host.ends_with(".forgecdn.net"),
         _ => false,
     }
@@ -314,6 +389,10 @@ async fn get(client: Client, source: Source, purpose: Purpose, mut url: Url) -> 
             Purpose::Catalog { seconds } => request.timeout(Duration::from_secs(seconds)),
             // 需要校验长度和摘要的文件必须以原始字节传输。大文件只受连接和连续读超时限制。
             Purpose::File => request.header(header::ACCEPT_ENCODING, "identity"),
+            // 视频缩略图很小，站点不可达时尽快使用本地预览样式，播放入口始终可用。
+            Purpose::Illustration if url.host_str() == Some(VIDEO_COVER_HOST) => request
+                .header(header::ACCEPT_ENCODING, "identity")
+                .timeout(Duration::from_secs(5)),
             Purpose::Icon | Purpose::Illustration => request
                 .header(header::ACCEPT_ENCODING, "identity")
                 .timeout(Duration::from_secs(20)),
@@ -333,7 +412,13 @@ async fn get(client: Client, source: Source, purpose: Purpose, mut url: Url) -> 
             !location.contains('\\') && !location.contains(char::is_control),
             "重定向地址格式无效。"
         );
-        url = url.join(location).context("整合包重定向地址无效。")?;
+        let next = url.join(location).context("整合包重定向地址无效。")?;
+        // 不允许把目录请求在聚合站与其他站点间重定向。来源切换必须经过各自的查询构造和校验。
+        ensure!(
+            url.host_str() != Some(INDEX_HOST) && next.host_str() != Some(INDEX_HOST),
+            "索引站返回了意外跳转。"
+        );
+        url = next;
     }
     bail!("整合包重定向次数过多。")
 }
@@ -362,6 +447,21 @@ pub(super) fn catalog(source: Source, url: Url, job: &Job) -> Result<Value> {
     catalog_with_alternate(source, url, None, job)
 }
 
+/// 目录有等价备选时，避免首选站长时间无响应后再原样等待第二遍。
+/// 站内独有筛选、超出原站分页上限及最后一个候选仍保留原来的等待时间。
+pub(super) fn listing(query: &super::Query, url: Url, job: &Job) -> Result<Value> {
+    let index = url.host_str() == Some(INDEX_HOST);
+    let fallback = super::modpack_index::eligible(query)
+        && match query.source {
+            Source::CurseForge => index && query.offset < 10_000,
+            Source::Modrinth | Source::Ftb => !index,
+            Source::AtLauncher => false,
+        };
+    read_catalog_with_policy(query.source, url, None, fallback, job, |data| {
+        serde_json::from_slice(data).context("来源返回的整合包列表不是有效 JSON。")
+    })
+}
+
 /// 仅在来源明确提供同一资源的两种寻址方式时，才给第二次尝试换地址。
 /// 缓存始终使用不变的项目编号，调用方解析正文或版本时仍须核对返回的归属。
 pub(super) fn catalog_with_alternate(
@@ -370,17 +470,49 @@ pub(super) fn catalog_with_alternate(
     alternate: Option<Url>,
     job: &Job,
 ) -> Result<Value> {
+    read_catalog(source, url, alternate, job, |data| {
+        serde_json::from_slice(data).context("来源返回的清单不是有效 JSON。")
+    })
+}
+
+/// 共享短时缓存和取消机制。由调用方决定哪些字段需要反序列化，核验成功后再放入缓存。
+pub(super) fn read_catalog<T>(
+    source: Source,
+    url: Url,
+    alternate: Option<Url>,
+    job: &Job,
+    parse: impl Fn(&[u8]) -> Result<T>,
+) -> Result<T> {
+    read_catalog_with_policy(source, url, alternate, false, job, parse)
+}
+
+fn read_catalog_with_policy<T>(
+    source: Source,
+    url: Url,
+    alternate: Option<Url>,
+    fallback: bool,
+    job: &Job,
+    parse: impl Fn(&[u8]) -> Result<T>,
+) -> Result<T> {
     job.check()?;
-    // 有备用地址时，首次等待响应头最多 8 秒，保留更多时间给较慢的完整返回。
+    let indexed = url.host_str() == Some(INDEX_HOST);
+    // 专站列表和详情的整体时限分开设置。握手速度不影响已经开始接收的大清单。
     let purpose = Purpose::Catalog {
-        seconds: if alternate.is_some() { 36 } else { 20 },
+        // 索引不可达时直接换用原平台，不再对同一公共端点连续重试。
+        seconds: if indexed {
+            8
+        } else if alternate.is_some() {
+            36
+        } else {
+            20
+        },
     };
     ensure!(allowed(source, purpose, &url), "目录来源无效。");
     let revision = {
         let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(data) = cache.get(&url) {
             drop(cache);
-            return serde_json::from_slice(&data).context("目录缓存的 JSON 无效。");
+            return parse(&data);
         }
         cache.revision
     };
@@ -388,8 +520,9 @@ pub(super) fn catalog_with_alternate(
         run(job, |client| async move {
             let response = get(client, source, purpose, address);
             // 只有在存在备用路径时才提前结束无响应的首轮等待。已开始收取的正文沿用完整传输时限。
-            let response = if has_alternate {
-                tokio::time::timeout(Duration::from_secs(8), response)
+            let response = if has_alternate || fallback {
+                let header_timeout = if fallback { 5 } else { 8 };
+                tokio::time::timeout(Duration::from_secs(header_timeout), response)
                     .await
                     .map_err(|_| Failure {
                         status: 408,
@@ -399,20 +532,30 @@ pub(super) fn catalog_with_alternate(
             } else {
                 response.await?
             };
+            // CFWidget 的响应还含历史版本。正文只读取公开 JSON，不把错误页交给 HTML 排版器。
+            if source == Source::CurseForge || indexed {
+                ensure!(
+                    mime(&response).eq_ignore_ascii_case("application/json"),
+                    "项目接口返回的内容类型无效。"
+                );
+            }
             bytes(response, METADATA_LIMIT, job).await
         })
     };
     // 暂时故障只重试一次，限流、禁止访问或内容无效时均不切换到第二个地址。
     let data = match fetch(url.clone(), alternate.is_some()) {
-        Err(error) if transient(&error) => {
+        Err(error) if !fallback && !indexed && transient(&error) => {
             wait(job, Duration::from_millis(600))?;
             fetch(alternate.unwrap_or_else(|| url.clone()), false)?
         }
         result => result?,
     };
-    let parsed = serde_json::from_slice(&data).context("来源返回的清单不是有效 JSON。")?;
+    let parsed = parse(&data)?;
     job.check()?;
-    // 可能是数十 MiB 的公开目录。只在持锁时共享引用，避免大块复制阻塞 UI 的刷新操作。
+    // Arc<[u8]> 从 Vec 转换时会复制字节。先排除不可缓存的响应，避免大清单解析期间再复制一份。
+    if data.len() > CACHE_LIMIT {
+        return Ok(parsed);
+    }
     let data = Arc::from(data);
     CACHE
         .lock()
@@ -436,7 +579,7 @@ fn media(source: Source, purpose: Purpose, url: Url, limit: usize, job: &Job) ->
         })
     };
     match fetch() {
-        Err(error) if transient(&error) => {
+        Err(error) if url.host_str() != Some(VIDEO_COVER_HOST) && transient(&error) => {
             wait(job, Duration::from_millis(450))?;
             fetch()
         }
@@ -445,8 +588,29 @@ fn media(source: Source, purpose: Purpose, url: Url, limit: usize, job: &Job) ->
 }
 
 pub(super) fn icon(project: &Project, job: &Job) -> Result<Vec<u8>> {
+    job.check()?;
     let url = address(&project.icon).context("缩略图地址无效。")?;
-    media(project.source, Purpose::Icon, url, ICON_LIMIT, job)
+    // 先按本次界面所属平台校验 URL，再查短期缓存。不同项目编号不能作为同一图片的依据。
+    ensure!(
+        allowed(project.source, Purpose::Icon, &url),
+        "缩略图来源无效。"
+    );
+    let revision = {
+        let mut cache = ICONS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(data) = cache.get(&url) {
+            drop(cache);
+            return Ok(data.to_vec());
+        }
+        cache.revision
+    };
+    let data = media(project.source, Purpose::Icon, url.clone(), ICON_LIMIT, job)?;
+    job.check()?;
+    let bytes = Arc::from(data.as_slice());
+    ICONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(url, bytes, revision);
+    Ok(data)
 }
 
 pub(super) fn illustration_url(source: Source, raw: &str) -> Option<Url> {
@@ -461,7 +625,7 @@ pub(super) fn illustration(source: Source, raw: &str, job: &Job) -> Result<Vec<u
 }
 
 pub(super) fn post(url: Url, payload: &Value, timeout: u64, job: &Job) -> Result<Value> {
-    // 仅由内置来源适配器传入端点，目录查询不传递 Cookie、不跟随跳转、不长期存储票据。
+    // 仅由内置来源适配器传入端点，目录查询不传递 Cookie、不跟随跳转、不保存请求正文。
     run(job, |client| async move {
         let response = client
             .post(url)
@@ -483,6 +647,57 @@ pub(super) fn post(url: Url, payload: &Value, timeout: u64, job: &Job) -> Result
     })
 }
 
+/// 翻译服务逐个发出数据事件。边接收边解析，长段落无需等待整批生成才收到第一行。
+/// 与普通请求共用取消、连接时限和错误处理，不向翻译服务传递安装凭据或目录请求头。
+pub(super) async fn translation_events(
+    client: &Client,
+    payload: &Value,
+    job: &Job,
+    mut receive: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    let mut response = client
+        .post("https://index-translate.bilibili.com/v1/chat/completions")
+        .header(header::ACCEPT, "text/event-stream")
+        .header(header::CACHE_CONTROL, "no-store")
+        .timeout(Duration::from_secs(120))
+        .json(payload)
+        .send()
+        .await
+        .map_err(Failure::from)?;
+    status(&response)?;
+    ensure!(
+        mime(&response).eq_ignore_ascii_case("text/event-stream"),
+        "翻译服务未返回事件流。"
+    );
+    let mut line = Vec::new();
+    let mut remaining = API_LIMIT;
+    while let Some(chunk) = response.chunk().await.map_err(Failure::from)? {
+        job.check()?;
+        remaining = remaining
+            .checked_sub(chunk.len())
+            .context("翻译服务返回的数据过大。")?;
+        // 网络分块可能在 UTF-8 字符中间结束，先拼成完整的事件行再解码。心跳注释无需处理。
+        for part in chunk.split_inclusive(|b| *b == b'\n') {
+            line.extend_from_slice(part);
+            ensure!(line.len() <= 128 * 1024, "单条翻译事件过长。");
+            if !line.ends_with(b"\n") {
+                continue;
+            }
+            if let Some(data) = std::str::from_utf8(&line)?.strip_prefix("data:") {
+                let data = data.trim();
+                if data == "[DONE]" {
+                    return Ok(());
+                }
+                if !data.is_empty() {
+                    receive(data)?;
+                }
+            }
+            line.clear();
+        }
+    }
+    bail!("翻译服务在结束标记前断开了连接。")
+}
+
 async fn save(
     mut response: Response,
     destination: &Path,
@@ -499,32 +714,145 @@ async fn save(
     let mut digest = Digest::new(files::bits(expected)?)?;
     let parent = destination.parent().context("下载缓存目录无效。")?;
     files::check_dir(parent)?;
-    let mut temp = NamedTempFile::new_in(parent).context("无法创建整合包缓存。")?;
+    let temp = NamedTempFile::new_in(parent).context("无法创建整合包缓存。")?;
+    // 网络分块可能只有几 KiB。合并小块写盘，单个下载的额外内存最多为一个文件读取块。
+    let mut output = std::io::BufWriter::with_capacity(files::BLOCK.min(size as usize), temp);
     let mut total = 0;
+    let mut reported = Instant::now();
     // 只在收到完整数据后替换缓存。任何取消、超长、截断或摘要错误均丢弃未发布的临时内容。
     while let Some(block) = response.chunk().await.map_err(Failure::from)? {
         job.check()?;
         total += block.len() as u64;
         ensure!(total <= size, "下载内容超过清单声明的大小。");
-        temp.write_all(&block).context("无法写入整合包下载缓存。")?;
+        output
+            .write_all(&block)
+            .context("无法写入整合包下载缓存。")?;
         digest.update(&block);
-        progress(total);
+        // 每块仍检查取消和摘要，只合并跨线程的界面通知。完整进度留到文件成功发布之后。
+        if total < size && reported.elapsed() >= Duration::from_millis(80) {
+            progress(total);
+            reported = Instant::now();
+        }
     }
     ensure!(
         total == size && digest.finish() == expected,
         "下载文件大小或摘要校验失败。"
     );
-    files::publish(temp, destination, true, job)
+    // 显式收尾，缓冲区最后一次写入失败也不能发布缓存或把进度报为完成。
+    let temp = output
+        .into_inner()
+        .map_err(|error| error.into_error())
+        .context("无法写入整合包下载缓存。")?;
+    files::publish(temp, destination, true, job)?;
+    progress(total);
+    Ok(())
+}
+
+// 普通附件与 CurseForge 受授权限制的附件共享进程上限，各平台自己的并发上限仍然生效。
+// 缓存路径由根目录及完整摘要组成。不能把另一目录的缓存当成本目录已验证的文件。
+const MAX_DOWNLOADS: usize = 8;
+struct Downloads {
+    active: Vec<Arc<Path>>,
+    waiting: Vec<Arc<Path>>,
+}
+
+static DOWNLOADS: Mutex<Downloads> = Mutex::new(Downloads {
+    active: Vec::new(),
+    waiting: Vec::new(),
+});
+static AVAILABLE: std::sync::Condvar = std::sync::Condvar::new();
+
+pub(super) struct DownloadSlot(Arc<Path>);
+
+impl Drop for DownloadSlot {
+    fn drop(&mut self) {
+        // 排队中取消、传输失败和提交成功共用退出路径。按对象身份移除自己的登记，
+        // 同一文件其他等待者仍可在获准后重新校验缓存，必要时使用自己的授权和镜像。
+        let mut state = DOWNLOADS.lock().expect("下载队列锁异常");
+        state.active.retain(|entry| !Arc::ptr_eq(entry, &self.0));
+        state.waiting.retain(|entry| !Arc::ptr_eq(entry, &self.0));
+        if !state.waiting.is_empty() {
+            AVAILABLE.notify_all();
+        }
+    }
+}
+
+pub(super) fn reserve_download(destination: &Path, job: &Job) -> Result<DownloadSlot> {
+    // 先创建登记再加锁，提前返回时也会先解锁再从队列注销。锁内不做网络或磁盘操作。
+    let slot = DownloadSlot(Arc::from(destination));
+    let mut state = DOWNLOADS.lock().expect("下载队列锁异常");
+    state.waiting.push(slot.0.clone());
+    loop {
+        job.check()?;
+        // 先到先取，正在写入同一缓存的任务不占用并发名额，也不挡住后面的独立文件。
+        if state.active.len() < MAX_DOWNLOADS
+            && let Some(index) = state.waiting.iter().position(|p| !state.active.contains(p))
+            && Arc::ptr_eq(&state.waiting[index], &slot.0)
+        {
+            let entry = state.waiting.remove(index);
+            state.active.push(entry);
+            if state.active.len() < MAX_DOWNLOADS && !state.waiting.is_empty() {
+                AVAILABLE.notify_all();
+            }
+            return Ok(slot);
+        }
+        // 即使所有正在下载的文件都很大，也定期响应排队任务的取消信号。
+        state = AVAILABLE
+            .wait_timeout(state, Duration::from_millis(60))
+            .expect("等待下载队列时锁异常")
+            .0;
+    }
+}
+
+fn cache_slot(root: &Path, file: &Artifact, job: &Job) -> Result<(PathBuf, DownloadSlot)> {
+    ensure!(
+        matches!(&file.origin, Origin::Remote(_)),
+        "该文件没有公开下载地址。"
+    );
+    let destination = files::cached(root, &file.hash)?;
+    // 等到前一个写入者提交或失败后再读取，避免多个安装同时请求、替换同一缓存文件。
+    let slot = reserve_download(&destination, job)?;
+    Ok((destination, slot))
 }
 
 pub(super) fn download(root: &Path, source: Source, file: &Artifact, job: &Job) -> Result<PathBuf> {
+    let (destination, _slot) = cache_slot(root, file, job)?;
+    if !files::matches(&destination, file.size, &file.hash, job)? {
+        fetch_file(source, file, &destination, job)?;
+    }
+    Ok(destination)
+}
+
+/// 复制到暂存目录和打开整合包 ZIP 本身就会校验完整长度与摘要。对已有缓存直接在该次
+/// 读取中校验，避免预先扫描整份文件。调用方只能在校验成功后使用内容或发布暂存文件。
+pub(super) fn download_verified<T>(
+    root: &Path,
+    source: Source,
+    file: &Artifact,
+    job: &Job,
+    verify: impl Fn(&Path) -> Result<T>,
+) -> Result<T> {
+    let (destination, _slot) = cache_slot(root, file, job)?;
+    if files::exists(&destination, false)?
+        && std::fs::symlink_metadata(&destination)?.len() == file.size
+    {
+        let result = verify(&destination);
+        job.check()?;
+        // 只有校验失败才单独复查缓存。摘要正确时保留原始的解压、写盘或第二摘要错误，
+        // 不将本地错误当作下载失败重试。损坏的缓存照常从已许可的地址重新取得。
+        if result.is_ok() || files::matches(&destination, file.size, &file.hash, job)? {
+            return result;
+        }
+    }
+    fetch_file(source, file, &destination, job)?;
+    verify(&destination)
+}
+
+/// 调用方已经独占这一缓存位置。镜像切换、网络重试和写入都在同一个名额内完成。
+fn fetch_file(source: Source, file: &Artifact, destination: &Path, job: &Job) -> Result<()> {
     let Origin::Remote(urls) = &file.origin else {
         bail!("该文件没有公开下载地址。")
     };
-    let destination = files::cached(root, &file.hash)?;
-    if files::matches(&destination, file.size, &file.hash, job)? {
-        return Ok(destination);
-    }
     ensure!(
         !urls.is_empty() && urls.len() <= 17,
         "整合包文件没有有效下载源。"
@@ -535,12 +863,12 @@ pub(super) fn download(root: &Path, source: Source, file: &Artifact, job: &Job) 
     let fetch = |url: &Url| {
         run(job, |client| async {
             let response = get(client, source, Purpose::File, url.clone()).await?;
-            save(response, &destination, &file.hash, file.size, job, |_| {}).await
+            save(response, destination, &file.hash, file.size, job, |_| {}).await
         })
     };
     for url in urls {
         match fetch(url) {
-            Ok(()) => return Ok(destination),
+            Ok(()) => return Ok(()),
             Err(error) => {
                 job.check()?;
                 if transient(&error) {
@@ -556,60 +884,11 @@ pub(super) fn download(root: &Path, source: Source, file: &Artifact, job: &Job) 
         wait(job, Duration::from_millis(600))?;
         for url in retry {
             match fetch(url) {
-                Ok(()) => return Ok(destination),
+                Ok(()) => return Ok(()),
                 Err(error) if error.downcast_ref::<Failure>().is_some() => last = Some(error),
                 Err(error) => return Err(error),
             }
         }
     }
     Err(last.context("没有可用的整合包镜像。")?)
-}
-
-/// 只有此函数会发送短期下载票据。票据始终留在固定 Worker，Modrinth 分支单独创建无凭据的 GET。
-pub(super) fn authorized(
-    file: &super::curse::File,
-    alternate: Option<&Url>,
-    destination: &Path,
-    job: &Job,
-    progress: impl FnMut(u64),
-) -> Result<()> {
-    run(job, |client| async move {
-        let response = if let Some(url) = alternate {
-            ensure!(
-                secure(url)
-                    && url.host_str() == Some("cdn.modrinth.com")
-                    && url.path().starts_with("/data/")
-                    && !url.path().ends_with('/'),
-                "同文件下载地址无效。"
-            );
-            client
-                .get(url.clone())
-                .header(header::ACCEPT_ENCODING, "identity")
-                .send()
-                .await
-                .map_err(Failure::from)?
-        } else {
-            ensure!(!file.ticket.is_empty(), "缺少 CurseForge 文件下载票据。");
-            let url = super::curse::endpoint()?.join("download")?;
-            let response = client
-                .post(url)
-                .header(header::ACCEPT_ENCODING, "identity")
-                .header(header::CACHE_CONTROL, "no-store")
-                .header(header::ACCEPT, "application/octet-stream")
-                .json(&json!({
-                    "projectId":file.project, "fileId":file.id, "size":file.size,
-                    "sha1":file.sha1, "ticket":file.ticket,
-                }))
-                .send()
-                .await
-                .map_err(Failure::from)?;
-            status(&response)?;
-            ensure!(
-                mime(&response).eq_ignore_ascii_case("application/octet-stream"),
-                "CurseForge 文件响应格式无效。"
-            );
-            response
-        };
-        save(response, destination, &file.sha1, file.size, job, progress).await
-    })
 }

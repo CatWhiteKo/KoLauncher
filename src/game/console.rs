@@ -1,7 +1,8 @@
 //! 每次游戏启动独占两条输出管道，界面只持有已脱敏的有界内存快照。
 //! 读取复用该实例已有的后台等待线程，不创建依赖其他进程关闭写端才能退出的阻塞线程。
 
-use crate::{account::Player, job::Job};
+use super::window::GameWindow;
+use crate::{account::Player, global::Global, job::Job};
 use anyhow::{Context, Result};
 use regex::Regex;
 use std::{
@@ -316,6 +317,7 @@ impl Stream {
 /// 过滤器只借用当前启动任务中的凭据，不能被界面快照或其他实例持有。
 pub struct GameProcess<'a> {
     child: Child,
+    window: Option<GameWindow>,
     streams: [Stream; 2],
     console: Console,
     secrets: Vec<&'a str>,
@@ -326,6 +328,8 @@ impl<'a> GameProcess<'a> {
         mut command: Command,
         player: &'a Player,
         jvm: &'a [String],
+        options: &'a Global,
+        legacy_size: Option<(u16, u16)>,
         job: &Job,
         console: &Console,
     ) -> Result<Self> {
@@ -353,16 +357,41 @@ impl<'a> GameProcess<'a> {
                 secrets.push(value);
             }
         }
+        // 自定义变量可能被包装器和模组原样打印。短小的普通开关值不能让所有日志行失去可读性。
+        for entry in &options.environment {
+            if entry.enabled
+                && !entry.value.is_empty()
+                && (entry.value.len() >= 8
+                    || ["token", "secret", "password", "key", "passwd"]
+                        .iter()
+                        .any(|word| entry.name.to_ascii_lowercase().contains(word)))
+            {
+                secrets.push(&entry.value);
+            }
+        }
         // 只有真正创建 Java 进程才进入不可取消阶段。不打印 Command 或其参数。
         job.commit()?;
         job.progress("正在启动", 0, 0);
-        let child = command
-            .stdout(out)
-            .stderr(err)
-            .spawn()
-            .context("无法运行 Java，请检查所选运行时。")?;
+        let child = command.stdout(out).stderr(err).spawn().context(
+            if options.wrapper.trim().is_empty() {
+                "无法运行 Java，请检查所选运行时。"
+            } else {
+                "无法运行包装器，请检查全局设置中的包装器命令。"
+            },
+        )?;
+        // 未启用窗口操作时完全跳过系统窗口枚举。包装器的子进程只在显式配置后才需要追踪。
+        let window =
+            (options.maximize || options.hide_launcher || legacy_size.is_some()).then(|| {
+                GameWindow::new(
+                    child.id(),
+                    options.maximize,
+                    !options.wrapper.trim().is_empty(),
+                    legacy_size,
+                )
+            });
         Ok(Self {
             child,
+            window,
             streams: [stdout, stderr],
             console: console.clone(),
             secrets,
@@ -370,10 +399,15 @@ impl<'a> GameProcess<'a> {
     }
 
     /// 进程状态与管道 EOF 相互独立。游戏关闭后若其他程序仍持有写端，最多再读一小段已到达的尾部。
-    pub fn wait(&mut self) -> io::Result<ExitStatus> {
+    pub fn wait(&mut self, mut on_window: impl FnMut()) -> io::Result<ExitStatus> {
         let mut buffer = [0u8; 8192];
         let mut exited: Option<(ExitStatus, Instant)> = None;
         loop {
+            // 以窗口实际出现为准，只通知一次。即使游戏关闭了两条日志管道，也继续观察其窗口。
+            if exited.is_none() && self.window.as_mut().is_some_and(GameWindow::poll) {
+                self.window = None;
+                on_window();
+            }
             let mut active = false;
             for stream in &mut self.streams {
                 active |= stream.drain(&mut buffer, &self.console, &self.secrets);
@@ -385,7 +419,9 @@ impl<'a> GameProcess<'a> {
                     }
                     return Ok(status);
                 }
-            } else if self.streams.iter().all(|stream| stream.pipe.is_none()) {
+            } else if self.window.is_none()
+                && self.streams.iter().all(|stream| stream.pipe.is_none())
+            {
                 // 两个管道可能先于游戏关闭。无输出可读时直接等待进程，不能把管道关闭误认为游戏退出。
                 return self.child.wait();
             } else {

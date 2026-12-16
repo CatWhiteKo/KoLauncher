@@ -278,6 +278,11 @@ fn open_jar(path: &Path) -> Option<ZipArchive<IndexedJar<std::fs::File>>> {
     Some(jar)
 }
 
+/// 手动导入兼容未声明现代模组清单的旧版 JAR，但同样要求中央目录可读且非空。
+pub(super) fn valid(path: &Path) -> bool {
+    open_jar(path).is_some_and(|jar| !jar.is_empty())
+}
+
 pub(super) fn read(path: &Path) -> Option<(Descriptor, Option<image::RgbaImage>)> {
     // 名称和图标共用同一份中央目录，滚动列表时无需重新打开 JAR。
     let mut jar = open_jar(path)?;

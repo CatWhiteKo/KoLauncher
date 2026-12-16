@@ -3,15 +3,15 @@
 use super::{Dialog, Settings, rows, widgets};
 use crate::{
     design::{
-        self, BG, ERROR, MINT, MUTED, OUTLINE, SELECTED, TEXT, Tone, btn, centered, face, glyph,
-        line, rect,
+        self, ACCENT_FILL, BG, DIVIDER, ERROR, MINT, MUTED, OUTLINE, SELECTED, TEXT, Tone, btn,
+        centered, face, glyph, line, liquid, rect,
     },
     game, java,
     job::Task,
     library::Library,
 };
 use anyhow::{Context as _, Result};
-use eframe::egui::*;
+use egui::*;
 use std::path::PathBuf;
 
 enum Action {
@@ -80,11 +80,18 @@ impl Settings {
             area.left(),
             area.top(),
             area.width(),
-            if request { 62.0 } else { 68.0 },
+            if request { 56.0 } else { 54.0 },
         );
         self.java_header(ui, header, lib, dialog)?;
-        area.min.y = header.bottom();
+        // 工具栏固定在列表上方，切换本机与下载模式时列表拥有相同的起始边界。
+        ui.painter().hline(
+            header.x_range(),
+            header.bottom(),
+            Stroke::new(1.0_f32, DIVIDER),
+        );
+        area.min.y = header.bottom() + 1.;
         if dialog.downloads {
+            area.min.y += 8.;
             return self.downloads(ui, area, lib, dialog);
         }
 
@@ -92,7 +99,12 @@ impl Settings {
         if (self.scanning() || dialog.verify.is_some() || self.removing())
             && self.download.is_none()
         {
-            widgets::progress(ui, rect(area.left(), area.top(), area.width(), 3.0), None);
+            widgets::progress(
+                ui,
+                "java-scan",
+                rect(area.left(), area.top(), area.width(), 3.0),
+                None,
+            );
         }
         area.min.y += 7.0;
         // 设置页的手动路径在列表上方，补选页始终保留路径入口并放在底部。
@@ -114,7 +126,7 @@ impl Settings {
             self.transfer(ui, footer);
             area.max.y -= 50.0;
         } else if request {
-            let text = format!("Java {}", dialog.required);
+            let text = format!("下载 Java {}", dialog.required);
             let mut button = widgets::pane(ui, footer, "request-download");
             if self.removing() {
                 button.disable();
@@ -206,20 +218,29 @@ impl Settings {
             }
             right -= 46.0;
         } else if !request {
-            let download = centered(pos2(right - 19.0, mid), 38.0);
-            if widgets::tool(
-                ui,
+            // 主入口带动词，与重新探测和手动路径明确分开。下载中保留入口位置，避免按错。
+            let download = rect(right - 116., mid - 17., 116., 34.);
+            let mut action = widgets::pane(ui, download, "java-download-action");
+            if self.active() {
+                action.disable();
+            }
+            if btn(
+                &action,
                 download,
                 "download",
-                "下载并安装 Java",
+                "下载 Java",
+                "选择并安装 Java 版本",
                 Tone::Primary,
-                !self.active(),
-            ) {
+            )
+            .on_disabled_hover_text("请先等待当前 Java 任务结束")
+            .clicked()
+            {
                 dialog.downloads = true;
                 dialog.verify = None;
                 dialog.error.clear();
+                ui.ctx().request_repaint();
             }
-            right -= 44.0;
+            right = download.left() - 6.;
             let refresh = centered(pos2(right - 19.0, mid), 38.0);
             if widgets::tool(
                 ui,
@@ -261,7 +282,8 @@ impl Settings {
 
         // 标题只显示当前范围需要的版本；全局下载页由分段控件切换主版本。
         let title = match (dialog.downloads, dialog.required) {
-            (false, _) => "Java 运行环境".to_owned(),
+            (false, _) if !request => "本机 Java".to_owned(),
+            (false, _) => "选择 Java".to_owned(),
             (true, 0) => "下载 Java".to_owned(),
             (true, major) => format!("下载 Java {major}"),
         };
@@ -269,7 +291,7 @@ impl Settings {
             ui,
             rect(left, area.top(), right - left, area.height()),
             &title,
-            if request { 18.0 } else { 20.0 },
+            17.0,
             true,
             TEXT,
             Align::Min,
@@ -315,11 +337,13 @@ impl Settings {
     fn manual_path(&mut self, ui: &mut Ui, area: Rect, dialog: &mut Dialog) {
         let id = ui.id().with("java-path");
         let focused = dialog.focus_path || ui.memory(|m| m.has_focus(id));
+        // 路径输入与内存输入共享焦点过渡，程序主动请求焦点时也立即响应。
+        let focus = liquid::ease(ui.ctx(), id.with("focus"), focused);
         ui.painter().rect(
             area,
             10,
             BG,
-            Stroke::new(1.0_f32, if focused { MINT } else { OUTLINE }),
+            Stroke::new(1.0_f32, liquid::mix(OUTLINE, MINT, focus)),
             StrokeKind::Inside,
         );
         let edit = rect(
@@ -431,7 +455,12 @@ impl Settings {
             right -= 52.0;
         }
         let x = label.left() + used + 10.0;
-        widgets::progress(ui, rect(x, mid - 3.0, right - x, 6.0), ratio);
+        widgets::progress(
+            ui,
+            "java-download",
+            rect(x, mid - 3.0, right - x, 6.0),
+            ratio,
+        );
     }
 
     /// 跟随全局只选中一行，副标题显示当前实际来源，兼容性由实例要求决定。
@@ -606,19 +635,39 @@ impl Settings {
         let mut start = area.left();
         let mut reset = false;
         if dialog.required == 0 {
-            let compact = area.width() < 440.0;
-            let tab_width = if compact { 44.0 } else { 82.0 };
-            let tabs = rect(start, area.top(), tab_width * 3.0 + 12.0, 40.0);
+            // 同一行给搜索框保留输入和清空的空间。宽度不足时先只显示数字，再把筛选移到下一行。
+            let count = java::GAME_MAJORS.len() as f32;
+            let padding = 8.0 + (count - 1.0) * 2.0;
+            let room = area.width() - padding - 12.0 - 210.0;
+            let stacked = room < count * 44.0;
+            let tab_width = if stacked {
+                (area.width() - padding) / count
+            } else {
+                (room / count).min(76.0)
+            };
+            let compact = tab_width < 70.0;
+            let tabs = rect(start, area.top(), tab_width * count + padding, 40.0);
             ui.painter().rect_filled(tabs, 10, BG);
-            for (index, major) in [25, 21, 17].into_iter().enumerate() {
-                let slot = rect(
+            // 先绘制整组唯一的滑动底色，再画所有标题，选中块经过相邻按钮时不会遮挡文字。
+            let slot_at = |index: usize| {
+                rect(
                     start + 4.0 + (tab_width + 2.0) * index as f32,
                     area.top() + 4.0,
                     tab_width,
                     32.0,
-                );
-                let tone = if dialog.major == major {
-                    Tone::Active
+                )
+            };
+            let selected = dialog.major;
+            if let Some(index) = java::GAME_MAJORS
+                .iter()
+                .position(|major| *major == selected)
+            {
+                liquid::selection(ui, ui.id().with("java-major"), slot_at(index), ACCENT_FILL);
+            }
+            for (index, major) in java::GAME_MAJORS.into_iter().enumerate() {
+                let slot = slot_at(index);
+                let tone = if selected == major {
+                    Tone::Selected
                 } else {
                     Tone::Tab
                 };
@@ -631,9 +680,15 @@ impl Settings {
                     dialog.major = major;
                     dialog.filter.clear();
                     reset = true;
+                    // 选中底色位于按钮下层，下一帧开始向新版本滑动。
+                    ui.ctx().request_repaint();
                 }
             }
-            start = tabs.right() + 12.0;
+            if stacked {
+                area.min.y = tabs.bottom() + 8.0;
+            } else {
+                start = tabs.right() + 12.0;
+            }
         }
         let filter = rect(start, area.top(), area.right() - start, 40.0);
         reset |= design::search(
@@ -649,7 +704,12 @@ impl Settings {
         let catalog = self.catalogs.entry(dialog.major).or_default();
         catalog.load(ui.ctx(), dialog.major, false);
         if catalog.loading.is_some() {
-            widgets::progress(ui, rect(area.left(), area.top(), area.width(), 3.0), None);
+            widgets::progress(
+                ui,
+                "java-catalog",
+                rect(area.left(), area.top(), area.width(), 3.0),
+                None,
+            );
         }
         area.min.y += 7.0;
         if !catalog.error.is_empty() {
@@ -660,11 +720,22 @@ impl Settings {
             area.min.y += 32.0;
         }
         let filter = dialog.filter.trim();
+        // Java 8 的系统属性通常是 1.8.0_442-b06，用户也可能只输入 8u442。
+        // 额外匹配两种常用写法，实际安装和回收仍通过原始构建 ID 定位。
         let entries: Vec<_> = catalog
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, v)| v.id().contains(filter))
+            .filter(|(_, v)| {
+                // 空条件直接保留全部版本，避免动效每一帧为整份目录分配构建 ID。
+                filter.is_empty()
+                    || v.id().contains(filter)
+                    || (v.major == 8
+                        && v.version.strip_prefix("8.0.").is_some_and(|patch| {
+                            format!("1.8.0_{patch}-b{:02}", v.build).contains(filter)
+                                || format!("8u{patch}").contains(filter)
+                        }))
+            })
             .collect();
         if entries.is_empty() {
             if catalog.error.is_empty() {
@@ -690,19 +761,24 @@ impl Settings {
         }
         let mut selected = None;
         // 版本目录最多一万条，只排版视口中的行。用完整构建 ID 绑定点击，筛选不能改变下载对象。
-        scroll.show_rows(&mut list, 50.0, entries.len(), |ui, range| {
-            for index in range {
-                let (original, release) = entries[index];
-                let id = release.id();
-                let installed = self
-                    .choices
-                    .iter()
-                    .any(|item| item.managed.as_deref() == Some(id.as_str()));
-                if rows::release(ui, release, installed, original == 0) {
-                    selected = Some(release.clone());
+        scroll.show_rows(
+            &mut list,
+            rows::RELEASE_HEIGHT,
+            entries.len(),
+            |ui, range| {
+                for index in range {
+                    let (original, release) = entries[index];
+                    let id = release.id();
+                    let installed = self
+                        .choices
+                        .iter()
+                        .any(|item| item.managed.as_deref() == Some(id.as_str()));
+                    if rows::release(ui, release, installed, original == 0) {
+                        selected = Some(release.clone());
+                    }
                 }
-            }
-        });
+            },
+        );
         if let Some(release) = selected {
             // 上一次发布的原始凭据尚未写回时不可用新任务覆盖。
             self.finish_java_write(lib)?;

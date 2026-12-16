@@ -77,7 +77,8 @@ pub(super) struct Login {
 }
 
 impl Login {
-    pub fn for_launch(account: Account) -> Self {
+    /// 重新验证已有账号时绑定目标 UUID。启动游戏和账号中心重登共享同一个入口。
+    pub fn for_account(account: Account) -> Self {
         Self {
             expected: Some(account),
             ..Self::default()
@@ -156,7 +157,12 @@ impl Launcher {
                     Ok(()) => {
                         self.login = None;
                         self.player = Some(player.clone());
-                        if verifying {
+                        if self.authorizing.is_none() {
+                            // 启动游戏的自动续期已经检查过许可，不需要再次下载完整衣柜。
+                            self.wardrobe.logged_in();
+                        }
+                        // 账号中心也会定向重新验证某个 UUID，只有启动流程具有待执行的游戏任务。
+                        if verifying && self.authorizing.is_some() {
                             self.launch_verified(player);
                         }
                     }
@@ -171,64 +177,109 @@ impl Launcher {
     }
 
     pub(super) fn login_view(&mut self, ui: &mut Ui, area: Rect) {
-        panorama(ui, "valley", area, true);
-        self.drag_region(ui, area, "cover");
+        // 左侧完整保留山谷插画，账号操作使用实色面板。窗口缩小时优先保证表单宽度。
+        let content = Rect::from_min_max(area.min + vec2(0., 52.), area.max);
+        let width = (area.width() * 0.42).clamp(378., 488.);
+        let split = content.right() - width;
+        let art = Rect::from_min_max(content.min, pos2(split, content.bottom()));
+        scene(ui, "valley", art);
+        self.drag_region(ui, art, "cover");
+        let panel = Rect::from_min_max(pos2(split, content.top()), content.max);
+        ui.painter().rect_filled(panel, 0, SURFACE);
+        ui.painter()
+            .vline(split, panel.y_range(), Stroke::new(1.0_f32, DIVIDER));
         let Some(login) = &mut self.login else { return };
         let verifying = login.expected.is_some();
         let busy = login.task.is_some();
         let back = !self.lib.accounts.is_empty();
-        let x = area.left() + (area.width() - 322.) / 9.;
-        let extra = if back { 52. } else { 0. } + if login.error.is_empty() { 0. } else { 50. };
-        let height = if login.offline {
-            318.
-        } else if verifying && !busy {
-            270.
-        } else {
-            332.
-        };
-        let mut y = (area.center().y + 19. - (height + extra) * 0.5).max(area.top() + 65.);
-        if back {
-            if btn(
+        let w = (width - 64.).min(338.);
+        let x = panel.center().x - w * 0.5;
+        let escape =
+            accepts_shortcuts(ui) && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        // 验证中先取消任务，离线表单回到方式选择，再次返回才退出账号页。
+        if escape && busy {
+            login.stop();
+            return;
+        }
+        if escape && login.offline {
+            login.offline = false;
+            login.error.clear();
+            return;
+        }
+        if back
+            && (btn(
                 ui,
-                rect(x, y, 40., 40.),
+                rect(split + 16., panel.top() + 14., 34., 34.),
                 "back",
                 "",
                 "返回启动器",
-                Tone::Glass,
+                Tone::Tab,
             )
             .clicked()
-                || (accepts_shortcuts(ui)
-                    && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)))
-            {
-                self.login = None;
-                if verifying {
-                    self.authorizing = None;
-                }
-                return;
+                || escape)
+        {
+            self.login = None;
+            if verifying {
+                self.authorizing = None;
             }
-            y += 52.;
+            return;
         }
-        glyph(ui, "fox", rect(x, y, 84., 60.), TEXT);
-        y += 73.;
+        // 将标题、提示与表单整体居中。错误信息使用预留滚动区，最小窗口也能操作底部按钮。
+        let extra = if login.error.is_empty() { 0. } else { 54. };
+        let mut y = (panel.center().y - (274. + extra) * 0.5).max(panel.top() + 54.);
         let title = if verifying {
             "验证微软账号"
-        } else if login.offline {
-            "离线登录"
-        } else {
+        } else if back {
             "添加账号"
+        } else {
+            "登录游戏"
         };
-        line(
-            ui,
-            rect(x, y, 340., 48.),
-            title,
-            34.,
-            true,
-            TEXT,
-            Align::Min,
-        );
-        y += 52.;
+        glyph(ui, "fox", rect(x, y, 64., 46.), TEXT);
+        y += 58.;
+        line(ui, rect(x, y, w, 33.), title, 26., true, TEXT, Align::Min);
+        y += 40.;
+        // 两种账号入口始终在相同位置，切换时保留尚未提交的离线昵称。
+        if !verifying && !busy {
+            let tabs = rect(x, y, w, 36.);
+            ui.painter().rect_filled(tabs, 9, BG);
+            let slot = |index: usize| {
+                rect(
+                    x + 3. + (w - 6.) * 0.5 * index as f32,
+                    y + 3.,
+                    (w - 6.) * 0.5,
+                    30.,
+                )
+            };
+            let previous = login.offline;
+            liquid::selection(
+                ui,
+                ui.id().with("account-method"),
+                slot(previous as usize),
+                ACCENT_FILL,
+            );
+            for (index, label) in ["微软账号", "离线角色"].into_iter().enumerate() {
+                let selected = previous == (index == 1);
+                if btn(
+                    ui,
+                    slot(index),
+                    "",
+                    label,
+                    "",
+                    if selected { Tone::Selected } else { Tone::Tab },
+                )
+                .clicked()
+                    && !selected
+                {
+                    login.offline = index == 1;
+                    login.focus = login.offline;
+                    login.error.clear();
+                    ui.ctx().request_repaint();
+                }
+            }
+            y += 44.;
+        }
         let detail = if login.offline {
-            "适用于单人游戏和支持离线登录的服务器。"
+            "可用于单人游戏和支持离线登录的服务器。"
         } else if login.checking {
             "正在验证游戏许可…"
         } else if login.link.is_some() && login.device {
@@ -244,39 +295,53 @@ impl Launcher {
         } else if busy {
             "正在打开微软登录页…"
         } else {
-            "使用拥有 Minecraft Java 版的微软账号。"
+            "请使用拥有 Minecraft Java 版的账号。"
         };
         line(
             ui,
-            rect(x, y, 356., 28.),
+            rect(x, y, w, 24.),
             detail,
             15.,
             false,
-            Color32::from_rgb(225, 233, 235),
+            MUTED,
             Align::Min,
         );
-        y += 45.;
+        y += 33.;
+        if busy {
+            liquid::progress(
+                ui,
+                ui.id().with("auth-progress"),
+                rect(x, y - 6., w, 3.),
+                None,
+                MINT,
+            );
+            y += 8.;
+        }
         if !login.error.is_empty() {
-            let box_ = rect(x, y, 340., 44.);
+            let box_ = rect(x, y, w, 44.);
             let mut nested = ui.new_child(UiBuilder::new().max_rect(box_));
             ScrollArea::vertical()
                 .max_height(44.)
                 .show(&mut nested, |ui| {
                     ui.colored_label(ERROR, &login.error);
                 });
-            y += 50.;
+            y += 54.;
         }
         if login.offline {
             // 不对输入截断，避免粘贴过长昵称后意外创建同名前缀的角色。
+            let area = rect(x, y, w, 40.);
+            let id = ui.id().with("local-player");
+            liquid::field(ui, id, area, login.focus || ui.memory(|m| m.has_focus(id)));
             let input = ui.place(
-                rect(x, y, 322., 48.),
+                area,
                 TextEdit::singleline(&mut login.input)
+                    .frame(false)
                     .hint_text("玩家名，3–16 位字母、数字或下划线")
                     .font(face(15., false))
                     .margin(Margin::symmetric(12, 10))
                     .vertical_align(Align::Center)
-                    .desired_width(322.)
-                    .id_source("local-player"),
+                    .desired_width(w)
+                    .id(id),
             );
             if login.focus {
                 input.request_focus();
@@ -285,8 +350,8 @@ impl Launcher {
             if input.changed() {
                 login.error.clear();
             }
-            y += 62.;
-            if btn(ui, rect(x, y, 322., 50.), "", "使用此角色", "", Tone::Login).clicked()
+            y += 50.;
+            if btn(ui, rect(x, y, w, 40.), "", "使用此角色", "", Tone::Primary).clicked()
                 || (input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
             {
                 match Account::local(&login.input).and_then(|user| self.lib.choose(user)) {
@@ -301,27 +366,14 @@ impl Launcher {
                     }
                 }
             }
-            if btn(
-                ui,
-                rect(x, y + 62., 322., 38.),
-                "back",
-                "返回微软登录",
-                "",
-                Tone::Link,
-            )
-            .clicked()
-            {
-                login.offline = false;
-                login.error.clear();
-            }
             return;
         }
         if let Some((_, code)) = &login.link {
-            let left = if code.is_empty() { 0. } else { 160. };
+            let left = if code.is_empty() { 0. } else { w * 0.5 };
             if !code.is_empty()
                 && btn(
                     ui,
-                    rect(x, y, 150., 47.),
+                    rect(x, y, left - 8., 40.),
                     if login.copied.is_some() {
                         "check"
                     } else {
@@ -329,7 +381,7 @@ impl Launcher {
                     },
                     code,
                     "复制设备代码",
-                    Tone::Glass,
+                    Tone::Plain,
                 )
                 .clicked()
             {
@@ -338,7 +390,7 @@ impl Launcher {
             }
             if btn(
                 ui,
-                rect(x + left, y, 322. - left, 47.),
+                rect(x + left, y, w - left, 40.),
                 "link",
                 "打开浏览器",
                 "",
@@ -348,17 +400,17 @@ impl Launcher {
             {
                 login.open();
             }
-            y += 59.;
+            y += 48.;
         }
         if busy {
-            if btn(ui, rect(x, y, 322., 50.), "", "取消验证", "", Tone::Login).clicked() {
+            if btn(ui, rect(x, y, w, 40.), "", "取消验证", "", Tone::Plain).clicked() {
                 login.stop();
             }
         } else if btn(
             ui,
-            rect(x, y, 322., 50.),
+            rect(x, y, w, 40.),
             "microsoft",
-            "使用微软登录",
+            "在浏览器中登录",
             "",
             Tone::Login,
         )
@@ -374,7 +426,7 @@ impl Launcher {
             };
             if btn(
                 ui,
-                rect(x, y + 61., 322., 38.),
+                rect(x, y + 48., w, 34.),
                 "",
                 device,
                 "在其他设备上验证",
@@ -384,22 +436,6 @@ impl Launcher {
             {
                 login.begin(ui.ctx(), Method::Device, None);
             }
-        }
-        if !busy
-            && !verifying
-            && btn(
-                ui,
-                rect(x, y + 111., 322., 48.),
-                "user",
-                "离线登录",
-                "",
-                Tone::Glass,
-            )
-            .clicked()
-        {
-            login.error.clear();
-            login.offline = true;
-            login.focus = true;
         }
     }
 }

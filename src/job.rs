@@ -1,6 +1,6 @@
 //! 后台任务的取消与提交。整批操作共享取消开关，每个子项独立进入不可打断的提交阶段。
 use anyhow::{Result, anyhow, ensure};
-use eframe::egui::Context;
+use egui::Context;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},

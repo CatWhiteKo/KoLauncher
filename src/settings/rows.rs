@@ -3,12 +3,16 @@
 use super::{Choice, widgets};
 use crate::{
     design::{
-        AMBER, ERROR, HOVER, MINT, MUTED, OUTLINE, SELECTED, TEXT, centered, face, glyph, hit,
-        line, rect,
+        ACCENT_FILL, AMBER, DIVIDER, ERROR, HOVER, MINT, MUTED, OUTLINE, SELECTED, TEXT, centered,
+        face, glyph, hit, line, rect, row_highlight,
     },
-    java::Release,
+    java::{MIN_MAJOR, Release},
 };
-use eframe::egui::*;
+use egui::*;
+
+// 高度同时用于补选窗口估算和虚拟滚动，避免内容变紧凑后选中位置发生漂移。
+pub(super) const LOCAL_HEIGHT: f32 = 56.;
+pub(super) const RELEASE_HEIGHT: f32 = 42.;
 
 pub(super) struct Local<'a> {
     pub key: &'a str,
@@ -57,8 +61,8 @@ impl<'a> Local<'a> {
         };
         let extra = if self.removing {
             "正在移到回收站"
-        } else if item.runtime.major < 17 {
-            "需要 Java 17 或更高版本"
+        } else if item.runtime.major < MIN_MAJOR {
+            "需要 Java 8 或更高版本"
         } else if !item.runtime.compatible(0) {
             "处理器架构不匹配"
         } else if item.managed.is_some() {
@@ -77,7 +81,7 @@ impl<'a> Local<'a> {
     }
 
     pub fn draw(&self, ui: &mut Ui, reveal: &mut bool) -> Click {
-        let area = widgets::slot(ui, 66.0);
+        let area = widgets::slot(ui, LOCAL_HEIGHT);
         let mid = area.center().y;
         let circle = pos2(area.right() - 25.0, mid);
         let trash = centered(pos2(area.right() - 65.0, mid), 34.0);
@@ -131,22 +135,19 @@ impl<'a> Local<'a> {
         let response = response.on_hover_text(self.tooltip());
         let active = response.has_focus() || (response.hovered() && self.enabled);
         let painter = ui.painter();
+        // 直接按本帧状态着色，焦点轮廓与选中标记相互独立。
         if self.checked || active {
             let outline = if response.has_focus() {
                 MINT
             } else if self.checked {
-                Color32::from_rgb(89, 183, 169)
+                MINT.gamma_multiply(0.46)
             } else {
                 OUTLINE
             };
             painter.rect(
-                area.shrink2(vec2(1.0, 2.0)),
-                10,
-                if self.checked {
-                    Color32::from_rgb(29, 68, 73)
-                } else {
-                    HOVER
-                },
+                area.shrink2(vec2(1.0, 1.0)),
+                8,
+                if self.checked { SELECTED } else { HOVER },
                 Stroke::new(1.0_f32, outline),
                 StrokeKind::Inside,
             );
@@ -154,7 +155,7 @@ impl<'a> Local<'a> {
             painter.hline(
                 area.left() + 48.0..=area.right() - 13.0,
                 area.bottom() - 1.0,
-                Stroke::new(1.0_f32, Color32::from_rgb(36, 63, 76)),
+                Stroke::new(1.0_f32, DIVIDER),
             );
         }
 
@@ -179,25 +180,14 @@ impl<'a> Local<'a> {
         } else if !self.enabled && !self.checked {
             glyph(ui, "notice", centered(circle, 18.0), AMBER);
         } else {
-            let stroke = Stroke::new(
-                1.5_f32,
-                if self.checked {
-                    MINT
-                } else {
-                    Color32::from_rgb(113, 148, 163)
-                },
-            );
-            painter.circle(
-                circle,
-                8.5,
-                if self.checked {
-                    MINT
-                } else {
-                    Color32::TRANSPARENT
-                },
-                stroke,
-            );
+            let edge = if self.checked {
+                MINT
+            } else {
+                Color32::from_rgb(113, 148, 163)
+            };
+            painter.circle_stroke(circle, 8.5, Stroke::new(1.5_f32, edge));
             if self.checked {
+                painter.circle_filled(circle, 8.5, MINT);
                 glyph(
                     ui,
                     "check",
@@ -222,15 +212,7 @@ impl<'a> Local<'a> {
                     + 14.0;
                 right -= width;
                 let badge = rect(right, mid - 11.0, width, 22.0);
-                painter.rect_filled(
-                    badge,
-                    6,
-                    if self.checked {
-                        Color32::from_rgb(39, 88, 84)
-                    } else {
-                        SELECTED
-                    },
-                );
+                painter.rect_filled(badge, 6, if self.checked { ACCENT_FILL } else { SELECTED });
                 line(
                     ui,
                     badge.shrink2(vec2(5.0, 0.0)),
@@ -267,11 +249,7 @@ impl<'a> Local<'a> {
             },
             Align::Min,
         );
-        let secondary = if self.checked {
-            Color32::from_rgb(183, 220, 215)
-        } else {
-            MUTED
-        };
+        let secondary = MUTED;
         if let Some(item) = self.item
             && span - used >= 48.0
         {
@@ -313,9 +291,13 @@ impl<'a> Local<'a> {
                     format!("将 {} 移到回收站", self.title),
                 )
             });
-            if recycle.hovered() && self.reason.is_empty() || recycle.has_focus() {
-                painter.rect_filled(trash, 8, Color32::from_rgb(94, 49, 52));
-            }
+            // 回收区与整行选择区独立，避免悬停回收时错误高亮选择按钮。
+            row_highlight(
+                ui,
+                trash,
+                self.reason.is_empty() && (recycle.hovered() || recycle.has_focus()),
+                Color32::from_rgb(94, 49, 52),
+            );
             glyph(
                 ui,
                 "trash",
@@ -337,7 +319,7 @@ impl<'a> Local<'a> {
 
 /// 已安装的精确构建只显示包图标。在线列表不显示单选状态，避免误读为当前运行环境。
 pub(super) fn release(ui: &mut Ui, release: &Release, installed: bool, latest: bool) -> bool {
-    let area = widgets::slot(ui, 50.0);
+    let area = widgets::slot(ui, RELEASE_HEIGHT);
     let id = release.id();
     let tip = if installed {
         format!("已安装 Java {id}")
@@ -352,14 +334,17 @@ pub(super) fn release(ui: &mut Ui, release: &Release, installed: bool, latest: b
         hit(ui, area, key, &tip)
     };
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, !installed, &tip));
-    if !installed && (response.hovered() || response.has_focus()) {
-        ui.painter()
-            .rect_filled(area.shrink2(vec2(0.0, 2.0)), 8, SELECTED);
-    } else {
+    // 在线构建列表可能很长，跳过视口外的绘制。
+    if !ui.is_rect_visible(area) {
+        return false;
+    }
+    let active = !installed && (response.hovered() || response.has_focus());
+    row_highlight(ui, area.shrink2(vec2(0.0, 2.0)), active, SELECTED);
+    if !active {
         ui.painter().hline(
             area.left() + 10.0..=area.right() - 10.0,
             area.bottom() - 1.0,
-            Stroke::new(1.0_f32, OUTLINE),
+            Stroke::new(1.0_f32, DIVIDER),
         );
     }
     let mid = area.center().y;

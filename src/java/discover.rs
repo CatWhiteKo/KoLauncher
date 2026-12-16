@@ -239,6 +239,9 @@ fn system_locations(locations: &mut Locations, home: Option<&Path>, job: &Job) {
         locations
             .minecraft
             .push(root.join("Minecraft Launcher/runtime"));
+        // 较早的官方启动器把 Java 8 放在 Minecraft/runtime/jre-x64/1.8.0_25。
+        // 只在约定安装位置查找，不把整盘扫描到的未知程序加入自动启动。
+        locations.minecraft.push(root.join("Minecraft/runtime"));
     }
     // Scoop 的 current 链接与版本子目录可能指向同个文件，后续按程序规范路径去重。
     if let Some(scoop) = variable("SCOOP").or_else(|| home.map(|p| p.join("scoop"))) {
@@ -420,6 +423,20 @@ fn system_paths(job: &Job) -> Vec<PathBuf> {
                 locations.homes.push(folder.join("jre.bundle"));
                 locations.homes.push(folder);
             }
+            #[cfg(windows)]
+            if name.eq_ignore_ascii_case("jre-x64") || name.eq_ignore_ascii_case("jre-x86") {
+                // 旧目录需多展开一层，只接受完整的 Java 8 更新号。优先保留新布局的运行时。
+                for home in subdirs(&component, job) {
+                    if filename(&home)
+                        .strip_prefix("1.8.0_")
+                        .is_some_and(|update| {
+                            !update.is_empty() && update.bytes().all(|c| c.is_ascii_digit())
+                        })
+                    {
+                        locations.bundled.push(home);
+                    }
+                }
+            }
             locations.homes.push(component);
         }
     }
@@ -496,7 +513,10 @@ fn try_probe(path: &Path, job: &Job) -> Option<Runtime> {
 /// 优先使用显式设置，其次从新到旧尝试启动器安装的同主版本构建，最后按稳定顺序从系统查找。
 pub fn select(required: u32, preferred: Option<&Path>, job: &Job) -> Result<Option<Runtime>> {
     job.check()?;
-    ensure!(required >= 17, "游戏要求的 Java 主版本不受支持。");
+    ensure!(
+        required >= super::MIN_MAJOR,
+        "游戏要求的 Java 主版本不受支持。"
+    );
     let mut attempted = HashSet::new();
     let mut attempt = |path: PathBuf| {
         if !attempted.insert(path_key(&path)) {
