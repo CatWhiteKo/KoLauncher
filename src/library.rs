@@ -1,6 +1,11 @@
 //! 本机实例库与偏好。主线程在配置目录写 launcher.json，安装线程只在数据目录发布实例文件。
-mod index;
+pub(crate) mod backups;
 pub(crate) mod history;
+pub(crate) mod activity;
+mod identity;
+mod shelf;
+pub(crate) use shelf::Placement;
+mod index;
 mod names;
 pub(crate) mod portable;
 pub(crate) use names::publish_directory;
@@ -27,6 +32,8 @@ use std::{
 #[derive(Clone, PartialEq, Eq)]
 pub struct Instance {
     pub id: String,
+    // 目录名负责路径定位，随机 UUID 随实例一起移动，用于关联偏好、时长与历史版本。
+    pub uuid: String,
     pub name: String,
     pub version: String,
     pub loader: String,
@@ -114,7 +121,7 @@ pub(crate) fn identify_directory(path: &Path) -> Result<(File, DirectoryId)> {
 }
 
 impl Instance {
-    fn load(path: PathBuf) -> Result<Self> {
+    pub(crate) fn load(path: PathBuf) -> Result<Self> {
         let id = path
             .file_name()
             .and_then(|v| v.to_str())
@@ -143,6 +150,8 @@ impl Instance {
         digest.update(&bytes);
         Ok(Self {
             id,
+            // 只读取标识。扫描时首次登记由主线程执行，复核旧目标时不能偷偷补写新身份。
+            uuid: identity::read(&path)?.unwrap_or_default(),
             name,
             version,
             loader,
@@ -161,13 +170,19 @@ impl Instance {
         let folder = self.path.parent().context("实例目录无效。")?;
         let (parent, _) = identify_directory(folder)?;
         let (target, id) = identify_directory(&self.path)?;
-        ensure!(self.directory_id == Some(id), "实例已变化，请刷新后重试。");
+        ensure!(
+            self.directory_id == Some(id)
+                && identity::read(&self.path)?.as_ref() == Some(&self.uuid),
+            "实例已变化，请刷新后重试。"
+        );
         Ok((parent, target))
     }
 
     /// 换版本或重命名显示标题时允许保留编辑状态，原目录被同名替换后旧窗口失效。
     pub(crate) fn same_directory(&self, other: &Self) -> bool {
-        self.path == other.path && self.directory_id == other.directory_id
+        self.uuid == other.uuid
+            && self.path == other.path
+            && self.directory_id == other.directory_id
     }
 
     pub fn game_dir(&self) -> PathBuf {
@@ -354,6 +369,7 @@ pub fn stage_instance(path: &Path, title: &str, id: &str) -> Result<()> {
     );
     mmc::save_instance(&path.join("instance.cfg"), None, title)?;
     stage_components(path, id)?;
+    identity::initialize(path)?;
     Instance::load(path.to_owned())?.metadata()?;
     Ok(())
 }
@@ -366,6 +382,7 @@ pub(crate) fn stage_mmc(path: &Path, title: &str, document: &Value) -> Result<In
     );
     io::write_json(&path.join("mmc-pack.json"), document)?;
     mmc::save_instance(&path.join("instance.cfg"), None, title)?;
+    identity::initialize(path)?;
     // 验证落盘索引与目录可由实例库读取。原版和加载器锁只能由首次启动或主动修复生成。
     let staged = Instance::load(path.to_owned())?;
     ensure!(staged.needs_preparation()?, "整合包不能预置本机运行记录。");
@@ -517,6 +534,10 @@ fn instance_id(id: &str) -> bool {
 struct Config {
     // 界面语言保存在便携配置，与 Minecraft 客户端的语言选项相互独立。
     language: crate::locale::Language,
+    // 系统通知需要用户显式开启，独立于实例和游戏内通知。
+    notifications: bool,
+    // 仅显式开启时在启动后查询官方正式版。
+    check_launcher_updates: bool,
     accounts: Vec<Value>,
     mirror: bool,
     // 并发数仅由启动器的全局下载设置指定，实例与导入的整合包不能影响请求数量。
@@ -529,10 +550,19 @@ struct Config {
     curseforge: Value,
     // 全局偏好与时长独立保存，打开设置期间结束的游戏不会被较早的设置草稿覆盖。
     game: Global,
-    // 实例目录名是本机偏好的键。只保存明确覆盖的字段，实例及整合包内的文件不能注入命令。
+    // 本机保存目录键与实例身份的绑定，外部改名和换入同名目录时先核对绑定再读取偏好。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    instance_identities: BTreeMap<String, String>,
+    // 只保存明确覆盖的字段，实例及整合包内的文件不能注入命令。
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     game_overrides: BTreeMap<String, Overrides>,
     play_seconds: BTreeMap<String, u64>,
+    // 使用同一份原子配置提交汇总，防止统计与累计时长只写入一半。
+    activity: activity::Preferences,
+    // 分组、账号及排序按 UUID 保存，实例改名后仍然跟随原实例。
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    shelf: BTreeMap<String, Placement>,
+    shelf_sort: usize,
     #[serde(flatten)]
     extra: Map<String, Value>,
 }
@@ -542,6 +572,8 @@ impl Default for Config {
         // 对齐首次使用的行为，启动时不主动写空配置。
         Self {
             language: crate::locale::Language::default(),
+            notifications: false,
+            check_launcher_updates: false,
             accounts: vec![],
             mirror: true,
             download_parallelism: io::DEFAULT_DOWNLOAD_PARALLELISM,
@@ -551,8 +583,12 @@ impl Default for Config {
             jvm: json!({}),
             curseforge: json!({}),
             game: Global::default(),
+            instance_identities: BTreeMap::new(),
             game_overrides: BTreeMap::new(),
             play_seconds: BTreeMap::new(),
+            activity: activity::Preferences::default(),
+            shelf: BTreeMap::new(),
+            shelf_sort: 0,
             extra: Map::new(),
         }
     }
@@ -566,16 +602,24 @@ impl Config {
         let selected = self.last_instance == id;
         let game = self.game_overrides.get(id);
         let seconds = self.play_seconds.get(id);
-        if java.is_none() && jvm.is_none() && !selected && seconds.is_none() && game.is_none() {
+        let placement = self.instance_identities.get(id).and_then(|uuid| self.shelf.get(uuid));
+        if java.is_none() && jvm.is_none() && !selected && seconds.is_none() && game.is_none() && placement.is_none() {
             return Ok(None);
         }
         // 只包含原始覆盖。其他实例或全局偏好改变不应阻止该实例的回收收尾。
-        let fields = serde_json::to_vec(&(id, java, jvm, selected, seconds, game))?;
+        let fields = if let Some(placement) = placement {
+            serde_json::to_vec(&(id, java, jvm, selected, seconds, game, placement))?
+        } else {
+            serde_json::to_vec(&(id, java, jvm, selected, seconds, game))?
+        };
         Ok(Some(hex::encode(Sha256::digest(fields))))
     }
 
     /// 只摘掉当前实例对应的键，保留全局偏好、独立安装的 Java、账号、其他实例和未识别的扩展配置。
     fn forget_instance(&mut self, id: &str, next: &str) {
+        if let Some(uuid) = self.instance_identities.remove(id) {
+            self.shelf.remove(&uuid);
+        }
         self.java.instances.remove(id);
         self.game_overrides.remove(id);
         self.play_seconds.remove(id);
@@ -661,7 +705,9 @@ impl Library {
         match lock.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => return Err(DirectoryInUse.into()),
-            Err(std::fs::TryLockError::Error(error)) => return Err(error).context("无法锁定启动器目录。"),
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(error).context("无法锁定启动器目录。");
+            }
         }
         let path = game::checked_path(&config_dir, "launcher.json", false)?;
         let saved = read_config(&path)?;
@@ -698,6 +744,11 @@ impl Library {
             saved,
             _lock: lock,
         };
+        // 已独占数据目录后才检查上次替换的日志，先恢复缺失目录，再让扫描器绑定偏好。
+        if let Err(error) = history::recover(&lib.root) {
+            // 损坏记录不能让整个实例库无法打开。保留日志并阻止新的替换，仍可到备份中心另存副本。
+            eprintln!("无法自动还原中断前的实例，已保留原快照和替换日志，{error:#}");
+        }
         lib.scan()?;
         if let Some(pending) = &lib.config.pending_instance_removal {
             // 检查真实路径而不是扫描列表。清单损坏导致未入列、权限不足或路径被替换时，都保留原偏好。
@@ -707,6 +758,7 @@ impl Library {
                 && fs::symlink_metadata(folder.join(&pending.id))
                     .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
             lib.finish_instance_removal(moved)?;
+            lib.scan()?;
         }
         if let Some(pending) = lib.config.java.pending_removal.clone() {
             // 仅在回收已完成且登记、入口都相符时清理偏好。启动过程不会再次触发文件移动。
@@ -901,6 +953,22 @@ impl Library {
             .map_or("", |item| item.id.as_str())
     }
 
+    pub(crate) fn auto_updates(&self) -> bool {
+        self.config.check_launcher_updates
+    }
+
+    pub(crate) fn set_auto_updates(&mut self, enabled: bool) -> Result<()> {
+        self.edit(|config| config.check_launcher_updates = enabled)
+    }
+
+    pub(crate) fn notifications(&self) -> bool {
+        self.config.notifications
+    }
+
+    pub(crate) fn set_notifications(&mut self, enabled: bool) -> Result<()> {
+        self.edit(|config| config.notifications = enabled)
+    }
+
     pub fn language(&self) -> crate::locale::Language {
         self.config.language
     }
@@ -977,6 +1045,7 @@ impl Library {
             instance_id(id)
                 && directory(&self.root.join("instances"))
                 && directory(&item.path)
+                && identity::read(&item.path)?.as_ref() == Some(&item.uuid)
                 && item.directory_id.is_none_or(|identity| {
                     identify_directory(&item.path).is_ok_and(|(_, current)| identity == current)
                 }),
@@ -1004,17 +1073,27 @@ impl Library {
     }
 
     /// 只在真正启动过的游戏进程结束时提交一次，不能让被外部换入的同名目录继承本次时长。
+    #[cfg(test)]
     pub fn record_play(&mut self, item: &Instance, seconds: u64) -> Result<()> {
-        if seconds == 0 {
+        self.record_session(item, seconds, false)
+    }
+
+    pub(crate) fn record_session(&mut self, item: &Instance, seconds: u64, crashed: bool) -> Result<()> {
+        if self.config.activity.paused {
             return Ok(());
         }
-        ensure!(
-            self.instance(&item.id)
-                .is_some_and(|current| current.directory_id == item.directory_id),
-            "实例目录已变化，未写入本次游戏时长。"
-        );
+        // 玩家可能在游戏运行时移动目录。按启动时的 UUID 查找最新名称，拒绝同名替身。
+        let current = self
+            .instances
+            .iter()
+            .find(|candidate| candidate.uuid == item.uuid)
+            .context("实例目录已变化，未写入本次游戏时长。")?;
+        let _guard = current.cover_guard()?;
+        let id = current.id.clone();
+        let date = activity::today()?.to_string();
         self.edit(|config| {
-            let total = config.play_seconds.entry(item.id.clone()).or_default();
+            config.activity.add(item, date, seconds, crashed);
+            let total = config.play_seconds.entry(id).or_default();
             *total = total.saturating_add(seconds);
         })
         .context("无法保存本次游戏时长。")
@@ -1223,6 +1302,11 @@ impl Library {
         })
     }
 
+    // 体检任务只接收已登记的构建快照，不读取其他全局偏好。
+    pub(crate) fn java_receipts(&self) -> BTreeMap<String, String> {
+        self.config.java.receipts.clone()
+    }
+
     pub fn known(&self, id: &str) -> bool {
         self.config.java.receipts.values().any(|known| known == id)
     }
@@ -1333,8 +1417,10 @@ mod tests {
                 "extension":{"keep":true}
             }),
         )?;
-        let original = io::read_json(&config)?;
+        let mut original = io::read_json(&config)?;
         let mut lib = Library::open_portable(temp.path())?;
+        // 首次扫描只补齐身份索引。以登记完成后的磁盘状态为准，失败回收不得再更改配置。
+        original["instanceIdentities"] = serde_json::to_value(&lib.config.instance_identities)?;
         assert_eq!(lib.root, root);
         assert!(root.join("launcher.lock").is_file());
         assert!(Library::open_portable(temp.path()).is_err());

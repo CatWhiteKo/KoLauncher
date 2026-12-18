@@ -16,6 +16,7 @@ pub mod description;
 pub use description::pack_cover;
 mod fabric_range;
 mod files;
+pub(crate) mod storage;
 pub mod filters;
 pub(crate) use files::{instance_stem, relative as safe_relative};
 // 本地快照与包安装使用同一种文件句柄校验，拒绝链接、远程路径及设备文件。
@@ -26,8 +27,11 @@ pub(crate) fn check_local(path: &Path) -> Result<()> {
     files::local_root(path)
 }
 mod ftb;
+mod pack_check;
+pub(crate) use pack_check::pack_updates;
 mod install;
 mod jarinfo;
+pub(crate) mod doctor;
 pub mod managed;
 mod media_versions;
 pub mod updates;
@@ -45,6 +49,8 @@ mod modrinth_media;
 mod modrinth_mod;
 mod network;
 mod transfer;
+mod ticket;
+pub(crate) use ticket::Ticket;
 pub mod translation;
 
 use crate::job::Job;
@@ -90,6 +96,7 @@ impl LocalJar {
 
 /// 来源由调用方从固定集合中选择，清单不可指定新的接口地址。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Source {
     #[default]
     CurseForge,
@@ -99,6 +106,7 @@ pub enum Source {
 
 /// 添加实例只使用整合包目录。模组、资源包和光影包需要明确的已有实例作为安装目标。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     #[default]
     Pack,

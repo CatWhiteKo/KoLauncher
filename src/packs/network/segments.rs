@@ -1,4 +1,4 @@
-//! 只给允许按字节读取的大文件借用空闲请求名额。所有分段共用一个临时文件、摘要和进度。
+//! 只给允许按字节读取的大文件借用空闲请求名额。分段共享进度，按序合并后检查完整摘要。
 use super::{AVAILABLE, DOWNLOADS, curseforge, files, receive, status};
 use crate::job::Job;
 use anyhow::{Context, Result};
@@ -6,7 +6,7 @@ use futures_util::future::try_join_all;
 use reqwest::{Client, Response, StatusCode, header};
 use std::{
     cell::RefCell,
-    io::{Seek, SeekFrom},
+    io::{Seek, Write},
     time::Duration,
 };
 use tempfile::NamedTempFile;
@@ -58,14 +58,16 @@ fn bounds(index: u64, count: u64, size: u64) -> (u64, u64) {
 fn identity(response: &Response) -> bool {
     response
         .headers()
-        .get(header::CONTENT_ENCODING)
-        .is_none_or(|value| value.as_bytes().eq_ignore_ascii_case(b"identity"))
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .all(|value| value.as_bytes().eq_ignore_ascii_case(b"identity"))
 }
 
 pub(super) async fn prepare(
     client: &Client,
     first: &Response,
     size: u64,
+    destination: &std::path::Path,
     job: &Job,
 ) -> Result<Option<Parts>> {
     // 首个响应已通过来源和重定向检查。官方密钥只允许用于原始首跳，不在该域名上追加请求。
@@ -84,6 +86,10 @@ pub(super) async fn prepare(
         return Ok(None);
     };
     let count = slots.0 as u64 + 1;
+    // 合并时需短暂同时保有下一段和新写入的前缀。空间紧张时直接使用已打开的单路响应。
+    if crate::io::space::available(destination)? < size + size.div_ceil(count) {
+        return Ok(None);
+    }
     let probes = (1..count).map(|index| async move {
         let (start, end) = bounds(index, count, size);
         let range = format!("{start}-{}", end - 1);
@@ -109,6 +115,7 @@ pub(super) async fn prepare(
         // 只采纳精确的单区间。忽略 Range、返回 416、跳转或区间不符都不消费这些响应的正文。
         let valid = part.status() == StatusCode::PARTIAL_CONTENT
             && identity(&part)
+            && part.headers().get_all(header::CONTENT_RANGE).iter().count() == 1
             && part
                 .headers()
                 .get(header::CONTENT_RANGE)
@@ -163,15 +170,7 @@ pub(super) async fn resume(
     if reply.status() == StatusCode::TOO_MANY_REQUESTS {
         status(&reply)?;
     }
-    let range = format!("bytes {offset}-{}/{size}", size - 1);
-    if reply.status() != StatusCode::PARTIAL_CONTENT
-        || !identity(&reply)
-        || !reply
-            .headers()
-            .get(header::CONTENT_RANGE)
-            .is_some_and(|value| value == range.as_str())
-        || reply.content_length().is_some_and(|n| n != size - offset)
-    {
+    if crate::io::resume::range_total(&reply, offset, size, true).is_none() {
         return Ok(false);
     }
     *current = reply;
@@ -182,41 +181,64 @@ impl Parts {
     pub(super) async fn write(
         self,
         first: Response,
-        temp: &NamedTempFile,
+        temp: &mut NamedTempFile,
         size: u64,
         job: &Job,
         advance: impl FnMut(usize),
     ) -> Result<()> {
         job.check()?;
-        temp.as_file()
-            .set_len(size)
-            .context("无法分配整合包下载缓存。")?;
+        // 主文件只保存连续前缀，后续乱序区间写入同目录的匿名临时文件。异常退出不会留下带空洞的断点。
         let count = self.slots.0 as u64 + 1;
-        // 同一工作线程轮询所有网络流。仅在写入一个块后短暂借用进度回调，不跨等待点持有它。
+        let folder = temp
+            .path()
+            .parent()
+            .context("缺少下载缓存目录。")?
+            .to_owned();
         let progress = RefCell::new(advance);
-        let responses = std::iter::once(first).chain(self.responses);
-        try_join_all(responses.enumerate().map(|(index, response)| {
-            let progress = &progress;
-            async move {
-                // reopen 保持临时文件身份并提供独立游标，避免复制句柄共享偏移量而导致交错覆盖。
-                let (start, end) = bounds(index as u64, count, size);
-                let mut file = temp.reopen().context("无法打开分段下载缓存。")?;
-                file.seek(SeekFrom::Start(start))?;
-                receive(
-                    response,
-                    file,
-                    end - start,
-                    index == 0,
-                    false,
-                    job,
-                    |block| {
-                        progress.borrow_mut()(block.len());
-                    },
-                )
-                .await
-            }
-        }))
-        .await?;
+        let first_end = bounds(0, count, size).1;
+        let prefix = receive(
+            first,
+            temp.as_file_mut(),
+            first_end,
+            true,
+            false,
+            job,
+            |block| progress.borrow_mut()(block.len()),
+        );
+        let rest = try_join_all(
+            self.responses
+                .into_iter()
+                .enumerate()
+                .map(|(index, response)| {
+                    let progress = &progress;
+                    let folder = &folder;
+                    async move {
+                        let (start, end) = bounds(index as u64 + 1, count, size);
+                        let mut file = tempfile::tempfile_in(folder)?;
+                        receive(
+                            response,
+                            &mut file,
+                            end - start,
+                            false,
+                            false,
+                            job,
+                            |block| progress.borrow_mut()(block.len()),
+                        )
+                        .await?;
+                        file.rewind()?;
+                        Ok::<_, anyhow::Error>((file, end - start))
+                    }
+                }),
+        );
+        // 每次仅持有下一段的复制开销。逐段合并时再校验精确长度，最终由调用方核对整件摘要。
+        let (_, tails) = tokio::try_join!(prefix, rest)?;
+        for (mut file, len) in tails {
+            crate::io::space::require(&folder, len)?;
+            files::stream(&mut file, len, job, |block| {
+                temp.write_all(block)?;
+                Ok(())
+            })?;
+        }
         Ok(())
     }
 }
@@ -262,13 +284,20 @@ fn parallel_ranges_and_fallback() -> Result<()> {
                 crate::io::run(&job, async {
                     let _slot = super::reserve_download(&path, &job)?;
                     let start = Instant::now();
-                    let response = client.get(&url).send().await?;
                     let mut last = 0;
-                    super::save(Some(&client), response, &path, &expected, size, &job, |n| {
-                        assert!(n > last && n <= size);
-                        assert_eq!(path.exists(), n == size);
-                        last = n;
-                    })
+                    super::save(
+                        Some(&client),
+                        |_| async { Ok(client.get(&url).send().await?) },
+                        &path,
+                        &expected,
+                        size,
+                        &job,
+                        |n| {
+                            assert!(n > last && n <= size);
+                            assert_eq!(path.exists(), n == size);
+                            last = n;
+                        },
+                    )
                     .await?;
                     assert_eq!(last, size);
                     eprintln!("{mode}耗时 {:.3} 秒", start.elapsed().as_secs_f64());

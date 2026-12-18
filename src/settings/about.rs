@@ -1,5 +1,6 @@
 //! 全局设置里的发布来源、离线验签和本地诊断。
 use crate::locale::tr;
+pub(crate) mod online;
 mod verify;
 use super::widgets;
 use crate::{crash, design::*, job::Task};
@@ -167,7 +168,13 @@ fn document_view(ui: &mut Ui, title: &str, text: &str) -> bool {
 }
 
 impl About {
-    pub(super) fn show(&mut self, ui: &mut Ui, area: Rect) -> Result<()> {
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        app: &mut crate::app::Launcher,
+        writes: bool,
+    ) -> Result<()> {
         let mut pane = widgets::pane(ui, area, "about");
         if let Some((title, text)) = self.document {
             if document_view(&mut pane, title, text) {
@@ -184,6 +191,10 @@ impl About {
             .auto_shrink([false, false])
             .show(&mut pane, |ui| -> Result<()> {
                 ui.add_space(8.);
+                // 应用级更新状态在页面关闭后继续保留，避免误触返回导致下载中断。
+                let busy = writes || !app.can_update_launcher();
+                app.updater.show(ui, &mut app.lib, busy)?;
+                ui.separator();
                 if entry(
                     ui,
                     "update",

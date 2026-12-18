@@ -1,4 +1,4 @@
-//! 实例历史窗口。只在明确选择实例后读取快照索引，复制与恢复交由后台任务执行。
+//! 实例历史与全局备份中心共享列表，恢复目标按打开入口固定。
 use super::*;
 use crate::{
     library::history as archive,
@@ -6,7 +6,8 @@ use crate::{
 };
 
 pub(super) struct Dialog {
-    item: Instance,
+    item: Option<Instance>,
+    new_name: String,
     entries: Vec<archive::Entry>,
     loading: Option<Task<Vec<archive::Entry>>>,
     picking: Option<Task<Option<archive::Entry>>>,
@@ -24,14 +25,28 @@ pub(super) enum Operation {
 
 impl Launcher {
     pub(super) fn open_history(&mut self, item: &Instance) {
+        self.open_archive(Some(item.clone()));
+    }
+
+    pub(crate) fn open_backup_center(&mut self) {
+        self.open_archive(None);
+    }
+
+    fn open_archive(&mut self, item: Option<Instance>) {
         let root = self.lib.root.clone();
-        let id = item.id.clone();
+        let id = item.as_ref().map(|instance| instance.id.clone());
         self.history = Some(Dialog {
-            item: item.clone(),
+            item,
+            new_name: String::new(),
             entries: vec![],
-            loading: Some(Task::start(&self.ctx, "读取实例历史", move |job| {
-                archive::list(&root, &id, job)
-            })),
+            loading: Some(Task::start(
+                &self.ctx,
+                "读取实例历史",
+                move |job| match id {
+                    Some(id) => archive::list(&root, &id, job),
+                    None => archive::list_all(&root, job),
+                },
+            )),
             picking: None,
             copy_name: None,
             restore: None,
@@ -57,30 +72,51 @@ impl Launcher {
             }
         }
         let mut action = None;
+        let mut create = None;
+        let title = match &d.item {
+            Some(item) => format!("{}   ·   {}", tr("实例历史"), item.label()),
+            None if english() => "Backup center".to_owned(),
+            None => "备份中心".to_owned(),
+        };
         let mut close = false;
-        let result=dialogs::modal("instance-history").show(ctx,|ui|{
+        let result = dialogs::modal("instance-history").show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width()-80.).clamp(280.,590.));
-            dialogs::heading(ui,"history",&format!("{}   ·   {}",tr("实例历史"),d.item.label()),MINT);
+            dialogs::heading(ui,"history",&title,MINT);
             if let Some(entry)=&d.restore {
-                ui.label(format!("{}   ·   {}",entry.id,entry.label));
+                ui.add(Label::new(format!("{}   ·   {}",entry.id,entry.label)).wrap());
+                if d.item.is_none() {
+                    // 全局入口只可新建，绝不根据旧目录名覆盖碰巧同名的实例。
+                    ui.colored_label(AMBER, if english(){"Only restore trusted backups. Existing instances will be kept."}else{"请仅恢复可信备份。现有实例将保留。"});
+                    let valid = dialogs::instance_name_field(ui, &mut d.new_name, &entry.id);
+                    ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
+                        if ui.add_enabled_ui(valid && self.transfer.is_none(),|ui| button(ui,"copy",if english(){"Restore as new"}else{"恢复为新实例"},true)).inner.clicked(){
+                            let name = if d.new_name.trim().is_empty() {entry.id.clone()} else {d.new_name.trim().to_owned()};
+                            create = Some((entry.clone(), name));
+                        }
+                        if button(ui,"",tr("取消"),false).clicked(){close=true;}
+                    });
+                    return;
+                }
                 ui.colored_label(AMBER,if english(){"Restore the entire instance, including worlds? The current state will be kept as a snapshot. Only use trusted backups."}else{"将替换整个实例，包括存档。当前版本会自动保留为快照。请仅恢复可信来源的备份。"});
                 ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
                     if button(ui,"reset",tr("恢复"),true).clicked(){action=Some(Operation::Restore(entry.clone()));}
                     if button(ui,"",tr("取消"),false).clicked(){close=true;}
                 });
-            }else if let Some(name)=&mut d.copy_name {
-                let valid=dialogs::instance_name_field(ui,name,&d.item.name);
+            }else if let (Some(name),Some(item))=(&mut d.copy_name,&d.item) {
+                let valid=dialogs::instance_name_field(ui,name,&item.name);
                 ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
                     if ui.add_enabled_ui(valid,|ui| button(ui,"copy",tr("复制实例"),true)).inner.clicked(){
-                        action=Some(Operation::Duplicate(if name.trim().is_empty(){d.item.name.clone()}else{name.trim().to_owned()}));
+                        action=Some(Operation::Duplicate(if name.trim().is_empty(){item.name.clone()}else{name.trim().to_owned()}));
                     }
                     if button(ui,"",tr("取消"),false).clicked(){close=true;}
                 });
             }else{
                 ui.horizontal_wrapped(|ui|{
+                    if d.item.is_some() {
                     if button(ui,"add",tr("创建快照"),true).clicked(){action=Some(Operation::Save(None));}
                     if button(ui,"copy",tr("复制实例"),false).clicked(){d.copy_name=Some(String::new());}
                     if icon(ui,"upload",tr("备份到…")).clicked() && let Some(path)=rfd::FileDialog::new().set_title(tr("备份到…")).pick_folder(){action=Some(Operation::Save(Some(path)));}
+                    }
                     if icon(ui,"download",tr("从备份恢复…")).clicked() && d.picking.is_none(){
                         d.error.clear();
                         d.picking=Some(Task::start(ctx,"读取备份",move |_| {
@@ -97,8 +133,9 @@ impl Launcher {
                         let entry=&d.entries[i];
                         let (_,row)=ui.allocate_space(vec2(ui.available_width(),40.));
                         let title=rect(row.left()+4.,row.top(),(row.width()-90.).max(1.),40.);
-                        line(ui,title,&entry.label,14.,false,TEXT,Align::Min);
-                        ui.interact(title,ui.id().with(i),Sense::hover()).on_hover_text(&entry.label);
+                        let label=if d.item.is_none(){format!("{}  ·  {}",entry.id,entry.label)}else{entry.label.clone()};
+                        line(ui,title,&label,14.,false,TEXT,Align::Min);
+                        ui.interact(title,ui.id().with(i),Sense::hover()).on_hover_text(label);
                         let restore=centered(row.right_center()-vec2(18.,0.),34.);
                         // 操作键按快照路径区分，滚动和多条同名快照不会共用点击状态。
                         let controls=ui.new_child(UiBuilder::new().id_salt(&entry.path).max_rect(row));
@@ -112,10 +149,14 @@ impl Launcher {
         });
         if close || result.should_close() {
             if d.restore.take().is_some() || d.copy_name.take().is_some() {
+                d.new_name.clear();
                 self.history = Some(d);
             }
-        } else if let Some(action) = action {
-            let result = self.start_history(d.item, action);
+        } else if let Some((entry, name)) = create {
+            let result = self.restore_new(entry, name);
+            self.report(result);
+        } else if let (Some(action), Some(item)) = (action, d.item.as_ref()) {
+            let result = self.start_history(item.clone(), action);
             self.report(result);
         } else {
             self.history = Some(d);
@@ -127,7 +168,7 @@ impl Launcher {
     /// 预览和提交共享同一份暂存目录。确认之前只读原实例，关闭时由临时目录回收候选文件。
     pub(super) fn upgrade_dialog(&mut self, ctx: &Context) {
         use archive::upgrade::Change;
-        let Some(plan) = self.upgrade.as_ref() else {
+        let Some(plan) = self.upgrade.as_mut() else {
             return;
         };
         let en = english();
@@ -160,6 +201,7 @@ impl Launcher {
                 .max_height((ctx.content_rect().height() - 260.).clamp(100., 370.))
                 .show_rows(ui, 28., plan.changes.len(), |ui, range| {
                     for i in range {
+                        let choice = plan.choice(i);
                         let (kind, path) = &plan.changes[i];
                         let (icon, color, label) = style(*kind);
                         let (_, row) = ui.allocate_space(vec2(ui.available_width(), 28.));
@@ -180,15 +222,69 @@ impl Launcher {
                         );
                         line(
                             ui,
-                            rect(row.left() + 124., row.top(), row.width() - 128., 28.),
+                            rect(
+                                row.left() + 124.,
+                                row.top(),
+                                row.width() - if choice.is_some() { 194. } else { 128. },
+                                28.,
+                            ),
                             path,
                             14.,
                             false,
                             TEXT,
                             Align::Min,
                         );
-                        ui.interact(row, ui.id().with(i), Sense::hover())
+                        let mut hover = row;
+                        if choice.is_some() {
+                            hover.max.x -= 66.;
+                        }
+                        ui.interact(hover, ui.id().with(i), Sense::hover())
                             .on_hover_text(path);
+                        // 只在有分歧的可替换文件旁显示两种选择，保留本地或采用包内状态。
+                        if let Some(state) = choice {
+                            let controls = ui
+                                .new_child(UiBuilder::new().id_salt(("conflict", i)).max_rect(row));
+                            for (remote, offset, key, hint) in [
+                                (
+                                    false,
+                                    48.,
+                                    "shield",
+                                    if en {
+                                        "Keep local state"
+                                    } else {
+                                        "保留本地状态"
+                                    },
+                                ),
+                                (
+                                    true,
+                                    16.,
+                                    "download",
+                                    if en {
+                                        "Use pack state (including removal)"
+                                    } else {
+                                        "采用整合包状态，包括移除"
+                                    },
+                                ),
+                            ] {
+                                let tone = if state == Some(remote) {
+                                    Tone::Selected
+                                } else {
+                                    Tone::Tab
+                                };
+                                if btn(
+                                    &controls,
+                                    centered(row.right_center() - vec2(offset, 0.), 26.),
+                                    key,
+                                    "",
+                                    hint,
+                                    tone,
+                                )
+                                .clicked()
+                                {
+                                    plan.choose(i, remote);
+                                }
+                            }
+                        }
                     }
                 });
             ui.separator();
@@ -198,7 +294,7 @@ impl Launcher {
                     if en {
                         "Resolve local conflicts or unlock the affected mods before updating."
                     } else {
-                        "请先处理标出的文件冲突或解除相关模组的版本锁，再重新比较。"
+                        "对冲突项选择保留本地或采用整合包版本。锁定项需先解锁再重新比较。"
                     },
                 );
             } else {

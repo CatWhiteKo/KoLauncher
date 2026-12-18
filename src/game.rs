@@ -4,6 +4,7 @@
 pub(crate) mod catalog;
 mod commands;
 mod console;
+mod performance;
 mod download;
 mod forge;
 mod install;
@@ -19,6 +20,7 @@ mod window;
 pub(crate) use commands::Commands;
 pub use console::{Console, GameProcess, Stop};
 pub use install::{install, local_versions, versions};
+pub(crate) use install::benchmark;
 pub use launch::launch;
 pub(crate) use loader::liteloader;
 pub use loader::{loader_versions, prepare_loader};
@@ -59,7 +61,7 @@ pub(crate) fn component_jars(metadata: &serde_json::Value) -> anyhow::Result<Vec
 }
 
 /// 手动安装只允许已经接入并能校验的加载器。纯原版没有加载器，用 None 表达。
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub enum ModLoader {
     Fabric,
     Quilt,
@@ -93,6 +95,7 @@ pub struct LoaderVersion {
 }
 
 /// 新建实例时锁定用户已选的加载器和构建号，不能在下载结束时改成后来发布的版本。
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct LoaderSelection {
     pub kind: ModLoader,
     pub version: String,

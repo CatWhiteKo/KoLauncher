@@ -20,7 +20,10 @@ impl Launcher {
                             continue;
                         };
                         ui.push_id(id, |ui| {
-                            let (_, row) = ui.allocate_space(vec2(ui.available_width(), 58.));
+                            let (_, row) = ui.allocate_space(vec2(
+                                ui.available_width(),
+                                if play.started.is_some() { 82. } else { 58. },
+                            ));
                             let width = (row.width() - 94.).max(1.);
                             let name = play.item.label();
                             let title = rect(row.left() + 5., row.top() + 4., width, 25.);
@@ -30,6 +33,41 @@ impl Launcher {
                             // 游戏时间从 Java 进程就绪起算，不计入准备和退出命令。
                             let mut status = play.label().to_owned();
                             if let Some(start) = play.started {
+                                // 进程读数与计时都按实例绑定；包装器可能派生 JVM，避免把包装器负载当成游戏。
+                                let en = crate::locale::english();
+                                let metrics =
+                                    match self.consoles.get(id).and_then(game::Console::usage) {
+                                        Some((cpu, bytes)) => format!(
+                                            "CPU  {}     ·     {}  {} MiB",
+                                            cpu.map_or_else(|| "…".into(), |v| format!("{v:.1}%")),
+                                            if en { "RAM" } else { "内存" },
+                                            bytes >> 20
+                                        ),
+                                        None if !play.options.wrapper.trim().is_empty() => if en {
+                                            "Wrapped process · time only"
+                                        } else {
+                                            "包装器启动，仅统计时长"
+                                        }
+                                        .into(),
+                                        None => if en {
+                                            "Waiting for process metrics…"
+                                        } else {
+                                            "等待进程读数…"
+                                        }
+                                        .into(),
+                                    };
+                                let usage = rect(title.left(), title.bottom() + 22., width, 21.);
+                                line(ui, usage, &metrics, 13., false, MINT, Align::Min);
+                                ui.interact(usage, ui.id().with("usage"), Sense::hover())
+                                    .on_hover_text(format!(
+                                        "{metrics}
+{}",
+                                        if en {
+                                            "CPU across available cores · resident memory"
+                                        } else {
+                                            "CPU 按可用逻辑核心总量折算，内存为进程驻留集"
+                                        }
+                                    ));
                                 let seconds = start.elapsed().as_secs();
                                 status.push_str(&format!(
                                     "   ·   {:02}:{:02}:{:02}",

@@ -154,6 +154,13 @@ impl Launcher {
             login.stop();
             let verifying = login.expected.is_some();
             match result {
+                // 续期独立绑定的玩家仅刷新该账号，保持当前全局身份和衣柜缓存一致。
+                Ok(player) if verifying && self.authorizing.is_some() && self.lib.accounts.first().is_some_and(|a|!a.uuid.eq_ignore_ascii_case(&player.account.uuid)) => {
+                    match self.lib.refresh_bound(&player.account){
+                        Ok(())=>{self.login=None; self.launch_verified(player);}
+                        Err(e)=>login.error=format!("{e:#}"),
+                    }
+                }
                 Ok(player) => match self.lib.choose(player.account.clone()) {
                     Ok(()) => {
                         self.login = None;

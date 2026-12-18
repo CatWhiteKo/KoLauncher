@@ -10,7 +10,7 @@ use std::{fs, io::Read, path::Path};
 pub(super) const PUBLIC_KEY: &str = env!("KO_UPDATE_PUBLIC_KEY");
 
 /// 从受信任的清单中提取唯一匹配项，版本和目标平台均是签名覆盖的文件名的一部分。
-fn expected(
+pub(super) fn expected(
     key: &[u8],
     sums: &[u8],
     signature: &[u8],
@@ -45,7 +45,7 @@ fn expected(
     result.context("已签名的清单中没有此文件，请核对版本和原始文件名。")
 }
 
-pub(super) fn check(path: &Path, job: &Job) -> Result<String> {
+pub(super) fn target() -> Result<&'static str> {
     // 使用本程序的编译目标，避免将其他架构或其他平台的压缩包标记为可用。
     let target = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", "x86_64") => "-Windows-x86_64.zip",
@@ -53,6 +53,11 @@ pub(super) fn check(path: &Path, job: &Job) -> Result<String> {
         ("macos", "aarch64") => "-macOS-arm64.zip",
         _ => anyhow::bail!("当前平台没有匹配的官方发布包。"),
     };
+    Ok(target)
+}
+
+pub(super) fn check(path: &Path, job: &Job) -> Result<String> {
+    let target = target()?;
     ensure!(!PUBLIC_KEY.is_empty(), "当前构建没有内置发布公钥。");
     let name = path
         .file_name()

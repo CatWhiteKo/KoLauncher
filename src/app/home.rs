@@ -1,6 +1,6 @@
 //! 常驻实例索引、游戏管理区与版本选择。所有入口按实例标识定位操作目标。
-use crate::locale::tr;
 use super::*;
+use crate::locale::tr;
 use std::rc::Rc;
 
 // 与 Mojang 的四种真实版本类型逐一对应，经典版与最早的开发版都归在 old_alpha。
@@ -220,7 +220,14 @@ impl Launcher {
         } else {
             [0., 63., 126., 189., 252.]
         };
-        let tab = |i: usize| rect(x + 3. + offsets[i], y + 3., offsets[i + 1] - offsets[i], 30.);
+        let tab = |i: usize| {
+            rect(
+                x + 3. + offsets[i],
+                y + 3.,
+                offsets[i + 1] - offsets[i],
+                30.,
+            )
+        };
         liquid::selection(ui, ui.id().with("channels"), tab(channel), ACCENT_FILL);
         for (i, (_, title)) in CHANNELS.into_iter().enumerate() {
             let title = tr(title);
@@ -431,7 +438,7 @@ impl Launcher {
             }
         });
         self.catalog.selected.clone_from(&rows[index].id);
-        if activate && self.transfer.is_none() {
+        if activate {
             self.loader_picker = Some(loaders::Picker::new(&self.ctx, &self.catalog.selected));
         }
     }
@@ -440,7 +447,11 @@ impl Launcher {
 /// 同一库的搜索、排序与滚动独立于在线版本目录。排序仅影响显示顺序。
 #[derive(Default)]
 pub(super) struct Sidebar {
-    pub(super) order: usize,
+    // 编辑框只保存暂未提交的新组名。选中已有分组或账号后立即落盘。
+    pub(super) edit: Option<(Instance, bool, String)>,
+    // 分组筛选仅作用于当前视图，不改变实例归属，收窄侧栏时仍可访问全库。
+    pub(super) group: Option<String>,
+    pub(super) updates: Option<super::pack_check::Check>,
     pub(super) reveal: bool,
     // 框架的双击只比较时间，另外核对上次点击的行，避免跨控件连点误启动。
     pub(super) last_click: Option<(Id, f64)>,
@@ -448,6 +459,11 @@ pub(super) struct Sidebar {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
+    Pin,
+    Group,
+    Bind,
+    Desktop,
+    Check,
     Select,
     Launch,
     Stop,
@@ -462,6 +478,9 @@ enum Action {
     Remove,
 }
 
+// 独立拖放类型避免与文件导入或安装队列互相接收。
+struct Drag(String);
+
 impl Launcher {
     // 键盘动作只属于最前面的界面，避免弹窗回车触发后台启动。
     fn library_keys(&self, ui: &Ui) -> bool {
@@ -475,6 +494,8 @@ impl Launcher {
             && !self.running_open
             && self.diagnoses.is_empty()
             && self.remove.is_none()
+            && self.sidebar.edit.is_none()
+            && self.sidebar.updates.is_none()
             && self.loader_picker.is_none()
             && self.preview.is_none()
             && self.before_download.is_none()
@@ -491,6 +512,7 @@ impl Launcher {
             Action::Repair => self.can_repair(item),
             Action::Export => self.can_export(item),
             Action::History => self.transfer.is_none() && self.can_move_instance(item),
+            Action::Check => self.transfer.is_none() && self.can_move_instance(item),
             Action::Remove | Action::Rename => self.can_move_instance(item),
             _ => true,
         }
@@ -512,6 +534,27 @@ impl Launcher {
             self.select_instance(&item.id);
         }
         match action {
+            Action::Group | Action::Bind => {
+                self.sidebar.edit = Some((item.clone(), action == Action::Bind, String::new()))
+            }
+            Action::Pin => {
+                let result = self.lib.place(item, |p| {
+                    p.pinned = !p.pinned;
+                    p.rank = None;
+                });
+                self.report(result);
+                self.sidebar.reveal = true;
+            }
+            Action::Desktop => {
+                let result = crate::shortcut::create(item);
+                if self.report(result).is_some() {
+                    self.notice = Some((
+                        tr("已创建桌面快捷方式").into(),
+                        Instant::now() + Duration::from_secs(3),
+                    ));
+                }
+            }
+            Action::Check => self.check_pack(item),
             Action::Select
                 if matches!(self.page, Page::Mods(_)) && change && !self.in_use(&item.id) =>
             {
@@ -556,7 +599,7 @@ impl Launcher {
 
     // 常用动作排在上半部，回收实例放在单独的危险操作区，仍需原有二次确认。
     fn instance_menu(&self, ui: &mut Ui, item: &Instance, full: bool) -> Option<Action> {
-        ui.set_width(174.);
+        ui.set_width(218.);
         ui.spacing_mut().item_spacing.y = 2.;
         let mut result = None;
         for (op, key, name) in [
@@ -566,6 +609,19 @@ impl Launcher {
             (Action::Logs, "terminal", tr("实时日志")),
             (Action::Folder, "folder", tr("打开游戏目录")),
             (Action::Rename, "edit", tr("重命名")),
+            (
+                Action::Pin,
+                "pushpin",
+                if self.lib.placement(item).pinned {
+                    tr("取消置顶")
+                } else {
+                    tr("置顶实例")
+                },
+            ),
+            (Action::Group, "folderAdd", tr("移到分组")),
+            (Action::Bind, "user", tr("绑定账号")),
+            (Action::Desktop, "screen", tr("创建桌面快捷方式")),
+            (Action::Check, "update", tr("检查整合包更新")),
             (Action::Repair, "repair", tr("校验并修复")),
             (Action::History, "history", tr("实例历史")),
             (Action::Export, "upload", tr("导出整合包")),
@@ -574,7 +630,16 @@ impl Launcher {
             if !full
                 && !matches!(
                     op,
-                    Action::Rename | Action::Repair | Action::History | Action::Export | Action::Remove
+                    Action::Rename
+                        | Action::Repair
+                        | Action::History
+                        | Action::Export
+                        | Action::Remove
+                        | Action::Pin
+                        | Action::Group
+                        | Action::Desktop
+                        | Action::Bind
+                        | Action::Check
                 )
             {
                 continue;
@@ -691,10 +756,81 @@ impl Launcher {
         let (list, submit) = if compact {
             (side.shrink2(vec2(6., 10.)), false)
         } else {
-            let caption = format!("{}   {}", tr("我的实例"), self.lib.instances.len());
+            // 分组标题直接展开选择器，切换后继续使用同一套搜索、快捷键和排序。
+            let mut counts = std::collections::BTreeMap::new();
+            for item in &self.lib.instances {
+                *counts
+                    .entry(self.lib.placement(item).group.as_str())
+                    .or_insert(0usize) += 1;
+            }
+            if self
+                .sidebar
+                .group
+                .as_deref()
+                .is_some_and(|g| !counts.contains_key(g))
+            {
+                self.sidebar.group = None;
+            }
+            let groups = counts.keys().any(|g| !g.is_empty());
+            let group_name = |g: &str| {
+                if g.is_empty() {
+                    tr("未分组").to_owned()
+                } else {
+                    g.to_owned()
+                }
+            };
+            let caption = self.sidebar.group.as_deref().map_or_else(
+                || format!("{}   {}", tr("我的实例"), self.lib.instances.len()),
+                |g| format!("{}   {}", group_name(g), counts[g]),
+            );
+            if groups {
+                let zone = rect(x, y, w - 66., 30.);
+                let pick = hit(ui, zone, "choose-group", &caption);
+                glyph(
+                    ui,
+                    "down",
+                    centered(zone.right_center() - vec2(9., 0.), 15.),
+                    if self.sidebar.group.is_some() {
+                        MINT
+                    } else {
+                        MUTED
+                    },
+                );
+                Popup::menu(&pick).show(|ui| {
+                    ui.set_width(198.);
+                    ScrollArea::vertical().max_height(240.).show(ui, |ui| {
+                        if ui
+                            .selectable_label(self.sidebar.group.is_none(), tr("我的实例"))
+                            .clicked()
+                        {
+                            self.sidebar.group = None;
+                            self.sidebar.reveal = true;
+                            ui.close();
+                        }
+                        for (&group, count) in &counts {
+                            let label = format!("{}   {}", group_name(group), count);
+                            if ui
+                                .add(
+                                    Button::selectable(
+                                        self.sidebar.group.as_deref() == Some(group),
+                                        &label,
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(label)
+                                .clicked()
+                            {
+                                self.sidebar.group = Some(group.to_owned());
+                                self.sidebar.reveal = true;
+                                ui.close();
+                            }
+                        }
+                    });
+                });
+            }
             line(
                 ui,
-                rect(x + 3., y, w - 75., 30.),
+                rect(x + 3., y, w - if groups { 90. } else { 75. }, 30.),
                 &caption,
                 15.,
                 true,
@@ -711,15 +847,22 @@ impl Launcher {
             );
             Popup::menu(&sort).show(|ui| {
                 ui.set_min_width(125.);
-                for (n, title) in [tr("默认顺序"), tr("名称"), tr("游戏时长"), tr("运行中优先")]
-                    .into_iter()
-                    .enumerate()
+                for (n, title) in [
+                    tr("拖动排序"),
+                    tr("名称"),
+                    tr("游戏时长"),
+                    tr("运行中优先"),
+                    tr("最近游玩"),
+                ]
+                .into_iter()
+                .enumerate()
                 {
                     if ui
-                        .selectable_label(self.sidebar.order == n, title)
+                        .selectable_label(self.lib.shelf_sort() == n, title)
                         .clicked()
                     {
-                        self.sidebar.order = n;
+                        let result = self.lib.set_sort(n);
+                        self.report(result);
                         self.sidebar.reveal = true;
                         ui.close();
                     }
@@ -796,19 +939,39 @@ impl Launcher {
             .instances
             .iter()
             .filter(|v| {
-                needle.is_empty()
-                    || v.label().to_lowercase().contains(&needle)
-                    || v.version.to_lowercase().contains(&needle)
-                    || loader_title(&v.loader).to_lowercase().contains(&needle)
-                    || v.loader_version.to_lowercase().contains(&needle)
+                (compact
+                    || self
+                        .sidebar
+                        .group
+                        .as_ref()
+                        .is_none_or(|group| group == &self.lib.placement(v).group))
+                    && (needle.is_empty()
+                        || v.label().to_lowercase().contains(&needle)
+                        || self.lib.placement(v).group.to_lowercase().contains(&needle)
+                        || v.version.to_lowercase().contains(&needle)
+                        || loader_title(&v.loader).to_lowercase().contains(&needle)
+                        || v.loader_version.to_lowercase().contains(&needle))
             })
             .collect();
-        match self.sidebar.order {
+        match self.lib.shelf_sort() {
             1 => items.sort_by_cached_key(|v| v.label().to_lowercase()),
             2 => items.sort_by_cached_key(|v| std::cmp::Reverse(self.seconds(&v.id))),
             3 => items.sort_by_key(|v| !self.in_use(&v.id)),
-            _ => {}
+            4 => items.sort_by_key(|v| std::cmp::Reverse(self.lib.placement(v).played)),
+            _ => items.sort_by_key(|v| self.lib.placement(v).rank.unwrap_or(usize::MAX)),
         }
+        // 稳定分区保留组内排序；最近游玩及运行中优先按全库展示，置顶始终优先。
+        items.sort_by_key(|v| {
+            let p = self.lib.placement(v);
+            (
+                !p.pinned,
+                if matches!(self.lib.shelf_sort(), 3 | 4) {
+                    ""
+                } else {
+                    p.group.as_str()
+                },
+            )
+        });
         if items.is_empty() {
             if compact {
                 return;
@@ -861,12 +1024,29 @@ impl Launcher {
                 .vertical_scroll_offset((target as f32 * 60. + 30. - list.height() * 0.5).max(0.));
         }
         let mut last_click = None;
+        let mut dropped = None;
         scroll.show_rows(&mut nested, 60., items.len(), |ui, range| {
             for n in range {
                 let item = items[n];
                 let (_, slot) = ui.allocate_space(vec2(ui.available_width(), 60.));
                 let row = slot.shrink2(vec2(1., 2.));
-                let r = hit(ui, row, ("instance", &item.id), "");
+                let placement = self.lib.placement(item);
+                let drag = !compact && needle.is_empty() && self.lib.shelf_sort() == 0;
+                let r = ui
+                    .interact(
+                        row,
+                        ui.id().with(("instance", &item.uuid)),
+                        if drag {
+                            Sense::click_and_drag()
+                        } else {
+                            Sense::click()
+                        },
+                    )
+                    .on_hover_cursor(if drag {
+                        CursorIcon::Grab
+                    } else {
+                        CursorIcon::PointingHand
+                    });
                 let selected = index == Some(n);
                 let active = self.in_use(&item.id);
                 row_highlight(
@@ -883,6 +1063,32 @@ impl Launcher {
                     },
                     if compact { 23. } else { 31. },
                 );
+                // 只在手动顺序、无筛选时接受落点，保证上下插入线和最终顺序一致。
+                if drag {
+                    if r.drag_started() {
+                        r.dnd_set_drag_payload(Drag(item.uuid.clone()));
+                    }
+                    if r.dragged() {
+                        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                    }
+                    if let Some(source) = r.dnd_hover_payload::<Drag>()
+                        && source.0 != item.uuid
+                    {
+                        let after = ui.input(|i| {
+                            i.pointer
+                                .interact_pos()
+                                .is_some_and(|p| p.y > row.center().y)
+                        });
+                        ui.painter().hline(
+                            row.x_range(),
+                            if after { row.bottom() } else { row.top() },
+                            Stroke::new(2_f32, MINT),
+                        );
+                        if r.dnd_release_payload::<Drag>().is_some() {
+                            dropped = Some((source.0.clone(), item.clone(), after));
+                        }
+                    }
+                }
                 glyph(
                     ui,
                     match item.loader.as_str() {
@@ -896,6 +1102,11 @@ impl Launcher {
                     icon,
                     TEXT,
                 );
+                if placement.pinned {
+                    let spot = centered(icon.right_top(), 14.);
+                    ui.painter().circle_filled(spot.center(), 8., SURFACE);
+                    glyph(ui, "pushpin", spot, MINT);
+                }
                 let truncated = if compact {
                     // 同加载器仍可按版本区分，完整名称与版本在悬停时显示。
                     line(
@@ -930,9 +1141,14 @@ impl Launcher {
                     } else {
                         format!("{}  ·  {}", item.version, label)
                     };
+                    let details = if placement.group.is_empty() || self.sidebar.group.is_some() {
+                        details
+                    } else {
+                        format!("{}  ·  {}", placement.group, details)
+                    };
                     line(
                         ui,
-                        rect(left, row.top() + 28., width + 10., 20.),
+                        rect(left, row.top() + 28., width, 20.),
                         &details,
                         12.,
                         false,
@@ -980,15 +1196,24 @@ impl Launcher {
                         chosen = Some((n, op));
                     }
                 });
-                if truncated || active {
+                if truncated || active || !placement.group.is_empty() || placement.played.is_some()
+                {
                     let status = self.runs.get(&item.id).map_or("", |p| p.label());
+                    let played = placement
+                        .played
+                        .and_then(|ms| jiff::Timestamp::from_millisecond(ms).ok())
+                        .map(|t| {
+                            format!("\n{}  {}", tr("最近游玩"), t.strftime("%Y-%m-%d %H:%M UTC"))
+                        })
+                        .unwrap_or_default();
                     r.on_hover_text(format!(
-                        "{}
-{}  {}  {}",
+                        "{}  {}\n{}  {}  {}{}",
                         item.label(),
+                        placement.group,
                         item.version,
                         loader_title(&item.loader),
-                        status
+                        status,
+                        played
                     ));
                 }
             }
@@ -996,7 +1221,10 @@ impl Launcher {
         if ui.input(|i| i.pointer.any_click()) {
             self.sidebar.last_click = last_click;
         }
-        if let Some((n, op)) = chosen {
+        if let Some((from, to, after)) = dropped {
+            let result = self.lib.reorder(&from, &to, after);
+            self.report(result);
+        } else if let Some((n, op)) = chosen {
             let item = items[n].clone();
             self.perform(&item, op);
         }
@@ -1116,17 +1344,23 @@ impl Launcher {
         );
         // 备份期间保留运行配置的显示，同时冻结能打开实例编辑器的快捷入口。
         let mut preferences = ui.new_child(UiBuilder::new().max_rect(left));
-        if self.history_busy(&item.id) { preferences.disable(); }
+        if self.history_busy(&item.id) {
+            preferences.disable();
+        }
         self.environment(&mut preferences, left, &item);
         let mut shortcuts = ui.new_child(UiBuilder::new().max_rect(right));
-        if self.history_busy(&item.id) { shortcuts.disable(); }
+        if self.history_busy(&item.id) {
+            shortcuts.disable();
+        }
         self.shortcuts(&mut shortcuts, right, &item);
     }
 
     fn instance_cover(&mut self, ui: &mut Ui, area: Rect, item: &Instance) {
         // 展示真实版本和加载器。长名称在编辑图标前截断，悬停可看全名。
         let mut cover = ui.new_child(UiBuilder::new().max_rect(area));
-        if self.history_busy(&item.id) { cover.disable(); }
+        if self.history_busy(&item.id) {
+            cover.disable();
+        }
         self.covers.show(&mut cover, area, item);
         let pad = if area.width() < 600. { 18. } else { 25. };
         let x = area.left() + pad;
@@ -1201,6 +1435,29 @@ impl Launcher {
                 TEXT,
             );
         }
+        // 独立绑定的玩家与顶栏全局账号可能不同。封面上显示实际启动身份并直接提供重新选择入口。
+        if self.lib.placement(item).account.is_some() {
+            let account = self.lib.launch_account(item);
+            let label = account
+                .as_ref()
+                .map_or(tr("绑定账号不可用，请重新绑定。"), |a| {
+                    a.name.as_str()
+                });
+            let width = (area.width() - 300.).clamp(86., 190.);
+            let chip = rect(area.right() - 90. - width, area.top() + 13., width, 30.);
+            if btn(
+                ui,
+                chip,
+                if account.is_ok() { "user" } else { "notice" },
+                label,
+                tr("绑定账号"),
+                Tone::Glass,
+            )
+            .clicked()
+            {
+                self.perform(item, Action::Bind);
+            }
+        }
         // 复用原启动按钮的尺寸，切换实例或启动状态时不挤压标题。按实例区分点击区域。
         let mut child = ui.new_child(
             UiBuilder::new()
@@ -1216,7 +1473,7 @@ impl Launcher {
         // 启动准备、等待退出和退出后命令期间，主入口显示进度并允许查看实时日志。
         let (key, text, tip) = if let Some(play) = self.runs.get(&item.id) {
             ("terminal", play.label(), tr("查看实时日志"))
-        } else if self.lib.accounts.first().is_some_and(Account::offline) {
+        } else if self.lib.launch_account(item).is_ok_and(Account::offline) {
             ("play", tr("离线启动"), tr("启动游戏  Enter"))
         } else {
             ("play", tr("启动游戏"), tr("启动游戏  Enter"))

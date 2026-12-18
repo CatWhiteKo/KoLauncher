@@ -32,6 +32,8 @@ pub struct InstallDetails {
     pub active: Vec<FileProgress>,
     pub recent: VecDeque<FileProgress>,
     downloaded: u64,
+    // 记录已完成文件的逻辑写入量，校验及复用不计为写入。
+    pub written:u64,
 }
 
 impl InstallDetails {
@@ -60,6 +62,7 @@ impl Job {
                 active: Vec::new(),
                 recent: VecDeque::new(),
                 downloaded: 0,
+                written:0,
             })
         });
     }
@@ -133,6 +136,9 @@ impl TrackedFile<'_> {
                     file.size = file.received;
                 }
                 log.downloaded += file.size;
+            }
+            if matches!(file.action,FileAction::Download|FileAction::Write|FileAction::Extract){
+                log.written=log.written.saturating_add(file.size);
             }
             // 窗口只展示最近的操作，几千个原版资源也无需保留整份文件清单。
             log.recent.push_front(file);

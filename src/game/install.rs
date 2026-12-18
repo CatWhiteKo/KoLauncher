@@ -63,7 +63,9 @@ async fn remote_list(root: &Path, client: &Client, mirror: bool, job: &Job) -> R
     let url = Url::parse(MANIFEST)?;
     timeout(
         Duration::from_millis(6500),
-        download::mojang(client, &url, mirror, MAX_JSON, None, &mut bytes, None),
+        download::mojang(
+            client, &url, mirror, MAX_JSON, None, &mut bytes, None, job, None,
+        ),
     )
     .await
     .context("连接版本目录超时。")??;
@@ -77,6 +79,35 @@ async fn remote_list(root: &Path, client: &Client, mirror: bool, job: &Job) -> R
         }
     }
     Ok(list)
+}
+
+/// 主动测速仅使用两条固定的版本清单地址，结果不进入安装校验缓存。
+pub(crate) fn benchmark(job: &Job) -> Result<[Option<u64>; 2]> {
+    run(job, async {
+        let client = async_client()?;
+        let url = Url::parse(MANIFEST)?;
+        let sample = async |mirror| -> Result<u64> {
+            let mut bytes = Vec::new();
+            let start = std::time::Instant::now();
+            timeout(
+                Duration::from_secs(10),
+                download::mojang(
+                    &client, &url, mirror, MAX_JSON, None, &mut bytes, None, job, None,
+                ),
+            )
+            .await??;
+            let elapsed = start.elapsed().as_secs_f64();
+            // 代理门户、错误页和不完整 JSON 不能用来更改玩家的下载来源。
+            parse_list(&bytes)?;
+            Ok((bytes.len() as f64 / elapsed.max(0.000001)) as u64)
+        };
+        let (official, mirror) = tokio::join!(sample(false), sample(true));
+        job.check()?;
+        if let (Err(a), Err(b)) = (&official, &mirror) {
+            anyhow::bail!("下载源测速失败。官方 {a:#}，BMCLAPI {b:#}");
+        }
+        Ok([official.ok(), mirror.ok()])
+    })
 }
 
 /// 首次安装也能离线浏览。内置快照只交给界面，不能写入安装校验所用的官方缓存。
@@ -210,6 +241,8 @@ async fn json(
             Some(&artifact.sha1),
             &mut bytes,
             None,
+            job,
+            None,
         )
         .await;
         match result {
@@ -227,7 +260,7 @@ async fn json(
     Ok(data)
 }
 
-/// 单个资源先校验已存在文件，再创建同目录临时文件。失败和取消只丢弃当前未完成的临时副本。
+/// 单个资源先校验已存在文件，再创建同目录临时文件。小文件沿用临时文件，大文件中断后保留可校验断点。
 async fn resource(
     client: &Client,
     root: &Path,
@@ -246,6 +279,9 @@ async fn resource(
         job.track_file(name, size, FileAction::Reuse).finish();
         return Ok(());
     }
+    if path.try_exists()? {
+        crate::io::space::require(&path, size)?;
+    }
     let parent = path.parent().context("无法定位游戏文件的父目录。")?;
     fs::create_dir_all(parent)?;
 
@@ -258,7 +294,18 @@ async fn resource(
     } else {
         1
     };
-    // 每个并发资源独占一个明细项，换源时沿用该项并从零开始接收。
+    // 共享摘要的大文件使用独占分片。若另一项恰好占用该分片，回退到独立的临时副本。
+    let mut part = if size >= 1024 * 1024 {
+        match crate::io::resume::Part::open(root, &file.sha1) {
+            Ok(value) => Some(value),
+            Err(error) => {
+                eprintln!("无法使用续传缓存，将完整下载，{error:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let progress = job.track_file(name, size, FileAction::Download);
     for attempt in first..=3 {
         if attempt > 1 {
@@ -277,6 +324,8 @@ async fn resource(
             Some(&file.sha1),
             &mut writer,
             Some((&progress, (attempt == 0 && asset).then_some(route))),
+            job,
+            part.as_mut(),
         )
         .await;
         match result {
@@ -285,7 +334,13 @@ async fn resource(
                 writer.flush()?;
                 drop(writer);
                 job.check()?;
-                temp.persist(&path)?;
+                // 大文件已在缓存中核实，直接同盘原子发布，失败仍保留分片与旧目标。
+                let destination = checked_path(root, &file.path, false)?;
+                if let Some(part) = part {
+                    part.file.persist(destination)?;
+                } else {
+                    temp.persist(destination)?;
+                }
                 // 摘要、长度和最终写入都成功后，才允许界面将这份文件计为完成。
                 progress.finish();
                 if from_mirror && failures.get() < MIRROR_FAILURE_LIMIT {
@@ -333,6 +388,20 @@ pub fn install(root: &Path, entry: &Value, mirror: bool, job: &Job) -> Result<Va
             .map(|file| (file, file.path.as_str()))
             .chain(assets.iter().map(|(file, name)| (file, *name)))
             .collect();
+        // 只统计还需写入的对象，大小相同但摘要损坏的缓存由下载前的复查补上。
+        let mut needed = 0u64;
+        for (file, _) in &files {
+            job.check()?;
+            if let Some(size) = file.size
+                && !root
+                    .join(&file.path)
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.len() == size)
+            {
+                needed = needed.saturating_add(size);
+            }
+        }
+        crate::io::space::require(root, needed)?;
         files.sort_unstable_by_key(|(file, _)| Reverse(file.size));
 
         // 限制同时打开的连接和临时文件数量，首个失败会终止其他未完成请求。已核验的资源可以复用。

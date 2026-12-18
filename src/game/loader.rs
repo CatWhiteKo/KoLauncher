@@ -308,6 +308,7 @@ async fn install_jar(
             url,
             expected.unwrap_or(LIBRARY_LIMIT),
             job.tracks_install().then_some(&progress),
+            Some((job, &hash, expected.is_some())),
         )
         .await?;
         let size = bytes.len() as u64;

@@ -2,6 +2,7 @@
 //! 运行时只保存可展示的属性，下载源、安装凭据和用户填写的 JVM 选项走相互独立的路径。
 
 mod archive;
+pub(crate) mod health;
 mod arguments;
 mod discover;
 mod install;

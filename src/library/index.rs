@@ -32,7 +32,7 @@ impl Stamp {
 // 同一父目录下按路径排列即为按实例标识排列，文件系统的枚举顺序变化不会触发刷新。
 // 只比较两种游戏目录的存在性。外部复制可能先写完清单再创建 minecraft，
 // 游戏运行时频繁更新的日志和存档不应触发重新扫描或让详情页失去选择。
-type Files = BTreeMap<PathBuf, ([Stamp; 2], [bool; 2])>;
+type Files = BTreeMap<PathBuf, ([Stamp; 2], [bool; 2], Option<Stamp>)>;
 
 fn inspect(root: &Path) -> Result<Files> {
     let dir = root.join("instances");
@@ -61,7 +61,9 @@ fn inspect(root: &Path) -> Result<Files> {
             && let Some(config) = Stamp::read(&path.join("instance.cfg"))
         {
             let folders = [".minecraft", "minecraft"].map(|name| directory(&path.join(name)));
-            files.insert(path, ([pack, config], folders));
+            // 只增加一个小文件的属性检查，替换身份或删除标识也需要及时重新核对实例。
+            let marker = Stamp::read(&path.join(super::identity::FILE));
+            files.insert(path, ([pack, config], folders, marker));
         }
     }
     Ok(files)
@@ -100,7 +102,9 @@ impl Library {
     pub fn scan(&mut self) -> Result<()> {
         // 安装、导入、改名和手动刷新立即读取最新目录，同时废弃旧快照上的后台任务。
         let files = inspect(&self.root)?;
-        self.instances = load(&files);
+        let mut instances = load(&files);
+        self.bind_identities(&mut instances)?;
+        self.instances = instances;
         self.index = Index {
             files,
             pending: None,
@@ -113,7 +117,12 @@ impl Library {
         let mut changed = false;
         if let Some(result) = Task::take(&mut self.index.pending) {
             match result {
-                Ok((files, instances)) => {
+                Ok((files, mut instances)) => {
+                    // 配置与实例列表同时发布；磁盘状态变化时丢弃旧扫描结果，下一次轮询重新核对。
+                    if let Err(error) = self.bind_identities(&mut instances) {
+                        eprintln!("无法更新实例身份，{error:#}");
+                        return false;
+                    }
                     changed = self.instances != instances;
                     self.instances = instances;
                     self.index.files = files;

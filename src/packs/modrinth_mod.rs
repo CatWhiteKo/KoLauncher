@@ -73,7 +73,7 @@ pub(super) struct Selection {
 }
 
 impl Mod {
-    fn parse(row: &Value, mc: &str, loader: &str) -> Result<Self> {
+    pub(super) fn parse(row: &Value, mc: &str, loader: &str) -> Result<Self> {
         let project = text(&row["project_id"]);
         let version = text(&row["id"]);
         ensure!(

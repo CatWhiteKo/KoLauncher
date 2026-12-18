@@ -19,6 +19,21 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_
 # 登录使用公开的应用标识。CurseForge 来源由桌面端在运行时选择，无需传递构建参数。
 set(KO_CLIENT_ID "" CACHE STRING "Microsoft Entra public application ID")
 
+# 本机构建只在 CMake 缓存记录公钥文件路径，发布工作流仍直接传入公钥环境变量。
+set(KO_UPDATE_PUBLIC_KEY_FILE "" CACHE FILEPATH "Ed25519 更新公钥文件（64 位十六进制文本）")
+set(KO_UPDATE_ENV "")
+if(KO_UPDATE_PUBLIC_KEY_FILE)
+    # 公钥变更时重新配置。文件缺失或格式异常时停止构建，保留上次可运行的程序。
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${KO_UPDATE_PUBLIC_KEY_FILE}")
+    file(READ "${KO_UPDATE_PUBLIC_KEY_FILE}" KO_UPDATE_KEY LIMIT 67)
+    string(STRIP "${KO_UPDATE_KEY}" KO_UPDATE_KEY)
+    string(LENGTH "${KO_UPDATE_KEY}" KO_UPDATE_KEY_LENGTH)
+    if(NOT KO_UPDATE_KEY_LENGTH EQUAL 64 OR NOT KO_UPDATE_KEY MATCHES "^[0-9a-fA-F]+$" OR KO_UPDATE_KEY MATCHES "^0+$")
+        message(FATAL_ERROR "请指定有效的 Ed25519 原始公钥十六进制文件")
+    endif()
+    set(KO_UPDATE_ENV "KO_UPDATE_PUBLIC_KEY=${KO_UPDATE_KEY}")
+endif()
+
 # Cargo 在构建树内管理增量缓存。只有成功链接后才替换运行目录中的主程序。
 set(KO_TARGET "${CMAKE_BINARY_DIR}/cargo" CACHE PATH "Cargo 编译缓存目录")
 set(KO_OUTPUT "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}")
@@ -36,6 +51,7 @@ endif()
 add_custom_target(kolauncher ALL
     COMMAND "${CMAKE_COMMAND}" -E env
         "KO_CLIENT_ID=${KO_CLIENT_ID}"
+        ${KO_UPDATE_ENV}
         "CARGO_TARGET_DIR=${KO_TARGET}"
         "${KO_CARGO}" build --release --locked
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${KO_OUTPUT}"

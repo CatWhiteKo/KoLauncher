@@ -43,7 +43,7 @@ fn create(root: &Path, name: &str) -> Result<fs::File> {
 }
 
 /// 仅接受常规文件和目录。跳过 session.lock，玩家导入后由游戏重新获取会话锁。
-fn visit(
+pub(in crate::settings) fn visit(
     root: &Path,
     job: &Job,
     mut accept: impl FnMut(&str, &mut fs::File, u64) -> Result<()>,
@@ -90,7 +90,7 @@ fn visit(
 }
 
 /// 整个 ZIP 只导入一个世界，允许 level.dat 位于根目录或独立子目录。拒绝嵌套路径穿越和特殊文件。
-fn unzip(path: &Path, root: &Path, job: &Job) -> Result<()> {
+pub(in crate::settings) fn unzip(path: &Path, root: &Path, job: &Job) -> Result<()> {
     ensure!(exists(path, false)?, "找不到世界压缩包。");
     let mut archive = ZipArchive::new(fs::File::open(path)?).context("无效的 ZIP 压缩包。")?;
     let count = archive.len();
@@ -140,7 +140,7 @@ fn unzip(path: &Path, root: &Path, job: &Job) -> Result<()> {
     Ok(())
 }
 
-pub(super) enum Transfer {
+pub(in crate::settings) enum Transfer {
     Import(TempDir, String),
     Backup(NamedTempFile, PathBuf),
 }
@@ -262,7 +262,7 @@ pub(super) fn backup(item: &Instance, world: &Path, job: &Job) -> Result<Option<
 
 impl Transfer {
     /// 只有实例仍处于空闲且指向原目录时才可提交；同名世界追加编号，绝不替换玩家存档。
-    pub(super) fn finish(self, item: &Instance) -> Result<String> {
+    pub(in crate::settings) fn finish(self, item: &Instance) -> Result<String> {
         let _guard = guard(item)?;
         match self {
             Self::Backup(temp, path) => {

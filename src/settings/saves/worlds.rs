@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(super) struct Worlds {
+    pub(super) quick: Option<Quick>,
     rows: Vec<World>,
     images: Vec<Picture>,
     search: String,
@@ -34,6 +35,7 @@ struct World {
 pub(super) struct Info {
     pub name: String,
     version: String,
+    data_version: Option<i64>,
     mode: Option<&'static str>,
     time: Option<i64>,
     seed: Option<i64>,
@@ -69,6 +71,13 @@ pub(super) fn metadata(path: &Path) -> Result<Info> {
     } else {
         String::new()
     };
+    // 两处版本字段只使用有效数字。如果二者不一致，按较新的值保护。
+    let direct = data.get("DataVersion")?.map(nbt::Tag::number).transpose()?;
+    let nested = match data.get("Version")? {
+        Some(tag) => tag.get("Id")?.map(nbt::Tag::number).transpose()?,
+        None => None,
+    };
+    let data_version = direct.max(nested).filter(|v| *v > 0);
     let time = data
         .get("LastPlayed")?
         .map(nbt::Tag::number)
@@ -97,10 +106,104 @@ pub(super) fn metadata(path: &Path) -> Result<Info> {
     Ok(Info {
         name,
         version,
+        data_version,
         time,
         mode,
         seed,
     })
+}
+
+/// 从待启动的原版客户端获取世界格式，版本号和快照名称都不能代表可读取的格式上限。
+fn client_format(root: &Path, mc: &str) -> Result<Option<i64>> {
+    let file = crate::game::checked_path(root, &format!("versions/{mc}/{mc}.jar"), false)?;
+    let mut jar =
+        zip::ZipArchive::new(fs::File::open(file).context("缺少游戏客户端，请修复实例。")?)?;
+    let entry = match jar.by_name("version.json") {
+        Ok(entry) => entry,
+        Err(zip::result::ZipError::FileNotFound) => return Ok(None),
+        Err(reason) => return Err(reason.into()),
+    };
+    // 只展开固定成员，限制实际读取字节数，避免伪造长度导致无限制分配。
+    let mut bytes = Vec::new();
+    entry.take(io::MAX_CONFIG + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= io::MAX_CONFIG, "客户端版本信息过大。");
+    let data: serde_json::Value = serde_json::from_slice(&bytes)?;
+    Ok(data["world_version"].as_i64().filter(|n| *n > 0))
+}
+
+/// 与世界列表复用同一套 NBT 限制。无法判断的条目明确标记，避免把坏档当成旧档。
+pub(crate) fn downgrade_risks(
+    root: &Path,
+    item: &Instance,
+    mc: &str,
+    job: &Job,
+) -> Result<Vec<String>> {
+    if !exists(&item.game_dir(), true)? {
+        return Ok(Vec::new());
+    }
+    let worlds = scan(item, job)?;
+    if worlds.is_empty() {
+        return Ok(Vec::new());
+    }
+    let target = client_format(root, mc)?;
+    let mut warnings = Vec::new();
+    for world in worlds {
+        job.check()?;
+        let name = world.title;
+        match (world.info.data_version, target) {
+            (Some(from), Some(to)) if from > to => {
+                warnings.push(format!("{name}  ·  DataVersion {from} → {to}"))
+            }
+            (Some(_), Some(_)) => (),
+            // 老客户端可能没有内嵌版本信息，只在存档明确标注同版本时视为匹配。
+            _ if world.error.is_none() && world.info.version == mc => (),
+            _ => warnings.push(format!(
+                "{name}  ·  {}",
+                if crate::locale::english() {
+                    "Unknown world format"
+                } else {
+                    "无法确认世界格式"
+                }
+            )),
+        }
+    }
+    Ok(warnings)
+}
+
+#[test]
+fn world_format_uses_client_and_nbt() -> Result<()> {
+    use std::io::Write;
+    // 构造最小的客户端和世界文件，整个检查不访问玩家数据，也不需要启动 Java。
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let dir = root.join("instances/demo");
+    let world = dir.join(".minecraft/saves/Test");
+    fs::create_dir_all(&world)?;
+    let item = crate::library::stage_mmc(
+        &dir,
+        "demo",
+        &crate::library::component_index("1.21.1", "", "")?,
+    )?;
+    let client = root.join("versions/1.21.1/1.21.1.jar");
+    fs::create_dir_all(client.parent().unwrap())?;
+    let mut jar = zip::ZipWriter::new(fs::File::create(client)?);
+    jar.start_file("version.json", zip::write::SimpleFileOptions::default())?;
+    jar.write_all(br#"{"world_version":42}"#)?;
+    drop(jar.finish()?);
+    let job = Job::new(&egui::Context::default(), "存档保护");
+    for (version, count) in [(41i32, 0), (42, 0), (43, 1)] {
+        let mut bytes = b"\x0a\0\0\x0a\0\x04Data\x03\0\x0bDataVersion".to_vec();
+        bytes.extend_from_slice(&version.to_be_bytes());
+        bytes.extend_from_slice(&[0, 0]);
+        fs::write(world.join("level.dat"), bytes)?;
+        assert_eq!(
+            downgrade_risks(root, &item, &item.version, &job)?.len(),
+            count
+        );
+    }
+    fs::write(world.join("level.dat"), b"invalid")?;
+    assert_eq!(downgrade_risks(root, &item, &item.version, &job)?.len(), 1);
+    Ok(())
 }
 
 fn scan(item: &Instance, job: &Job) -> Result<Vec<World>> {
@@ -115,7 +218,7 @@ fn scan(item: &Instance, job: &Job) -> Result<Vec<World>> {
         job.check()?;
         let dir = entry?.path();
         let meta = fs::symlink_metadata(&dir)?;
-        if !io::regular(&meta) || !meta.is_dir() || !dir.join("level.dat").try_exists()? {
+        if !io::regular(&meta) || !meta.is_dir() || !exists(&dir.join("level.dat"), false)? {
             continue;
         }
         let folder = dir
@@ -314,7 +417,7 @@ impl Worlds {
                     let row = widgets::slot(ui, 64.);
                     let mut child = widgets::pane(ui, row, ("world", index));
                     let ui = &mut child;
-                    let target = rect(row.left(), row.top(), row.width() - 202., row.height());
+                    let target = rect(row.left(), row.top(), row.width() - 242., row.height());
                     let tooltip = world
                         .error
                         .clone()
@@ -332,7 +435,8 @@ impl Worlds {
                             io::read_limited(&world.dir.join("icon.png"), 512 * 1024).ok()
                         },
                     );
-                    let margin = if world.date.is_empty() { 0. } else { 170. };
+                    // 窄窗口优先保证世界标题有独立空间。
+                    let margin = if world.date.is_empty() || target.width()<330. { 0. } else { 170. };
                     let left = row.left() + 62.;
                     let width = target.right() - left - 8.;
                     line(
@@ -344,7 +448,7 @@ impl Worlds {
                         TEXT,
                         Align::Min,
                     );
-                    if !world.date.is_empty() {
+                    if margin>0. {
                         line(
                             ui,
                             rect(left + width - margin, row.top() + 6., margin, 26.),
@@ -364,6 +468,9 @@ impl Worlds {
                         if world.error.is_some() { ERROR } else { MUTED },
                         Align::Min,
                     );
+                    if tool(ui,row,5,"play",tr("直接进入世界"),idle && world.error.is_none()) {
+                        self.quick=Some(Quick::World(world.dir.clone(),world.identity));
+                    }
                     if let Some(seed) = world.info.seed
                         && tool(ui, row, 4, "seed", "复制世界种子", true)
                     {

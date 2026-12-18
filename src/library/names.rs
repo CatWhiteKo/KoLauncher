@@ -65,8 +65,11 @@ pub(crate) fn publish_directory(
 }
 
 impl Config {
-    fn move_preferences(&mut self, old: &str, new: &str) {
+    pub(super) fn move_preferences(&mut self, old: &str, new: &str) {
         // 只移动对应实例的配置键，保留 JVM 下尚未识别的扩展字段。
+        if let Some(uuid) = self.instance_identities.remove(old) {
+            self.instance_identities.insert(new.to_owned(), uuid);
+        }
         if self.last_instance == old {
             self.last_instance = new.to_owned();
         }

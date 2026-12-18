@@ -183,6 +183,7 @@ async fn attachment(
     file: &File,
     source: &Url,
     key: Option<&HeaderValue>,
+    offset: u64,
 ) -> Result<Response> {
     ensure!(
         source.host_str() == Some(EDGE)
@@ -196,9 +197,7 @@ async fn attachment(
         url.set_host(Some(MIRROR))?;
     }
     for hop in 0..=4 {
-        let mut request = client
-            .get(url.clone())
-            .header(header::ACCEPT_ENCODING, "identity")
+        let mut request = super::partial::request(client.get(url.clone()), offset)
             .header(header::CACHE_CONTROL, "no-store");
         // 每一跳重新构造请求，既不转发上一次响应里的请求头，也不向 CDN 或 MCIM 发送官方密钥。
         if hop == 0
@@ -210,7 +209,12 @@ async fn attachment(
         // 仅持有官方授权的直连允许在暂时故障后切至 MCIM，拒绝授权和限流仍由原流程处理。
         let response = send(request, key.is_some()).await?;
         if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
-            status(&response)?;
+            if offset != 0 && response.status().as_u16() == 416 {
+                return Ok(response);
+            }
+            if offset == 0 || response.status().as_u16() != 206 {
+                status(&response)?;
+            }
             let kind = mime(&response).to_ascii_lowercase();
             // 某些节点把错误页也标成 HTTP 200。作为来源不可用交给补齐流程，不能写进文件缓存。
             if kind.starts_with("text/") || kind.contains("json") || kind.contains("xml") {
@@ -253,34 +257,35 @@ pub(in crate::packs) fn authorized(
     progress: impl FnMut(u64),
 ) -> Result<()> {
     run(job, |_| async move {
-        let client = super::file_client(file.size)?;
-        let response = if let Some(url) = alternate {
-            // Modrinth 备用附件只允许来自其公开 CDN，同样按原始 CurseForge 长度与 SHA-1 校验。
-            ensure!(
-                secure(url)
-                    && url.host_str() == Some("cdn.modrinth.com")
-                    && url.path().starts_with("/data/")
-                    && !url.path().ends_with('/'),
-                "同文件下载地址无效。"
-            );
-            let request = client
-                .get(url.clone())
-                .header(header::ACCEPT_ENCODING, "identity");
-            // 有可用原源时缩短等待首个响应的时间，持续传输的大文件不受总时长限制。
-            send(request, has_fallback).await?
-        } else {
-            let source = file.download.as_ref().context("当前文件未获准自动下载。")?;
-            match attachment(&client, file, source, KEY.as_ref()).await {
-                Err(error) if KEY.is_some() && transient(&error) => {
-                    job.check()?;
-                    attachment(&client, file, source, None).await?
+        let client = &super::file_client(file.size)?;
+        let fetch = |offset| async move {
+            let response = if let Some(url) = alternate {
+                // Modrinth 备用附件只允许来自其公开 CDN，同样按原始 CurseForge 长度与 SHA-1 校验。
+                ensure!(
+                    secure(url)
+                        && url.host_str() == Some("cdn.modrinth.com")
+                        && url.path().starts_with("/data/")
+                        && !url.path().ends_with('/'),
+                    "同文件下载地址无效。"
+                );
+                let request = super::partial::request(client.get(url.clone()), offset);
+                // 有可用原源时缩短等待首个响应的时间，持续传输的大文件不受总时长限制。
+                send(request, has_fallback).await?
+            } else {
+                let source = file.download.as_ref().context("当前文件未获准自动下载。")?;
+                match attachment(client, file, source, KEY.as_ref(), offset).await {
+                    Err(error) if KEY.is_some() && transient(&error) => {
+                        job.check()?;
+                        attachment(client, file, source, None, offset).await?
+                    }
+                    result => result?,
                 }
-                result => result?,
-            }
+            };
+            Ok(response)
         };
         save(
-            split.then_some(&client),
-            response,
+            split.then_some(client),
+            fetch,
             destination,
             &file.sha1,
             file.size,

@@ -213,7 +213,8 @@ pub(super) fn versions(project: &Project, job: &Job) -> Result<Vec<Release>> {
             source: Source::Ftb,
             project: project.id.clone(),
             website: project.website.clone(),
-            data: Arc::new(json!({"loaderVersion":profile.loader_version})),
+            // 保留实际发布时间供主动更新比较，缺少时间时不能用版本名推算新旧。
+            data: Arc::new(json!({"loaderVersion":profile.loader_version,"released":item["released"]})),
         };
         items.push((
             item["released"].as_i64().unwrap_or_default(),

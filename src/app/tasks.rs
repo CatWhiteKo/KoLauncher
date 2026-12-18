@@ -1,7 +1,9 @@
 //! 安装、启动和 Java 补选之间的事务边界。每次请求独立持有目标、偏好和结果通道。
 use super::*;
 use crate::global::Global;
+use crate::library::{backups::Trigger, history::save_reason};
 use crate::locale::tr;
+use crate::notification::Notice;
 use std::{process::ExitStatus, sync::Arc};
 
 pub(super) enum Prompt {
@@ -11,6 +13,7 @@ pub(super) enum Prompt {
         reply: Sender<PathBuf>,
         job: Job,
     },
+    Check(preflight::Question),
     Manual(packs::Manual),
     // 每项独立通知，取消剩余下载时也能从待安装列表准确移除成功项。
     Installed(String, Arc<install_cart::Pick>),
@@ -28,7 +31,7 @@ pub(super) struct Hooks {
 }
 
 impl Hooks {
-    fn send(&self, event: Prompt) {
+    pub(super) fn send(&self, event: Prompt) {
         if self.send.send(event).is_ok() {
             self.ctx.request_repaint();
         }
@@ -142,6 +145,8 @@ enum StopState {
 
 pub(super) struct Play {
     pub item: Instance,
+    // 每个启动任务独占一次快速进入目标，取消或结束后随任务释放。
+    quick: Option<crate::settings::saves::Quick>,
     pub started: Option<Instant>,
     stop: Option<Sender<game::Stop>>,
     stop_state: StopState,
@@ -155,7 +160,15 @@ pub(super) struct Play {
 }
 
 enum PlayResult {
-    Exited(ExitStatus, bool, Duration, Box<game::Commands>),
+    Copy(String),
+    ManageMods,
+    Exited(
+        ExitStatus,
+        bool,
+        Duration,
+        Box<game::Commands>,
+        Option<diagnose::Findings>,
+    ),
     Cleaned,
 }
 
@@ -325,6 +338,8 @@ pub(super) struct Transfer {
     pub repair: String,
     // 复制、快照和目录替换期间不允许重新打开该实例的编辑器。
     pub history: bool,
+    // 仅给实际安装任务投递一次桌面结果，避免预览、备份、导出误报。
+    notify_install: bool,
     batch_kind: Option<Kind>,
     task: Option<Task<Completed>>,
 }
@@ -338,6 +353,7 @@ impl Transfer {
             target: String::new(),
             repair: String::new(),
             history: false,
+            notify_install: false,
             batch_kind: None,
             task: Some(task),
         }
@@ -360,12 +376,13 @@ impl Launcher {
             self.lib.download_limits(),
             self.lib.mirror(),
         );
+        job.limit_rate(self.downloads.rate);
         Task::spawn(job, work)
     }
 
     /// 同一目录仍然互斥，避免两份客户端同时写入存档。不同实例各自解析账号、Java 与 JVM 参数。
     pub(super) fn in_use(&self, id: &str) -> bool {
-        self.runs.contains_key(id) || self.authorizing.as_ref().is_some_and(|p| p.item.id == id)
+        self.studio.uses(id) || self.runs.contains_key(id) || self.authorizing.as_ref().is_some_and(|p| p.item.id == id)
     }
 
     pub(super) fn can_launch(&self, item: &Instance) -> bool {
@@ -390,8 +407,13 @@ impl Launcher {
     }
 
     pub(super) fn start_play(&mut self, item: Instance) -> Result<()> {
+        self.start_target(item,None)
+    }
+
+    pub(super) fn start_target(&mut self,item:Instance,quick:Option<crate::settings::saves::Quick>)->Result<()> {
         ensure!(self.can_launch(&item), "当前实例正在使用或更新。");
-        let account = self.lib.accounts.first().context("请先选择账号。")?.clone();
+        ensure!(self.login.is_none(),"请先完成账号登录。");
+        let account = self.lib.launch_account(&item)?.clone();
         // 启动前只提交全局和目标实例的待写入草稿，其他实例尚未填完的变量不影响本次启动。
         self.settings.flush_for_launch(&mut self.lib, &item.id)?;
         // 点击时即截取启动参数。后续登录、查找或补选过程中修改设置只影响下一次启动。
@@ -406,6 +428,7 @@ impl Launcher {
         options.validate_env()?;
         let selection = Selection::new(self, &item.id);
         self.authorizing = Some(Play {
+            quick,
             item,
             started: None,
             stop: None,
@@ -446,6 +469,7 @@ impl Launcher {
         let options = Arc::clone(&play.options);
         let jvm = std::mem::take(&mut play.jvm);
         let selection = play.selection.clone();
+        let quick=play.quick.take();
         // 每次启动都建立新的内存缓冲，旧实例的输出和退出通知不会被路由到当前选中的实例。
         let console = game::Console::default();
         self.consoles.insert(id.clone(), console.clone());
@@ -483,6 +507,20 @@ impl Launcher {
                 Some(runtime) => runtime,
                 None => selection.resolve(&metadata, job)?.0,
             };
+            let (choice, inventory) =
+                preflight::before_play(&root, &item, &jvm, &selection.hooks, job)?;
+            match choice {
+                preflight::Choice::Copy => {
+                    return Ok(PlayResult::Copy(preflight::duplicate(&root, &item, job)?));
+                }
+                preflight::Choice::Mods => return Ok(PlayResult::ManageMods),
+                preflight::Choice::Continue => (),
+                preflight::Choice::Cancel => anyhow::bail!("任务已取消。"),
+            }
+            // 记录启动前的日志边界，防止上一次运行留下的错误干扰本次分析。
+            let mut run = diagnose::Run::begin(&item, inventory);
+            // 验证最新 servers.dat 或世界目录身份，登录、下载或准备期间发生变化则中止直达。
+            let destination=quick.map(|q|q.arguments(&item,&metadata)).transpose()?;
             let mut child = game::launch(
                 &root,
                 &game_dir,
@@ -492,6 +530,7 @@ impl Launcher {
                 &jvm,
                 &options,
                 &mut commands,
+                destination,
                 job,
                 &console,
             )?;
@@ -502,6 +541,8 @@ impl Launcher {
             selection
                 .hooks
                 .send(Prompt::Playing(job.clone(), started, stop));
+            // 仅成功创建进程才推进模组清单。诊断附属文件不可用时不打断游戏。
+            run.started(&item, &child, &console);
             let (status, stopped) = child
                 .wait(
                     requests,
@@ -522,17 +563,31 @@ impl Launcher {
                 )
                 .context("无法获取游戏退出状态。")?;
             // 用工作线程的单调时钟结算。即使主窗口暂时没有绘制，也不会把等待重绘的时间算进去。
+            let elapsed = started.elapsed();
+            // 磁盘读取、脱敏和分析留在本次启动线程内，且不计入游戏时长。
+            let findings = (!stopped && !status.success())
+                .then(|| run.analyze(&item, &child, &console, status));
             Ok(PlayResult::Exited(
                 status,
                 stopped,
-                started.elapsed(),
+                elapsed,
                 Box::new(commands),
+                findings,
             ))
         }));
         self.runs.insert(id, play);
     }
 
     pub(super) fn download(&mut self, request: GameRequest) {
+        if matches!(request, GameRequest::Install { .. }) {
+            let result = self.queue_game(request);
+            self.report(result);
+        } else {
+            self.start_game_download(request);
+        }
+    }
+
+    pub(super) fn start_game_download(&mut self, request: GameRequest) {
         if self.transfer.is_some() {
             return;
         }
@@ -599,6 +654,7 @@ impl Launcher {
         let root = self.lib.root.clone();
         let entry = json!({"id":mc});
         let selection = Selection::new(self, &target);
+        let backup = self.lib.backup_enabled(Trigger::Change);
         let task = self.download_task("准备游戏文件", move |job| {
             // 所有加载器共享已核验的原版文件。安装需要 Java 时只使用本次清单所要求的主版本。
             let version = game::install(&root, &entry, job.mirror(), job)?;
@@ -620,7 +676,15 @@ impl Launcher {
                             java.as_deref(),
                             job,
                         )?,
-                        GameRequest::Change { inst, loader, .. } => {
+                        GameRequest::Change { inst, loader, mc } => {
+                            let inst = preflight::before_change(
+                                &root,
+                                inst,
+                                &mc,
+                                backup,
+                                &selection.hooks,
+                                job,
+                            )?;
                             crate::settings::components::publish_change(
                                 &root,
                                 &version,
@@ -646,12 +710,30 @@ impl Launcher {
             }
         });
         let mut transfer = Transfer::new(title, task);
+        transfer.notify_install = true;
         transfer.uses_java = uses_java;
         if !target.is_empty() {
             transfer.repair = mc;
             transfer.target = target;
         }
         self.transfer = Some(transfer);
+    }
+
+    /// 备份中心只创建新目录，原实例已删除时也能完成恢复。
+    pub(super) fn restore_new(
+        &mut self,
+        entry: library::history::Entry,
+        name: String,
+    ) -> Result<()> {
+        ensure!(self.transfer.is_none(), "请等待当前任务完成。");
+        let root = self.lib.root.clone();
+        let title = format!("{} · {name}", tr("恢复"));
+        let task = Task::start(&self.ctx, tr("恢复"), move |job| {
+            let id = library::history::restore_as_new(&root, &entry, &name, job)?;
+            Ok(Completed::Published { id, java: None })
+        });
+        self.transfer = Some(Transfer::new(title, task));
+        Ok(())
     }
 
     /// 快照和更新共用实例写锁，后台重新核对身份。提交开始后沿用下载任务的关窗等待策略。
@@ -673,6 +755,7 @@ impl Launcher {
             Operation::Restore(_) => "恢复",
             Operation::Upgrade(_) => "更新整合包",
         });
+        let upgrading = matches!(&op, Operation::Upgrade(_));
         let task = Task::start(&self.ctx, title, move |job| {
             let published = match op {
                 Operation::Save(destination) => {
@@ -696,6 +779,7 @@ impl Launcher {
         });
         let mut transfer = Transfer::new(format!("{title} · {id}"), task);
         transfer.history = true;
+        transfer.notify_install = upgrading;
         transfer.target = id;
         self.transfer = Some(transfer);
         Ok(())
@@ -758,7 +842,12 @@ impl Launcher {
         self.transfer = Some(Transfer::new(title, task));
     }
 
-    pub(super) fn prepare_pack(
+    pub(super) fn prepare_pack(&mut self, project:packs::Project, release:packs::Release, target:Option<Instance>, loader:String) {
+        let result = self.queue_online(project, release, target, loader);
+        self.report(result);
+    }
+
+    pub(super) fn start_online(
         &mut self,
         project: packs::Project,
         release: packs::Release,
@@ -788,7 +877,8 @@ impl Launcher {
             if project.kind == Kind::Pack {
                 job.record_install();
             }
-            let target_data = target.as_ref().map(Instance::target);
+            // 整合包更新先按新实例核对，再把原实例交给差异确认。原安装清单不作为模组安装目录。
+            let target_data = target.as_ref().filter(|_|project.kind!=Kind::Pack).map(Instance::target);
             let pack = packs::preview(
                 &root,
                 &project,
@@ -800,6 +890,9 @@ impl Launcher {
                 job,
             )?;
             let mut dialog = Confirmation::new(pack, target);
+            if project.kind==Kind::Pack && let Some(item)=&dialog.target {
+                ensure!(dialog.pack.matches_pack(&library::history::upgrade::identity(item)?),"整合包来源已变化。");
+            }
             for item in instances {
                 job.check()?;
                 if library::history::upgrade::identity(&item)
@@ -930,6 +1023,7 @@ impl Launcher {
         });
         let mut transfer = Transfer::new(title, task);
         transfer.target = target_id;
+        transfer.notify_install = true;
         // 连续添加模组时保留当前项目和检索条件，安装成功由底栏反馈。
         transfer.follow = !matches!(self.page, Page::Mods(_)) || transfer.target.is_empty();
         transfer.uses_java = needs_java;
@@ -1005,6 +1099,22 @@ impl Launcher {
         Ok(())
     }
 
+    /// 回退与普通模组更新共用独占任务和完成后的重新扫描。
+    pub(super) fn undo_mod(&mut self, item: Instance, entry: packs::managed::history::Entry) -> Result<()> {
+        ensure!(self.transfer.is_none() && !self.instance_busy(&item) && self.lib.instance(&item.id)==Some(&item),"请退出游戏，刷新实例后重试。");
+        let root=self.lib.root.clone();
+        let id=item.id.clone();
+        let task=Task::start(&self.ctx,"回退模组",move |job|{
+            packs::managed::history::undo(&root,&item,&entry,job)?;
+            Ok(Completed::ModChanged)
+        });
+        let mut transfer=Transfer::new(format!("回退模组 · {id}"),task);
+        transfer.target=id;
+        transfer.follow=false;
+        self.transfer=Some(transfer);
+        Ok(())
+    }
+
     /// 批量操作只持有一次实例写锁，每个文件仍通过单项事务校验并提交。
     pub(super) fn change_mods(
         &mut self,
@@ -1037,12 +1147,19 @@ impl Launcher {
         let instance = target.clone();
         let options = self.lib.options();
         let hooks = self.hooks.clone();
+        let backup = self.lib.backup_enabled(Trigger::Update);
         let task = self.download_task("准备批量操作", move |job| {
             let dest = instance.target();
             // 更新使用完整快照并重新检查兼容版本，不要求先手动检查，避免使用过期的下载信息。
             if matches!(action, Batch::UpdateAll) {
                 packs::refresh();
                 let summary = packs::updates::update_all(
+                    || {
+                        if backup {
+                            save_reason(&root, &instance, "批量更新模组前", job)?;
+                        }
+                        Ok(())
+                    },
                     &root,
                     &dest,
                     &items,
@@ -1192,7 +1309,11 @@ impl Launcher {
     }
 
     /// 一次提交整份选择。每个项目独立使用现有安装事务，下一项读取上一项写回的依赖和组件。
-    pub(super) fn install_batch(
+    pub(super) fn install_batch(&mut self, item:Instance, loader:String, picks:Vec<Arc<install_cart::Pick>>) -> Result<()> {
+        self.queue_batch(item, loader, picks)
+    }
+
+    pub(super) fn start_batch(
         &mut self,
         mut item: Instance,
         loader: String,
@@ -1361,6 +1482,7 @@ impl Launcher {
         transfer.follow = false;
         transfer.uses_java = uses_java;
         transfer.batch_kind = Some(kind);
+        transfer.notify_install = true;
         self.transfer = Some(transfer);
         Ok(())
     }
@@ -1369,10 +1491,36 @@ impl Launcher {
         let Some(transfer) = &mut self.transfer else {
             return Ok(());
         };
+        // 取走结果会释放任务，先保留取消状态。
+        let cancelled = transfer.job().cancelled();
+        let received = transfer.job().traffic().0;
         let Some(result) = Task::take(&mut transfer.task) else {
             return Ok(());
         };
         let transfer = self.transfer.take().expect("有完成结果的安装任务");
+        if self.downloads.resolver().is_none() && self.downloads.active() {
+            self.count_bytes(received);
+            // 预览与确认后的安装属于一个任务，等待用户选择时继续保留恢复入口。
+            use downloads::Outcome;
+            match &result {
+                Ok(Completed::Preview(_)) => (),
+                Ok(Completed::BatchResult(_, failed)) if !failed.is_empty() => self.end_download(Outcome::Failed),
+                Ok(_) => self.end_download(Outcome::Success),
+                Err(_) if cancelled => self.end_download(Outcome::Cancelled),
+                Err(_) => self.end_download(Outcome::Failed),
+            }
+        }
+        if transfer.notify_install && !cancelled && !self.closing {
+            match &result {
+                // 仅生成差异预览时尚未安装，等待确认后的应用任务完成。
+                Ok(Completed::Compared(_) | Completed::Preview(_)) => (),
+                Ok(Completed::BatchResult(_, failed)) if !failed.is_empty() => {
+                    Notice::Failed.send(&self.lib);
+                }
+                Ok(_) => Notice::Installed.send(&self.lib),
+                Err(_) => Notice::Failed.send(&self.lib),
+            }
+        }
         // 任务成功、失败和取消都结束本轮展开状态，下一项从收起的底栏开始。
         progress::close(&self.ctx);
         // 即使用户中途取消，第一项也可能已完成加载器登记，必须同步组件和本地模组列表。
@@ -1449,7 +1597,8 @@ impl Launcher {
                     ));
                 }
             }
-            Completed::Preview(dialog) => {
+            Completed::Preview(mut dialog) => {
+                self.restore_preview(&mut dialog);
                 if !self.closing {
                     // 预览查询期间实例可能已被外部移走，不能让迟到的结果再次打开旧目标。
                     ensure!(
@@ -1511,10 +1660,16 @@ impl Launcher {
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Prompt::Installed(id, pick) => {
+                    self.downloaded_pick(&pick);
                     // 通知可能在切换窗口后到达，始终按原实例与类别移除已成功的选择。
                     if let Some(cart) = self.carts.get_mut(&(id, pick.project.kind)) {
                         cart.installed(&pick);
                     }
+                }
+                Prompt::Check(question) => {
+                    progress::close(&self.ctx);
+                    self.restore_launcher();
+                    self.checks.push_back(question);
                 }
                 Prompt::Manual(manual) => {
                     // 等待用户操作时先让出弹层，避免遮住补齐文件或选择 Java 的入口。
@@ -1540,6 +1695,13 @@ impl Launcher {
                     {
                         play.started = Some(started);
                         play.stop = Some(stop);
+                        // 只有真实进程成功创建且允许记录时长才更新最近游玩时间。
+                        if play.options.record_time && !self.lib.activity().paused {
+                            let saved = self.lib.place(&play.item, |placement| {
+                                placement.played = Some(jiff::Timestamp::now().as_millisecond());
+                            });
+                            self.report(saved);
+                        }
                         if self.transfer.is_none() && job.tracks_install() {
                             progress::close(&self.ctx);
                         }
@@ -1573,6 +1735,7 @@ impl Launcher {
                         && self.transfer.is_none()
                         && self.warnings.is_empty()
                         && self.diagnoses.is_empty()
+                        && self.doctor.is_none()
                         && self.history.is_none()
                         && self.upgrade.is_none()
                         && !self.running_open
@@ -1601,6 +1764,9 @@ impl Launcher {
             }
         }
         let update = self.poll_transfer();
+        if update.is_err() && self.downloads.resolver().is_none() {
+            self.end_download(downloads::Outcome::Failed);
+        }
         self.report(update);
         // 先收集已结束的任务再更新界面，任何一个进程退出都不改变其他实例的选择与运行状态。
         let mut finished = Vec::new();
@@ -1630,9 +1796,14 @@ impl Launcher {
         let options = &play.options;
         let name = play.item.label();
         match result {
-            Ok(PlayResult::Exited(status, stopped, elapsed, commands)) => {
+            Ok(PlayResult::Exited(status, stopped, elapsed, commands, findings)) => {
                 // 强制结束或 JVM 响应退出信号时可能返回非零。仅在实际发出请求后按主动停止处理。
                 let crashed = !stopped && !status.success();
+                if crashed {
+                    Notice::Crashed.send(&self.lib);
+                }
+                // 只有启动过游戏进程的轮次可以提交复现结果，登录或准备阶段失败应允许重试。
+                self.doctor_finished(&play.item);
                 // 另一实例仍有窗口时保持隐藏，崩溃提示则应当立即可见。
                 if self.hidden_for_games
                     && (crashed
@@ -1643,8 +1814,9 @@ impl Launcher {
                 {
                     self.restore_launcher();
                 }
-                if options.record_time {
-                    let saved = self.lib.record_play(&play.item, elapsed.as_secs());
+                // 同时核对启动时与当前的偏好，游玩中关闭统计应立即生效。
+                if options.record_time && self.lib.game_options(&play.item.id).record_time {
+                    let saved = self.lib.record_session(&play.item, elapsed.as_secs(), crashed);
                     self.report(saved);
                 }
                 let message = if stopped {
@@ -1662,10 +1834,10 @@ impl Launcher {
                 if let Some(console) = self.consoles.get(id) {
                     console.push(&message, crashed);
                 }
-                if crashed {
+                if let Some(findings) = findings {
                     // 主动停止和正常退出不会进入诊断。退出后命令启动前，日志仍只属于这次运行。
                     self.restore_launcher();
-                    self.diagnose_game(&play.item, status.code(), options);
+                    self.diagnose_game(&play.item, status, options, findings);
                 }
                 if crashed && options.crash_console {
                     self.open_console(id);
@@ -1674,18 +1846,49 @@ impl Launcher {
                     self.log_view = None;
                 }
                 play.quit = !crashed && options.quit_launcher;
-                if !options.post_exit.trim().is_empty() {
+                // 正常退出时继续持有运行锁，避免新进程写入备份中的存档。
+                let backup = !stopped && !crashed && self.lib.backup_enabled(Trigger::Exit);
+                let run_command = !options.post_exit.trim().is_empty();
+                if run_command || backup {
+                    let item = play.item.clone();
+                    let root = self.lib.root.clone();
                     play.started = None;
                     play.stop = None;
                     play.stop_state = StopState::Ready;
                     play.finishing = true;
-                    play.task = Some(Task::start(&self.ctx, "退出后命令", move |job| {
-                        commands.after_exit(job)?;
+                    let title = if backup {
+                        "游戏退出后备份"
+                    } else {
+                        "退出后命令"
+                    };
+                    play.task = Some(Task::start(&self.ctx, title, move |job| {
+                        // 脚本和备份各自运行，任一失败都要保留窗口并提示用户。
+                        let snapshot = backup.then(|| save_reason(&root, &item, "游戏退出后", job));
+                        if run_command {
+                            commands.after_exit(job)?;
+                        }
+                        snapshot.transpose()?;
                         Ok(PlayResult::Cleaned)
                     }));
                     self.runs.insert(id.to_owned(), play);
                     return;
                 }
+            }
+            Ok(PlayResult::Copy(copy)) => {
+                let scan = self.lib.scan();
+                if self.report(scan).is_some() && self.lib.instance(&copy).is_some() {
+                    self.log_view = None;
+                    self.instances_changed();
+                    self.filter.clear();
+                    self.select_instance(&copy);
+                    self.sidebar.reveal = true;
+                }
+                return;
+            }
+            Ok(PlayResult::ManageMods) => {
+                self.log_view = None;
+                self.open_mods(&play.item);
+                return;
             }
             Ok(PlayResult::Cleaned) => {}
             Err(error) => {
@@ -1703,6 +1906,9 @@ impl Launcher {
         }
         // 自动退出只发生在最后一个实例干净结束时，不能取消正在进行的安装、登录或其他实例。
         if play.quit
+            && !self.downloads_busy()
+            && !self.studio.busy()
+            && self.doctor.is_none()
             && self.runs.is_empty()
             && self.authorizing.is_none()
             && self.login.is_none()
@@ -1729,6 +1935,19 @@ impl Launcher {
 
     pub(super) fn close_request(&mut self, ctx: &Context) {
         if ctx.input(|i| i.viewport().close_requested()) {
+            // 确认仅适用于本次关闭请求。设置保存失败或被其他任务阻止后必须重新确认。
+            let updating = self.updater.take_confirmation();
+            if updating && !self.can_update_launcher() {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.warn("启动器当前正在使用，请等待任务结束后重新确认更新。");
+                return;
+            }
+            // 服务端仍需持有控制台管道，退出前保留正常停服机会。
+            if self.studio.running() {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                return;
+            }
             // 提交若已开始就只能最小化，不能让游戏脱离主进程管理。
             let committed = |p: &Play| {
                 p.task
@@ -1755,7 +1974,9 @@ impl Launcher {
                 return;
             }
             self.authorizing = None;
-            if !self.runs.is_empty()
+            if self.downloads.resolver().is_some() || self.studio.cancel_work()
+                || !self.stop_doctor()
+                || !self.runs.is_empty()
                 || self.transfer.is_some()
                 || self.settings.active()
                 || self.covers.busy()
@@ -1768,10 +1989,16 @@ impl Launcher {
                 if let Some(t) = &self.transfer {
                     t.job().cancel();
                 }
+            } else if updating && self.can_update_launcher() {
+                // 只有已完成所有保存、确定正常退出时才允许主程序交接已确认的发布包。
+                self.updater.arm();
             }
             self.login = None;
         }
         if self.closing
+            && self.downloads.resolver().is_none()
+            && !self.studio.cancel_work()
+            && self.stop_doctor()
             && self.runs.is_empty()
             && self.transfer.is_none()
             && !self.settings.active()

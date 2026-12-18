@@ -451,9 +451,10 @@ impl Quota {
 
     fn acquire(&self, job: &Job) -> Result<Option<Permit<'_>>> {
         let mut shown = 0;
-        let mut state = self.state.lock().expect("文件限流锁异常");
         loop {
+            // 进入暂停检查点前释放限流器，已经下载完的同批线程仍能归还名额。
             job.check()?;
+            let mut state = self.state.lock().expect("文件限流锁异常");
             if self.exhausted.load(Ordering::Acquire) {
                 return Ok(None);
             }
@@ -473,11 +474,12 @@ impl Quota {
                 return Ok(Some(Permit(self)));
             }
             // 等待期间不占用全局下载队列。正常完成时立即唤醒，超时后也能及时响应取消。
-            state = self
-                .available
-                .wait_timeout(state, delay)
-                .expect("等待下载限流时锁异常")
-                .0;
+            drop(
+                self.available
+                    .wait_timeout(state, delay)
+                    .expect("等待下载限流时锁异常")
+                    .0,
+            );
         }
     }
 }
@@ -782,6 +784,7 @@ pub(super) fn obtain(
     }
     let mut seen = HashMap::new();
     let mut wanted = Vec::new();
+    let mut needed = 0u64;
     job.progress("核对本地文件", 0, files.len());
     for (index, file) in files.iter().enumerate() {
         job.check()?;
@@ -797,16 +800,33 @@ pub(super) fn obtain(
         // 仅复用校验通过的本地文件，缺件留给下方的下载或手动补齐。
         let cached = job.track_file(&file.name, file.size, FileAction::Reuse);
         if !files::matches(&path, file.size, &file.sha1, job)? {
+            // 仅预估下载剩余量。真正写入前仍会锁定并复核断点，整件重取将重新检查空间。
+            let partial = path.with_extension("part");
+            let offset = if files::exists(&partial, false)? {
+                std::fs::symlink_metadata(partial)?.len()
+            } else {
+                0
+            };
+            needed = needed.saturating_add(file.size.saturating_sub(offset));
             wanted.push(file);
         } else {
             cached.finish();
         }
         job.progress("核对本地文件", index + 1, files.len());
     }
+    // 下载和手动补齐共用缓存，计入去重后仍缺失的文件。
+    crate::io::space::require(root, needed)?;
     let pending = download(root, &wanted, options.match_modrinth, job)?;
     if !pending.is_empty() {
         // 无直连地址时可能没有任何下载任务，弹窗前也需响应用户刚发出的取消。
         job.check()?;
+        // 手动补齐按整份文件复制，需要独立于现有断点的临时空间。
+        crate::io::space::require(
+            root,
+            pending
+                .iter()
+                .fold(0u64, |n, file| n.saturating_add(file.size)),
+        )?;
         manual(root, &pending, options, prompt, job)?;
     }
     job.check()

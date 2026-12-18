@@ -3,6 +3,7 @@ use crate::locale::tr;
 #[cfg(windows)]
 mod fonts;
 mod icons;
+pub(crate) mod theme;
 pub mod liquid;
 use egui::{
     epaint::{
@@ -366,7 +367,7 @@ pub fn portrait(ui: &Ui, area: Rect, uuid: &str) {
 /// 首页、登录页和默认实例封面共用同一套构图和渐变，避免窗口缩放时画面偏移。
 pub fn scene(ui: &Ui, key: &str, area: Rect) {
     // 使用原图和原构图锚点，窗口越窄越优先保留右侧的主体。裁剪只改变纹理坐标。
-    let texture = scenery(ui, key);
+    let texture = theme::background(ui, key);
     let size = texture.size_vec2();
     let scale = (area.width() / size.x).max(area.height() / size.y);
     let span = area.size() / scale / size;
@@ -400,6 +401,7 @@ pub fn scenery(ui: &Ui, key: &str) -> TextureHandle {
 
 /// 本地照片与内置插画使用相同的标题对比度，覆盖层只绘制少量顶点。
 pub fn panorama_shade(ui: &Ui, area: Rect) {
+    theme::shade(ui, area);
     // 三组渐变分别保护标题、窗口栏和画布接缝，不遮暗右侧灯光和天空。
     let shade = |vertical: bool, a: f32, b: f32, col: [u8; 3], alpha: u8, beta: u8| {
         let mut mesh = Mesh::default();

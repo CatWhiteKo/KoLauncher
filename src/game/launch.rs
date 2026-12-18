@@ -336,6 +336,7 @@ pub fn launch<'a>(
     jvm: &'a [String],
     options: &'a Global,
     commands: &mut Commands,
+    destination: Option<[String;2]>,
     job: &Job,
     console: &Console,
 ) -> Result<GameProcess<'a>> {
@@ -425,6 +426,11 @@ pub fn launch<'a>(
         options.legacy_online,
     )?);
     args.extend(parts.game);
+    // 仅接收已核验的 Quick Play 选项和一个独立值，禁止叠加加载器自带的另一目标。
+    if let Some([key,value])=destination {
+        ensure!(matches!(key.as_str(),"--quickPlaySingleplayer"|"--quickPlayMultiplayer") && !args.iter().any(|a|a.starts_with("--quickPlay") || a=="--server"),"快速进入参数冲突。");
+        args.extend([key,value]);
+    }
     // MMC 不展开条件分辨率模板。固定追加一次受类型约束的数值，最大化交给真实窗口处理。
     // 这样保留还原后的窗口大小，也不会把桌面最大化误作全屏独占。
     ensure!(

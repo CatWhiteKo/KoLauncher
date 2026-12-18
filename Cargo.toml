@@ -77,7 +77,7 @@ winreg = "0.56"
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 egui-winit = { version = "0.33.3", default-features = false, features = ["clipboard", "links"] }
 # RtlGetVersion 提供内核构建号，用于清单中的 os.version 和 os.versionRange。
-windows-sys = { version = "0.61", features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Memory", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_WindowsProgramming", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_LibraryLoader"] }
+windows-sys = { version = "0.61", features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Memory", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Pipes", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_WindowsProgramming", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_LibraryLoader"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

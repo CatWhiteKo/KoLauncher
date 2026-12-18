@@ -73,7 +73,7 @@ impl Launcher {
         }
         line(
             ui,
-            rect(x + 56., y, 125., 52.),
+            rect(x + 56., y, 105., 52.),
             if center {
                 tr("账号中心")
             } else {
@@ -117,15 +117,23 @@ impl Launcher {
         if self.login.is_some() || center {
             return;
         }
+        // 下载中心始终可达，缩短标题预留区，运行入口在窄窗口仅保留图标。
+        let active = self.downloads.pending() || self.transfer.is_some();
+        if btn(ui, rect(x+162.,y+9.,34.,34.), "download", "",
+            if crate::locale::english(){"Download center"}else{"下载任务中心"},
+            if active {Tone::Active}else{Tone::Tab}).clicked(){
+            self.downloads.open=true;
+            self.ctx.request_repaint();
+        }
         // 标题右侧与居中导航之间单独保留运行入口，不挤占昵称与窗口控制区。
         if self.runs.is_empty() {
             self.running_open = false;
         } else {
-            let space = body.center().x - 116. - (x + 184.);
+            let space = body.center().x - 116. - (x + 200.);
             let count = self.runs.len().to_string();
             if btn(
                 ui,
-                rect(x + 184., y + 9., space.clamp(34., 76.), 34.),
+                rect(x + 200., y + 9., space.clamp(34., 76.), 34.),
                 "screen",
                 if space >= 64. { &count } else { "" },
                 tr("运行中的实例"),
@@ -404,6 +412,8 @@ impl Launcher {
             let progress = job.snapshot();
             let phase = if job.cancelled() {
                 tr("正在取消")
+            } else if job.paused() {
+                if crate::locale::english(){"Paused"}else{"已暂停"}
             } else {
                 &progress.phase
             };

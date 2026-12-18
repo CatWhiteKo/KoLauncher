@@ -1,4 +1,4 @@
-//! 仅读取模组描述中的依赖声明，用于本地诊断。声明不作为安装来源，也不决定下载或删除操作。
+//! 本地声明用于诊断及核对下载候选的 ID 与版本，不能直接决定远端项目、URL 或安装路径。
 use super::label;
 use crate::{
     job::Job,
@@ -11,16 +11,16 @@ use std::{collections::HashMap, sync::Arc};
 #[derive(Default)]
 pub(in crate::packs) struct Declarations {
     // 同一个 Forge 归档可包含多个模组，Fabric / Quilt 还可声明替代其他组件的别名。
-    providers: Vec<(String, String, bool)>,
-    rules: Vec<Rule>,
-    server: bool,
+    pub(in crate::packs) providers: Vec<(String, String, bool)>,
+    pub(in crate::packs) rules: Vec<Rule>,
+    pub(in crate::packs) server: bool,
 }
 
-struct Rule {
-    id: String,
-    range: Value,
-    conflict: bool,
-    optional: bool,
+pub(in crate::packs) struct Rule {
+    pub(in crate::packs) id: String,
+    pub(in crate::packs) range: Value,
+    pub(in crate::packs) conflict: bool,
+    pub(in crate::packs) optional: bool,
     maven: bool,
 }
 
@@ -41,7 +41,7 @@ fn ranges(value: &Value) -> Option<Value> {
 }
 
 impl Declarations {
-    pub(super) fn json(root: &Value, quilt: bool, version: &str) -> Self {
+    pub(in crate::packs) fn json(root: &Value, quilt: bool, version: &str) -> Self {
         let mut data = Self {
             server: root["environment"] == "server",
             ..Default::default()
@@ -212,6 +212,15 @@ struct Provider {
 }
 
 impl Rule {
+    // 诊断、依赖补齐共用版本比较。未知结果不能用来批准安装。
+    pub(in crate::packs) fn matches(&self, version: &str) -> Option<bool> {
+        if self.maven {
+            self.range.as_str().and_then(|r| maven_matches(r, version))
+        } else {
+            fabric_range::matches(&self.range, version)
+        }
+    }
+
     fn inspect(&self, provider: Option<&Provider>, enabled: bool) -> (bool, String) {
         let range = match &self.range {
             Value::String(v) => v.clone(),
@@ -247,11 +256,7 @@ impl Rule {
                 format!("{title}   ·   {detail}"),
             );
         };
-        let matched = if self.maven {
-            self.range.as_str().and_then(|r| maven_matches(r, version))
-        } else {
-            fabric_range::matches(&self.range, version)
-        };
+        let matched = self.matches(version);
         let issue = matched == Some(self.conflict);
         let note = match matched {
             None => "范围待核实",

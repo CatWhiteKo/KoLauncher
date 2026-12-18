@@ -1,8 +1,12 @@
 //! 世界和服务器使用游戏原本的数据文件，不在启动器配置中维护第二份列表。
-mod archive;
+pub(super) mod archive;
 mod nbt;
 mod servers;
+mod quick;
+pub(crate) use quick::Quick;
+use crate::locale::tr;
 mod worlds;
+pub(crate) use worlds::downgrade_risks;
 
 use super::widgets;
 use crate::{
@@ -21,6 +25,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// 跨设备同步只接受可读取的世界，复用同一套 NBT 解码与解压上限。
+pub(super) fn validate_world(path: &Path) -> Result<()> {
+    worlds::metadata(path).map(|_| ())
+}
+
 /// 两页各自持有查询、滚动位置和后台任务，不跨实例复用选择或图标。
 #[derive(Default)]
 pub(super) struct Saves {
@@ -29,6 +38,8 @@ pub(super) struct Saves {
 }
 
 impl Saves {
+    // 设置窗口完成本帧编辑后，主窗口接收一次性的目标并负责完整启动流程。
+    pub(super) fn take_quick(&mut self)->Option<Quick>{self.worlds.quick.take().or_else(||self.servers.quick.take())}
     pub(super) fn worlds(
         &mut self,
         ui: &mut Ui,
@@ -50,14 +61,14 @@ impl Saves {
 }
 
 /// 读写前重新核对打开时的实例身份，在整个操作内持有上级目录句柄。
-fn guard(item: &Instance) -> Result<(fs::File, fs::File, fs::File)> {
+pub(super) fn guard(item: &Instance) -> Result<(fs::File, fs::File, fs::File)> {
     let (base, instance) = item.cover_guard()?;
     let (game, _) = identify_directory(&item.game_dir())?;
     Ok((base, instance, game))
 }
 
 /// 缺失可以是首次运行，拒绝把符号链接、无权限或损坏的文件视为新数据。
-fn exists(path: &Path, dir: bool) -> Result<bool> {
+pub(super) fn exists(path: &Path, dir: bool) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             ensure!(

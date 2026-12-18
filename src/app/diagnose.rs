@@ -1,16 +1,23 @@
-//! 只分析当前游戏进程已脱敏的缓冲区，不读取其他实例的日志，也不上传或额外保存崩溃信息。
+//! 只分析当前实例本次运行的脱敏日志，不上传或额外保存崩溃信息。
+mod inventory;
+mod run;
 use super::*;
 use crate::{
     locale::{english, tr},
     settings::Page as SettingsPage,
 };
+pub(super) use inventory::Inventory;
+pub(super) use run::{Findings, Run};
 
-// 只保留规则类型、实例身份、退出状态和命中行号。日志本身继续由原有的有界控制台管理。
+// 只保留规则类型、实例身份、退出状态和一条脱敏证据，原始日志始终留在游戏目录。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Cause {
     Heap,
     Reservation,
     NativeMemory,
+    Native,
+    #[cfg(unix)]
+    Terminated,
     Java,
     Jvm,
     Dependency,
@@ -27,7 +34,8 @@ pub(super) struct Report {
     item: Instance,
     status: String,
     cause: Cause,
-    evidence: Option<u64>,
+    evidence: Option<(String, String)>,
+    changes: Vec<String>,
     // 只在确实使用了外部库时记住当时的选项，应用修复前与当前值再次核对。
     custom_glfw: Option<crate::global::NativeLib>,
 }
@@ -55,6 +63,8 @@ fn classify(
             Cause::Reservation
         } else if has(&[
             "native memory allocation (malloc) failed",
+            "native memory allocation (mmap) failed",
+            "insufficient memory for the java runtime environment to continue",
             "unable to create native thread",
             "outofmemoryerror: direct buffer memory",
             "outofmemoryerror: metaspace",
@@ -119,6 +129,13 @@ fn classify(
             Cause::Files
         } else {
             if has(&[
+                "exception_access_violation (0xc0000005)",
+                "a fatal error has been detected by the java runtime environment",
+                "sigsegv (0xb)",
+                "sigbus (0x",
+            ]) {
+                secondary.get_or_insert((Cause::Native, Some(number)));
+            } else if has(&[
                 "mixin apply failed",
                 "mixintransformererror",
                 "mixin injection failed",
@@ -161,6 +178,21 @@ impl Cause {
                     "Free up system memory and check thread, metaspace and direct memory limits.",
                 ),
             ),
+            Self::Native => (
+                text("JVM 或本机库异常", "JVM or native library crash"),
+                text(
+                    "在其他日志中检查 hs_err_pid 的 Problematic frame。若指向显卡驱动，请更新驱动。若指向 Java，请换用匹配的运行时，避免从不明来源下载单独的动态库。",
+                    "Check the Problematic frame in hs_err_pid under Other logs. Update the graphics driver or switch to a compatible Java runtime as indicated. Avoid untrusted libraries.",
+                ),
+            ),
+            #[cfg(unix)]
+            Self::Terminated => (
+                text("游戏进程被终止", "Game process terminated"),
+                text(
+                    "检查系统日志、资源限制和外部进程管理工具。仅凭终止信号无法确认是否内存不足。",
+                    "Check system logs, resource limits and external process managers. The signal alone does not confirm a memory shortage.",
+                ),
+            ),
             Self::Java => (
                 text(
                     "Java 无法加载此字节码版本",
@@ -188,15 +220,15 @@ impl Cause {
             Self::Dependency => (
                 text("模组依赖不满足", "Unsatisfied mod dependency"),
                 text(
-                    "检查缺失或被禁用的依赖，核对 Minecraft 和加载器版本。",
-                    "Check for missing or disabled dependencies and verify Minecraft and loader versions.",
+                    "核对 Minecraft 和加载器版本，在模组管理中用扳手工具检查缺失的依赖。安装前请核对来源和版本。",
+                    "Check Minecraft and loader versions. Use the wrench in Mods to check missing dependencies and verify their source and version before installing.",
                 ),
             ),
             Self::Mixin => (
                 text("模组注入失败", "Mixin application failed"),
                 text(
-                    "查看日志中的 Mixin 名称，检查关联模组和加载器的版本。可逐个停用近期新增的模组排查。",
-                    "Find the mixin name in the log, verify the related mods and loader, and check recent changes one at a time.",
+                    "核对日志中 Mixin 所属模组和加载器的版本。可在模组管理中用扳手工具创建副本，二分排查冲突。",
+                    "Check the mod providing this mixin and the loader version. Use the wrench in Mods to isolate conflicts on a separate copy.",
                 ),
             ),
             Self::Driver => (
@@ -245,24 +277,31 @@ impl Launcher {
     pub(super) fn diagnose_game(
         &mut self,
         item: &Instance,
-        code: Option<i32>,
+        status: std::process::ExitStatus,
         options: &crate::global::Global,
+        findings: Findings,
     ) {
-        let lines = self
-            .consoles
-            .get(&item.id)
-            .map(game::Console::lines)
-            .unwrap_or_default();
-        let (cause, evidence) = classify(lines.into_iter());
-        let status = match code {
+        let Findings {
+            cause,
+            evidence,
+            changes,
+        } = findings;
+        let status = match status.code() {
+            #[cfg(windows)]
+            Some(code) if code < -1 => format!(
+                "{} {code} (0x{:08X})",
+                text("退出码", "Exit code"),
+                code as u32
+            ),
             Some(code) => format!("{} {code}", text("退出码", "Exit code")),
-            None => text("进程异常终止", "Process terminated").to_owned(),
+            None => status.to_string(),
         };
         self.diagnoses.push_back(Report {
             item: item.clone(),
             status,
             cause,
             evidence,
+            changes,
             custom_glfw: (cause == Cause::Glfw && options.glfw.enabled)
                 .then(|| options.glfw.clone()),
         });
@@ -298,49 +337,72 @@ impl Launcher {
             }
             Cause::Glfw => Some(("gear", tr("游戏"), Some(SettingsPage::Game))),
             Cause::Files => Some(("repair", tr("校验并修复"), None)),
-            Cause::Unknown => Some(("log", tr("其他日志"), Some(SettingsPage::Logs))),
+            Cause::Unknown if !report.changes.is_empty() => {
+                Some(("mods", tr("模组管理"), Some(SettingsPage::Mods)))
+            }
+            Cause::Unknown | Cause::Native => {
+                Some(("log", tr("其他日志"), Some(SettingsPage::Logs)))
+            }
             _ => None,
         };
         let dialog = dialogs::modal("game-diagnosis").show(ctx, |ui| {
-            ui.set_width(484.);
+            ui.set_width(484f32.min((ctx.content_rect().width() - 52.).max(250.)));
             dialogs::heading(ui, "notice", title, AMBER);
             let info = format!("{}   ·   {}", item.label(), report.status);
             ui.add(Label::new(RichText::new(&info).color(MUTED)).truncate())
                 .on_hover_text(info);
             ui.add_space(6.);
             ui.add(Label::new(advice).wrap());
-            // 只展示被命中的已脱敏输出，限制高度，避免超长异常占据整个界面。
-            if current
-                && let Some(number) = report.evidence
-                && let Some(console) = self.consoles.get(&item.id)
-                && let Some((_, _, line)) = console.lines().into_iter().find(|row| row.0 == number)
-            {
+            // 只展示本次命中的脱敏输出，不按行号查询之后可能已替换的控制台。
+            if report.evidence.is_some() || !report.changes.is_empty() {
                 ui.add_space(4.);
                 ScrollArea::vertical()
-                    .id_salt("evidence")
-                    .max_height(92.)
+                    .id_salt(("evidence", &item.uuid))
+                    .max_height((ctx.content_rect().height() * 0.32).min(192.))
                     .show(ui, |ui| {
-                        ui.add(
-                            Label::new(RichText::new(line.as_ref()).color(MUTED))
-                                .wrap()
-                                .selectable(true),
-                        );
+                        if let Some((source, line)) = &report.evidence {
+                            ui.label(RichText::new(source).strong());
+                            ui.add(
+                                Label::new(RichText::new(line).color(MUTED))
+                                    .wrap()
+                                    .selectable(true),
+                            );
+                        }
+                        if !report.changes.is_empty() {
+                            ui.add_space(4.);
+                            ui.label(
+                                RichText::new(text(
+                                    "与上次启动相比 · 仅供排查",
+                                    "Changes since last launch · possible leads",
+                                ))
+                                .strong(),
+                            );
+                            for change in &report.changes {
+                                ui.add(Label::new(RichText::new(change).color(MUTED)).truncate())
+                                    .on_hover_text(change);
+                            }
+                        }
                     });
             }
             ui.add_space(10.);
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if let Some((icon, label, page)) = action {
-                    let enabled = current
-                        && (page.is_some()
-                            || (!self.instance_busy(item)
-                                && (report.cause != Cause::Files || self.can_repair(item))));
-                    ui.add_enabled_ui(enabled, |ui| fix = button(ui, icon, label, true).clicked());
-                }
-                if current && self.consoles.contains_key(&item.id) {
-                    log = button(ui, "terminal", tr("实时日志"), action.is_none()).clicked();
-                }
-                close = button(ui, "", tr("关闭"), false).clicked();
-            });
+            ui.with_layout(
+                Layout::right_to_left(Align::Center).with_main_wrap(true),
+                |ui| {
+                    if let Some((icon, label, page)) = action {
+                        let enabled = current
+                            && (page.is_some()
+                                || (!self.instance_busy(item)
+                                    && (report.cause != Cause::Files || self.can_repair(item))));
+                        ui.add_enabled_ui(enabled, |ui| {
+                            fix = button(ui, icon, label, true).clicked()
+                        });
+                    }
+                    if current && self.consoles.contains_key(&item.id) {
+                        log = icon(ui, "terminal", tr("实时日志")).clicked();
+                    }
+                    close = icon(ui, "close", tr("关闭")).clicked();
+                },
+            );
         });
         if close || dialog.should_close() || log || fix {
             let Some(report) = self.diagnoses.pop_front() else {

@@ -12,7 +12,7 @@ use std::{
     process::{Child, Command, ExitStatus},
     sync::{Arc, LazyLock, Mutex, mpsc::Receiver},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 // 分别限制行数、文本总大小与单条未完成的原始输入，避免大量短行或永远不换行的输出占满内存。
@@ -29,6 +29,8 @@ struct History {
     lines: VecDeque<Line>,
     bytes: usize,
     sequence: u64,
+    // 每次启动独享采样快照，界面只读数值，无须重新打开进程。
+    usage: Option<(Option<f64>, u64)>,
 }
 
 /// 仅同一次启动的前台与后台持有同一缓冲区。下一次启动由调用方创建新实例。
@@ -36,6 +38,10 @@ struct History {
 pub struct Console(Arc<Mutex<History>>);
 
 impl Console {
+    pub(crate) fn usage(&self) -> Option<(Option<f64>, u64)> {
+        self.0.lock().expect("日志缓冲区锁异常").usage
+    }
+
     /// 启动器的阶段和错误信息也经过脱敏。每行独立分配序号，便于界面按位置增量滚动。
     pub fn push(&self, line: &str, error: bool) {
         for part in line.split(['\r', '\n']) {
@@ -323,6 +329,8 @@ pub enum Stop {
 /// 过滤器只借用当前启动任务中的凭据，不能被界面快照或其他实例持有。
 pub struct GameProcess<'a> {
     child: Child,
+    // 日志的文件时间使用系统时钟，不能拿用于结算游戏时长的 Instant 对比。
+    pub(crate) spawned_at: SystemTime,
     wrapped: bool,
     window: Option<GameWindow>,
     streams: [Stream; 2],
@@ -331,6 +339,16 @@ pub struct GameProcess<'a> {
 }
 
 impl<'a> GameProcess<'a> {
+    /// 只有直属 Java 的编号才能用于查找本轮 hs_err_pid 日志，不猜测包装器启动的子进程。
+    pub(crate) fn java_pid(&self) -> Option<u32> {
+        (!self.wrapped).then(|| self.child.id())
+    }
+
+    /// 磁盘诊断和控制台使用同一套脱敏规则与本轮信息，凭据始终留在等待进程的线程内。
+    pub(crate) fn diagnostic_line(&self, target: &Console, line: &str) {
+        target.record(line, false, &self.secrets);
+    }
+
     pub(super) fn spawn(
         mut command: Command,
         player: &'a Player,
@@ -379,6 +397,7 @@ impl<'a> GameProcess<'a> {
         // 只有真正创建 Java 进程才进入不可取消阶段。不打印 Command 或其参数。
         job.commit()?;
         job.progress("正在启动", 0, 0);
+        let spawned_at = SystemTime::now();
         let child = command.stdout(out).stderr(err).spawn().context(
             if options.wrapper.trim().is_empty() {
                 "无法运行 Java，请检查所选运行时。"
@@ -398,6 +417,7 @@ impl<'a> GameProcess<'a> {
             });
         Ok(Self {
             child,
+            spawned_at,
             wrapped: !options.wrapper.trim().is_empty(),
             window,
             streams: [stdout, stderr],
@@ -418,6 +438,8 @@ impl<'a> GameProcess<'a> {
         // 在游戏窗口创建前点击停止时短暂重试。窗口收到消息后只等进程退出，不重复打断存档。
         let mut deadline = None;
         let mut retry = None;
+        // 与管道共用等待线程，只有直属 Java 才能可靠地归属到当前实例。
+        let mut monitor = super::performance::Monitor::default();
         let mut stopped = false;
         loop {
             // 先确认子进程还在运行。即使两条日志管道已关闭，也不能阻塞在 Child::wait 上漏掉停止请求。
@@ -431,6 +453,9 @@ impl<'a> GameProcess<'a> {
             }
             if exited.is_none() {
                 let now = Instant::now();
+                if !self.wrapped && let Some(usage) = monitor.tick(&self.child, now) {
+                    self.console.0.lock().expect("日志缓冲区锁异常").usage = usage;
+                }
                 match requests.try_recv() {
                     Ok(Stop::Close) => {
                         deadline = Some(now + Duration::from_secs(10));

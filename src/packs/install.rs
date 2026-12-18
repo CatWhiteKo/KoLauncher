@@ -412,6 +412,8 @@ impl Installer<'_> {
 
     fn bundle(&self, content: &Content) -> Result<()> {
         validate(content)?;
+        // 安装副本与下载缓存各自占用磁盘，先检查实例的已知总大小。
+        crate::io::space::require(self.game, content.files.iter().map(|file| file.size).sum())?;
         let source = self.plan.source.context("缺少整合包平台。")?;
         let mut unique = HashSet::new();
         let mut queue = Vec::new();
@@ -1010,6 +1012,24 @@ impl Installer<'_> {
         } else {
             None
         };
+        // 只为实际发布的模组建历史，复用的依赖不重复记为新增。
+        let mut journal = Vec::new();
+        if self.plan.kind == Kind::Mod {
+            for (relative, _, _) in &resources.pending {
+                let Some(name) = relative.strip_prefix("mods/") else {
+                    continue;
+                };
+                let next =
+                    managed::history::Version::read(name, &self.game.join(relative), self.job)?;
+                let old = self
+                    .replacement
+                    .as_ref()
+                    .filter(|r| &r.next == relative)
+                    .map(|r| managed::history::capture(self.root, target, r.item, self.job, true))
+                    .transpose()?;
+                journal.push((old, next));
+            }
+        }
         // 所有字节都已在同一文件系统准备好。在第一项写入前关闭取消；IO 失败仍会回退本轮操作。
         self.job.commit()?;
         let commit = (|| -> Result<()> {
@@ -1096,6 +1116,15 @@ impl Installer<'_> {
         if let Some(runtime) = runtime {
             let _path = runtime.keep();
         }
+        for (old, next) in journal {
+            managed::history::record(
+                self.root,
+                &target.path,
+                if old.is_some() { "更新" } else { "安装" },
+                old,
+                Some(next),
+            );
+        }
         Ok(target.path.clone())
     }
 }
@@ -1175,7 +1204,7 @@ struct Change {
 }
 
 #[derive(Default)]
-struct Changes {
+pub(super) struct Changes {
     files: Vec<Change>,
     folders: Vec<PathBuf>,
 }
@@ -1209,7 +1238,7 @@ pub(crate) fn publish_initial_runtime(
 }
 
 impl Changes {
-    fn hold(
+    pub(super) fn hold(
         &mut self,
         source: PathBuf,
         destination: PathBuf,
@@ -1253,7 +1282,7 @@ impl Changes {
         files::target(root, relative, false)
     }
 
-    fn publish(
+    pub(super) fn publish(
         &mut self,
         source: PathBuf,
         destination: PathBuf,
@@ -1283,7 +1312,7 @@ impl Changes {
         Ok(())
     }
 
-    fn restore(self) -> Result<()> {
+    pub(super) fn restore(self) -> Result<()> {
         // 即使某项还原遇到文件占用，也要继续撤回其他项，最后合并报告未恢复的内容。
         let mut failures = Vec::new();
         for change in self.files.into_iter().rev() {
@@ -1345,6 +1374,8 @@ fn download(
     if items.is_empty() {
         return Ok(());
     }
+    // 已复用的本地模组不在写入队列，更新时只核算此次暂存容量。
+    crate::io::space::require(game, items.iter().map(|item| item.file.size).sum())?;
     let total = items.len();
     job.progress(phase, 0, total);
     let done = Mutex::new(0);

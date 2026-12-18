@@ -17,7 +17,7 @@ fn endpoint(id: Uuid) -> PathBuf {
     Path::new("/tmp").join(format!("kolauncher-{}", id.simple()))
 }
 
-pub(crate) fn wake(root: &Path) -> bool {
+pub(crate) fn wake(root: &Path, instance: Option<Uuid>) -> bool {
     let Ok(bytes) = io::read_limited(&root.join("launcher.lock"), 16) else {
         return false;
     };
@@ -28,7 +28,11 @@ pub(crate) fn wake(root: &Path) -> bool {
     UnixDatagram::unbound()
         .and_then(|socket| {
             socket.set_nonblocking(true)?;
-            socket.send_to(b"show", endpoint(id).join("notify"))
+            let data: &[u8] = match &instance {
+                Some(uuid) => uuid.as_bytes(),
+                None => b"show",
+            };
+            socket.send_to(data, endpoint(id).join("notify"))
         })
         .is_ok()
 }
@@ -60,10 +64,16 @@ impl Listener {
         let handle = thread::Builder::new()
             .name("launcher-wake".to_owned())
             .spawn(move || {
-                let mut data = [0u8; 8];
+                // 多留一个字节识别超长报文，防止截断后被当成有效 UUID。
+                let mut data = [0u8; 17];
                 loop {
                     match socket.recv(&mut data) {
-                        Ok(4) if &data[..4] == b"show" => {
+                        Ok(n)
+                            if (n == 4 && &data[..4] == b"show")
+                                || (n == 16
+                                    && Uuid::from_slice(&data[..n])
+                                        .is_ok_and(crate::shortcut::request)) =>
+                        {
                             // 通过 egui 的唤醒回调安排主线程更新，无需后台线程直接操作窗口。
                             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));

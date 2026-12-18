@@ -5,6 +5,7 @@ use super::{
     tasks::{Batch, ModChange},
 };
 use crate::locale::tr;
+mod timeline;
 use packs::{managed::Item, updates::Available};
 
 #[derive(Default)]
@@ -26,6 +27,7 @@ pub(crate) struct List {
     batch: Option<Task<()>>,
     results: Option<Receiver<(String, Result<bool, String>)>>,
     dialog: Option<Dialog>,
+    timeline: Option<timeline::Panel>,
 }
 
 struct Dialog {
@@ -277,6 +279,7 @@ impl List {
         self.batch = None;
         self.results = None;
         self.dialog = None;
+        self.timeline = None;
     }
 
     pub(crate) fn reload(&mut self, ctx: &Context, root: &Path, instance: &Instance) {
@@ -373,12 +376,12 @@ impl List {
         // 顶栏固定宽度，异步返回的计数不会推动搜索框或工具按钮。
         let show_updates = newer > 0 || self.tab == 5 || self.batch.is_some();
         let tabs = if show_updates { 6 } else { 5 };
-        let split = right - x < tabs as f32 * 82. + 387.;
+        let split = right - x < tabs as f32 * 82. + 475.;
         let y = top + if split { 43. } else { 0. };
         let width = if split {
             ((right - x - 8.) / tabs as f32).min(125.)
         } else {
-            ((right - x - 402.) / tabs as f32).clamp(82., 106.)
+            ((right - x - 490.) / tabs as f32).clamp(82., 106.)
         };
         let end = x + tabs as f32 * width + 8.;
         ui.painter()
@@ -416,12 +419,52 @@ impl List {
         let search_left = if split { x } else { end + 10. };
         self.reset |= search(
             ui,
-            rect(search_left, y, right - search_left - 204., 36.),
+            rect(search_left, y, (right - search_left - 292.).max(36.), 36.),
             "local-mods",
             &mut self.filter,
             tr("模组、文件名或版本"),
         )
         .changed();
+        // 共用一个扳手入口，补齐依赖或在单独副本二分排错，窄窗口跟随搜索栏换行。
+        let history = rect(right - 282., y, 36., 36.);
+        if btn(
+            ui,
+            history,
+            "history",
+            "",
+            if crate::locale::english() {
+                "Mod history"
+            } else {
+                "模组变更历史"
+            },
+            Tone::Plain,
+        )
+        .clicked()
+        {
+            self.timeline = Some(timeline::Panel::new(app, instance));
+        }
+        let tools = rect(right - 238., y, 36., 36.);
+        let mut controls = ui.new_child(UiBuilder::new().max_rect(tools));
+        if busy
+            || active == 0
+            || self.batch.is_some()
+            || app.doctor.is_some()
+            || instance.loader.is_empty()
+        {
+            controls.disable();
+        }
+        if btn(
+            &controls,
+            tools,
+            "repair",
+            "",
+            tr("补齐依赖与二分排错"),
+            Tone::Plain,
+        )
+        .clicked()
+        {
+            app.open_doctor(instance, &self.items);
+        }
         let check = rect(right - 194., y, 106., 36.);
         if let Some(task) = &self.batch {
             let progress = task.job.snapshot();
@@ -919,7 +962,7 @@ impl Launcher {
     pub(super) fn mod_dialog_active(&self) -> bool {
         self.mods
             .as_ref()
-            .is_some_and(|w| w.installed.dialog.is_some())
+            .is_some_and(|w| w.installed.dialog.is_some() || w.installed.timeline.is_some())
     }
 
     pub(super) fn mod_dialog(&mut self, ctx: &Context) {
@@ -932,6 +975,12 @@ impl Launcher {
 
     /// 操作确认与更新候选绑定最初点击时的列表，不能误写主窗口当前选中的另一实例。
     pub(crate) fn mod_dialog_for(&mut self, ctx: &Context, list: &mut List) {
+        if let Some(mut panel) = list.timeline.take() {
+            if !panel.show(ctx, self) {
+                list.timeline = Some(panel);
+            }
+            return;
+        }
         let Some(mut d) = list.dialog.take() else {
             return;
         };
@@ -1010,6 +1059,7 @@ impl Launcher {
             ui.add_space(8.);
             match &d.action {
                 Action::Relations => {
+                    timeline::graph(ui, &d.item, &list.items);
                     // 不解包内嵌 JAR，不执行加载器代码；未知关系不得被描述成已验证兼容。
                     if d.item.relations.is_empty() {
                         ui.colored_label(MUTED, tr("没有可识别的依赖声明。"));

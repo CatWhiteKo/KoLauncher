@@ -419,6 +419,7 @@ async fn official_installer(
         address,
         64 * 1024 * 1024,
         job.tracks_install().then_some(&progress),
+        Some((job, &expected, false)),
     )
     .await?;
     ensure!(

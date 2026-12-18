@@ -52,7 +52,7 @@ pub(super) async fn installer(
     );
     job.check()?;
     let file = job.track_file(name, size, FileAction::Download);
-    let bytes = download::neo_maven(client, address, size, sha1, Some(&file)).await?;
+    let bytes = download::neo_maven(client, address, size, sha1, Some(&file), job).await?;
     file.received(size);
     file.finish();
     Ok(bytes)
@@ -118,7 +118,7 @@ async fn prepare_one(
         }
     }
     let file = job.track_file(&lib.path, lib.size, FileAction::Download);
-    match download::neo_maven(client, lib.url, lib.size, lib.sha1, Some(&file)).await {
+    match download::neo_maven(client, lib.url, lib.size, lib.sha1, Some(&file), job).await {
         Ok(data) => {
             job.check()?;
             write_atomic(&target, &data)?;

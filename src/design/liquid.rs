@@ -16,6 +16,8 @@ struct Tween {
 
 #[derive(Clone, Default)]
 struct State {
+    // 每帧只读取一次辅助功能开关，避免每个按钮都重复访问上下文。
+    still: bool,
     now: f64,
     frame: u64,
     moving: bool,
@@ -34,9 +36,11 @@ pub(super) fn install(ctx: &Context) {
     ctx.on_begin_pass(
         "动效时钟",
         Arc::new(|ctx| {
+            let still = ctx.data(|d| d.get_temp::<bool>(Id::new("ko-still"))).unwrap_or(false);
             let frame = ctx.cumulative_frame_nr();
             let (now, dt) = ctx.input(|i| (i.time, i.stable_dt));
             state(ctx, |s| {
+                s.still = still;
                 if frame != s.frame {
                     // 只统计连续动画帧。长时间静置、切换窗口或偶发网络等待不会触发降级。
                     if (s.moving || s.waiting) && dt < 0.20 {
@@ -76,6 +80,7 @@ enum Timing {
 /// 数值只在变更时重定向，快速移入再移出可从当前位置返回，不跳到关键帧。
 fn value(ctx: &Context, id: Id, target: f32, timing: Timing) -> f32 {
     state(ctx, |s| {
+        if s.still { return target; }
         let v = s.values.entry(id).or_insert(Tween {
             from: target,
             to: target,
@@ -145,6 +150,7 @@ pub fn hover(ui: &Ui, id: Id, area: Rect, active: bool, color: Color32) {
 /// 页面内容轻柔浮现，保留完整命中区。弹窗与下拉框由各自图层负责过渡。
 pub fn arrival(ctx: &Context, slot: Id, key: Id) -> f32 {
     state(ctx, |s| {
+        if s.still { return 1.; }
         let id = slot.with(key);
         let enter = s.values.entry(id).or_insert(Tween {
             from: 0.,
@@ -270,6 +276,7 @@ pub fn selection(ui: &Ui, id: Id, area: Rect, color: Color32) {
         return;
     }
     let body = state(ui.ctx(), |s| {
+        if s.still { return area; }
         let step = s
             .slides
             .entry(id)

@@ -1,6 +1,9 @@
 //! 项目原有的 SVG 路径。所有线条统一由 resvg 渲染，不依赖系统字体符号。
 pub(super) fn path(key: &str) -> Option<&'static str> {
     Some(match key {
+        "bell" => "M5 10a7 7 0 0 1 14 0v3l2 4H3l2-4zM10 20a2.5 2.5 0 0 0 4 0M12 2v1",
+        "pushpin" => "M10 3h11v11l-4-2-4 4 1 5L3 10l5 1 4-4zM8.5 15.5 3 21",
+        "signal" => "M3 17v3h2v-3zM8 13v7h2v-7zM13 9v11h2V9zM18 4v16h2V4z",
         // 版本锁与依赖关系使用不同轮廓，禁用态和高亮态不依赖文字标记。
         "mod-lock" => "M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3",
         "mod-unlock" => "M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0M12 14v3",

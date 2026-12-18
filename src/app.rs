@@ -7,15 +7,19 @@ mod running;
 mod dialogs;
 mod export;
 mod home;
+mod pack_check;
 mod history;
 mod install_cart;
 mod installed;
+mod mod_doctor;
 mod instances;
 mod loaders;
 mod login;
 mod mods;
+mod preflight;
 mod progress;
 mod tasks;
+mod downloads;
 mod wardrobe;
 mod window;
 
@@ -89,7 +93,9 @@ pub struct Launcher {
     runs: HashMap<String, Play>,
     // 并行运行的游戏可独立退出。按完成顺序展示诊断，保留每次崩溃的实例身份。
     diagnoses: VecDeque<diagnose::Report>,
+    checks: VecDeque<preflight::Question>,
     running_open: bool,
+    downloads: downloads::Center,
     consoles: HashMap<String, game::Console>,
     log_view: Option<instances::LogView>,
     remove: Option<instances::Removal>,
@@ -97,6 +103,7 @@ pub struct Launcher {
     export: Option<export::Draft>,
     // 文件操作绑定发起时的实例，避免切换选中项后误覆盖其他存档。
     history: Option<history::Dialog>,
+    doctor: Option<mod_doctor::Dialog>,
     // 确认差异前只保留临时目录，取消不会碰到已安装实例。
     upgrade: Option<Box<library::history::upgrade::Plan>>,
     mods: Option<mods::Workspace>,
@@ -106,6 +113,9 @@ pub struct Launcher {
     // 与玩家手动最小化分开跟踪，只有启动器自己隐藏的窗口才需要在进程结束后重新显示。
     hidden_for_games: bool,
     transfer: Option<Transfer>,
+    // 服务端与文件任务跟随启动器，关掉全局设置后仍可接收退出和发布结果。
+    pub(crate) updater: crate::settings::online::Updater,
+    pub(crate) studio: crate::settings::studio::Studio,
     settings: Settings,
     hooks: Hooks,
     events: Receiver<Prompt>,
@@ -122,6 +132,9 @@ pub struct Launcher {
 
 impl Launcher {
     pub fn new(ctx: Context, lib: Library, profile: Option<Instant>) -> Self {
+        let updater = crate::settings::online::Updater::new(&ctx, &lib);
+        let downloads = downloads::Center::open(&lib.root);
+        let studio = crate::settings::studio::Studio::new(&ctx, &lib);
         let current = lib.default_instance_id().to_owned();
         let wardrobe = wardrobe::Wardrobe::new(&ctx, &lib.root);
         let login = lib.accounts.is_empty().then(Login::default);
@@ -156,18 +169,23 @@ impl Launcher {
             authorizing: None,
             runs: HashMap::new(),
             diagnoses: VecDeque::new(),
+            checks: VecDeque::new(),
             running_open: false,
+            downloads,
             consoles: HashMap::new(),
             log_view: None,
             remove: None,
             export: None,
             history: None,
+            doctor: None,
             upgrade: None,
             mods: None,
             carts: HashMap::new(),
             minimized_for_games: false,
             hidden_for_games: false,
             transfer: None,
+            studio,
+            updater,
             settings: Settings::default(),
             hooks,
             events,
@@ -362,6 +380,11 @@ impl Launcher {
     }
 
     /// 侧栏保持打开时仍须看得到主窗口的单一任务进度和取消入口。
+    // 下载、预览与待确认升级可能继续使用缓存中的文件，直到这些流程完结才允许回收。
+    pub(crate) fn cache_busy(&self) -> bool {
+        self.downloads_busy() || self.closing
+    }
+
     pub(crate) fn has_status_bar(&self) -> bool {
         self.transfer.is_some() || self.notice.is_some() || self.preparing_game().is_some()
     }
@@ -400,6 +423,11 @@ impl Launcher {
             return;
         }
         match command {
+            Command::Quick(target)=>{
+                self.select_instance(&item.id);
+                let result=self.start_target(item,Some(target));
+                self.report(result);
+            }
             Command::Version(Action::Repair) if !self.can_repair(&item) => {
                 self.warn("请先退出使用相同版本的游戏，并等待当前安装任务完成。");
             }
@@ -451,17 +479,43 @@ impl Launcher {
         }
     }
 
+    // 更新需要独占所有写入任务，设置管理器借出期间由调用页额外复核其 active 状态。
+    pub(crate) fn can_update_launcher(&self) -> bool {
+        !self.closing && !self.downloads_busy() && self.runs.is_empty() && self.login.is_none()
+            && self.authorizing.is_none() && !self.settings.active() && !self.studio.busy()
+            && !self.covers.busy() && !self.wardrobe.writing() && self.doctor.is_none()
+    }
+
     pub(crate) fn frame(&mut self, ctx: &Context) {
         self.poll_tasks();
+        self.tick_downloads();
+        if let Some(message) = self.updater.poll() {
+            // 启动时仅提示已验证的新版本，后台检查失败留在关于页供稍后重试。
+            let duration = Duration::from_secs(8);
+            self.notice = Some((message, Instant::now() + duration));
+            ctx.request_repaint_after(duration);
+        }
+        // 工具页关闭时也要回收进程、刷新导入实例，并解除存档写入互斥。
+        match self.studio.poll(ctx, &mut self.lib) {
+            Ok(true) => self.instances_changed(),
+            Ok(false) => (),
+            Err(error) => self.warn(error),
+        }
         // 用户在更换图片后可以立即切换实例，保存结果仍由原实例接收。
         if let Err(error) = self.covers.poll(ctx) {
             self.warn(error);
         }
         // 应用内发布会同步替换列表并作废旧任务，再接收外部变动，确保本帧所有页面看到同一份数据。
-        if self.lib.poll_instances(ctx) {
+        // 切换版本可能先发布完整副本，待组件事务结束才让轮询器把副本交给其他操作。
+        if !self.transfer.as_ref().is_some_and(|t| !t.repair.is_empty()) && self.lib.poll_instances(ctx) {
             self.instances_changed();
         }
         self.poll_login();
+        // 无账号首次登录时保留指定目标，登录完成后再提交，不在登录期间更换待验证身份。
+        if self.login.is_none() && !self.closing && let Some(id)=crate::shortcut::take(){
+            let result=self.open_shortcut(id);
+            self.report(result);
+        }
         self.poll_wardrobe();
         self.close_request(ctx);
         if !self.closing {
@@ -534,6 +588,8 @@ impl Launcher {
         let mut settings = std::mem::take(&mut self.settings);
         let result = settings.show(ctx, self, busy);
         self.settings = settings;
+        // 同步页不可见时及时释放 WebDAV 的本次凭据与临时预览。
+        self.studio.finish_frame();
         self.report(result);
         if let Some((item, command)) = self.settings.command.take() {
             self.instance_command(item, command);
@@ -551,6 +607,7 @@ impl Launcher {
         {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
+        crate::settings::online::ready();
         if let Some(start) = self.profile.take() {
             eprintln!("首帧绘制 {} ms", start.elapsed().as_millis());
         }

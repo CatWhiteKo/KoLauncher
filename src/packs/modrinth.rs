@@ -466,7 +466,8 @@ fn releases(query: &Query, project: &Project, value: &Value, job: &Job) -> Resul
             project: project.id.clone(),
             data: Arc::new(
                 json!({ "files":entry["files"], "game_versions":games, "loaders":loaders,
-                "project_id":project.id, "id":version, "fileDate":entry["date_published"] }),
+                "project_id":project.id, "id":version, "fileDate":entry["date_published"],
+                "releaseType":match text(&entry["version_type"]) { "release"=>1,"beta"=>2,"alpha"=>3,_=>0 } }),
             ),
         });
     }

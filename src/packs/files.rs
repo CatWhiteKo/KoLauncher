@@ -317,7 +317,7 @@ fn verify_handle(file: &File, path: &Path) -> Result<()> {
 
 /// 同盘改名会保留文件编号和内容修改时间。回退时只接管本轮发布的原文件，
 /// 不能误把其他进程在相同位置新建、替换、编辑的文件一起移回临时目录。
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Identity {
     size: u64,
     modified: std::time::SystemTime,
@@ -349,20 +349,27 @@ pub(super) fn identity(path: &Path) -> Result<Identity> {
 
 /// 所有用于哈希、解压和复制的本地字节都从同一个已验证句柄读取。
 pub(super) fn open(path: &Path) -> Result<File> {
+    open_checked(path, false)
+}
+
+/// 只允许续传模块写已绑定摘要的下载暂存文件。打开后先核实身份和链接数，禁止打开即截断。
+pub(super) fn open_checked(path: &Path, writable: bool) -> Result<File> {
     ensure!(path.is_absolute(), "需要本机绝对文件路径。");
     let meta = fs::symlink_metadata(path).context("无法读取本地文件信息。")?;
     ensure!(ordinary(&meta, false), "本地源不是普通文件或含链接。");
     let mut options = OpenOptions::new();
-    options.read(true);
+    options.read(true).write(writable);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::{
             FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN, FILE_SHARE_READ,
         };
-        options
-            .share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN);
+        // 普通读取限制共享模式，续传需要在同一文件上另开分段游标并最终同盘改名。
+        if !writable {
+            options.share_mode(FILE_SHARE_READ);
+        }
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN);
     }
     #[cfg(unix)]
     {
@@ -389,6 +396,29 @@ pub(super) fn open(path: &Path) -> Result<File> {
         );
     }
     Ok(file)
+}
+
+/// 持有续传文件独占锁时只读元数据。保留校验过的目标身份直至发布。
+pub(super) fn verify_partial(file: &File, path: &Path) -> Result<()> {
+    let current = file.metadata()?;
+    let named = fs::symlink_metadata(path)?;
+    ensure!(
+        ordinary(&current, false) && ordinary(&named, false) && current.len() == named.len(),
+        "下载断点已被替换。"
+    );
+    #[cfg(windows)]
+    verify_handle(file, path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            current.dev() == named.dev()
+                && current.ino() == named.ino()
+                && path.canonicalize()? == path,
+            "下载断点身份已变化。"
+        );
+    }
+    Ok(())
 }
 
 /// 读取受长度约束的流。读取至真实 EOF，长度声明大于或小于实际字节数都会中止。

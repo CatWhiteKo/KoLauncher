@@ -1552,10 +1552,6 @@ impl Browser {
         };
         app.leave_transfer();
         if let Some(project) = self.project.clone() {
-            if app.transfer.is_some() {
-                app.warn("请等待当前安装任务完成。");
-                return;
-            }
             let release = self.versions.as_ref().expect("已显示的版本").items[index].clone();
             // 文件有缺失的元数据时在下载前阻止，受限但可验证的文件仍可进入手动补齐。
             if app.report(release.validate_file(&project)).is_none() {

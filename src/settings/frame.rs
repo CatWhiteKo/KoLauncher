@@ -120,8 +120,9 @@ impl Settings {
                     }
                     Page::Jvm => super::jvm::show(ui, body, &mut app.lib, dialog),
                     Page::Downloads => download_page(ui, body, &mut app.lib, dialog),
-                    Page::Launcher => launcher_page(ui, body, app, dialog),
-                    Page::About => dialog.about.show(ui, body),
+                    Page::Launcher => launcher_page(ui, body, app, dialog, self),
+                    Page::Studio => app.studio.show(ui, body, &mut app.lib, busy),
+                    Page::About => dialog.about.show(ui, body, app, self.active()),
                     _ => super::instance::show(ui, body, app, dialog, &mut self.command),
                 };
                 if let Err(error) = result
@@ -262,7 +263,8 @@ fn header(ui: &Ui, area: Rect, title: &str, lib: &Library, dialog: &mut Dialog) 
         (Page::Jvm, "memory", "内存与 JVM", 118.),
         (Page::Downloads, "download", "下载", 80.),
         (Page::Launcher, "translate", "启动器", 91.),
-        (Page::About, "shield", "关于", 80.),
+        (Page::Studio, "grid", "工具", 74.),
+        (Page::About, "shield", "关于", 74.),
     ];
     let tabs = if global {
         &entries[..]
@@ -534,6 +536,7 @@ fn launcher_page(
     area: Rect,
     app: &mut crate::app::Launcher,
     dialog: &mut Dialog,
+    settings: &mut Settings,
 ) -> Result<()> {
     let mut pane = widgets::pane(ui, area, "launcher-preferences");
     ScrollArea::vertical()
@@ -558,6 +561,98 @@ fn launcher_page(
             }
             ui.add_space(10.);
             ui.separator();
+            // 直接保存到当前便携目录，通知只含固定事件类型。
+            let enabled = app.lib.notifications();
+            let row = widgets::slot(ui, 58.);
+            let english = crate::locale::english();
+            if widgets::setting_row(
+                ui, row, "bell",
+                if english { "Desktop notifications" } else { "系统通知" },
+                if english { "Install results and game crashes" } else { "安装完成、安装失败和游戏异常退出" },
+                Some(enabled), true,
+            ) {
+                app.lib.set_notifications(!enabled)?;
+            }
+            ui.separator();
+            // 三项维护入口按需展开。进入设置本身不会扫描磁盘、运行 Java 或联网。
+            super::maintenance::show(ui, settings, dialog, app)?;
+            ui.separator();
+            // 备份中心不依赖当前选中项，实例库为空时也能从本机或外部快照重建。
+            use crate::library::backups::Trigger;
+            let en = crate::locale::english();
+            if super::about::entry(
+                ui,
+                "history",
+                if en { "Backup center" } else { "备份中心" },
+                if en {
+                    "Restore a snapshot or external backup as a new instance"
+                } else {
+                    "从本地快照或外部备份恢复为新实例"
+                },
+                "folder",
+                true,
+            ) {
+                app.open_backup_center();
+            }
+            ui.add_space(8.);
+            ui.label(
+                RichText::new(if en {
+                    "Automatic snapshots"
+                } else {
+                    "自动快照"
+                })
+                .font(face(16., true))
+                .color(TEXT),
+            );
+            ui.colored_label(
+                MUTED,
+                if en {
+                    "Each snapshot keeps a full copy. Older snapshots are retained."
+                } else {
+                    "每次保存完整实例，保留所有历史快照。"
+                },
+            );
+            for (trigger, glyph, zh, english, detail, hint) in [
+                (
+                    Trigger::Change,
+                    "history",
+                    "切换版本前",
+                    "Before a version change",
+                    "包含游戏和加载器版本",
+                    "Includes Minecraft and loader changes",
+                ),
+                (
+                    Trigger::Update,
+                    "download",
+                    "批量更新模组前",
+                    "Before bulk mod updates",
+                    "发现可用更新后备份一次",
+                    "Once per batch with available updates",
+                ),
+                (
+                    Trigger::Exit,
+                    "play",
+                    "游戏退出后",
+                    "After playing",
+                    "仅在正常退出后执行",
+                    "Only after a clean exit",
+                ),
+            ] {
+                let enabled = app.lib.backup_enabled(trigger);
+                let area = widgets::slot(ui, 58.);
+                if widgets::setting_row(
+                    ui,
+                    area,
+                    glyph,
+                    if en { english } else { zh },
+                    if en { hint } else { detail },
+                    Some(enabled),
+                    true,
+                ) {
+                    app.lib.set_backup(trigger, !enabled)?;
+                }
+            }
+            ui.separator();
             dialog.portable.show(ui, app);
             // 导入后，下次进入对应页再从配置读取草稿，防止原来的输入覆盖刚导入的设置。
             if dialog.portable.take_applied() {
@@ -572,6 +667,16 @@ fn launcher_page(
 
 /// 下载上限作用于所有来源。CurseForge 的补齐规则和下载目录仍按原有范围独立保存。
 fn download_page(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog) -> Result<()> {
+    // 只根据完整且通过格式校验的清单测速结果选择来源。两站均失败时保持原偏好。
+    if let Some(result) = Task::take(&mut dialog.speed_test) {
+        let rates = result?;
+        let mirror = rates[1] > rates[0];
+        if mirror != lib.mirror() {
+            lib.set_mirror(mirror)?;
+        }
+        dialog.speed_result = Some(rates);
+        dialog.error.clear();
+    }
     let mut pane = widgets::pane(ui, area, "download-settings");
     let saved = lib.download_parallelism();
     let mut parallelism = dialog.pending_parallelism.take().unwrap_or(saved);
@@ -587,6 +692,23 @@ fn download_page(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog
                 dialog.pending_parallelism = Some(parallelism);
             }
             ui.add_space(8.0);
+            // 和首页共用同一份来源偏好，测速完成后由同一行展示两个实测结果。
+            let en = crate::locale::english();
+            let row = widgets::slot(ui, 62.);
+            let title = if en { "Benchmark and select source" } else { "测速并自动选源" };
+            let detail = if let Some(rates) = dialog.speed_result {
+                let speed = |n: Option<u64>| n.map_or_else(|| "—".to_owned(), |v| format!("{:.1} KiB/s", v as f64 / 1024.));
+                format!("{} {}   ·   BMCLAPI {}", tr("官方源"), speed(rates[0]), speed(rates[1]))
+            } else if dialog.speed_test.is_some() {
+                if en { "Downloading version manifests…" } else { "正在下载版本清单…" }.to_owned()
+            } else {
+                if en { "Compare Mojang and BMCLAPI on the version manifest" } else { "以版本清单的下载速度比较官方源与 BMCLAPI" }.to_owned()
+            };
+            if widgets::setting_row(ui, row, "signal", title, &detail, None, dialog.speed_test.is_none()) {
+                dialog.speed_result = None;
+                dialog.speed_test = Some(Task::start(ui.ctx(), title, crate::game::benchmark));
+                ui.ctx().request_repaint();
+            }
             ui.separator();
             ui.add_space(10.0);
             ui.label(

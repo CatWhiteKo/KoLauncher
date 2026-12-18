@@ -1,5 +1,6 @@
 //! 后台任务的取消与提交。整批操作共享取消开关，每个子项独立进入不可打断的提交阶段。
 mod install;
+mod flow;
 pub use install::{FileAction, FileProgress, InstallDetails, TrackedFile};
 
 use anyhow::{Result, anyhow, ensure};
@@ -21,6 +22,7 @@ struct State {
 }
 
 struct Group {
+    flow: flow::Flow,
     // 下载源与任务创建时的选择一致，批次内的加载器和原版文件遵守同一偏好。
     mirror: bool,
     // 同一批次的子项共用实时上限。后台只读数值，不读取或改写主窗口的配置文件。
@@ -76,6 +78,7 @@ impl Job {
     ) -> Self {
         // 每个顶层任务独占一组进度和取消状态，工作线程只通知重绘，不直接修改前台选择。
         let group = Arc::new(Group {
+            flow: flow::Flow::default(),
             mirror,
             downloads,
             transition: Mutex::new(()),
@@ -135,6 +138,7 @@ impl Job {
     }
 
     pub fn check(&self) -> Result<()> {
+        self.wait_ready();
         ensure!(!self.cancelled(), "任务已取消。");
         Ok(())
     }
@@ -158,6 +162,7 @@ impl Job {
                 return;
             }
             group.cancelled.store(true, Ordering::Release);
+            group.flow.gate.notify_all();
         }
         group.context.request_repaint();
     }
@@ -165,7 +170,9 @@ impl Job {
     pub fn commit(&self) -> Result<()> {
         let group = &self.0.group;
         {
-            let _guard = group.transition.lock().expect("任务状态锁异常");
+            let lock = group.transition.lock().expect("任务状态锁异常");
+            // 提交与暂停也在同一把锁内决定先后，杜绝暂停后突然发布。
+            let _guard = group.flow.gate.wait_while(lock, |_| self.paused() && self.can_cancel()).expect("任务状态锁异常");
             // 父取消与子提交在同一把锁内决出先后。成功只保护当前项，后续项目仍可以取消。
             ensure!(self.can_cancel(), "任务已取消或已经进入提交阶段。");
             self.0.committed.store(true, Ordering::Release);

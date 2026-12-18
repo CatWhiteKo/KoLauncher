@@ -16,8 +16,10 @@ mod locale;
 mod mmc;
 #[cfg(windows)]
 mod native;
+mod notification;
 mod packs;
 mod settings;
+mod shortcut;
 #[cfg(unix)]
 #[path = "native/unix_wake.rs"]
 mod unix_wake;
@@ -29,6 +31,7 @@ use std::time::Instant;
 fn desktop(stage: &mut &'static str) -> Result<()> {
     let start = Instant::now();
     let profile = std::env::args_os().any(|arg| arg == "--profile");
+    let instance=shortcut::argument()?;
     // 从当前启动器旁打开数据与配置。目录不可写时报告实际路径，避免生成另一套空库。
     let directory = io::launcher_dir()?;
     let library = match library::Library::open_portable(&directory) {
@@ -38,9 +41,9 @@ fn desktop(stage: &mut &'static str) -> Result<()> {
             let root = directory.join("data");
             for _ in 0..40 {
                 #[cfg(windows)]
-                let sent = native::wake(&root);
+                let sent = native::wake(&root,instance);
                 #[cfg(unix)]
-                let sent = unix_wake::wake(&root);
+                let sent = unix_wake::wake(&root,instance);
                 if sent {
                     return Ok(());
                 }
@@ -52,6 +55,8 @@ fn desktop(stage: &mut &'static str) -> Result<()> {
     };
     // 首帧和托盘共用同一语言，避免启动时短暂显示上一次的界面文本。
     locale::set_language(library.language());
+    // 首次启动和唤醒已有窗口共享同一个经过校验的目标槽位。
+    if let Some(id)=instance {shortcut::request(id);}
     // 诊断只使用程序内定义的静态阶段名，避免把账号、路径和配置值写进报告。
     *stage = "解析内置图标";
     let icon = image::load_from_memory(include_bytes!("../assets/ko.ico"))?.into_rgba8();
@@ -112,11 +117,18 @@ fn run(library: library::Library, icon: IconData, profile: Option<Instant>) -> R
 }
 
 fn main() {
+    // 独立更新进程不初始化账号、游戏库或窗口。
+    if settings::online::run_helper() { return; }
     // 在读取配置和创建原生窗口前接管异常。主线程与之后创建的后台线程共用同一套报告规则。
     crash::install();
     // 初始化失败时尚无主窗口，由操作系统提供可关闭的错误提示。
     let mut stage = "打开数据和配置目录";
-    if let Err(error) = desktop(&mut stage) {
+    if let Err(error) = desktop(&mut stage).and_then(|_| settings::online::handoff()) {
+        // 新版启动失败时立即退出，由仍在等待的旧版辅助进程回退并统一报告错误。
+        if settings::online::restarting() {
+            eprintln!("新版启动失败，{error:#}");
+            std::process::exit(1);
+        }
         // 数据目录可能已被另一个启动器占用。普通的重复启动只保留原有提示，不记为崩溃。
         let mut message = format!("{error:#}");
         if crash::desktop_error(stage, &error) {

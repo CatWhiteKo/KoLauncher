@@ -4,7 +4,10 @@
 use crate::locale::tr;
 pub(crate) mod components;
 mod about;
+pub(crate) use about::online;
 mod frame;
+mod connectivity;
+mod maintenance;
 mod game_ui;
 mod instance;
 mod java_ui;
@@ -16,8 +19,9 @@ mod mod_import;
 mod notes;
 mod portable;
 mod rows;
-mod saves;
+pub(crate) mod saves;
 mod widgets;
+pub(crate) mod studio;
 
 use crate::{
     app::Launcher,
@@ -52,6 +56,7 @@ pub(crate) enum Page {
     Jvm,
     Downloads,
     Launcher,
+    Studio,
     About,
 }
 
@@ -64,6 +69,7 @@ impl Page {
 
 /// 安装和打开在线目录由主窗口统一调度，避免绘制期间重入设置或改变所编辑的实例。
 pub(crate) enum Command {
+    Quick(saves::Quick),
     Media(MediaBatch),
     Version(components::Action),
     DownloadMods,
@@ -106,8 +112,12 @@ struct Dialog {
     // 与 Java 路径选择分离，校验结果只在发起操作的全局设置窗口显示。
     about: about::About,
     portable: portable::Portable,
+    maintenance: maintenance::Panel,
     // 拖动期间仅保留当前滑块刻度，松手后一次性写入，避免每一帧都重写启动器配置。
     pending_parallelism: Option<usize>,
+    // 测速仅在用户主动操作时开始，关闭设置后丢弃尚未应用的请求。
+    speed_test: Option<Task<[Option<u64>; 2]>>,
+    speed_result: Option<[Option<u64>; 2]>,
     error: String,
     reveal: bool,
     closed: bool,
@@ -297,6 +307,8 @@ pub struct Settings {
     removal: Option<Task<()>>,
     removing_plan: Option<Removal>,
     pending_write: Option<JavaWrite>,
+    // 窗口关闭后仍接收回收结果，避免程序在系统移动文件中途退出。
+    cleaning: Option<Task<usize>>,
 }
 
 impl Settings {
@@ -531,7 +543,7 @@ impl Settings {
 
     /// 主程序退出前需要等写盘和偏好回写完成。查找及清单任务没有持久化副作用，可直接取消。
     pub fn active(&self) -> bool {
-        self.download.is_some() || self.removing()
+        self.download.is_some() || self.removing() || self.cleaning.is_some()
     }
 
     /// 退出前尝试提交所有窗口。各窗口独立处理，无效草稿不覆盖上次保存的值。
@@ -978,6 +990,12 @@ impl Settings {
                     }))
                 && (d.request.is_none() || d.waiting())
         });
+        if let Some(result) = Task::take(&mut self.cleaning) {
+            for dialog in &mut self.dialogs {
+                dialog.maintenance.finished(result.as_ref().ok().copied());
+            }
+            result?;
+        }
         for catalog in self.catalogs.values_mut() {
             catalog.poll();
         }

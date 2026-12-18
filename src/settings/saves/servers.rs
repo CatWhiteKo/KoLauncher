@@ -5,6 +5,11 @@ use nbt::{Entry, List};
 
 #[derive(Default)]
 pub(super) struct Servers {
+    pub(super) quick: Option<Quick>,
+    // 每次只对用户点选的一项发起状态请求，未触发的行不会访问网络。
+    ping: Option<Task<String>>,
+    checking: Option<usize>,
+    status: std::collections::HashMap<usize, (String, bool)>,
     query: String,
     state: Option<List>,
     snapshot: Option<Vec<u8>>,
@@ -32,7 +37,7 @@ enum Change {
     Confirm(Edit),
 }
 
-fn read(item: &Instance) -> Result<Option<Vec<u8>>> {
+pub(super) fn read(item: &Instance) -> Result<Option<Vec<u8>>> {
     let path = item.game_dir().join("servers.dat");
     if exists(&path, false)? {
         return Ok(Some(io::read_limited(&path, io::MAX_CONFIG)?));
@@ -41,7 +46,16 @@ fn read(item: &Instance) -> Result<Option<Vec<u8>>> {
 }
 
 impl Servers {
+    fn invalidate(&mut self) {
+        if let Some(task) = self.ping.take() {
+            task.job.cancel();
+        }
+        self.checking = None;
+        self.status.clear();
+    }
+
     fn refresh(&mut self, item: &Instance) -> Result<()> {
+        self.invalidate();
         self.edit = None;
         self.pictures.clear();
         self.state = None;
@@ -79,36 +93,11 @@ impl Servers {
             }) => {
                 let name = name.trim();
                 let address = address.trim();
+                quick::endpoint(address)?;
                 ensure!(
                     !name.is_empty() && !name.contains(char::is_control),
                     "请输入有效的服务器名称。"
                 );
-                ensure!(
-                    !address.is_empty()
-                        && !address.contains(['/', '\\', '@', '#', '?'])
-                        && !address.contains(char::is_whitespace)
-                        && !address.contains(char::is_control),
-                    "请输入服务器域名或 IP 地址，可携带端口。"
-                );
-                // IPv6 可以使用 [地址]:端口，也可以单独输入 IPv6 地址。
-                if address.starts_with('[') || address.matches(':').count() > 1 {
-                    ensure!(
-                        address.parse::<std::net::Ipv6Addr>().is_ok()
-                            || address
-                                .parse::<std::net::SocketAddrV6>()
-                                .is_ok_and(|a| a.port() > 0)
-                            || address
-                                .strip_prefix('[')
-                                .and_then(|s| s.strip_suffix(']'))
-                                .is_some_and(|s| s.parse::<std::net::Ipv6Addr>().is_ok()),
-                        "IPv6 地址或端口无效。"
-                    );
-                } else if let Some((host, port)) = address.split_once(':') {
-                    ensure!(
-                        !host.is_empty() && port.parse::<u16>().is_ok_and(|n| n != 0),
-                        "端口应在 1 至 65535 之间。"
-                    );
-                }
                 if let Some(i) = index {
                     rows[i].update(name, address, textures, hidden)?;
                 } else {
@@ -132,6 +121,7 @@ impl Servers {
         );
         io::write_atomic(&path, &data)?;
         self.snapshot = Some(data);
+        self.invalidate();
         self.pictures.clear();
         self.pictures
             .resize_with(candidate.entries.len(), Picture::default);
@@ -181,6 +171,17 @@ impl Servers {
                 hidden: false,
             });
         }
+        if let Some(result) = Task::take(&mut self.ping)
+            && let Some(index) = self.checking.take()
+        {
+            self.status.insert(
+                index,
+                match result {
+                    Ok(label) => (label, true),
+                    Err(error) => (format!("{}  ·  {error}", tr("状态查询失败")), false),
+                },
+            );
+        }
         let Some(list) = &self.state else {
             empty(ui, body, "notice", &self.error);
             return Ok(());
@@ -218,7 +219,7 @@ impl Servers {
                     let mut pane = widgets::pane(ui, row, ("server", index));
                     let ui = &mut pane;
                     let enabled = can_edit && needle.is_empty();
-                    let target = rect(row.left(), row.top(), row.width() - 200., row.height());
+                    let target = rect(row.left(), row.top(), row.width() - 280., row.height());
                     let r = hit(
                         ui,
                         target,
@@ -241,6 +242,8 @@ impl Servers {
                                 .ok()
                         },
                     );
+                    // 状态单独占用一行，长地址与名称仍可悬停核对。
+                    let status = self.status.get(&index);
                     let name = if entry.hidden {
                         format!("{}  ·  已隐藏", entry.name)
                     } else {
@@ -258,12 +261,43 @@ impl Servers {
                     line(
                         ui,
                         rect(row.left() + 59., row.top() + 31., target.width() - 63., 22.),
-                        &entry.address,
+                        status.map_or(entry.address.as_str(), |s| s.0.as_str()),
                         13.,
                         false,
-                        MUTED,
+                        status.map_or(MUTED, |s| if s.1 { MINT } else { ERROR }),
                         Align::Min,
                     );
+                    r.clone().on_hover_text(format!(
+                        "{}\n{}\n{}",
+                        name,
+                        entry.address,
+                        status.map_or("", |s| s.0.as_str())
+                    ));
+                    if self.checking == Some(index) {
+                        ui.put(
+                            centered(row.right_center() - vec2(257., 0.), 20.),
+                            Spinner::new(),
+                        );
+                    } else if tool(
+                        ui,
+                        row,
+                        6,
+                        "signal",
+                        tr("查询服务器状态"),
+                        self.ping.is_none(),
+                    ) {
+                        let (item, address) = (item.clone(), entry.address.clone());
+                        self.checking = Some(index);
+                        self.status.remove(&index);
+                        self.ping = Some(Task::start(
+                            ui.ctx(),
+                            tr("查询服务器状态"),
+                            move |job| quick::status(&item, index, &address, job),
+                        ));
+                    }
+                    if tool(ui, row, 5, "play", tr("快速加入服务器"), can_edit) {
+                        self.quick = Some(Quick::Server(index, entry.address.clone()));
+                    }
                     if tool(ui, row, 4, "copy", "复制服务器地址", true)
                         || (!can_edit && r.clicked())
                     {

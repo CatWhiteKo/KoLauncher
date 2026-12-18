@@ -20,6 +20,7 @@ struct Batch {
     stage: TempDir,
     staging_id: DirectoryId,
     jars: Vec<(String, LocalJar)>,
+    versions: Vec<crate::packs::managed::history::Version>,
 }
 
 /// 同时核对启用和停用文件。目录或链接占用了相同名称也视为冲突，不尝试替换。
@@ -84,18 +85,26 @@ impl Batch {
             .tempdir_in(&folder)?;
         let (_stage, staging_id) = identify_directory(stage.path())?;
         let mut jars = Vec::with_capacity(sources.len());
+        let mut versions = Vec::new();
         let total = sources.len();
         for (name, source) in sources {
             job.check()?;
             job.progress("校验本地模组", jars.len(), total);
             let jar = LocalJar::stage(&source, &stage.path().join(&name), job)
                 .with_context(|| format!("无法导入 {name}。"))?;
+            // 摘要在后台读取，主线程仅在整批文件都发布后登记历史。
+            versions.push(crate::packs::managed::history::Version::read(
+                &name,
+                &stage.path().join(&name),
+                job,
+            )?);
             jars.push((name, jar));
         }
         Ok(Some(Self {
             game,
             stage,
             staging_id,
+            versions,
             jars,
         }))
     }
@@ -136,6 +145,9 @@ impl Batch {
                 }
                 return Err(error).with_context(|| format!("无法导入 {name}，未覆盖现有模组。"));
             }
+        }
+        for version in self.versions {
+            crate::packs::managed::history::imported(item, version);
         }
         Ok(())
     }

@@ -104,10 +104,15 @@ impl Launcher {
             || self.preview.is_some()
             || self.loader_picker.is_some()
             || self.mod_dialog_active()
+            || self.sidebar.edit.is_some()
+            || self.sidebar.updates.is_some()
             || self.remove.is_some()
             || self.export.is_some()
             || self.history.is_some()
+            || self.doctor.is_some()
+            || self.downloads.open
             || self.running_open
+            || !self.checks.is_empty()
             || !self.diagnoses.is_empty()
             || self.upgrade.is_some()
             || self.rename.is_some()
@@ -171,18 +176,28 @@ impl Launcher {
             if force || cancel || result.should_close() {
                 play.confirm_stop(force);
             }
+        } else if !self.checks.is_empty() {
+            self.check_dialog(ctx);
         } else if let Some(request) = self.manual.front().cloned() {
             self.missing_files(ctx, &request);
         } else if !self.diagnoses.is_empty() {
             self.show_diagnosis(ctx);
+        } else if self.downloads.open {
+            self.download_center(ctx);
         } else if self.running_open && !self.runs.is_empty() {
             self.running_dialog(ctx);
         } else if self.mod_dialog_active() {
             self.mod_dialog(ctx);
+        } else if self.sidebar.edit.is_some() {
+            self.shelf_dialog(ctx);
+        } else if self.sidebar.updates.is_some() {
+            self.pack_check_dialog(ctx);
         } else if self.remove.is_some() {
             self.confirm_removal(ctx);
         } else if self.export.is_some() {
             self.export_dialog(ctx);
+        } else if self.doctor_visible() {
+            self.doctor_dialog(ctx);
         } else if self.history.is_some() {
             self.history_dialog(ctx);
         } else if self.upgrade.is_some() {
@@ -335,7 +350,10 @@ impl Launcher {
         };
         if let Some(done) = Task::take(&mut current.loading) {
             match done {
-                Ok(files) => current.choices = files,
+                Ok(files) => {
+                    current.chosen.retain(|id|files.iter().any(|f|f.available && f.id==*id));
+                    current.choices = files;
+                },
                 Err(e) => current.error = format!("{e:#}"),
             }
         }
@@ -485,7 +503,7 @@ impl Launcher {
                 } else {
                     tr("安装")
                 };
-                let ready = valid_name && (!self.settings.removing() || !current.pack.needs_java());
+                let ready = current.loading.is_none() && (current.chosen.is_empty() || !current.choices.is_empty()) && valid_name && (!self.settings.removing() || !current.pack.needs_java());
                 ui.add_enabled_ui(ready, |ui| {
                     accept = button(
                         ui,
@@ -500,8 +518,11 @@ impl Launcher {
         });
         if cancel || dialog.should_close() {
             self.preview = None;
+            self.end_download(downloads::Outcome::Cancelled);
         } else if accept && let Some(confirmation) = self.preview.take() {
+            self.save_preview(&confirmation);
             let result = self.install_pack(confirmation);
+            if result.is_err() {self.end_download(downloads::Outcome::Failed);}
             self.report(result);
         }
     }

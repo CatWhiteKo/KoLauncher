@@ -5,6 +5,7 @@ use super::{
     Runtime, archive, inventory,
     runtime::{self, JAVA, MARKER, Managed},
 };
+use crate::io::resume::{Part, range_total};
 use crate::{
     io::{self, run},
     job::Job,
@@ -13,7 +14,6 @@ use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, StatusCode, header};
 use serde::Serialize;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::{ErrorKind, Write},
@@ -203,14 +203,13 @@ impl Platform {
 struct Received {
     body: Vec<u8>,
     pagination: Vec<u8>,
-    sha256: String,
 }
 
-/// 清单最多 1 MiB，包直接写入本轮独占的文件。只在未写入正文时重试一次网络或服务端故障。
+/// 元数据不落盘。归档以官方清单的摘要建立独占分片。
 async fn receive(
     client: &Client,
     url: &Url,
-    mut target: Option<&mut File>,
+    mut target: Option<(&mut Part, &str)>,
     job: &Job,
 ) -> Result<Received> {
     let download = target.is_some();
@@ -218,36 +217,87 @@ async fn receive(
     let wait = Duration::from_secs(if download { 45 } else { 15 });
     'request: for attempt in 0..2 {
         job.check()?;
-        let request = client
+        let mut request = client
             .get(url.clone())
             .header(header::ACCEPT_ENCODING, "identity");
+        let mut offset = 0u64;
+        let mut full = None;
+        if let Some((part, expected)) = &mut target {
+            offset = part.file.as_file().metadata()?.len();
+            if offset > limit as u64 {
+                part.reset()?;
+                offset = 0;
+            }
+            // 网络中断可能发生在最后一块落盘之后，已校验完整的包无需再次请求。
+            if offset > 0 {
+                if part.digest(256, job)?.finish() == *expected {
+                    return Ok(Received {
+                        body: vec![],
+                        pagination: vec![],
+                    });
+                }
+                request = request.header(header::RANGE, format!("bytes={offset}-"));
+            }
+        }
         let mut response = match timeout(wait, request.send()).await {
-            Ok(Ok(response)) if response.status() == StatusCode::OK => response,
+            Ok(Ok(response)) if response.status() == StatusCode::OK => {
+                if let Some((part, _)) = &mut target {
+                    part.reset()?;
+                    offset = 0;
+                }
+                response
+            }
+            Ok(Ok(response))
+                if offset > 0
+                    && matches!(
+                        response.status(),
+                        StatusCode::PARTIAL_CONTENT | StatusCode::RANGE_NOT_SATISFIABLE
+                    ) =>
+            {
+                full = range_total(&response, offset, limit as u64, false);
+                if full.is_none() {
+                    if let Some((part, _)) = &mut target {
+                        part.reset()?;
+                    }
+                    if attempt == 0 {
+                        continue;
+                    }
+                    bail!("Java 下载区间不匹配。");
+                }
+                response
+            }
             Ok(Ok(response)) if attempt == 0 && response.status().is_server_error() => continue,
             Ok(Ok(response)) => bail!("Java 服务返回 HTTP {}。", response.status().as_u16()),
             _ if attempt == 0 => continue,
             Ok(Err(reason)) => return Err(reason.without_url()).context("无法连接 Java 服务。"),
             Err(_) => bail!("连接 Java 服务超时。"),
         };
-        let size = response.content_length();
+        let size = full.or_else(|| response.content_length());
         ensure!(
             size.is_none_or(|n| n <= limit as u64),
             "Java 下载内容超过大小限制。"
         );
+        // 收到实际长度以后、写临时包以前检查 Java 所在磁盘。
+        if download && let Some(bytes) = size {
+            io::space::require(
+                runtime::root().context("无法定位 Java 安装目录。")?,
+                bytes - offset,
+            )?;
+        }
         let pagination = response
             .headers()
             .get("X-Pagination")
             .map(|h| h.as_bytes().to_vec())
             .unwrap_or_default();
-        let mut sha = Sha256::new();
+        // 不重复计算本地断点已接收的网络流量。
         let mut body = Vec::new();
-        let mut received = 0_usize;
+        let mut received = offset as usize;
         loop {
             job.check()?;
             let chunk = match timeout(wait, response.chunk()).await {
                 Ok(Ok(Some(bytes))) => bytes,
                 Ok(Ok(None)) => break,
-                _ if received == 0 && attempt == 0 => continue 'request,
+                _ if attempt == 0 => continue 'request,
                 Ok(Err(reason)) => return Err(reason.without_url()).context("Java 数据接收中断。"),
                 Err(_) => bail!("接收 Java 数据超时。"),
             };
@@ -255,12 +305,13 @@ async fn receive(
                 chunk.len() <= limit - received,
                 "Java 下载内容超过大小限制。"
             );
+            job.received(chunk.len() as u64)?;
             received += chunk.len();
-            if let Some(file) = &mut target {
-                file.write_all(&chunk)
+            if let Some((part, _)) = &mut target {
+                part.file
+                    .write_all(&chunk)
                     .context("无法写入 Java 安装包，请检查磁盘空间。")?;
-                sha.update(&chunk);
-                job.progress("正在下载 Java", received, size.unwrap_or_default() as usize);
+                job.download_progress("正在下载 Java", received as u64, size.unwrap_or_default());
             } else {
                 body.extend_from_slice(&chunk);
             }
@@ -269,11 +320,17 @@ async fn receive(
             received > 0 && size.is_none_or(|n| n == received as u64),
             "Java 下载内容不完整。"
         );
-        return Ok(Received {
-            body,
-            pagination,
-            sha256: hex::encode(sha.finalize()),
-        });
+        if let Some((part, expected)) = &mut target {
+            part.file.flush()?;
+            if part.digest(256, job)?.finish() != *expected {
+                part.reset()?;
+                if offset > 0 && attempt == 0 {
+                    continue;
+                }
+                bail!("Java 安装包 SHA-256 校验失败，已停止安装。");
+            }
+        }
+        return Ok(Received { body, pagination });
     }
     bail!("Java 下载失败，请稍后重试。")
 }
@@ -381,17 +438,23 @@ pub fn install(release: &Release, job: &Job) -> Result<(Runtime, Option<String>)
         .rand_bytes(6)
         .tempdir_in(root)
         .context("无法创建 Java 暂存目录，请检查写入权限。")?;
-    let mut file = tempfile::tempfile_in(staging.path())?;
+    let data = io::launcher_dir()?.join("data");
+    let mut part = Part::open(&data, &release.source.sha256)?;
     job.progress("正在下载 Java", 0, 0);
-    let response = run(job, async {
+    run(job, async {
         let client = io::async_client()?;
-        receive(&client, &release.source.url, Some(&mut file), job).await
+        receive(
+            &client,
+            &release.source.url,
+            Some((&mut part, &release.source.sha256)),
+            job,
+        )
+        .await
     })?;
-    file.flush()?;
-    ensure!(
-        response.sha256 == release.source.sha256,
-        "Java 安装包 SHA-256 校验失败，已停止安装。"
-    );
+    // 保留同一已核验文件句柄，将分片移交本轮私有暂存区，解压完成后随之回收。
+    let file = part
+        .file
+        .persist_noclobber(staging.path().join("release.bin"))?;
 
     // 直接将核验过的文件句柄交给解压器。唯一入口须在新安装目录中，与 release 文件对应。
     job.progress("正在解压 Java", 0, 0);
@@ -400,11 +463,11 @@ pub fn install(release: &Release, job: &Job) -> Result<(Runtime, Option<String>)
     let home = archive::extract(file, &unpack, job)?;
     job.progress("正在核验 Java", 0, 0);
     let mut marker = File::create_new(home.join(MARKER)).context("无法保存 Java 发布标记。")?;
-    marker.write_all(response.sha256.as_bytes())?;
+    marker.write_all(release.source.sha256.as_bytes())?;
     marker.sync_all()?;
     drop(marker);
     // 在执行 JVM 前固定文件清单，试运行生成的额外内容不授予回收权限。
-    let receipt = inventory::issue(&home, &version, &response.sha256, job)?;
+    let receipt = inventory::issue(&home, &version, &release.source.sha256, job)?;
     let mut java = runtime::run_probe(&home.join("bin").join(JAVA), Some(&version), job)?;
     ensure!(
         java.compatible(release.major),

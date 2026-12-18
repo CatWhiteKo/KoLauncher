@@ -170,6 +170,8 @@ impl Extractor<'_> {
             item.size <= MAX_EXPANDED - self.expanded,
             "Java 解压总量超过 1 GiB。"
         );
+        // 流式解压 tar 时下一项长度尚不可知，每个普通文件写入前按声明长度检查。
+        crate::io::space::require(self.root, item.size)?;
         self.expanded += item.size;
         let destination = self.root.join(&path);
         let mut options = OpenOptions::new();

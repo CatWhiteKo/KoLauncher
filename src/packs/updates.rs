@@ -26,7 +26,7 @@ pub(super) fn identify(item: &Item, job: &Job) -> Result<(String, String)> {
     identity(&row, item)
 }
 
-fn identity(row: &Value, item: &Item) -> Result<(String, String)> {
+pub(super) fn identity(row: &Value, item: &Item) -> Result<(String, String)> {
     let project = text(&row["project_id"]);
     let release = text(&row["id"]);
     ensure!(
@@ -537,6 +537,7 @@ fn order(edges: &[Vec<usize>]) -> Vec<usize> {
 
 /// 每次只提交一个模组。完成的更新归实例所有，取消或限流只阻止尚未提交的部分。
 pub fn update_all(
+    before_write: impl FnOnce() -> Result<()>,
     root: &Path,
     target: &Target,
     items: &[Item],
@@ -556,6 +557,8 @@ pub fn update_all(
     let mut summary = Summary::default();
     let result = (|| -> Result<()> {
         let pending = collect_updates(items, target, job, &mut summary)?;
+        // 找到待更新项后只做一次整实例备份，失败时尚未替换任何文件。
+        if !pending.is_empty() { before_write()?; }
         let edges = dependencies(&pending);
         let sequence = order(&edges);
         let mut done = vec![false; pending.len()];

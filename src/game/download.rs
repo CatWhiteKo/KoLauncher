@@ -5,6 +5,7 @@ use super::{
     valid_sha1,
 };
 use crate::{
+    io::resume::{Part, range_total},
     job::{Job, TrackedFile},
     mmc::Digest,
 };
@@ -262,6 +263,9 @@ async fn transfer(
     sink: &mut impl Write,
     progress: Option<&TrackedFile<'_>>,
     asset: Option<&AssetRoute>,
+    job: Option<&Job>,
+    mut part: Option<&mut Part>,
+    exact: bool,
 ) -> Result<u64> {
     let large = limit >= 1024 * 1024;
     let mut wait = Duration::from_secs(match source {
@@ -287,12 +291,35 @@ async fn transfer(
     };
 
     // 客户端禁用自动重定向。仅标准跳转状态可继续，加载器仓库甚至不接受同站跳转。
+    let mut offset = 0;
+    if let Some(part) = part.as_deref_mut() {
+        use std::io::{Seek, SeekFrom};
+        let hash = expected.context("续传文件缺少摘要。")?;
+        let job = job.context("续传任务不存在。")?;
+        offset = part.file.seek(SeekFrom::End(0))?;
+        // 正好下载完成后意外退出时，先完整核验再决定是否需要联网。
+        if offset > 0
+            && offset <= limit
+            && (offset == limit || !exact)
+            && part.digest((hash.len() * 4) as u16, job)?.finish() == hash
+        {
+            return Ok(offset);
+        }
+        if offset >= limit {
+            part.reset()?;
+            offset = 0;
+        }
+    }
+    let mut length = limit;
     let mut hops = 0;
     let mut response = loop {
         let mut request = client
             .get(url.clone())
             .header(header::ACCEPT_ENCODING, "identity")
             .header(header::CACHE_CONTROL, "no-store");
+        if offset != 0 {
+            request = request.header(header::RANGE, format!("bytes={offset}-"));
+        }
         if source == Source::LoaderRetry {
             request = request.version(reqwest::Version::HTTP_11);
         }
@@ -301,7 +328,27 @@ async fn transfer(
             .context("等待下载连接超时。")?
             .map_err(reqwest::Error::without_url)?;
         if reply.status() == StatusCode::OK {
+            // 服务器忽略 Range 时完整响应从头写入，绝不拼接到旧断点之后。
+            if offset != 0 {
+                part.as_deref_mut().unwrap().reset()?;
+                offset = 0;
+            }
             break reply;
+        }
+        if offset != 0
+            && matches!(
+                reply.status(),
+                StatusCode::PARTIAL_CONTENT | StatusCode::RANGE_NOT_SATISFIABLE
+            )
+        {
+            if let Some(total) = range_total(&reply, offset, limit, exact) {
+                length = total;
+                break reply;
+            }
+            // 错误区间不参与写入。仅在有断点时允许一次无 Range 重试。
+            part.as_deref_mut().unwrap().reset()?;
+            offset = 0;
+            continue;
         }
         let status = reply.status().as_u16();
         if !matches!(status, 301 | 302 | 303 | 307 | 308) {
@@ -329,12 +376,20 @@ async fn transfer(
         response.content_length().is_none_or(|n| n <= limit),
         "文件大小超过预期。"
     );
-    let mut received = 0u64;
+    let limit = length;
+    let mut received = offset;
+    if let Some(file) = progress {
+        file.received(offset);
+    }
     let mut reported = Instant::now();
-    let mut digest = expected.map(|_| Digest::new(160)).transpose()?;
+    // 小文件保持原有流式校验，大文件最后从同一分片句柄核验全部内容。
+    let mut digest = expected
+        .filter(|_| part.is_none())
+        .map(|hash| Digest::new((hash.len() * 4) as u16))
+        .transpose()?;
     // 只有首轮镜像资源才允许测速切换，后续重试保留独立的完整下载机会。
     let mut watch = asset.filter(|_| source == Source::Mirror && large);
-    let mut sample = (Instant::now(), 0u64);
+    let mut sample = (Instant::now(), offset);
     let mut last_data = sample.0;
     let mut probe = None;
     loop {
@@ -388,7 +443,14 @@ async fn transfer(
         if let Some(hasher) = &mut digest {
             hasher.update(&chunk);
         }
-        sink.write_all(&chunk).context("无法写入游戏文件。")?;
+        if let Some(job) = job {
+            job.received(chunk.len() as u64)?;
+        }
+        if let Some(part) = part.as_deref_mut() {
+            part.file.write_all(&chunk).context("无法写入游戏分片。")?;
+        } else {
+            sink.write_all(&chunk).context("无法写入游戏文件。")?;
+        }
         received += chunk.len() as u64;
         if let Some((route, start, offset, old_rate)) = probe
             && received - offset >= 128 * 1024
@@ -408,6 +470,18 @@ async fn transfer(
             reported = Instant::now();
         }
     }
+    if let (Some(part), Some(hash), Some(job)) = (part, expected, job) {
+        ensure!(
+            (!exact && offset == 0) || received == limit,
+            "下载区间不完整。"
+        );
+        part.file.flush()?;
+        if part.digest((hash.len() * 4) as u16, job)?.finish() != hash {
+            // 分片来自不受信任的本机缓存，核验失败后必须从头获取。
+            part.reset()?;
+            anyhow::bail!("下载文件摘要不一致，已重置断点。");
+        }
+    }
     if let (Some(validator), Some(sha1)) = (digest, expected) {
         ensure!(validator.finish() == sha1, "游戏文件 SHA-1 校验失败。");
     }
@@ -423,6 +497,8 @@ pub(super) async fn mojang(
     sha1: Option<&str>,
     sink: &mut impl Write,
     file: Option<(&TrackedFile<'_>, Option<&AssetRoute>)>,
+    job: &Job,
+    part: Option<&mut Part>,
 ) -> Result<u64> {
     ensure!(
         official(url) && sha1.is_none_or(valid_sha1),
@@ -434,7 +510,20 @@ pub(super) async fn mojang(
         Source::Official
     };
     let (progress, asset) = file.map_or((None, None), |(file, route)| (Some(file), route));
-    transfer(client, url, source, limit, sha1, sink, progress, asset).await
+    transfer(
+        client,
+        url,
+        source,
+        limit,
+        sha1,
+        sink,
+        progress,
+        asset,
+        Some(job),
+        part,
+        true,
+    )
+    .await
 }
 
 /// 只接受清单中的两个官方 Maven 仓库。要求 URL 与原文完全一致，拒绝解析器会合并的
@@ -462,6 +551,7 @@ pub(super) async fn neo_maven(
     size: u64,
     sha1: &str,
     progress: Option<&TrackedFile<'_>>,
+    job: &Job,
 ) -> Result<Vec<u8>> {
     let origin = neo_maven_origin(address)?;
     // 和 Forge 运行库一样限制单件大小。传输层逐块计数、更新 SHA-1 并拒绝超过清单上限的正文。
@@ -470,6 +560,7 @@ pub(super) async fn neo_maven(
         "NeoForge 依赖大小或摘要无效。"
     );
     let mut bytes = Vec::new();
+    let mut part = loader_part(sha1, size)?;
     let received = transfer(
         client,
         &origin,
@@ -479,8 +570,14 @@ pub(super) async fn neo_maven(
         &mut bytes,
         progress,
         None,
+        Some(job),
+        part.as_mut(),
+        true,
     )
     .await?;
+    if let Some(part) = part {
+        bytes = read_part(part, size, sha1)?;
+    }
     // 没有 Content-Length 的分块响应也必须完整，最终写盘及进度完成通知由调用方负责。
     ensure!(received == size, "NeoForge 依赖长度与清单不符。");
     Ok(bytes)
@@ -516,9 +613,42 @@ fn transient(error: &anyhow::Error) -> bool {
             .is_some_and(|e| e.is_connect() || e.is_timeout() || e.is_body())
 }
 
+// 加载器以经过核验的固定摘要为键，暂存于当前启动器数据目录。
+fn loader_part(hash: &str, limit: u64) -> Result<Option<Part>> {
+    if limit < 1024 * 1024 {
+        return Ok(None);
+    }
+    let root = crate::io::launcher_dir()?.join("data");
+    match Part::open(&root, hash) {
+        Ok(value) => Ok(Some(value)),
+        Err(error) => {
+            eprintln!("无法使用加载器断点，将完整下载，{error:#}");
+            Ok(None)
+        }
+    }
+}
+// 交给加载器的内存副本再次按原始摘要核验。成功后才允许释放暂存分片。
+fn read_part(mut part: Part, limit: u64, hash: &str) -> Result<Vec<u8>> {
+    use std::io::{Read, Seek};
+    let mut bytes = Vec::new();
+    part.file.rewind()?;
+    part.file
+        .as_file_mut()
+        .take(limit + 1)
+        .read_to_end(&mut bytes)?;
+    let mut digest = Digest::new((hash.len() * 4) as u16)?;
+    digest.update(&bytes);
+    ensure!(
+        bytes.len() as u64 <= limit && digest.finish() == hash,
+        "加载器文件已变化。"
+    );
+    part.file.disable_cleanup(false);
+    Ok(bytes)
+}
+
 /// 加载器元数据和官方安装器有单独的严格大小上限。仅临时网络故障重试一次，第二次使用 HTTP/1.1。
 pub(super) async fn loader(client: &Client, address: &str, limit: u64) -> Result<Vec<u8>> {
-    loader_file(client, address, limit, None).await
+    loader_file(client, address, limit, None, None).await
 }
 
 /// 依赖下载与普通加载器请求共用仓库校验、大小上限和重试规则。元数据请求不登记文件明细。
@@ -527,13 +657,29 @@ pub(super) async fn loader_file(
     address: &str,
     limit: u64,
     progress: Option<&TrackedFile<'_>>,
+    trusted: Option<(&Job, &str, bool)>,
 ) -> Result<Vec<u8>> {
     let url = Url::parse(address)?;
     ensure!(loader_url(&url) && limit > 0, "加载器仓库或文件大小无效。");
     let mut bytes = Vec::new();
+    let mut part = if let Some((_, hash, _)) = trusted {
+        loader_part(hash, limit)?
+    } else {
+        None
+    };
     for source in [Source::Loader, Source::LoaderRetry] {
         match transfer(
-            client, &url, source, limit, None, &mut bytes, progress, None,
+            client,
+            &url,
+            source,
+            limit,
+            trusted.map(|t| t.1),
+            &mut bytes,
+            progress,
+            None,
+            trusted.map(|t| t.0),
+            part.as_mut(),
+            trusted.is_some_and(|t| t.2),
         )
         .await
         {
@@ -551,6 +697,9 @@ pub(super) async fn loader_file(
             }
         }
     }
+    if let (Some(part), Some((_, hash, _))) = (part, trusted) {
+        bytes = read_part(part, limit, hash)?;
+    }
     ensure!(!bytes.is_empty(), "加载器返回空文件。");
     Ok(bytes)
 }
@@ -565,6 +714,69 @@ pub(super) async fn maven_sha1(client: &Client, address: &str) -> Result<String>
         .to_ascii_lowercase();
     ensure!(valid_sha1(&hash), "Maven 仓库未提供有效的 SHA-1 摘要。");
     Ok(hash)
+}
+
+#[test]
+fn game_resume_verifies_saved_prefix_and_range() -> Result<()> {
+    use std::net::TcpListener;
+    // 仅在临时目录构造原版摘要分片，首次写入后释放句柄模拟重新打开程序。
+    let dir = tempfile::tempdir()?;
+    let hash = "a9993e364706816aba3e25717850c26c9cd0d89d";
+    let job = Job::new(&egui::Context::default(), "测试续传");
+    for corrupt in [true, false] {
+        let mut part = Part::open(dir.path(), hash)?;
+        part.file.write_all(if corrupt { b"z" } else { b"a" })?;
+        drop(part);
+        let mut reopened = Part::open(dir.path(), hash)?;
+        // 本地回环服务只返回剩余区间，验证实际 Range 头以及错误前缀会被拒绝。
+        let server = TcpListener::bind("127.0.0.1:0")?;
+        let url = Url::parse(&format!("http://{}/test", server.local_addr()?))?;
+        let reply = std::thread::spawn(move || -> Result<()> {
+            let (mut socket, _) = server.accept()?;
+            socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+            let mut request = String::new();
+            for line in std::io::BufRead::lines(std::io::BufReader::new(&socket)) {
+                let line = line?;
+                if line.is_empty() {
+                    break;
+                }
+                request.push_str(&line.to_ascii_lowercase());
+            }
+            assert!(request.contains("range: bytes=1-"));
+            socket.write_all(
+                b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 1-2/3\r\nConnection: close\r\n\r\nbc",
+            )?;
+            Ok(())
+        });
+        let result = crate::io::run(&job, async {
+            let client = Client::builder().no_proxy().build()?;
+            transfer(
+                &client,
+                &url,
+                Source::Official,
+                3,
+                Some(hash),
+                &mut std::io::sink(),
+                None,
+                None,
+                Some(&job),
+                Some(&mut reopened),
+                true,
+            )
+            .await
+        });
+        reply.join().unwrap()?;
+        if corrupt {
+            assert!(result.is_err());
+            assert_eq!(reopened.file.as_file().metadata()?.len(), 0);
+        } else {
+            assert_eq!(result?, 3);
+            let path = dir.path().join("ok.jar");
+            drop(reopened.file.persist(&path)?);
+            assert_eq!(std::fs::read(path)?, b"abc");
+        }
+    }
+    Ok(())
 }
 
 #[test]

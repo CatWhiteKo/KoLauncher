@@ -135,6 +135,9 @@ fn public_arguments(args: &[String]) -> String {
                 | "--session"
                 | "--userproperties"
                 | "--profileproperties"
+                // 快速进入目标可能含私人服务器地址或存档名称，不能传播给自定义命令。
+                | "--quickplaysingleplayer"
+                | "--quickplaymultiplayer"
         ) {
             if !inline {
                 input.next();

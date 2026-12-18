@@ -1,5 +1,6 @@
 //! 所有目录和文件传输都经过这里。工作线程复用 HTTPS 客户端，认证头由各来源独立附加。
 mod curseforge;
+mod partial;
 mod segments;
 pub(super) use curseforge::{authorized, curse_api, file_source, official_api};
 
@@ -300,7 +301,7 @@ pub(super) fn address(raw: &str) -> Option<Url> {
 enum Purpose {
     // 目录调用允许区分正常请求及备用路径的超时，文件和图片沿用各自的独立限制。
     Catalog { seconds: u64 },
-    File,
+    File(u64),
     Icon,
     Illustration,
 }
@@ -325,7 +326,7 @@ fn allowed(source: Source, purpose: Purpose, url: &Url) -> bool {
                 && id.bytes().all(|c| c.is_ascii_digit())
                 && id.parse::<i32>().is_ok_and(|n| n > 0)
         }
-        (Purpose::File, Source::Modrinth) => matches!(
+        (Purpose::File(_), Source::Modrinth) => matches!(
             host,
             "cdn.modrinth.com"
                 | "github.com"
@@ -334,7 +335,7 @@ fn allowed(source: Source, purpose: Purpose, url: &Url) -> bool {
                 | "release-assets.githubusercontent.com"
                 | "gitlab.com"
         ),
-        (Purpose::File, Source::Ftb) => matches!(
+        (Purpose::File(_), Source::Ftb) => matches!(
             host,
             "cdn.feed-the-beast.com"
                 | "files.feed-the-beast.com"
@@ -398,7 +399,7 @@ fn allowed(source: Source, purpose: Purpose, url: &Url) -> bool {
         }
         (Purpose::Icon, Source::CurseForge) => host.ends_with(".forgecdn.net"),
         // CurseForge 文件由独立的下载通道校验，通用请求不得直接访问。
-        (Purpose::File, Source::CurseForge) => false,
+        (Purpose::File(_), Source::CurseForge) => false,
     }
 }
 
@@ -413,7 +414,7 @@ async fn get(client: Client, source: Source, purpose: Purpose, mut url: Url) -> 
             // 版本历史和正文可由客户端自动协商 gzip，接收时仍逐块核对解压后的大小。
             Purpose::Catalog { seconds } => request.timeout(Duration::from_secs(seconds)),
             // 需要校验长度和摘要的文件必须以原始字节传输。大文件只受连接和连续读超时限制。
-            Purpose::File => request.header(header::ACCEPT_ENCODING, "identity"),
+            Purpose::File(offset) => partial::request(request, offset),
             // 视频缩略图很小，站点不可达时尽快使用本地预览样式，播放入口始终可用。
             Purpose::Illustration if url.host_str() == Some(VIDEO_COVER_HOST) => request
                 .header(header::ACCEPT_ENCODING, "identity")
@@ -424,7 +425,10 @@ async fn get(client: Client, source: Source, purpose: Purpose, mut url: Url) -> 
         };
         let response = request.send().await.map_err(Failure::from)?;
         if !response.status().is_redirection() {
-            status(&response)?;
+            // 下载的 206 和 416 需要结合已保存的长度判断，目录仍只接受正常完整响应。
+            if !matches!(purpose, Purpose::File(_)) {
+                status(&response)?;
+            }
             return Ok(response);
         }
         // 每个跳转都从当前合法地址解析，下一轮发出请求前重新验证协议和域名。
@@ -722,69 +726,99 @@ pub(super) async fn translation_events(
     bail!("翻译服务在结束标记前断开了连接。")
 }
 
-async fn save(
+async fn save<F: Future<Output = Result<Response>>>(
     range_client: Option<&Client>,
-    response: Response,
+    fetch: impl Fn(u64) -> F,
     destination: &Path,
     expected: &str,
     size: u64,
     job: &Job,
     mut progress: impl FnMut(u64),
 ) -> Result<()> {
-    status(&response)?;
-    ensure!(
-        size <= files::MAX_FILE && response.content_length().is_none_or(|len| len == size),
-        "下载文件大小与清单不符。"
-    );
-    let mut digest = Digest::new(files::bits(expected)?)?;
-    let parent = destination.parent().context("下载缓存目录无效。")?;
-    files::check_dir(parent)?;
-    let mut temp = NamedTempFile::new_in(parent).context("无法创建整合包缓存。")?;
-    // 每段只上报本次实际写入的字节。主进度条、文件行及测速都沿用同一个累计值。
-    let mut total = 0;
-    let mut reported = Instant::now();
-    let mut advance = |count: usize| {
-        total += count as u64;
-        if total < size && reported.elapsed() >= Duration::from_millis(80) {
-            progress(total);
-            reported = Instant::now();
-        }
-    };
-    if let Some(client) = range_client
-        && let Some(parts) = segments::prepare(client, &response, size, job).await?
-    {
-        // 每段独占一段文件区间，全部写完就归还额外名额。原句柄仍在文件开头，按顺序核对完整摘要。
-        parts.write(response, &temp, size, job, advance).await?;
-        files::stream(&mut temp, size, job, |block| {
-            digest.update(block);
-            Ok(())
-        })?;
-    } else {
-        // 普通文件以及不支持分段的来源直接使用最初的响应，边写边计算摘要，无须重发或回读。
-        receive(
-            response,
-            &mut temp,
-            size,
-            false,
-            range_client.is_some(),
-            job,
-            |block| {
-                digest.update(block);
-                advance(block.len());
-            },
-        )
-        .await?;
+    ensure!(size <= files::MAX_FILE, "下载文件尺寸过大。");
+    let mut part = partial::Part::open(destination, expected)?;
+    let mut offset = part.offset()?;
+    // 上次可能在校验或同盘改名时退出，已经收齐的文件可以在本机复核后直接发布。
+    if offset == size && part.valid(size, expected, job)? {
+        part.publish(destination, job)?;
+        progress(size);
+        return Ok(());
     }
-    ensure!(
-        total == size && digest.finish() == expected,
-        "下载文件大小或摘要校验失败。"
-    );
-    // 任一分段失败、摘要不符或任务取消都不会发布临时文件。完成通知只发一次。
-    files::publish(temp, destination, true, job)?;
-    progress(total);
-    Ok(())
+    if offset >= size {
+        part.reset()?;
+        offset = 0;
+    }
+    loop {
+        job.check()?;
+        crate::io::space::require(destination, size - offset)?;
+        let response = fetch(offset).await?;
+        if offset > 0 && crate::io::resume::range_total(&response, offset, size, true).is_none() {
+            // 服务忽略 Range 时复用完整响应，区间错位或 416 时再请求一次完整响应。
+            let invalid_range = matches!(response.status().as_u16(), 206 | 416);
+            if !invalid_range {
+                status(&response)?;
+            }
+            part.reset()?;
+            offset = 0;
+            if invalid_range {
+                continue;
+            }
+            crate::io::space::require(destination, size)?;
+        }
+        if offset == 0 {
+            status(&response)?;
+            ensure!(
+                response.content_length().is_none_or(|len| len == size)
+                    && !response.headers().contains_key(header::CONTENT_RANGE),
+                "下载文件大小或区间与清单不符。"
+            );
+        } else {
+            progress(offset);
+        }
+        // 界面显示包含旧断点的进度。实际网络字节只在 receive 内计量。
+        let mut total = offset;
+        let mut reported = Instant::now();
+        let mut advance = |count: usize| {
+            total += count as u64;
+            if total < size && reported.elapsed() >= Duration::from_millis(80) {
+                progress(total);
+                reported = Instant::now();
+            }
+        };
+        if offset == 0
+            && let Some(client) = range_client
+            && let Some(parts) =
+                segments::prepare(client, &response, size, destination, job).await?
+        {
+            parts
+                .write(response, &mut part.file, size, job, advance)
+                .await?;
+        } else {
+            // 已恢复的响应范围相对整文件有偏移，禁止再次按剩余长度计算慢速换源位置。
+            receive(
+                response,
+                &mut part.file,
+                size - offset,
+                false,
+                offset == 0 && range_client.is_some(),
+                job,
+                |block| advance(block.len()),
+            )
+            .await?;
+        }
+        ensure!(total == size, "下载文件大小与清单不符。");
+        if part.valid(size, expected, job)? {
+            part.publish(destination, job)?;
+            progress(size);
+            return Ok(());
+        }
+        // 损坏断点最多触发一次整件重取。全量响应仍不符时直接中止，不覆盖现有缓存。
+        part.reset()?;
+        ensure!(offset > 0, "下载文件摘要校验失败。");
+        offset = 0;
+        progress(0);
+    }
 }
-
 /// 普通下载和分段下载共用流式写入。只有原始的完整响应可以在首段边界提前结束。
 async fn receive(
     mut response: Response,
@@ -835,6 +869,8 @@ async fn receive(
         let Some(block) = next.map_err(Failure::from)? else {
             break;
         };
+        // 所有分段、重试和备用来源共用同一下载任务的速率预算，只计实际收到的网络字节。
+        job.received(block.len() as u64)?;
         let count = block.len().min(remaining as usize);
         ensure!(prefix || count == block.len(), "下载内容超过声明的大小。");
         output
@@ -1001,10 +1037,17 @@ impl Drop for DownloadSlot {
 pub(super) fn reserve_download(destination: &Path, job: &Job) -> Result<DownloadSlot> {
     // 先创建登记再加锁，提前返回时也会先解锁再从队列注销。锁内不做网络或磁盘操作。
     let slot = DownloadSlot(Arc::from(destination));
-    let mut state = DOWNLOADS.lock().expect("下载队列锁异常");
-    state.waiting.push(slot.0.clone());
     loop {
+        // 暂停可能长时间停在检查点，避免占着全局队列锁或让暂停的等待者堵住队首。
         job.check()?;
+        let mut state = DOWNLOADS.lock().expect("下载队列锁异常");
+        if !state
+            .waiting
+            .iter()
+            .any(|entry| Arc::ptr_eq(entry, &slot.0))
+        {
+            state.waiting.push(slot.0.clone());
+        }
         // 先到先取，正在写入同一缓存的任务不占用并发名额，也不挡住后面的独立文件。
         if state.active.len() + state.extra < job.download_parallelism()
             && let Some(index) = state.waiting.iter().position(|p| !state.active.contains(p))
@@ -1023,6 +1066,10 @@ pub(super) fn reserve_download(destination: &Path, job: &Job) -> Result<Download
             .wait_timeout(state, Duration::from_millis(60))
             .expect("等待下载队列时锁异常")
             .0;
+        if job.paused() {
+            state.waiting.retain(|entry| !Arc::ptr_eq(entry, &slot.0));
+            AVAILABLE.notify_all();
+        }
     }
 }
 
@@ -1097,10 +1144,9 @@ fn fetch_file(source: Source, file: &Artifact, destination: &Path, job: &Job) ->
             // 每个镜像从零报告本次传输，沿用 save 的分块节流和最终校验时机。
             let client = file_client(file.size)?;
             let activity = job.track_file(&file.path, file.size, FileAction::Download);
-            let response = get(client.clone(), source, Purpose::File, url.clone()).await?;
             save(
                 split.then_some(&client),
-                response,
+                |offset| get(client.clone(), source, Purpose::File(offset), url.clone()),
                 destination,
                 &file.hash,
                 file.size,

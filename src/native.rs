@@ -3,7 +3,7 @@
 pub(crate) mod explorer;
 mod painter;
 mod tray;
-pub(crate) use tray::wake;
+pub(crate) use tray::{balloon, wake};
 pub(crate) mod video;
 
 use crate::{app::Launcher, design, library::Library};
@@ -66,6 +66,7 @@ enum Event {
     Hide,
     Quit,
     TaskbarCreated,
+    Balloon(&'static str, bool),
 }
 
 struct Desktop {
@@ -365,6 +366,12 @@ impl ApplicationHandler<Event> for Desktop {
         }
         let Some(view) = &mut self.view else { return };
         match event {
+            Event::Balloon(text, warning) => {
+                // 保持所有通知图标调用都在拥有主窗口的事件线程上。
+                if let Some(tray) = &view.tray {
+                    tray.show_message(text, warning);
+                }
+            }
             Event::TaskbarCreated => {
                 // 资源管理器重启会清除图标，重建失败时主动让隐藏窗口重新出现在任务栏。
                 if let Some(tray) = &mut view.tray {

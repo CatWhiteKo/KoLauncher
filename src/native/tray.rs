@@ -31,6 +31,9 @@ fn notify(event: Event) {
         }
     });
 }
+pub(crate) fn balloon(text: &'static str, warning: bool) {
+    notify(Event::Balloon(text, warning));
+}
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
@@ -46,11 +49,12 @@ fn property(root: &Path) -> Result<Vec<u16>> {
         hex::encode(hash.finalize())
     )))
 }
-pub(crate) fn wake(root: &Path) -> bool {
+pub(crate) fn wake(root: &Path, instance: Option<uuid::Uuid>) -> bool {
     let Ok(key) = property(root) else {
         return false;
     };
     struct Search {
+        instance: Option<uuid::Uuid>,
         key: Vec<u16>,
         sent: bool,
     }
@@ -63,7 +67,27 @@ pub(crate) fn wake(root: &Path) -> bool {
                 let mut pid = 0;
                 if GetWindowThreadProcessId(hwnd, &mut pid) != 0 && pid != 0 {
                     AllowSetForegroundWindow(pid);
-                    search.sent = PostMessageW(hwnd, WAKE_MESSAGE, 0, 0) != 0;
+                    // Windows 使用同步复制的定长 UUID。只在调用期间借用缓冲区，超时后不再持有指针。
+                    search.sent = if let Some(id) = search.instance {
+                        let packet = windows_sys::Win32::System::DataExchange::COPYDATASTRUCT {
+                            dwData: WAKE_MESSAGE as usize,
+                            cbData: 16,
+                            lpData: id.as_bytes().as_ptr().cast_mut().cast(),
+                        };
+                        let mut accepted = 0;
+                        SendMessageTimeoutW(
+                            hwnd,
+                            WM_COPYDATA,
+                            0,
+                            ptr::from_ref(&packet) as LPARAM,
+                            SMTO_ABORTIFHUNG,
+                            250,
+                            &mut accepted,
+                        ) != 0
+                            && accepted == 1
+                    } else {
+                        PostMessageW(hwnd, WAKE_MESSAGE, 0, 0) != 0
+                    };
                     if search.sent {
                         return 0;
                     }
@@ -72,7 +96,11 @@ pub(crate) fn wake(root: &Path) -> bool {
         }
         1
     }
-    let mut search = Search { key, sent: false };
+    let mut search = Search {
+        key,
+        sent: false,
+        instance,
+    };
     // SAFETY: 回调只在枚举期间借用参数，包含隐藏的顶层窗口。
     unsafe {
         EnumWindows(Some(find), ptr::from_mut(&mut search) as LPARAM);
@@ -141,6 +169,26 @@ unsafe extern "system" fn callback(
 ) -> LRESULT {
     match msg {
         WAKE_MESSAGE => notify(Event::Show),
+        WM_COPYDATA if l != 0 => {
+            // SAFETY: WM_COPYDATA 的内存由系统在本次同步回调期间提供。仅接受固定标志的 16 字节身份。
+            let packet =
+                unsafe { &*(l as *const windows_sys::Win32::System::DataExchange::COPYDATASTRUCT) };
+            if packet.dwData != WAKE_MESSAGE as usize
+                || packet.cbData != 16
+                || packet.lpData.is_null()
+            {
+                return 0;
+            }
+            let id = uuid::Uuid::from_bytes(unsafe {
+                packet.lpData.cast::<[u8; 16]>().read_unaligned()
+            });
+            if !crate::shortcut::request(id) {
+                return 0;
+            }
+            notify(Event::Show);
+            notify(Event::Repaint(std::time::Instant::now()));
+            return 1;
+        }
         TRAY_MESSAGE if w == ICON_ID => match l as u32 {
             WM_LBUTTONUP => notify(Event::Show),
             WM_RBUTTONUP => menu(hwnd),
@@ -203,6 +251,37 @@ impl Tray {
         };
         tray.register();
         Ok(tray)
+    }
+    pub(super) fn show_message(&self, text: &str, warning: bool) {
+        use windows_sys::Win32::UI::Shell::{
+            NIF_INFO, NIIF_INFO, NIIF_RESPECT_QUIET_TIME, NIIF_WARNING,
+        };
+        if !self.active {
+            return;
+        }
+        // 使用独立缓冲区，保留最后一个空字符。重建托盘时不会再次弹出旧通知。
+        let mut title = [0; 64];
+        let mut body = [0; 256];
+        for (slot, unit) in title[..63].iter_mut().zip("KoLauncher".encode_utf16()) {
+            *slot = unit;
+        }
+        for (slot, unit) in body[..255].iter_mut().zip(text.encode_utf16()) {
+            *slot = unit;
+        }
+        let info = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.icon.hWnd,
+            uID: self.icon.uID,
+            uFlags: NIF_INFO,
+            szInfoTitle: title,
+            szInfo: body,
+            dwInfoFlags: NIIF_RESPECT_QUIET_TIME | if warning { NIIF_WARNING } else { NIIF_INFO },
+            ..Default::default()
+        };
+        // SAFETY: 结构中的句柄随当前托盘存活，Shell 在返回前复制消息。
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &info) } == 0 {
+            eprintln!("托盘通知发送失败。");
+        }
     }
     pub(super) fn available(&self) -> bool {
         self.active

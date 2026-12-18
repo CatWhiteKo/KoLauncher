@@ -359,8 +359,11 @@ pub(super) fn show(
         }
         Page::Screenshots => tools.media.screenshots(ui, area, &item, busy)?,
         Page::Notes => notes::show(ui, area, dialog, &app.lib)?,
-        Page::Worlds => tools.saves.worlds(ui, area, &item, busy)?,
-        Page::Servers => tools.saves.servers(ui, area, &item, busy)?,
+        Page::Worlds | Page::Servers => {
+            if page==Page::Worlds { tools.saves.worlds(ui,area,&item,busy)?; }
+            else { tools.saves.servers(ui,area,&item,busy)?; }
+            if let Some(target)=tools.saves.take_quick(){ *next=Some((item,Command::Quick(target))); }
+        }
         Page::Logs => tools.history.show(ui, area, &item)?,
         _ => unreachable!("偏好页由设置框架绘制"),
     }

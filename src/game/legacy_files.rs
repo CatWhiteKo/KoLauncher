@@ -107,6 +107,8 @@ impl Plan {
                     entry.by_ref().take(size + 1).read_to_end(&mut data)?;
                     ensure!(data.len() as u64 == size, "原生库文件长度与声明不符。");
                     if !matches_file(&destination, size, &sha1(&data)?, job)? {
+                        // 只为确实需要重写的原生库检查临时文件空间。
+                        crate::io::space::require(&destination, size)?;
                         write_atomic(&destination, &data)?;
                     }
                 }
@@ -157,6 +159,7 @@ impl Plan {
                     &format!("assets/objects/{}/{hash}", &hash[..2]),
                     false,
                 )?;
+                crate::io::space::require(&destination, size)?;
                 let data = verified(&source, size, hash)?;
                 // 复制文件而不创建硬链接，游戏修改实例的资源不会污染共享对象或其他版本。
                 job.check()?;

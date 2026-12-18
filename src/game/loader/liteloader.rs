@@ -192,6 +192,7 @@ pub(crate) fn libraries(
                 jar.url,
                 jar.size,
                 job.tracks_install().then_some(&progress),
+                Some((job, jar.sha256, true)),
             )
             .await?;
             ensure!(

@@ -456,7 +456,7 @@ fn system_paths(job: &Job) -> Vec<PathBuf> {
 }
 
 /// 主动保存的额外路径可以位于任意目录，但绝不将整盘发现的未确认程序带入自动启动。
-fn candidates(
+pub(super) fn candidates(
     extra: &[PathBuf],
     list_all: bool,
     attempted: &mut HashSet<String>,

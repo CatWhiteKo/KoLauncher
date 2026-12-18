@@ -1,6 +1,7 @@
 //! 实例模组管理。直接枚举磁盘上的 JAR，安装记录只有在文件名、摘要及来源编号均相符时才参与操作。
 //! 启用、禁用、回收和更新都要重新校验扫描快照。真正的文件移动始终是最后一步，失败时还原安装记录。
 
+pub(crate) mod history;
 use super::{Source, Target, files, install, jarinfo, modrinth, numeric_id, text};
 use crate::{
     io,
@@ -388,6 +389,45 @@ impl Records {
     }
 }
 
+/// 整合包更新仅用非别名的顶层 ID 辨认改名 JAR，不把文件名中的版本号当成项目 ID。
+pub(crate) fn mod_ids(path: &Path, loader: &str) -> Vec<String> {
+    jarinfo::read(path, loader)
+        .map(|(desc, _)| {
+            desc.declarations
+                .providers
+                .into_iter()
+                .filter_map(|(id, _, alias)| (!alias).then_some(id))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 直接从声明建立正反两组必需依赖，冲突与可选依赖留在详细说明中。
+pub(crate) fn neighbors(item: &Item, items: &[Item]) -> (Vec<String>, Vec<String>) {
+    let required = |m: &Item| {
+        m.declarations
+            .rules
+            .iter()
+            .filter(|r| !r.conflict && !r.optional)
+            .map(|r| r.id.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let outgoing = required(item);
+    let incoming = items
+        .iter()
+        .filter(|other| other.enabled && other.file != item.file)
+        .filter_map(|other| {
+            let rules = required(other);
+            item.declarations
+                .providers
+                .iter()
+                .any(|(id, _, _)| rules.contains(id))
+                .then(|| other.name.clone())
+        })
+        .collect();
+    (incoming, outgoing.into_iter().collect())
+}
+
 /// 扫描 mods 第一层。目录、链接、其他扩展名和不可用的设备文件不会作为模组，更不会执行 JAR。
 pub fn scan(root: &Path, target: &Target, job: &Job) -> Result<Vec<Item>> {
     rescan(root, target, &[], job)
@@ -591,7 +631,7 @@ pub(super) fn verify(root: &Path, target: &Target, item: &Item, job: &Job) -> Re
 }
 
 /// 使用系统的独占改名操作。不能把原始模组托付给会自动清理源文件的临时路径对象。
-pub(super) fn move_new(source: &Path, destination: &Path) -> Result<()> {
+pub(crate) fn move_new(source: &Path, destination: &Path) -> Result<()> {
     for path in [source, destination] {
         files::check_dir(path.parent().context("模组目录无效。")?)?;
         ensure!(path.file_name().is_some(), "模组名称无效。");
@@ -766,6 +806,8 @@ fn change(
         files::identity(&checked.path)? == item.snapshot.identity,
         "模组文件已改变，请刷新。"
     );
+    // 启停只记摘要，回收还必须在操作前保留旧文件。
+    let old = history::capture(root, target, item, job, new_file.is_none())?;
     // 只有确认所有前置条件后才关闭取消入口，避免执行了一半的文件操作被取消。
     job.commit()?;
     let mut applied = 0;
@@ -819,6 +861,17 @@ fn change(
         }
         return Err(error);
     }
+    let next = new_file.map(|name| {
+        let mut v = old.clone();
+        v.file = name.to_owned();
+        v
+    });
+    let action = match enabled {
+        Some(true) => "启用",
+        Some(false) => "禁用",
+        None => "回收",
+    };
+    history::record(root, &target.path, action, Some(old), next);
     Ok(())
 }
 

@@ -191,7 +191,7 @@ impl Launcher {
         let Some(target) = self.carts.get(key).and_then(|cart| cart.target.clone()) else {
             return;
         };
-        let busy = self.transfer.is_some() || self.instance_busy(&target);
+        let busy = self.in_use(&target.id);
         let cart = self.carts.get_mut(key).expect("已绑定目标实例");
         // 本帧刚移除最后一项时，立即隐藏按钮，下一帧列表恢复原始布局。
         if cart.items.is_empty() {

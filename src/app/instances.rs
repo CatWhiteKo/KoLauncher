@@ -1,7 +1,7 @@
 //! 运行状态、控制台和回收操作以实例目录标识关联，重命名或切换账号不会串到其他进程。
-use crate::locale::tr;
 use super::*;
 use crate::io::RecycleIssue;
+use crate::locale::tr;
 use std::sync::Arc;
 
 /// 重试始终沿用确认时的快照。取消、目标变化或回收完成都会一起清除等待状态。
@@ -52,6 +52,152 @@ impl LogView {
 }
 
 impl Launcher {
+    // 组名来自本机所有在库实例，最后一项移出后空组自然消失，无需维护第二份目录。
+    pub(super) fn shelf_dialog(&mut self, ctx: &Context) {
+        let Some((item, bind, mut draft)) = self.sidebar.edit.take() else {
+            return;
+        };
+        let p = self.lib.placement(&item);
+        let mut selected = None;
+        let mut cancel = false;
+        let dialog = dialogs::modal("instance-placement").show(ctx, |ui| {
+            ui.set_width(340.);
+            dialogs::heading(
+                ui,
+                if bind { "user" } else { "folderAdd" },
+                &format!(
+                    "{}  ·  {}",
+                    if bind {
+                        tr("绑定账号")
+                    } else {
+                        tr("移到分组")
+                    },
+                    item.label()
+                ),
+                MINT,
+            );
+            ScrollArea::vertical().max_height(225.).show(ui, |ui| {
+                ui.set_min_width(314.);
+                if bind {
+                    if ui
+                        .selectable_label(p.account.is_none(), tr("跟随当前账号"))
+                        .clicked()
+                    {
+                        selected = Some(String::new());
+                    }
+                    if self.lib.launch_account(&item).is_err() {
+                        ui.colored_label(AMBER, tr("绑定账号不可用，请重新绑定。"));
+                    }
+                    for account in &self.lib.accounts {
+                        let label = format!(
+                            "{}    {}",
+                            account.name,
+                            if account.offline() {
+                                tr("离线账号")
+                            } else {
+                                "Microsoft"
+                            }
+                        );
+                        if ui
+                            .selectable_label(p.account.as_ref() == Some(&account.uuid), label)
+                            .clicked()
+                        {
+                            selected = Some(account.uuid.clone());
+                        }
+                    }
+                } else {
+                    if ui
+                        .selectable_label(p.group.is_empty(), tr("未分组"))
+                        .clicked()
+                    {
+                        selected = Some(String::new());
+                    }
+                    let groups: std::collections::BTreeSet<_> = self
+                        .lib
+                        .instances
+                        .iter()
+                        .map(|v| &self.lib.placement(v).group)
+                        .filter(|v| !v.is_empty())
+                        .collect();
+                    for group in groups {
+                        if ui
+                            .add(Button::selectable(group == &p.group, group).truncate())
+                            .on_hover_text(group)
+                            .clicked()
+                        {
+                            selected = Some(group.clone());
+                        }
+                    }
+                }
+            });
+            ui.separator();
+            ui.horizontal(|ui| {
+                if !bind {
+                    let field = ui.add(
+                        TextEdit::singleline(&mut draft)
+                            .hint_text(tr("新建分组"))
+                            .char_limit(32)
+                            .desired_width(248.),
+                    );
+                    let enter = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if (icon(ui, "add", tr("新建分组")).clicked() || enter)
+                        && !draft.trim().is_empty()
+                    {
+                        selected = Some(draft.trim().to_owned());
+                    }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    cancel = icon(ui, "close", tr("取消")).clicked();
+                });
+            });
+        });
+        if let Some(value) = selected {
+            if !bind {
+                self.sidebar.group = None;
+            }
+            let result = self.lib.place(&item, |p| {
+                if bind {
+                    p.account = (!value.is_empty()).then_some(value)
+                } else {
+                    p.group = value;
+                    p.rank = None;
+                }
+            });
+            self.report(result);
+            self.sidebar.reveal = true;
+        } else if !cancel && !dialog.should_close() {
+            self.sidebar.edit = Some((item, bind, draft));
+        }
+    }
+
+    // 只按启动器已登记的实例身份启动，快捷方式不能指定任意目录或向游戏追加参数。
+    pub(super) fn open_shortcut(&mut self, uuid: uuid::Uuid) -> Result<()> {
+        let id = uuid.to_string();
+        let item = self
+            .lib
+            .instances
+            .iter()
+            .find(|v| v.uuid == id)
+            .cloned()
+            .context(tr("快捷方式指向的实例已不存在。"))?;
+        let _guard = item.cover_guard()?;
+        ensure!(
+            self.login.is_none() && self.authorizing.is_none() && !self.closing,
+            tr("请先完成当前登录或启动操作。")
+        );
+        self.wardrobe.open = false;
+        self.filter.clear();
+        self.sidebar.group = None;
+        self.select_instance(&item.id);
+        self.switch(Page::Library);
+        self.sidebar.reveal = true;
+        if self.runs.contains_key(&item.id) {
+            self.open_console(&item.id);
+            return Ok(());
+        }
+        self.start_play(item)
+    }
+
     pub(super) fn can_move_instance(&self, item: &Instance) -> bool {
         // 改名与回收都会移动目录，不能与运行、校验、安装或仍可能写回的实例偏好并发。
         !self.in_use(&item.id)
@@ -75,7 +221,11 @@ impl Launcher {
         let item = &request.item;
         let stage = request.stage;
         let retry = matches!(stage, RemovalStage::Blocked(_));
-        let label = if retry { tr("重试") } else { tr("移到回收站") };
+        let label = if retry {
+            tr("重试")
+        } else {
+            tr("移到回收站")
+        };
         let mut accept = false;
         let mut cancel = false;
         let dialog = dialogs::modal("remove-instance").show(ctx, |ui| {

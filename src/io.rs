@@ -1,5 +1,7 @@
 //! 本机文件读写、网络和子进程的公共约束。
 mod recycle;
+pub(crate) mod space;
+pub(crate) mod resume;
 use anyhow::{Context, Result, ensure};
 pub(crate) use recycle::{RecycleIssue, recycle};
 use reqwest::{Client, blocking, redirect::Policy};

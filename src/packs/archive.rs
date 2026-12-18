@@ -663,6 +663,8 @@ impl Archive {
                 targets.push((index, node.path, node.existed));
             }
         }
+        // 仅计算最终胜出的文件，忽略不会解压的条目。
+        crate::io::space::require(game, total)?;
         dirs.sort_unstable();
         for path in dirs {
             job.check()?;

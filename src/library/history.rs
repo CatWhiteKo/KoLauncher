@@ -4,7 +4,11 @@ use std::io::{Read, Write};
 use tempfile::Builder;
 use uuid::Uuid;
 use walkdir::WalkDir;
+mod doctor;
+mod recovery;
 pub(crate) mod upgrade;
+pub(crate) use doctor::duplicate_test;
+pub(super) use recovery::recover;
 
 // 目录以空字符串记入清单，普通文件保存 SHA-256，确保空目录也能恢复。
 type Tree = BTreeMap<String, String>;
@@ -12,6 +16,8 @@ const MAX_INDEX: u64 = 64 * 1024 * 1024;
 #[derive(Serialize, Deserialize)]
 struct Manifest {
     id: String,
+    // 缺少身份的备份只能恢复为独立副本，绝不能靠旧目录名决定替换哪个实例。
+    uuid: Option<String>,
     version: String,
     reason: String,
     created: String,
@@ -22,6 +28,7 @@ pub(crate) struct Entry {
     pub path: PathBuf,
     pub label: String,
     pub id: String,
+    pub uuid: Option<String>,
     fingerprint: Vec<u8>,
 }
 
@@ -32,11 +39,24 @@ fn read_entry(path: &Path) -> Result<(Entry, Manifest)> {
     let file = game::checked_path(path, "snapshot.json", false)?;
     let bytes = io::read_limited(&file, MAX_INDEX)?;
     let manifest: Manifest = serde_json::from_slice(&bytes)?;
+    if let Some(uuid) = &manifest.uuid {
+        // 轻量列表只检查身份和清单的一致性，实际恢复前还会重新核对全部内容。
+        ensure!(
+            identity::valid(uuid)
+                && manifest.tree.get(identity::FILE)
+                    == Some(&hex::encode(Sha256::digest(uuid.as_bytes()))),
+            "快照身份与清单不符。"
+        );
+    }
     let reason = match manifest.reason.as_str() {
         "恢复前" => crate::locale::tr("恢复前"),
         "手动快照" => crate::locale::tr("手动快照"),
         "整合包更新前" => crate::locale::tr("整合包更新前"),
         "备份" => crate::locale::tr("备份"),
+        "切换版本前" => crate::locale::tr("切换版本前"),
+        "批量更新模组前" => crate::locale::tr("批量更新模组前"),
+        "游戏退出后" => crate::locale::tr("游戏退出后"),
+        "降级保护" => crate::locale::tr("降级保护"),
         _ => anyhow::bail!("快照类型无效。"),
     };
     let label = format!(
@@ -48,6 +68,7 @@ fn read_entry(path: &Path) -> Result<(Entry, Manifest)> {
             path: path.to_owned(),
             label,
             id: manifest.id.clone(),
+            uuid: manifest.uuid.clone(),
             fingerprint: Sha256::digest(bytes).to_vec(),
         },
         manifest,
@@ -58,6 +79,19 @@ pub(crate) fn entry(path: &Path) -> Result<Entry> {
 }
 
 pub(crate) fn list(root: &Path, id: &str, job: &Job) -> Result<Vec<Entry>> {
+    // 从当前目录反查身份。曾有其他实例使用过相同目录名时仍不会串入其快照。
+    ensure!(instance_id(id), "实例目录名无效。");
+    let parent = game::checked_path(root, "instances", true)?;
+    let path = parent.join(id);
+    let _guard = identify_directory(&path)?;
+    let uuid = identity::read(&path)?.context("缺少实例身份，请刷新后再试。")?;
+    let mut entries = list_all(root, job)?;
+    entries.retain(|entry| entry.uuid.as_ref() == Some(&uuid));
+    Ok(entries)
+}
+
+/// 备份中心独立遍历历史目录，原实例已移走或改名时也能找到记录。
+pub(crate) fn list_all(root: &Path, job: &Job) -> Result<Vec<Entry>> {
     let home = game::checked_path(root, "snapshots", true)?;
     if !home.try_exists()? {
         return Ok(vec![]);
@@ -71,8 +105,7 @@ pub(crate) fn list(root: &Path, id: &str, job: &Job) -> Result<Vec<Entry>> {
             .is_some_and(|name| name.to_string_lossy().starts_with("ko-"))
         {
             match entry(&path) {
-                Ok(info) if info.id == id => result.push(info),
-                Ok(_) => (),
+                Ok(info) => result.push(info),
                 Err(error) => eprintln!("无法读取快照 {}，{error:#}", path.display()),
             }
         }
@@ -184,6 +217,7 @@ fn describe(folder: &Path, item: &Instance, reason: &str, tree: Tree) -> Result<
     };
     let data = Manifest {
         id: item.id.clone(),
+        uuid: Some(item.uuid.clone()),
         version,
         reason: reason.into(),
         created: format!("{now:.0}"),
@@ -205,7 +239,9 @@ fn describe(folder: &Path, item: &Instance, reason: &str, tree: Tree) -> Result<
 
 fn verify(root: &Path, item: &Instance) -> Result<()> {
     ensure!(
-        item.directory_id.is_some() && item.read_target(root)? == *item,
+        identity::valid(&item.uuid)
+            && item.directory_id.is_some()
+            && item.read_target(root)? == *item,
         "实例已移动或更改，请刷新后再试。"
     );
     Ok(())
@@ -215,6 +251,39 @@ pub(crate) fn save(
     root: &Path,
     item: &Instance,
     external: Option<&Path>,
+    job: &Job,
+) -> Result<PathBuf> {
+    let reason = if external.is_some() {
+        "备份"
+    } else {
+        "手动快照"
+    };
+    save_to(root, item, external, reason, true, job)
+}
+
+/// 保护性快照只是外层任务的一步，保存后主任务仍需响应取消并自行进入提交阶段。
+pub(crate) fn save_reason(
+    root: &Path,
+    item: &Instance,
+    reason: &str,
+    job: &Job,
+) -> Result<PathBuf> {
+    ensure!(
+        matches!(
+            reason,
+            "切换版本前" | "批量更新模组前" | "游戏退出后" | "降级保护"
+        ),
+        "自动快照原因无效。"
+    );
+    save_to(root, item, None, reason, false, job)
+}
+
+fn save_to(
+    root: &Path,
+    item: &Instance,
+    external: Option<&Path>,
+    reason: &str,
+    standalone: bool,
     job: &Job,
 ) -> Result<PathBuf> {
     let _guard = item.cover_guard()?;
@@ -233,23 +302,19 @@ pub(crate) fn save(
     } else {
         snapshots(root)?
     };
+    io::space::require_tree(&home, &item.path, job)?;
     let temp = Builder::new().prefix(".ko-save-").tempdir_in(&home)?;
     let payload = temp.path().join("instance");
     fs::create_dir(&payload)?;
     let tree = scan(&item.path, Some(&payload), job)?;
     verify(root, item)?;
     ensure!(scan(&payload, None, job)? == tree, "备份写入后校验失败。");
-    let destination = home.join(describe(
-        temp.path(),
-        item,
-        if external.is_some() {
-            "备份"
-        } else {
-            "手动快照"
-        },
-        tree,
-    )?);
-    job.commit()?;
+    let destination = home.join(describe(temp.path(), item, reason, tree)?);
+    if standalone {
+        job.commit()?;
+    } else {
+        job.check()?;
+    }
     io::move_directory(temp.path(), &destination)?;
     Ok(destination)
 }
@@ -258,15 +323,25 @@ pub(crate) fn duplicate(root: &Path, item: &Instance, name: &str, job: &Job) -> 
     Instance::validate_name(name)?;
     let _guard = item.cover_guard()?;
     verify(root, item)?;
+    io::space::require_tree(root, &item.path, job)?;
     let temp = Builder::new().prefix(".ko-copy-").tempdir_in(root)?;
     let payload = temp.path().join("instance");
     fs::create_dir(&payload)?;
     scan(&item.path, Some(&payload), job)?;
+    verify(root, item)?;
+    publish_copy(root, &payload, name, job)
+}
+
+fn publish_copy(root: &Path, payload: &Path, name: &str, job: &Job) -> Result<String> {
+    // 身份只能在完整复制校验后重置。无论是否重名，副本都不会复用源实例的历史或本机设置。
+    identity::renew(payload)?;
     let cfg = payload.join("instance.cfg");
     mmc::save_instance(&cfg, Some(&io::read_limited(&cfg, 256 * 1024)?), name)?;
-    Instance::load(payload.clone())?;
-    verify(root, item)?;
-    publish_directory(&root.join("instances"), &payload, name, job)
+    Instance::load(payload.to_owned())?;
+    let parent = game::checked_path(root, "instances", true)?;
+    fs::create_dir_all(&parent)?;
+    let _guard = identify_directory(&parent)?;
+    publish_directory(&parent, payload, name, job)
 }
 
 // 替换前先保留当前实例，发布失败时从持久快照目录原路移回，永不把旧实例放进自动清理的目录。
@@ -279,7 +354,10 @@ fn replace(
     job: &Job,
 ) -> Result<()> {
     let _parent = identify_directory(&root.join("instances"))?;
-    Instance::load(stage.to_owned())?;
+    ensure!(
+        Instance::load(stage.to_owned())?.uuid == item.uuid,
+        "待替换目录的实例身份不符。"
+    );
     verify(root, item)?;
     let home = snapshots(root)?;
     let record = Builder::new().prefix(".ko-previous-").tempdir_in(&home)?;
@@ -289,30 +367,61 @@ fn replace(
     // 先发布清单。即使此后断电，旧数据只可能位于原目录或这个可见的历史目录内。
     io::move_directory(record.path(), &destination)?;
     let old = destination.join("instance");
-    io::move_directory(&item.path, &old).context("无法保留原实例，请关闭占用文件的程序。")?;
+    // 在两次不可分割的改名之间发生断电时，下次启动可据此找到原实例。
+    let transaction = recovery::begin(root, item, &destination)?;
+    // 等待其他提交或写日志期间目录也可能改变。第一步失败时原件从未移动，可以直接撤销意图。
+    if let Err(error) = verify(root, item).and_then(|_| io::move_directory(&item.path, &old)) {
+        transaction.finish()?;
+        return Err(error).context("无法保留原实例，请刷新实例并关闭占用文件的程序。");
+    }
     if let Err(error) = io::move_directory(stage, &item.path) {
         io::move_directory(&old, &item.path)
             .with_context(|| format!("发布失败，原实例保存在 {}，请从此处恢复。", old.display()))?;
+        transaction.finish()?;
         return Err(error).context("发布失败，已还原原实例。");
     }
-    Ok(())
+    transaction.finish()
 }
 
 pub(crate) fn restore(root: &Path, item: &Instance, selected: &Entry, job: &Job) -> Result<()> {
     verify(root, item)?;
+    ensure!(
+        selected.uuid.as_ref() == Some(&item.uuid),
+        "备份属于其他实例，请恢复为新实例。"
+    );
+    let temp = restore_payload(root, selected, job)?;
+    let payload = temp.path().join("instance");
+    let before = scan(&item.path, None, job)?;
+    replace(root, item, &payload, before, "恢复前", job)
+}
+
+/// 备份中心允许在空库里还原。目标目录由新标题分配，完全不使用外部清单中的路径。
+pub(crate) fn restore_as_new(
+    root: &Path,
+    selected: &Entry,
+    name: &str,
+    job: &Job,
+) -> Result<String> {
+    Instance::validate_name(name)?;
+    let temp = restore_payload(root, selected, job)?;
+    publish_copy(root, &temp.path().join("instance"), name, job)
+}
+
+fn restore_payload(root: &Path, selected: &Entry, job: &Job) -> Result<tempfile::TempDir> {
     let (current, manifest) = read_entry(&selected.path)?;
     ensure!(
-        current.fingerprint == selected.fingerprint,
+        current.fingerprint == selected.fingerprint && current.uuid == selected.uuid,
         "快照在确认后已改变。"
     );
     let source = game::checked_path(&selected.path, "instance", true)?;
+    io::space::require_tree(root, &source, job)?;
     let temp = Builder::new().prefix(".ko-restore-").tempdir_in(root)?;
     let payload = temp.path().join("instance");
     fs::create_dir(&payload)?;
     ensure!(
-        scan(&source, Some(&payload), job)? == manifest.tree,
+        scan(&source, Some(&payload), job)? == manifest.tree
+            && scan(&payload, None, job)? == manifest.tree,
         "备份文件与清单不符，已停止恢复。"
     );
-    let before = scan(&item.path, None, job)?;
-    replace(root, item, &payload, before, "恢复前", job)
+    Ok(temp)
 }
