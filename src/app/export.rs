@@ -226,6 +226,8 @@ impl Launcher {
                 MINT,
             );
             draft.formats(ui);
+            // 导出格式决定可编辑字段和分发提示，切换时在固定的格式栏下方同步过渡。
+            liquid::page(ui, "export-format-fields", std::mem::discriminant(&draft.format));
             draft.fields(ui);
             draft.files(ui, &self.lib.root);
             let valid = draft.validate();

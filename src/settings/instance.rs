@@ -1,37 +1,18 @@
 //! 每个实例窗口都有自己的功能侧栏、列表、筛选条件和后台任务，切换主界面实例不会改变操作目标。
-use crate::locale::tr;
 use super::{Command, Dialog, Page, components, logs, media, mod_import, notes, saves, widgets};
+use crate::locale::tr;
 use crate::{
     app::{Browser, Launcher, LogView, ModList},
-    design::{
-        ACCENT_FILL, BG, DIVIDER, HOVER, MINT, MUTED, TEXT, Tone, btn, centered, glyph, hit, line,
-        liquid, rect,
-    },
+    design::{ACCENT_FILL, BG, Tone, btn, centered, liquid, rect},
     library::Instance,
     packs::{Kind, Source},
 };
 use anyhow::{Context as _, Result};
 use egui::*;
 
-/// 从上到下沿用玩家熟悉的顺序。设置是一个入口，返回时仍定位到上次打开的偏好标签。
-const PAGES: [(Page, &str, &str); 11] = [
-    (Page::Live, "terminal", "Minecraft 日志"),
-    (Page::Version, "release", "版本"),
-    (Page::Mods, "mods", "Mod"),
-    (Page::Resources, "brush", "资源包"),
-    (Page::Shaders, "prism", "光影包"),
-    (Page::Notes, "notes", "备注"),
-    (Page::Worlds, "world", "世界"),
-    (Page::Servers, "server", "服务器"),
-    (Page::Screenshots, "photo", "截图"),
-    (Page::Game, "gear", "设置"),
-    (Page::Logs, "log", "其他日志"),
-];
-
 pub(super) struct Tools {
     target: Instance,
     import: mod_import::Import,
-    preference: Option<Page>,
     pub components: components::Components,
     pub mods: Option<ModList>,
     live: Option<LogView>,
@@ -49,7 +30,6 @@ impl Tools {
         Self {
             target: item.clone(),
             import: Default::default(),
-            preference: None,
             components: Default::default(),
             mods: None,
             live: None,
@@ -65,104 +45,21 @@ impl Tools {
     }
 }
 
-/// 固定十一行。最小窗口高度时收紧垂直间隔，分隔处分组留白，选中底色向两侧展开。
-pub(super) fn sidebar(ui: &mut Ui, body: &mut Rect, dialog: &mut Dialog) {
-    let tools = dialog.tools.as_mut().expect("实例管理窗口有自己的状态");
-    // 首页快捷入口也能跳转到偏好页，此时不再持有原先的项目详情。
-    if !matches!(dialog.page, Page::Resources | Page::Shaders) {
-        tools.catalog = None;
-    }
-    let width = if body.width() >= 880. { 166. } else { 149. };
-    let rail = rect(body.left(), body.top(), width, body.height());
-    body.min.x = rail.right();
-    ui.painter().rect_filled(
-        rail,
-        CornerRadius {
-            sw: 11,
-            ..Default::default()
-        },
-        BG,
-    );
-    ui.painter()
-        .vline(rail.right(), rail.y_range(), Stroke::new(1_f32, DIVIDER));
-    let gap = if rail.height() >= 500. { 10. } else { 6. };
-    let step = ((rail.height() - 20. - gap * 2.) / PAGES.len() as f32).min(46.);
-    let slot = |i: usize| {
-        let groups = (i >= 5) as u8 + (i >= 9) as u8;
-        rect(
-            rail.left() + 8.,
-            rail.top() + 10. + step * i as f32 + gap * f32::from(groups),
-            width - 16.,
-            step - 4.,
-        )
-    };
-    for i in [5, 9] {
-        ui.painter().hline(
-            rail.shrink(15.).x_range(),
-            slot(i).top() - gap / 2. - 2.,
-            Stroke::new(1_f32, DIVIDER),
-        );
-    }
-    let current = if dialog.page.preference() {
-        tools.preference = Some(dialog.page);
-        Page::Game
-    } else {
-        dialog.page
-    };
-    for (i, (page, icon, label)) in PAGES.into_iter().enumerate() {
-        let label = tr(label);
-        let row = slot(i);
-        let response = hit(ui, row, ("instance-section", page), "");
-        let selected = page == current;
-        response.widget_info(|| {
-            WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, label)
-        });
-        let hover = response.hovered() || response.has_focus();
-        liquid::hover(ui, response.id, row, hover && !selected, HOVER);
-        let amount = liquid::ease(ui.ctx(), response.id.with("selected"), selected);
-        if amount > 0. {
-            ui.painter().rect_filled(
-                row.shrink2(vec2(8., 2.) * (1. - amount)),
-                9,
-                ACCENT_FILL.gamma_multiply(amount),
-            );
-        }
-        let fg = liquid::mix(if hover { TEXT } else { MUTED }, MINT, amount);
-        glyph(
-            ui,
-            icon,
-            centered(row.left_center() + vec2(19., 0.), 18.),
-            fg,
-        );
-        line(
-            ui,
-            rect(row.left() + 36., row.top(), row.width() - 38., row.height()),
-            label,
-            14.,
-            selected,
-            if selected { MINT } else { TEXT },
-            Align::Min,
-        );
-        if !selected && response.clicked() {
-            tools.catalog = None;
-            // 重返目录时发现游戏刚写入的日志，沿用上次的文件选择和搜索词。
-            if page == Page::Logs {
-                tools.history.invalidate();
-            }
-            dialog.page = if page == Page::Game {
-                tools.preference.unwrap_or(Page::Game)
-            } else {
-                page
-            };
-            // 离页时旧错误不应遮住新内容，保存失败由统一的离页检查恢复原页面及警告。
-            dialog.error.clear();
-            ui.ctx().request_repaint();
+/// 侧栏和首页快捷入口共用切换后的清理逻辑，目录状态只属于当前资源类型。
+impl Tools {
+    pub(super) fn enter(&mut self, next: Page) {
+        self.catalog = None;
+        // 重返目录时发现游戏刚写入的日志，沿用上次的文件选择和搜索词。
+        if next == Page::Logs {
+            self.history.invalidate();
         }
     }
 }
 
-/// 来源栏与标题共用宽度定义，最小窗口下也为长实例名保留独立的裁剪区。
-pub(super) const MEDIA_TABS: f32 = 348.;
+/// 依据正文标题栏的实际可用宽度折叠来源文字，避免挤占左侧标题或关闭按钮。
+pub(super) fn media_width(top: Rect) -> f32 {
+    if top.width() < 650. { 138. } else { 348. }
+}
 
 /// 资源包和光影包在当前窗口内切换来源，两个在线目录都沿用当前实例作为安装目标。
 fn media_sources(
@@ -173,12 +70,8 @@ fn media_sources(
     kind: Kind,
     tools: &mut Tools,
 ) {
-    let track = rect(
-        top.right() - 92. - MEDIA_TABS,
-        top.center().y - 19.,
-        MEDIA_TABS,
-        38.,
-    );
+    let width = media_width(top);
+    let track = rect(top.right() - 92. - width, top.center().y - 19., width, 38.);
     ui.painter().rect_filled(track, 19, BG);
     let slot = |i: usize| {
         let w = (track.width() - 6.) / 3.;
@@ -209,7 +102,7 @@ fn media_sources(
             ui,
             slot(i),
             icon,
-            label,
+            if width < 200. { "" } else { label },
             hint,
             if active { Tone::Selected } else { Tone::Tab },
         )
@@ -309,16 +202,26 @@ pub(super) fn show(
     let mut pane = widgets::pane(ui, area, ("instance-content", page));
     let ui = &mut pane;
     let tools = dialog.tools.as_deref_mut().context("当前窗口没有实例。")?;
+    // 资源包和光影包各用自己的内容区。来源为空表示已安装列表，切换目录时保留顶部来源栏。
+    if matches!(page, Page::Resources | Page::Shaders) {
+        let source = tools.catalog.as_ref().map(|catalog| catalog.source());
+        liquid::page(ui, "media-source", source);
+    }
     match page {
         Page::Live => {
             let view = tools.live.get_or_insert_with(|| LogView::new(&item.id));
             app.console_body(ui, view, true);
         }
         Page::Version => {
-            if let Some(action) = tools
-                .components
-                .show(ui, area, &item, busy, app.lib.mirror())?
-            {
+            if let Some(action) = tools.components.show(
+                ui,
+                area,
+                &item,
+                busy,
+                app.lib
+                    .download_sources()
+                    .mirror(crate::game::DownloadKind::Manifest),
+            )? {
                 *next = Some((item, Command::Version(action)));
             }
         }
@@ -360,9 +263,14 @@ pub(super) fn show(
         Page::Screenshots => tools.media.screenshots(ui, area, &item, busy)?,
         Page::Notes => notes::show(ui, area, dialog, &app.lib)?,
         Page::Worlds | Page::Servers => {
-            if page==Page::Worlds { tools.saves.worlds(ui,area,&item,busy)?; }
-            else { tools.saves.servers(ui,area,&item,busy)?; }
-            if let Some(target)=tools.saves.take_quick(){ *next=Some((item,Command::Quick(target))); }
+            if page == Page::Worlds {
+                tools.saves.worlds(ui, area, &item, busy)?;
+            } else {
+                tools.saves.servers(ui, area, &item, busy)?;
+            }
+            if let Some(target) = tools.saves.take_quick() {
+                *next = Some((item, Command::Quick(target)));
+            }
         }
         Page::Logs => tools.history.show(ui, area, &item)?,
         _ => unreachable!("偏好页由设置框架绘制"),

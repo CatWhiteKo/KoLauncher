@@ -539,7 +539,8 @@ struct Config {
     // 仅显式开启时在启动后查询官方正式版。
     check_launcher_updates: bool,
     accounts: Vec<Value>,
-    mirror: bool,
+    // 仍使用同一个配置字段，统一手动选源保存布尔值，分类测速可为各类保存独立结果。
+    mirror: crate::game::DownloadSources,
     // 并发数仅由启动器的全局下载设置指定，实例与导入的整合包不能影响请求数量。
     download_parallelism: usize,
     last_instance: String,
@@ -575,7 +576,7 @@ impl Default for Config {
             notifications: false,
             check_launcher_updates: false,
             accounts: vec![],
-            mirror: true,
+            mirror: crate::game::DownloadSources::Uniform(true),
             download_parallelism: io::DEFAULT_DOWNLOAD_PARALLELISM,
             last_instance: String::new(),
             pending_instance_removal: None,
@@ -980,10 +981,10 @@ impl Library {
         Ok(())
     }
 
-    pub fn mirror(&self) -> bool {
+    pub(crate) fn download_sources(&self) -> crate::game::DownloadSources {
         self.config.mirror
     }
-    pub fn set_mirror(&mut self, value: bool) -> Result<()> {
+    pub(crate) fn set_download_sources(&mut self, value: crate::game::DownloadSources) -> Result<()> {
         self.edit(|c| c.mirror = value)
     }
 

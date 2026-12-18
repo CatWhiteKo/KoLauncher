@@ -33,6 +33,11 @@ pub(super) struct Picker {
 }
 
 impl Picker {
+    // 仅把游戏版本、加载器和确认页的导航状态交给外层，搜索和版本数据变化不会触发整页切换。
+    pub(super) fn step(&self) -> (bool, bool) {
+        (self.select_game, self.confirm.is_some())
+    }
+
     pub(super) fn new(
         ctx: &Context,
         item: &Instance,
@@ -292,6 +297,12 @@ impl Picker {
             self.reset = true;
         }
         ui.add_space(11.);
+        // 两种列表的标签分别跟踪。切换频道或加载器只更新列表区域，搜索框保持原位。
+        if self.select_game {
+            design::liquid::page(ui, "component-channel", self.channel);
+        } else {
+            design::liquid::page(ui, "component-loader", self.loader);
+        }
         let query = self.query.trim().to_ascii_lowercase();
         let rows: Vec<_> = self
             .rows

@@ -389,7 +389,6 @@ impl Launcher {
             || self.login.is_some()
             || self.downloads.active()
             || self.settings.active()
-            || self.loader_picker.is_some()
             || self.before_download.is_some()
             || !self.warnings.is_empty()
         {

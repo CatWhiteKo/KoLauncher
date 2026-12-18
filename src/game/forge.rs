@@ -1,10 +1,11 @@
 //! Forge 与 NeoForge 的官方安装器、隔离目录和客户端参数。安装前后使用相同的版本约束。
+mod libraries;
 mod neo;
 
 use super::{
     LoaderVersion, check_kind, checked_path, download, field, file_sha1,
     launch::{Parts, STACK_SHADOW_PAGES, classpath, native},
-    loader::numeric_version,
+    loader::{download_jar, numeric_version},
     matches_file,
     plan::Plan,
     read_limited, required_java, sha1, valid_id,
@@ -405,33 +406,49 @@ fn installer_profile(bytes: &[u8], name: &str) -> Result<Value> {
     Ok(serde_json::from_slice(&raw)?)
 }
 
-/// 官方路径使用仓库提供的摘要。整合包只能给出版本号，不能选择文件来源。
-async fn official_installer(
+/// 先从官方仓库取得摘要，再按所选 Maven 来源下载。整合包只能提供版本号。
+async fn maven_installer(
     client: &Client,
     address: &str,
     name: &str,
+    integrity: Option<(u64, String)>,
     job: &Job,
 ) -> Result<Vec<u8>> {
-    let expected = download::maven_sha1(client, address).await?;
-    let progress = job.track_file(name, 0, FileAction::Download);
-    let installer = download::loader_file(
-        client,
-        address,
-        64 * 1024 * 1024,
-        job.tracks_install().then_some(&progress),
-        Some((job, &expected, false)),
-    )
-    .await?;
+    // NeoForge 的体积和摘要来自已经核对坐标的 Prism 记录，两种传输方式共用同一文件进度项。
+    let (size, expected) = if let Some((size, hash)) = integrity {
+        (Some(size), hash)
+    } else {
+        (None, download::maven_sha1(client, address).await?)
+    };
+    let progress = job.track_file(name, size.unwrap_or(0), FileAction::Download);
+    let tracked = job.tracks_install().then_some(&progress);
+    let installer = if let Some(size) = size
+        && super::network::preferred(super::DownloadKind::Maven, job.mirror()) {
+        match download::neo_maven(client, address, size, &expected, tracked, job).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                job.check()?;
+                progress.received(0);
+                eprintln!("NeoForge 安装器镜像不可用，尝试官方仓库，{error:#}");
+                download::loader_file(client, address, size, tracked, Some((job, &expected, true)))
+                    .await?
+            }
+        }
+    } else if let Some(size) = size {
+        download::loader_file(client, address, size, tracked, Some((job, &expected, true))).await?
+    } else {
+        download_jar(client, address, 64 * 1024 * 1024, tracked, (job, &expected, false)).await?
+    };
     ensure!(
-        sha1(&installer)? == expected,
-        "官方加载器安装器 SHA-1 校验失败。"
+        size.is_none_or(|n| installer.len() as u64 == n) && sha1(&installer)? == expected,
+        "加载器安装器大小或 SHA-1 校验失败。"
     );
     progress.received(installer.len() as u64);
     progress.finish();
     Ok(installer)
 }
 
-/// 先按游戏版本重建官方坐标，仅为已选择镜像的 NeoForge 使用带独立摘要的下载路径。
+/// 先按游戏版本重建官方坐标。NeoForge 优先用 Prism 核对镜像用的大小与摘要。
 async fn fetch(
     mc: &str,
     loader: &str,
@@ -455,18 +472,19 @@ async fn fetch(
     };
     let name = format!("{}-{coordinate}-installer.jar", repo.artifact);
     let address = format!("{}{coordinate}/{name}", repo.base);
-    let installer = if job.mirror() && !forge && repo.artifact == "neoforge" {
-        match neo::installer(&client, mc, &version, &address, &name, job).await {
-            Ok(bytes) => bytes,
+    let integrity = if job.mirror() && !forge && repo.artifact == "neoforge" {
+        match neo::installer_integrity(&client, mc, &version, &address).await {
+            Ok(value) => Some(value),
             Err(error) => {
                 job.check()?;
-                eprintln!("NeoForge 安装器镜像不可用，尝试官方仓库，{error:#}");
-                official_installer(&client, &address, &name, job).await?
+                eprintln!("无法核对 Prism 安装器摘要，改用官方仓库，{error:#}");
+                None
             }
         }
     } else {
-        official_installer(&client, &address, &name, job).await?
+        None
     };
+    let installer = maven_installer(&client, &address, &name, integrity, job).await?;
     let profile = installer_profile(&installer, "version.json")?;
     check_entry(&profile, mc, loader, &version)?;
     Ok((version, installer, profile))
@@ -627,7 +645,7 @@ pub(super) fn prepare(
     } else {
         "NeoForge"
     };
-    job.progress(&format!("获取 {title} 官方安装器"), 0, 0);
+    job.progress(&format!("获取 {title} 安装器"), 0, 0);
     let (version, installer, profile) = run(job, fetch(mc, loader, version, job))?;
     job.check()?;
 
@@ -645,12 +663,12 @@ pub(super) fn prepare(
         "原版客户端校验失败，请修复实例。"
     );
     write_atomic(&work.join("installer.jar"), &installer)?;
-    if loader == "neoforge" && job.mirror() {
+    if job.mirror() {
         // 两份依赖表均来自刚刚核实的安装器，预下载仅写入本次独占的暂存目录。
         let installation = installer_profile(&installer, "install_profile.json")?;
         run(
             job,
-            neo::libraries(root, work, &installation, &profile, job),
+            libraries::prepare(root, work, &installation, &profile, title, job),
         )?;
     }
     drop(installer);

@@ -129,6 +129,11 @@ impl Studio {
         }
         Ok(false)
     }
+    /// 外观设置移至启动器常规页，图片加载与主题状态仍由原来的面板统一维护。
+    pub(super) fn appearance(&mut self, ui: &mut Ui, lib: &mut Library) -> Result<()> {
+        self.appearance.look(ui, lib)
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
@@ -137,47 +142,16 @@ impl Studio {
         busy: bool,
     ) -> Result<()> {
         let mut pane = widgets::pane(ui, area, "studio");
-        pane.add_space(10.);
         // 二级导航固定在内容滚动区外，窄屏只保留图标和悬停提示。
         let tabs = [
-            ("brush", t("个性化", "Appearance")),
             ("clock", t("本机统计", "Activity")),
             ("package", t("迁移实例", "Migration")),
             ("update", t("存档同步", "World sync")),
             ("server", t("本地服务端", "Local server")),
         ];
-        let row = widgets::slot(&mut pane, 36.);
-        let width = row.width() / tabs.len() as f32;
-        for (i, (symbol, title)) in tabs.into_iter().enumerate() {
-            let cell = rect(
-                row.left() + i as f32 * width,
-                row.top(),
-                width - 2.,
-                row.height(),
-            );
-            let tone = if i == self.tab {
-                Tone::Active
-            } else {
-                Tone::Tab
-            };
-            if btn(
-                &pane,
-                cell,
-                symbol,
-                if width < 123. && english() || width < 102. {
-                    ""
-                } else {
-                    title
-                },
-                title,
-                tone,
-            )
-            .clicked()
-            {
-                self.tab = i;
-            }
-        }
-        pane.separator();
+        widgets::tabs(&mut pane, &tabs, &mut self.tab);
+        // 标签栏保持原位，只有选中的工具变化时才播放内容动画，后台任务进度不参与判断。
+        liquid::page(&mut pane, "studio-section", self.tab);
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .id_salt(("studio-page", self.tab))
@@ -185,10 +159,9 @@ impl Studio {
                 ui.set_width((ui.available_width() - 9.).max(1.));
                 ui.spacing_mut().item_spacing.y = 10.;
                 match self.tab {
-                    0 => self.appearance.look(ui, lib),
-                    1 => self.appearance.activity(ui, lib),
-                    2 => self.migration.show(ui, lib),
-                    3 => self.sync.show(ui, lib, busy),
+                    0 => self.appearance.activity(ui, lib),
+                    1 => self.migration.show(ui, lib),
+                    2 => self.sync.show(ui, lib, busy),
                     _ => self.server.show(ui, lib),
                 }
             })

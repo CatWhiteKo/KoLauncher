@@ -56,7 +56,7 @@ pub(super) fn entry(
         if enabled { TEXT } else { MUTED },
         Align::Min,
     );
-    widgets::path_line(
+    let shortened = widgets::path_line(
         ui,
         rect(left, row.top() + 33., width, 21.),
         detail,
@@ -70,10 +70,13 @@ pub(super) fn entry(
             centered(row.right_center() - vec2(22., 0.), 18.),
             color,
         );
-        return response
-            .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(detail)
-            .clicked();
+        // 状态已完整显示时无需再次弹出相同文字，窄窗口仍能查看被省略的部分。
+        let response = response.on_hover_cursor(CursorIcon::PointingHand);
+        return if shortened {
+            response.on_hover_text(detail).clicked()
+        } else {
+            response.clicked()
+        };
     }
     false
 }
@@ -176,6 +179,9 @@ impl About {
         writes: bool,
     ) -> Result<()> {
         let mut pane = widgets::pane(ui, area, "about");
+        // 概览和两份文档各有独立身份，只用标题识别页面，避免每帧遍历许可全文。
+        let document = self.document.map(|(title, _)| title);
+        liquid::page(&mut pane, "about-document", document);
         if let Some((title, text)) = self.document {
             if document_view(&mut pane, title, text) {
                 self.document = None;

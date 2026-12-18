@@ -248,8 +248,8 @@ impl Browser {
         self.projects.is_some() || self.pending.is_some() || self.delayed.is_some()
     }
 
-    /// 只有添加实例中的整合包详情占用常驻侧栏让出的空间，独立管理窗口保持原布局。
-    pub(super) fn pack_detail(&self) -> bool {
+    /// 只有整合包详情支持折叠版本栏，独立管理窗口保持原布局。
+    fn pack_detail(&self) -> bool {
         !self.embedded && self.project.as_ref().is_some_and(|p| p.kind == Kind::Pack)
     }
 
@@ -570,6 +570,13 @@ impl Browser {
         changed
     }
 
+    /// 折叠时也能计算展开边界，保留用户拖动后的版本栏宽度。
+    fn expanded_divider(&self, area: Rect) -> f32 {
+        let max = (area.width() - 410.).max(270.);
+        let width = self.version_width.unwrap_or_else(|| (area.width() * 0.34).clamp(282., 440.));
+        area.right() - 16. - width.clamp(270., max).round()
+    }
+
     /// 先为右栏选取实际宽度，再把剩余区域全部给正文。只限制本帧显示值，窗口放大时恢复手动栏宽。
     fn divider(&mut self, ui: &Ui, area: Rect) -> f32 {
         if self.embedded {
@@ -583,11 +590,8 @@ impl Browser {
         }
         // 最小窗口也保留标题、翻译进度、项目链接和版本筛选的位置。两栏中间留出独立命中区。
         let max = (area.width() - 410.).max(270.);
-        let preferred = self
-            .version_width
-            .unwrap_or_else(|| (area.width() * 0.34).clamp(282., 440.));
         let position = |width: f32| area.right() - 16. - width.clamp(270., max).round();
-        let x = position(preferred);
+        let x = self.expanded_divider(area);
         let track = rect(x - 6., area.top() + 48., 12., area.height() - 62.);
         let drag = ui
             .interact(track, ui.id().with("pack-split"), Sense::click_and_drag())
@@ -679,10 +683,8 @@ impl Browser {
         let (x, y, right) = (area.left(), area.top(), area.right());
         let source = self.query.source;
         let cf = source == Source::CurseForge;
-        // 两个平台的整合包目录共享一组筛选，实例内的模组和资源目录保留各自工具栏。
-        let pack_list = self.project.is_none()
-            && self.query.kind == Kind::Pack
-            && matches!(source, Source::Modrinth | Source::CurseForge);
+        // 添加实例的各个来源都在相同的位置显示标题、搜索和刷新入口。
+        let pack_list = self.project.is_none() && self.query.kind == Kind::Pack && !self.embedded;
         let mut refresh = false;
         let mut edited = false;
         let mut next_y = y + 50.;
@@ -827,35 +829,24 @@ impl Browser {
                 );
             }
         } else if pack_list {
-            // 搜索框使用整行可用宽度，CurseForge 右侧为本地导入入口留出间距。
-            let search_right = if cf { right - 125. } else { right };
+            // 本地导入统一留在来源栏。整合包标题右侧只显示该来源支持的操作。
+            create::heading(ui, area, tr("整合包"));
             (edited, refresh) = self.keyword(
                 ui,
-                rect(x, y, search_right - x, 36.),
+                rect(x, y + create::SEARCH_Y, area.width(), 36.),
                 "catalog-search",
                 &format!("{} {} {}", tr("搜索"), source_name(source), tr("整合包")),
             );
-            if cf
-                && btn(
-                    ui,
-                    rect(right - 115., y, 115., 36.),
-                    "folder",
-                    tr("导入实例"),
-                    tr("选择 .zip、.mrpack 或 MMC 实例配置，也可直接拖入实例目录"),
-                    Tone::Plain,
-                )
-                .clicked()
-            {
-                app.choose_pack();
-            }
-            // 游戏版本、分类、加载器与排序始终作用于整合包，清空筛选时保留来源和内容类型。
-            next_y = y + 91.;
-            if self
-                .filters
-                .show(ui, app, rect(x, y + 44., actions - x, 34.), &mut self.query)
-            {
-                self.query.offset = 0;
-                refresh = true;
+            // FTB 只支持关键词查询，不给不支持的筛选项预留空行。
+            if source == Source::Ftb {
+                next_y = y + create::FILTER_Y + 2.;
+            } else {
+                next_y = y + create::LIST_Y;
+                let filters = rect(x, y + create::FILTER_Y, area.width(), 36.);
+                if self.filters.show(ui, app, filters, &mut self.query) {
+                    self.query.offset = 0;
+                    refresh = true;
+                }
             }
         } else if self.embedded {
             // 来源和实例已由标题栏标明。搜索、兼容版本和排序共占一行，右边留出操作区。
@@ -889,8 +880,9 @@ impl Browser {
             (edited, refresh) =
                 self.keyword(ui, rect(x, y, actions - x, 36.), "project", &placeholder);
         }
-        // 两站整合包的刷新和官网图标与第二行筛选对齐。
-        let refresh_y = if pack_list { y + 44. } else { y };
+        // 目录工具与游戏版本页使用相同的标题基线和无底色图标。
+        let refresh_y = if pack_list { y + 1. } else { y };
+        let tool = if pack_list { Tone::Tab } else { Tone::Plain };
         // 搜索和回车始终留在启动器内，只有主动点击官网图标才打开浏览器。
         if show_site
             && btn(
@@ -899,7 +891,11 @@ impl Browser {
                 "link",
                 "",
                 tr("在官网查看当前筛选结果"),
-                site_tone,
+                if pack_list && self.error.is_empty() {
+                    tool
+                } else {
+                    site_tone
+                },
             )
             .clicked()
         {
@@ -918,7 +914,7 @@ impl Browser {
             "refresh",
             "",
             tr("刷新列表"),
-            Tone::Plain,
+            tool,
         )
         .clicked()
         {
@@ -982,18 +978,33 @@ impl Browser {
             }
         }
         self.poll(&app.ctx, &app.lib);
-        // 主窗口预留导航栏，实例窗口传入的已经是正文区。详情页两列共用同一分隔坐标。
-        let mut area = if self.embedded {
+        // 进入项目、返回目录或收展版本栏时整体过渡，异步补全封面和介绍不改变页面身份。
+        let project_id = self.project.as_ref().map(|p| &p.id);
+        liquid::page(ui, "browser-project", (project_id, self.versions_folded));
+        // 主窗口中的四个添加来源共用外框。嵌入的资源和模组窗口继续由调用方安排外边距。
+        let pack = !self.embedded && self.query.kind == Kind::Pack;
+        let pack_list = pack && self.project.is_none();
+        let area = if self.embedded {
             area
+        } else if pack {
+            let panel = create::workspace(area, !pack_list);
+            ui.painter().rect_filled(panel, 12, SURFACE);
+            let inner = panel.shrink2(create::INSET);
+            if self.versions_folded {
+                inner.shrink2(vec2(((inner.width() - 980.) * 0.5).max(0.), 0.))
+            } else {
+                inner
+            }
         } else {
             Rect::from_min_max(area.min + vec2(22., 114.), area.max - vec2(22., 0.))
         };
-        // 超宽窗口把图文和列表作为整体居中，阅读模式进一步收束行长。
-        if self.pack_detail() {
-            let limit = if self.versions_folded { 980. } else { 1440. };
-            area = area.shrink2(vec2(((area.width() - limit) * 0.5).max(0.), 0.));
-        }
+        // 右栏只改变绘制和点击的可见边界，拖动分隔线时仍直接取实际宽度。
         let folded = self.versions_folded;
+        let opening = if self.pack_detail() {
+            liquid::ease(ui.ctx(), ui.id().with("pack-version-rail"), !folded)
+        } else {
+            1.
+        };
         let divider = self.divider(ui, area);
         let top = self.toolbar(ui, area, divider, app);
         if folded != self.versions_folded {
@@ -1056,7 +1067,12 @@ impl Browser {
         {
             // 收起后释放版本列表的键盘和滚动热区，正文滚动条与标题最右侧的图标对齐。
             let reading = rect(left, top + 2., area.width(), area.bottom() - top - 16.);
+            // 右栏已停止接收操作，原先被版本列表占据的范围从左向右展开。
+            let old_clip = ui.clip_rect();
+            let edge = area.right() - (area.right() - self.expanded_divider(area)) * opening;
+            ui.shrink_clip_rect(old_clip.with_max_x(edge));
             self.reader.show(ui, app, reading, project, pending);
+            ui.set_clip_rect(old_clip);
             self.load_icons(ui.ctx(), &app.lib.root, 0..0);
             return;
         }
@@ -1073,8 +1089,10 @@ impl Browser {
         } else {
             12.
         };
-        ui.painter()
-            .hline(x..=right, top - 5., Stroke::new(1.0_f32, DIVIDER));
+        if !pack_list {
+            ui.painter()
+                .hline(x..=right, top - 5., Stroke::new(1.0_f32, DIVIDER));
+        }
         let mut list = rect(x, top, right - x, area.bottom() - top - footer);
         // 初始视口按整行分配高度，避免只露出下一行的文字边缘或半个下载图标。
         let preferred = if version { 54. } else { 64. };
@@ -1118,7 +1136,13 @@ impl Browser {
             self.query.source,
             version,
         )));
-        nested.set_clip_rect(list.intersect(ui.clip_rect()));
+        // 展开时从右侧露出列表，正文和筛选栏的尺寸在整段过渡中不变。
+        let visible = list.with_min_x(list.right() - list.width() * opening);
+        nested.set_clip_rect(visible.intersect(ui.clip_rect()));
+        // 等新页数据到达再让列表淡入。搜索输入、加载提示和滚动位置不参与页码判断。
+        if !pending {
+            liquid::page(&mut nested, "browser-pagination", self.query.offset);
+        }
         nested.spacing_mut().item_spacing.y = 0.;
         let mut selected = None;
         let mut hovered = None;
@@ -1258,8 +1282,16 @@ impl Browser {
                     }
                     let active =
                         (r.hovered() || r.has_focus() || self.cursor == Some(index)) && !pending;
-                    // 悬停、焦点和键盘选中直接使用同一套固定底色与边框。
-                    if active || checked || check_hover {
+                    // 整合包沿用版本行交互，避免每行描边与高亮叠加。多选目录仍保留原来的勾选提示。
+                    if pack {
+                        create::list_row(
+                            ui,
+                            area,
+                            self.cursor == Some(index) && !pending,
+                            active,
+                            r.has_focus(),
+                        );
+                    } else if active || checked || check_hover {
                         ui.painter().rect(
                             area,
                             10,
@@ -1347,6 +1379,19 @@ impl Browser {
                             .filter(|s| !s.is_empty())
                             .collect::<Vec<_>>()
                             .join("  ·  ");
+                        // 窄目录优先显示作者，避免只露出一半下载量。足够宽时保留完整计数。
+                        let caption = if pack
+                            && ui
+                                .painter()
+                                .layout_no_wrap(caption.clone(), face(13., false), MUTED)
+                                .size()
+                                .x
+                                > width * 0.36
+                        {
+                            project.author.clone()
+                        } else {
+                            caption
+                        };
                         let hint = format!("{}\n{}", project.name, project.description);
                         (
                             project.name.clone(),
@@ -1422,8 +1467,10 @@ impl Browser {
                         ui,
                         key,
                         centered(area.right_center() - vec2(25., 0.), 20.),
-                        if preview {
+                        if preview || (pack && !active) {
                             MUTED
+                        } else if pack {
+                            MINT
                         } else if active {
                             AMBER
                         } else {
@@ -1462,7 +1509,12 @@ impl Browser {
         if total > 0 && !pending {
             let y = area.bottom() - 41.;
             let footer = rect(list.left(), y - 4., list.width(), 40.);
-            ui.painter().rect_filled(footer, 7, SURFACE);
+            if pack {
+                ui.painter()
+                    .hline(footer.x_range(), footer.top(), Stroke::new(1_f32, DIVIDER));
+            } else {
+                ui.painter().rect_filled(footer, 7, SURFACE);
+            }
             let index = self.query.offset / self.query.limit;
             let last = total.div_ceil(self.query.limit);
             let count = if crate::locale::english() {
@@ -1622,7 +1674,7 @@ impl Launcher {
         let detail = browser.pack_detail();
         ui.push_id(source, |ui| browser.page(self, ui, area));
         if detail != browser.pack_detail() {
-            // 列表进入项目与返回都在同一帧切换实例栏，保留列表滚动位置，避免先画一帧窄版详情。
+            // 详情和列表使用不同的正文宽度上限，切换当帧重新排版并保留列表滚动位置。
             ui.ctx().request_discard("切换整合包详情布局");
         }
         self.sources.insert(source, browser);

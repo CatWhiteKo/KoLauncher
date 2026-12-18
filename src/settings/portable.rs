@@ -239,8 +239,12 @@ fn differences(ui: &mut Ui, old: &Preferences, next: &Preferences) {
         old.parallelism.to_string(),
         next.parallelism.to_string(),
     );
+    // 对比每类实际偏好，能看到都是分类模式时具体改变了哪一项。
+    for kind in crate::game::DownloadKind::ALL {
+        let source = |prefs: &Preferences| if prefs.mirror.mirror(kind) { "BMCLAPI" } else { tr("官方源") }.to_owned();
+        row(kind.label(), source(old), source(next));
+    }
     for (title, before, after) in [
-        ("镜像下载", old.mirror, next.mirror),
         ("启动时最大化游戏窗口", old.maximize, next.maximize),
         (
             "游戏窗口出现时隐藏启动器",

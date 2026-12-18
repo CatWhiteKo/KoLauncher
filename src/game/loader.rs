@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     io::{async_client, read_json, run, write_atomic, write_json},
-    job::{FileAction, Job},
+    job::{FileAction, Job, TrackedFile},
     mmc,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -25,6 +25,8 @@ use tempfile::TempDir;
 
 const FABRIC_MAVEN: &str = "https://maven.fabricmc.net/";
 const QUILT_MAVEN: &str = "https://maven.quiltmc.org/repository/release/";
+const FORGE_MAVEN: &str = "https://maven.minecraftforge.net/";
+const MOJANG_MAVEN: &str = "https://libraries.minecraft.net/";
 const LIBRARY_LIMIT: u64 = 32 * 1024 * 1024;
 const MAX_LIBRARIES: usize = 128;
 
@@ -268,6 +270,36 @@ async fn install_libraries<'a>(
     Ok(locked)
 }
 
+/// 只为已核实覆盖的 Maven 仓库尝试镜像。摘要必须先由官方清单、同坐标的官方仓库或可信组件描述提供。
+pub(super) async fn download_jar(
+    client: &Client,
+    url: &str,
+    limit: u64,
+    progress: Option<&TrackedFile<'_>>,
+    trusted: (&Job, &str, bool),
+) -> Result<Vec<u8>> {
+    let job = trusted.0;
+    // Quilt 自有仓库的抽样坐标未被镜像覆盖。其 Fabric 仓库依赖仍按 Fabric 坐标分流。
+    if super::network::preferred(super::DownloadKind::Maven, job.mirror())
+        && [FABRIC_MAVEN, FORGE_MAVEN, MOJANG_MAVEN]
+            .into_iter()
+            .any(|base| url.starts_with(base))
+    {
+        match download::mirror_loader_file(client, url, limit, progress, trusted).await {
+            Ok(bytes) => return Ok(bytes),
+            Err(error) => {
+                job.check()?;
+                // 保留同一明细项，官方传输会独立报告来源和字节数。
+                if let Some(file) = progress {
+                    file.received(0);
+                }
+                eprintln!("加载器文件镜像不可用，改用官方仓库，{error:#}");
+            }
+        }
+    }
+    download::loader_file(client, url, limit, progress, Some(trusted)).await
+}
+
 /// 调用方已用对应加载器的仓库白名单和 Maven 坐标构造地址，下载和本地复用共用相同的校验。
 async fn install_jar(
     client: &Client,
@@ -303,12 +335,12 @@ async fn install_jar(
     } else {
         // 未声明大小时只显示已接收的字节，安全上限不能作为传输总量。
         let progress = job.track_file(filename, expected.unwrap_or(0), FileAction::Download);
-        let bytes = download::loader_file(
+        let bytes = download_jar(
             client,
             url,
             expected.unwrap_or(LIBRARY_LIMIT),
             job.tracks_install().then_some(&progress),
-            Some((job, &hash, expected.is_some())),
+            (job, &hash, expected.is_some()),
         )
         .await?;
         let size = bytes.len() as u64;

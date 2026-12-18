@@ -197,6 +197,9 @@ impl Components {
                 format!("{err:#}")
             }));
         }
+        // 组件概览和向导各步骤共用一个动画，快速前进或返回时不会叠加多层淡入。
+        let step = self.picker.as_ref().map(picker::Picker::step);
+        design::liquid::page(ui, "component-step", step);
         if let Some(picker) = &mut self.picker {
             let action = picker.show(ui, area, item, busy, mirror)?;
             if picker.closed || action.is_some() {

@@ -2,6 +2,7 @@
 mod article;
 mod browser;
 mod cover;
+mod create;
 mod diagnose;
 mod running;
 mod dialogs;
@@ -62,9 +63,12 @@ enum Page {
 #[derive(Default)]
 struct Catalog {
     items: Vec<Value>,
-    cached: Option<home::VersionRows>,
+    cached: Option<create::VersionRows>,
     request: Option<Task<Vec<Value>>>,
+    // 仅用于键盘定位，安装目标始终由创建面板持有。
     selected: String,
+    // 窄屏选择版本后才显示创建面板。返回列表不清空正在编辑的名称和构建。
+    editing: bool,
     // 顺序与版本目录顶部的四个分组一致。仅控制展示，不改变用户选中版本的实际标识。
     channel: usize,
     filter: String,
@@ -242,10 +246,15 @@ impl Launcher {
         if matches!(self.page, Page::Mods(_)) && !matches!(page, Page::Mods(_)) {
             self.mods = None;
         }
-        // 来源页可能停在整合包详情。切页当帧重排一次，防止旧宽度挤压新页面工具栏。
+        // 实例库与添加实例可能使用不同栏宽，切页当帧重排以保护新页面工具栏。
         let width = self.ctx.content_rect().width();
         if self.compact_index(page, width) != self.compact_index(self.page, width) {
             self.ctx.request_discard("更新实例栏宽度");
+        }
+        // 合并到正文的创建面板不再是模态窗口，离开时释放它独有的查询与草稿。
+        if self.page == Page::Vanilla {
+            self.loader_picker = None;
+            self.catalog.editing = false;
         }
         self.page = page;
         match page {
@@ -278,7 +287,7 @@ impl Launcher {
     }
 
     fn fetch(&mut self) {
-        let (root, mirror) = (self.lib.root.clone(), self.lib.mirror());
+        let (root, mirror) = (self.lib.root.clone(), self.lib.download_sources().mirror(game::DownloadKind::Manifest));
         self.catalog.error.clear();
         // 第一次打开即展示已验证的本地清单。切页不再取消共享目录，刷新也不清空正在浏览的内容。
         if self.catalog.items.is_empty() {
@@ -541,37 +550,36 @@ impl Launcher {
                     ui.disable();
                 }
                 // 常驻实例栏先处理选择。内容宽度不足时，下载和模组页使用整个窗口。
-                let mut workspace = body;
-                if self.login.is_none() && !self.wardrobe.open {
-                    workspace = self.library_layout(ui, body);
-                }
-                // 切页时只对正文做一次短淡入，导航和窗口操作区保持清晰，命中坐标始终不变。
-                let opacity = ui.opacity();
-                let show = liquid::arrival(
-                    ctx,
-                    ui.id().with("page"),
-                    Id::new((self.page, self.login.is_some(), self.wardrobe.open)),
-                );
-                ui.multiply_opacity(0.72 + 0.28 * show);
-                if self.login.is_some() {
-                    self.login_view(ui, body);
-                } else if self.wardrobe.open {
-                    // 同一窗口只存在一个账号入口，衣柜不接收实例栏的快捷键或滚动事件。
-                    let area = Rect::from_min_max(body.min + vec2(0., 52.), body.max);
-                    self.wardrobe_view(ui, area);
+                let (workspace, visible_left) = if self.login.is_none() && !self.wardrobe.open {
+                    self.library_layout(ui, body)
                 } else {
-                    let mut content =
-                        ui.new_child(UiBuilder::new().id_salt("workspace").max_rect(workspace));
-                    content.shrink_clip_rect(workspace);
-                    match self.page {
-                        Page::Library => self.home(&mut content, workspace),
-                        Page::Vanilla => self.versions(&mut content, workspace),
-                        Page::Packs(source) => self.pack_page(&mut content, workspace, source),
-                        Page::Mods(source) => self.mods_page(&mut content, workspace, source),
+                    (body, body.left())
+                };
+                // 实例选择只影响实例库和模组页。登录、衣柜和各个下载来源有独立的页面身份。
+                let target = matches!(self.page, Page::Library | Page::Mods(_))
+                    .then_some(&self.current);
+                let page = Id::new((self.page, target, self.login.is_some(), self.wardrobe.open));
+                liquid::content(ui, "workspace", page, body, |ui| {
+                    if self.login.is_some() {
+                        self.login_view(ui, body);
+                    } else if self.wardrobe.open {
+                        // 同一窗口只存在一个账号入口，衣柜不接收实例栏的快捷键或滚动事件。
+                        let area = Rect::from_min_max(body.min + vec2(0., 52.), body.max);
+                        self.wardrobe_view(ui, area);
+                    } else {
+                        let mut content =
+                            ui.new_child(UiBuilder::new().id_salt("workspace").max_rect(workspace));
+                        // 正文从第一帧就按最终宽度排版，侧栏经过的部分暂不参与绘制或点击。
+                        content.shrink_clip_rect(workspace.with_min_x(visible_left.max(workspace.left())));
+                        match self.page {
+                            Page::Library => self.home(&mut content, workspace),
+                            Page::Vanilla => self.versions(&mut content, workspace),
+                            Page::Packs(source) => self.pack_page(&mut content, workspace, source),
+                            Page::Mods(source) => self.mods_page(&mut content, workspace, source),
+                        }
                     }
-                }
-                ui.set_opacity(opacity);
-                self.mast(ui, body, workspace);
+                });
+                self.mast(ui, body, workspace, visible_left);
                 if body.bottom() < screen.bottom() {
                     self.status_bar(
                         ui,

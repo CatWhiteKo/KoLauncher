@@ -7,7 +7,7 @@ use anyhow::{Result, anyhow, ensure};
 use egui::Context;
 use std::sync::{
     Arc, Mutex, OnceLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     mpsc,
 };
 use std::time::{Duration, Instant};
@@ -24,9 +24,11 @@ struct State {
 struct Group {
     flow: flow::Flow,
     // 下载源与任务创建时的选择一致，批次内的加载器和原版文件遵守同一偏好。
-    mirror: bool,
+    sources: crate::game::DownloadSources,
     // 同一批次的子项共用实时上限。后台只读数值，不读取或改写主窗口的配置文件。
     downloads: tokio::sync::watch::Receiver<usize>,
+    // 只统计游戏队列的传输，不把同一任务后续解包、校验或其他平台的请求计入网络反馈。
+    game_network: GameNetwork,
     // 只有取消或开始提交才需要这把短锁。网络、哈希、磁盘写入和 UI 重绘都在锁外执行。
     transition: Mutex<()>,
     cancelled: AtomicBool,
@@ -34,6 +36,14 @@ struct Group {
     // 只为整合包任务按需分配明细。普通搜索、登录及游戏运行不保留历史。
     install: OnceLock<Mutex<InstallDetails>>,
     context: Context,
+}
+
+#[derive(Default)]
+struct GameNetwork {
+    bytes: AtomicU64,
+    timeouts: AtomicU64,
+    throttled: AtomicU64,
+    slots: AtomicUsize,
 }
 
 struct Batch {
@@ -67,20 +77,21 @@ impl Job {
         phase: &str,
         downloads: tokio::sync::watch::Receiver<usize>,
     ) -> Self {
-        Self::with_download_settings(context, phase, downloads, false)
+        Self::with_download_settings(context, phase, downloads, crate::game::DownloadSources::Uniform(false))
     }
 
     pub(crate) fn with_download_settings(
         context: &Context,
         phase: &str,
         downloads: tokio::sync::watch::Receiver<usize>,
-        mirror: bool,
+        sources: crate::game::DownloadSources,
     ) -> Self {
         // 每个顶层任务独占一组进度和取消状态，工作线程只通知重绘，不直接修改前台选择。
         let group = Arc::new(Group {
             flow: flow::Flow::default(),
-            mirror,
+            sources,
             downloads,
+            game_network: GameNetwork::default(),
             transition: Mutex::new(()),
             cancelled: AtomicBool::new(false),
             progress: Mutex::new(Progress {
@@ -105,11 +116,39 @@ impl Job {
     }
 
     pub fn mirror(&self) -> bool {
-        self.0.group.mirror
+        self.download_sources().mirror(crate::game::DownloadKind::Maven)
+    }
+
+    pub(crate) fn download_sources(&self) -> crate::game::DownloadSources {
+        self.0.group.sources
     }
 
     pub fn download_limits(&self) -> tokio::sync::watch::Receiver<usize> {
         self.0.group.downloads.clone()
+    }
+
+    pub(crate) fn game_bytes(&self, bytes: u64) {
+        self.0.group.game_network.bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn game_network_error(&self, throttled: bool) {
+        let net = &self.0.group.game_network;
+        let count = if throttled { &net.throttled } else { &net.timeouts };
+        count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn game_network_totals(&self) -> (u64, u64, u64) {
+        let net = &self.0.group.game_network;
+        (net.bytes.load(Ordering::Relaxed), net.timeouts.load(Ordering::Relaxed), net.throttled.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn set_game_slots(&self, value: usize) {
+        self.0.group.game_network.slots.store(value, Ordering::Relaxed);
+    }
+
+    pub(crate) fn game_slots(&self) -> Option<usize> {
+        let value = self.0.group.game_network.slots.load(Ordering::Relaxed);
+        (value > 0).then_some(value)
     }
 
     /// 批量操作逐个调用单项接口，序号从 1 开始。句柄本身不创建线程，当前项的提交或回退

@@ -286,6 +286,8 @@ impl Launcher {
             }
             y += 44.;
         }
+        // 切换登录方式或进入授权步骤时过渡表单，保留左侧插画、标题和方式选择栏。
+        liquid::page(ui, "login-method", (login.offline, verifying, busy));
         let detail = if login.offline {
             tr("可用于单人游戏和支持离线登录的服务器。")
         } else if login.checking {

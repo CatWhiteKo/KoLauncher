@@ -665,7 +665,11 @@ impl Reader {
                     );
                     ui.painter().rect_filled(frame, 10, PANEL);
                     if let Some(image) = img {
+                        // 图片单独淡入，翻页键、页码与下方图文保持清晰。
+                        let opacity = ui.opacity();
+                        liquid::page(ui, "article-gallery", &picture.url);
                         paint_picture(ui, &image, frame, true);
+                        ui.set_opacity(opacity);
                         let hotspot = if gallery.len() > 1 {
                             frame.shrink2(vec2(47., 0.))
                         } else {
@@ -913,6 +917,9 @@ impl Reader {
         let dialog = Modal::new(Id::new("project-lightbox"))
             .frame(Frame::NONE.inner_margin(8.).fill(BG).corner_radius(14))
             .show(ctx, |ui| {
+                // 放大浏览时只过渡图片，新纹理替换同一张缩略图时延续当前进度。
+                let opacity = ui.opacity();
+                liquid::page(ui, "article-lightbox", &pic.url);
                 // 放大图用包含模式，不裁掉截图里的文字、菜单或游戏边缘。
                 let (id, frame) = ui.allocate_space(size);
                 if let Some(texture) = self.enlarged.texture(ctx, source, pic, size, true) {
@@ -937,6 +944,7 @@ impl Reader {
                     }
                     waiting(ui, "lightbox", frame.center());
                 }
+                ui.set_opacity(opacity);
                 close |= tag_button(
                     ui,
                     rect(frame.right() - 44., frame.top() + 10., 34., 34.),

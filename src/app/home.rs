@@ -1,15 +1,6 @@
-//! 常驻实例索引、游戏管理区与版本选择。所有入口按实例标识定位操作目标。
+//! 常驻实例索引、游戏管理区。所有入口按实例标识定位操作目标。
 use super::*;
 use crate::locale::tr;
-use std::rc::Rc;
-
-// 与 Mojang 的四种真实版本类型逐一对应，经典版与最早的开发版都归在 old_alpha。
-const CHANNELS: [(&str, &str); 4] = [
-    ("release", "正式版"),
-    ("snapshot", "快照版"),
-    ("old_beta", "Beta"),
-    ("old_alpha", "Alpha"),
-];
 
 /// 只在展示时换算单位，运行中继续按秒累加。很短的游戏不会被四舍五入成从未运行。
 fn time_label(seconds: u64, hours_only: bool) -> String {
@@ -83,20 +74,6 @@ pub(super) fn loader_title(value: &str) -> &str {
     }
 }
 
-/// 版本列表只在界面线程使用。缓存一份当前分组的结果，切换动画每帧只复制引用。
-pub(super) struct VersionRows {
-    channel: usize,
-    filter: String,
-    rows: Rc<[Row]>,
-}
-
-struct Row {
-    id: String,
-    detail: String,
-    latest: bool,
-    snapshot: bool,
-}
-
 /// 实例列表每帧只读取这三个展示开关，避免为每一行复制完整命令、路径和环境变量。
 struct TimeDisplay {
     show_time: bool,
@@ -105,11 +82,10 @@ struct TimeDisplay {
 }
 
 impl Launcher {
-    /// 详情需要同时展示图文与版本。复用已有的实例图标栏，仍能切换实例和访问右键菜单。
+    /// 添加实例的四个来源与项目详情共用固定图标栏，切换来源时正文原点保持不变。
     pub(super) fn compact_index(&self, page: Page, width: f32) -> bool {
-        (width < 952. && page != Page::Library)
-            || matches!(page, Page::Packs(source)
-                if self.sources.get(&source).is_some_and(Browser::pack_detail))
+        matches!(page, Page::Vanilla | Page::Packs(_))
+            || (width < 952. && matches!(page, Page::Mods(_)))
     }
 
     /// 展示选项跟随最新设置。搜索没有匹配项时没有选中实例，汇总恢复使用全局偏好。
@@ -136,311 +112,6 @@ impl Launcher {
             .and_then(|p| p.started)
             .map_or(0, |start| start.elapsed().as_secs());
         self.lib.play_seconds(id).saturating_add(live)
-    }
-
-    fn version_rows(&mut self) -> Rc<[Row]> {
-        let channel = self.catalog.channel;
-        if let Some(cache) = &self.catalog.cached
-            && cache.channel == channel
-            && cache.filter == self.catalog.filter
-        {
-            return Rc::clone(&cache.rows);
-        }
-        let kind = CHANNELS[channel].0;
-        let filter = self.catalog.filter.trim().to_lowercase();
-        let rows: Rc<[Row]> = self
-            .catalog
-            .items
-            .iter()
-            .filter(|v| v["type"] == kind)
-            .enumerate()
-            .filter_map(|(i, v)| {
-                let id = v["id"].as_str()?;
-                if !id.to_lowercase().contains(&filter) {
-                    return None;
-                }
-                let date = v["releaseTime"]
-                    .as_str()
-                    .and_then(|s| s.get(..10))
-                    .unwrap_or("")
-                    .replace('-', ".");
-                Some(Row {
-                    id: id.into(),
-                    detail: date,
-                    latest: i == 0 && self.catalog.channel < 2,
-                    snapshot: self.catalog.channel == 1,
-                })
-            })
-            .collect();
-        self.catalog.cached = Some(VersionRows {
-            channel,
-            filter: self.catalog.filter.clone(),
-            rows: Rc::clone(&rows),
-        });
-        rows
-    }
-
-    /// 版本目录、镜像和本地导入使用同一工具栏，选择后直接进入加载器与命名步骤。
-    pub(super) fn versions(&mut self, ui: &mut Ui, area: Rect) {
-        let x = area.left() + 22.;
-        let y = area.top() + 114.;
-        let w = area.width() - 44.;
-        let right = x + w;
-        let h = if area.height() < 605. { 64. } else { 92. };
-        let banner = rect(x, y, w, h);
-        scene(ui, "sky", banner);
-        line(
-            ui,
-            rect(x + 18., y, w - 206., h),
-            tr("Minecraft Java 版"),
-            24.,
-            true,
-            TEXT,
-            Align::Min,
-        );
-        if btn(
-            ui,
-            rect(right - 138., banner.center().y - 17., 120., 34.),
-            "folderAdd",
-            tr("导入实例"),
-            tr("选择 .zip、.mrpack 或 MMC 实例配置，也可直接拖入实例目录"),
-            Tone::Glass,
-        )
-        .clicked()
-        {
-            self.choose_pack();
-        }
-        let y = banner.bottom() + 12.;
-        let channel = self.catalog.channel;
-        // 英文快照标签更宽，宽度从两侧较短的 Alpha/Beta 页签中借用。
-        let group = rect(x, y, 258., 36.);
-        ui.painter().rect_filled(group, 8, SURFACE);
-        let offsets = if crate::locale::english() {
-            [0., 66., 142., 197., 252.]
-        } else {
-            [0., 63., 126., 189., 252.]
-        };
-        let tab = |i: usize| {
-            rect(
-                x + 3. + offsets[i],
-                y + 3.,
-                offsets[i + 1] - offsets[i],
-                30.,
-            )
-        };
-        liquid::selection(ui, ui.id().with("channels"), tab(channel), ACCENT_FILL);
-        for (i, (_, title)) in CHANNELS.into_iter().enumerate() {
-            let title = tr(title);
-            let selected = channel == i;
-            if btn(
-                ui,
-                tab(i),
-                "",
-                title,
-                "",
-                if selected { Tone::Selected } else { Tone::Tab },
-            )
-            .clicked()
-                && !selected
-            {
-                self.leave_transfer();
-                self.catalog.channel = i;
-                self.catalog.selected.clear();
-                self.catalog.reset_scroll = true;
-                ui.ctx().request_repaint();
-            }
-        }
-        let mirror = self.lib.mirror();
-        let source = btn(
-            ui,
-            rect(right - 151., y + 1., 109., 34.),
-            "server",
-            if mirror { "BMCLAPI" } else { tr("官方源") },
-            tr("下载源"),
-            Tone::Plain,
-        );
-        Popup::menu(&source).show(|ui| {
-            for (flag, label) in [
-                (true, tr("BMCLAPI 优先，失败回退官方")),
-                (false, tr("仅使用官方源")),
-            ] {
-                if ui.selectable_label(flag == mirror, label).clicked() {
-                    ui.close();
-                    if flag != mirror {
-                        let result = self.lib.set_mirror(flag);
-                        if self.report(result).is_some() {
-                            self.leave_transfer();
-                            self.fetch();
-                        }
-                    }
-                }
-            }
-        });
-        if btn(
-            ui,
-            rect(right - 34., y + 1., 34., 34.),
-            "refresh",
-            "",
-            tr("刷新版本"),
-            Tone::Plain,
-        )
-        .clicked()
-        {
-            self.fetch();
-        }
-        let width = (w - 430.).min(256.);
-        let edit = search(
-            ui,
-            rect(right - 160. - width, y + 1., width, 34.),
-            "version-search",
-            &mut self.catalog.filter,
-            tr("搜索游戏版本"),
-        );
-        if edit.changed() {
-            self.catalog.selected.clear();
-            self.catalog.reset_scroll = true;
-        }
-        let rows = self.version_rows();
-        let panel = Rect::from_min_max(pos2(x, y + 50.), pos2(right, area.bottom() - 16.));
-        ui.painter().rect_filled(panel, 10, SURFACE);
-        if rows.is_empty() {
-            let waiting = self.catalog.items.is_empty() && self.catalog.request.is_some();
-            let text = if waiting {
-                tr("正在获取版本列表…")
-            } else if !self.catalog.error.is_empty() {
-                &self.catalog.error
-            } else if self.catalog.filter.is_empty() {
-                tr("暂无可用版本")
-            } else {
-                tr("没有匹配的版本")
-            };
-            line(
-                ui,
-                panel.shrink(16.),
-                text,
-                14.,
-                false,
-                MUTED,
-                Align::Center,
-            );
-            if waiting {
-                liquid::progress(
-                    ui,
-                    ui.id().with("loading-versions"),
-                    Rect::from_center_size(panel.center() + vec2(0., 26.), vec2(124., 4.)),
-                    None,
-                    MINT,
-                );
-            }
-            return;
-        }
-        let head = rect(x + 18., panel.top(), w - 36., 34.);
-        line(ui, head, tr("游戏版本"), 13., false, MUTED, Align::Min);
-        line(
-            ui,
-            rect(right - 245., head.top(), 120., 34.),
-            tr("发布日期"),
-            13.,
-            false,
-            MUTED,
-            Align::Min,
-        );
-        ui.painter()
-            .hline(head.x_range(), head.bottom(), Stroke::new(1.0_f32, DIVIDER));
-        let bounds = Rect::from_min_max(panel.min + vec2(5., 36.), panel.max - Vec2::splat(5.));
-        let mut index = rows
-            .iter()
-            .position(|row| row.id == self.catalog.selected)
-            .or_else(|| {
-                rows.iter()
-                    .position(|row| row.id.eq_ignore_ascii_case(self.catalog.filter.trim()))
-            })
-            .unwrap_or(0);
-        let mut activate = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-        if self.library_keys(ui) {
-            let step = ui.input_mut(|i| {
-                i.consume_key(Modifiers::NONE, Key::ArrowDown) as i32
-                    - i.consume_key(Modifiers::NONE, Key::ArrowUp) as i32
-            });
-            if step != 0 {
-                index = index
-                    .saturating_add_signed(step as isize)
-                    .min(rows.len() - 1);
-                self.catalog.reset_scroll = true;
-            }
-            activate |= ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
-        }
-        let mut pane = ui.new_child(UiBuilder::new().max_rect(bounds).id_salt("version-list"));
-        pane.spacing_mut().item_spacing.y = 0.;
-        let mut scroll = ScrollArea::vertical().auto_shrink([false, false]);
-        if std::mem::take(&mut self.catalog.reset_scroll) {
-            scroll = scroll
-                .vertical_scroll_offset((index as f32 * 50. + 25. - bounds.height() * 0.5).max(0.));
-        }
-        scroll.show_rows(&mut pane, 50., rows.len(), |ui, range| {
-            for i in range {
-                let v = &rows[i];
-                let (_, slot) = ui.allocate_space(vec2(ui.available_width(), 50.));
-                let row = slot.shrink2(vec2(2., 1.));
-                let r = hit(ui, row, ("version", &v.id), "");
-                let hot = r.hovered() || r.has_focus() || index == i;
-                row_highlight(ui, row, hot, if index == i { SELECTED } else { HOVER });
-                glyph(
-                    ui,
-                    if v.snapshot { "snapshot" } else { "release" },
-                    centered(row.left_center() + vec2(25., 0.), 27.),
-                    TEXT,
-                );
-                let len = line(
-                    ui,
-                    rect(x + 58., row.top(), w - 390., row.height()),
-                    &v.id,
-                    15.,
-                    true,
-                    TEXT,
-                    Align::Min,
-                );
-                if v.latest {
-                    let tag = rect(x + len + 69., row.center().y - 10., 42., 20.);
-                    ui.painter().rect_filled(tag, 5, ACCENT_FILL);
-                    line(ui, tag, tr("最新"), 12., false, MINT, Align::Center);
-                }
-                line(
-                    ui,
-                    rect(right - 245., row.top(), 120., row.height()),
-                    &v.detail,
-                    14.,
-                    false,
-                    MUTED,
-                    Align::Min,
-                );
-                if hot {
-                    line(
-                        ui,
-                        rect(right - 124., row.top(), 72., row.height()),
-                        tr("选择版本"),
-                        13.,
-                        false,
-                        MINT,
-                        Align::Max,
-                    );
-                }
-                glyph(
-                    ui,
-                    "forward",
-                    centered(row.right_center() - vec2(22., 0.), 16.),
-                    if hot { MINT } else { MUTED },
-                );
-                if r.clicked() {
-                    index = i;
-                    activate = true;
-                }
-            }
-        });
-        self.catalog.selected.clone_from(&rows[index].id);
-        if activate {
-            self.loader_picker = Some(loaders::Picker::new(&self.ctx, &self.catalog.selected));
-        }
     }
 }
 
@@ -483,7 +154,7 @@ struct Drag(String);
 
 impl Launcher {
     // 键盘动作只属于最前面的界面，避免弹窗回车触发后台启动。
-    fn library_keys(&self, ui: &Ui) -> bool {
+    pub(super) fn library_keys(&self, ui: &Ui) -> bool {
         accepts_shortcuts(ui)
             && !ui.ctx().wants_keyboard_input()
             && ui.is_enabled()
@@ -496,7 +167,6 @@ impl Launcher {
             && self.remove.is_none()
             && self.sidebar.edit.is_none()
             && self.sidebar.updates.is_none()
-            && self.loader_picker.is_none()
             && self.preview.is_none()
             && self.before_download.is_none()
             && self.warnings.is_empty()
@@ -721,32 +391,31 @@ impl Launcher {
     }
 
     /// 常驻索引与右侧工作区在同一帧完成选择，切换后所有动作立即引用新目标。
-    pub(super) fn library_layout(&mut self, ui: &mut Ui, area: Rect) -> Rect {
+    pub(super) fn library_layout(&mut self, ui: &mut Ui, area: Rect) -> (Rect, f32) {
         if self.library_keys(ui) && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
             self.switch(Page::Vanilla);
         }
         // 浏览详情时把实例名称占用的空间交给正文。返回目录后沿用原筛选和选中项。
         let compact = self.compact_index(self.page, area.width());
-        let width = if compact {
-            60.
+        let width = if area.width() < 952. {
+            218.
         } else {
-            if area.width() < 952. {
-                218.
-            } else {
-                (area.width() * 0.245).min(area.width() - 730.).min(306.)
-            }
+            (area.width() * 0.245).min(area.width() - 730.).min(306.)
         };
-        let side = rect(area.left(), area.top() + 52., width, area.height() - 52.);
-        let mut pane = ui.new_child(UiBuilder::new().id_salt("instance-sidebar").max_rect(side));
-        pane.shrink_clip_rect(side);
-        pane.painter().rect_filled(side, 0, SURFACE);
-        pane.painter().vline(
-            side.right() - 0.5,
-            side.y_range(),
+        // 动画边界独立于目标排版，收起时图标立刻可用，展开时按边界逐步露出完整名称。
+        let wide = rect(area.left(), area.top() + 52., width, area.height() - 52.);
+        let visible = liquid::rail(ui, "library-rail", wide, compact);
+        let side = if compact { wide.with_max_x(wide.left() + 60.) } else { wide };
+        ui.painter().rect_filled(visible, 0, SURFACE);
+        ui.painter().vline(
+            visible.right() - 0.5,
+            visible.y_range(),
             Stroke::new(1.0_f32, DIVIDER),
         );
+        let mut pane = ui.new_child(UiBuilder::new().id_salt("instance-sidebar").max_rect(side));
+        pane.shrink_clip_rect(side.intersect(visible));
         self.instance_index(&mut pane, side, compact);
-        Rect::from_min_max(pos2(side.right(), area.top()), area.max)
+        (area.with_min_x(side.right()), visible.right())
     }
 
     fn instance_index(&mut self, ui: &mut Ui, side: Rect, compact: bool) {
@@ -1049,12 +718,8 @@ impl Launcher {
                     });
                 let selected = index == Some(n);
                 let active = self.in_use(&item.id);
-                row_highlight(
-                    ui,
-                    row,
-                    r.hovered() || selected,
-                    if selected { SELECTED } else { HOVER },
-                );
+                // 展开和图标模式共用实例标识，切换时选中底色从当前位置继续变化。
+                liquid::rail_item(ui, &r, row, selected);
                 let icon = centered(
                     if compact {
                         row.center() - vec2(0., 6.)
@@ -1754,6 +1419,14 @@ mod tests {
         let catalog = frame(&mut app, None);
         assert_eq!(app.page, Page::Vanilla);
         assert!(catalog.contains_key("导入实例") && catalog.contains_key("正式版"));
+        // 点击版本进入窄屏第二步，选中加载器只更新面板，不能启动下载或改动原实例。
+        frame(&mut app, Some(catalog["1.21.1"]));
+        let editor = frame(&mut app, None);
+        assert!(editor.contains_key("安装原版"));
+        frame(&mut app, Some(editor["Fabric"]));
+        let selected = frame(&mut app, None);
+        assert!(selected.contains_key("安装 Fabric"));
+        assert!(!app.downloads.pending() && app.transfer.is_none());
         assert_eq!(app.current, "模组测试");
         Ok(())
     }

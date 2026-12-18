@@ -141,7 +141,7 @@ impl Dialog {
                     &app.ctx,
                     tr("检查缺失依赖"),
                     app.lib.download_limits(),
-                    app.lib.mirror(),
+                    app.lib.download_sources(),
                 );
                 self.task = Some(Task::spawn(job, move |job| {
                     ensure!(item.read_target(&root)? == item, "实例已改变，请刷新。");

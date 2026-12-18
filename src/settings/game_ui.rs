@@ -1,10 +1,10 @@
 //! 全局和实例共用同一套游戏控件。实例只保存玩家明确修改的字段，每帧从最新全局值补齐其余项。
-use crate::locale::tr;
 use super::{Dialog, widgets};
+use crate::locale::tr;
 use crate::{
     design::{
-        ACCENT_FILL, AMBER, DIVIDER, HOVER, MINT, MUTED, TEXT, Tone, btn, centered, face, glyph,
-        hit, line, paint_switch, rect, row_highlight,
+        AMBER, DIVIDER, HOVER, MINT, MUTED, TEXT, Tone, btn, centered, face, glyph, hit, line,
+        paint_switch, rect, row_highlight,
     },
     global::{Global, NativeLib, NativeOverride, Overrides, Variable, VariableSource},
     job::Task,
@@ -150,115 +150,50 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
         .get_or_insert_with(|| Editor::new(lib, &dialog.scope));
     let original = editor.draft.clone();
     let previous = editor.section;
-    // 实例管理自带功能侧栏。四个游戏子页在这里改用横向标签，避免嵌套两列侧栏挤压编辑区。
-    let instance = matches!(editor.draft, Draft::Instance(_));
-    let (rail, body) = if instance {
-        let tabs = rect(area.left(), area.top() + 7., area.width() - 124., 36.);
-        ui.painter().hline(
-            area.x_range(),
-            area.top() + 49.,
-            Stroke::new(1_f32, DIVIDER),
-        );
-        (tabs, Rect::from_min_max(area.min + vec2(0., 50.), area.max))
+    // 四个子页共享固定标签栏，滚动只发生在下面的编辑区。实例继承状态一直留在右端。
+    let bar = rect(area.left(), area.top(), area.width(), 44.);
+    ui.painter()
+        .hline(bar.x_range(), bar.bottom(), Stroke::new(1_f32, DIVIDER));
+    let available = if matches!(editor.draft, Draft::Instance(_)) {
+        bar.width() - 126.
     } else {
-        // 全局窗口仍固定左侧分类，避免改变其他设置的操作习惯。
-        let tabs = rect(area.left(), area.top() + 12., 132., area.height() - 20.);
-        ui.painter().vline(
-            tabs.right() + 8.,
-            tabs.y_range(),
-            Stroke::new(1_f32, DIVIDER),
-        );
-        (
-            tabs,
-            Rect::from_min_max(pos2(tabs.right() + 24., area.top()), area.max),
-        )
+        bar.width()
     };
-    if let Draft::Instance(local) = &mut editor.draft {
-        let mode = rect(area.right() - 117., rail.top() + 1., 117., 34.);
-        if inheritance_menu(ui, mode, local) {
-            // 整组复位后忽略之前打开的文件选择器，防止旧路径再次覆盖当前值。
-            editor.picker = None;
-        }
-    }
     let sections = [
         (Section::General, "settings", tr("常规")),
         (Section::Tweaks, "repair", tr("微调")),
         (Section::Commands, "terminal", tr("自定义命令")),
         (Section::Environment, "variable", tr("环境变量")),
     ];
-    for (i, (section, symbol, title)) in sections.into_iter().enumerate() {
-        let tab = if instance {
-            let step = rail.width() / 4.;
-            rect(
-                rail.left() + step * i as f32,
-                rail.top(),
-                step - 1.,
-                rail.height(),
-            )
+    // 按加粗标题预留宽度，选中状态变化时其余标签不会移位。先压缩留白，再整体切换为图标。
+    let widths = sections.map(|(_, _, title)| label_width(ui, title, 15.) + 42.);
+    let spare = (available - widths.iter().sum::<f32>()) / sections.len() as f32;
+    let compact = spare < 0.;
+    let mut left = bar.left();
+    for ((section, icon, title), width) in sections.into_iter().zip(widths) {
+        let span = if compact {
+            (available / sections.len() as f32).min(68.)
         } else {
-            rect(rail.left(), rail.top() + i as f32 * 42., rail.width(), 36.)
+            width + spare.min(24.)
         };
-        let r = hit(ui, tab, ("game-tab", section), "");
-        let selected = previous == section;
-        if r.clicked() && !selected {
+        let tab = rect(left, bar.top(), span, bar.height());
+        if widgets::tab(ui, tab, icon, title, previous == section, compact) && previous != section {
             editor.section = section;
             ui.ctx().request_repaint();
         }
-        r.widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, title));
-        // 分类仅在切换时弹性展开选中底色，图标和文字位置固定，列表与开关依旧即时响应。
-        let hover = r.hovered() || r.has_focus();
-        if !selected && hover {
-            ui.painter().rect_filled(tab, 8, HOVER);
-        }
-        let scale = ui.ctx().animate_bool_with_time_and_easing(
-            r.id.with("section"),
-            selected,
-            0.40,
-            emath::easing::back_out,
-        );
-        if scale > 0. {
-            ui.painter().rect_filled(
-                tab.shrink2(vec2(10., 3.) * (1. - scale)),
-                8,
-                ACCENT_FILL.gamma_multiply(scale.min(1.)),
-            );
-        }
-        let color = if selected {
-            MINT
-        } else if hover {
-            TEXT
-        } else {
-            MUTED
-        };
-        // 横排时按实际字宽居中图标和标题，最窄窗口也保留五字标签的完整宽度。
-        let icon_x = if instance {
-            let text_width = ui
-                .painter()
-                .layout_no_wrap(title.to_owned(), face(14., selected), color)
-                .size()
-                .x;
-            (tab.center().x - (text_width + 8.) * 0.5).max(tab.left() + 11.)
-        } else {
-            tab.left() + 20.
-        };
-        let text_x = icon_x + 18.;
-        glyph(
-            ui,
-            symbol,
-            centered(pos2(icon_x, tab.center().y), 17.),
-            color,
-        );
-        line(
-            ui,
-            rect(text_x, tab.top(), tab.right() - text_x - 3., tab.height()),
-            title,
-            14.,
-            selected,
-            color,
-            Align::Min,
-        );
+        left += span;
     }
-    let mut pane = widgets::pane(ui, body, ("game-options", editor.section));
+    if let Draft::Instance(local) = &mut editor.draft {
+        let mode = rect(bar.right() - 117., bar.center().y - 17., 117., 34.);
+        if inheritance_menu(ui, mode, local) {
+            // 整组复位后忽略之前打开的文件选择器，防止旧路径再次覆盖当前值。
+            editor.picker = None;
+        }
+    }
+    let body = Rect::from_min_max(pos2(area.left(), bar.bottom() + 2.), area.max);
+    // 内容区保持固定身份，切换分组时只让下方表单入场。滚动位置仍由各分组单独保存。
+    let mut pane = widgets::pane(ui, body, "game-options");
+    crate::design::liquid::page(&mut pane, "game-section", editor.section);
     pane.spacing_mut().item_spacing.y = 0.;
     // 实例画面中的有效值只用一帧。改动全局时，即便实例正在编辑其他字段也能即时跟随。
     let mut resolved;
@@ -313,7 +248,7 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
     Ok(())
 }
 
-/// 左下角状态覆盖四个游戏页签。整组恢复需要先展开菜单，避免一次误点清空命令或变量。
+/// 标签栏右侧的状态覆盖四个游戏页签。整组恢复需要先展开菜单，避免一次误点清空命令或变量。
 fn inheritance_menu(ui: &Ui, area: Rect, local: &mut Overrides) -> bool {
     if *local == Overrides::default() {
         glyph(
@@ -429,7 +364,16 @@ macro_rules! field {
     };
 }
 
-/// 组标题、字段和开关对齐到三条纵线。横向分隔只用在组之间，避免每个选项各占一张卡片。
+/// 使用绘制时的系统粗体测量标题，兼顾中文、英文及不同系统字体的字宽差异。
+fn label_width(ui: &Ui, text: &str, size: f32) -> f32 {
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), face(size, true), TEXT)
+        .size()
+        .x
+        .ceil()
+}
+
+/// 组标题与其下的开关、编辑框共用起始边距。右侧为动作或提示留出的空间由调用处决定。
 fn group(ui: &Ui, row: Rect, icon: &str, title: &str) {
     glyph(
         ui,
@@ -439,13 +383,23 @@ fn group(ui: &Ui, row: Rect, icon: &str, title: &str) {
     );
     line(
         ui,
-        rect(row.left() + 27., row.top(), 94., row.height()),
+        rect(row.left() + 28., row.top(), row.width() - 28., row.height()),
         title,
         16.,
         true,
         TEXT,
         Align::Min,
     );
+}
+
+/// 安全提示和功能说明随可用宽度换行，实际占用的高度参与滚动范围计算。
+fn note(ui: &mut Ui, text: &str) {
+    let width = (ui.available_width() - 20.).max(1.);
+    let galley = ui
+        .painter()
+        .layout(text.to_owned(), face(13., false), MUTED, width);
+    let row = widgets::slot(ui, galley.size().y + 8.);
+    ui.painter().galley(row.min + vec2(6., 4.), galley, MUTED);
 }
 
 fn divider(ui: &mut Ui, gap: f32) {
@@ -517,21 +471,38 @@ fn dimension(ui: &mut Ui, field: Rect, value: Field<'_, u16>, name: &str) {
 }
 
 fn general(ui: &mut Ui, value: &mut Global, mut local: Option<&mut Overrides>, height: f32) {
-    // 常规页在最低支持高度收紧行距，仍不足时自然滚动，数值输入框保持足够宽度。
-    let gap = if height < 432. { 11. } else { 17. };
-    let h = ((height - 2. * gap - 18.) / 11.).clamp(32., 38.);
-    let width = (ui.available_width() * 0.21).clamp(110., 128.);
-    let body = |mut row: Rect| {
-        row.min.x += width;
-        row
-    };
-    ui.add_space(9.);
-    let row = widgets::slot(ui, h);
-    group(ui, row, "screen", tr("游戏窗口"));
-    let field = body(row);
-    // 宽和高可以分别继承。为两个独立图标留出空间，数字控件仍保持原有的编辑宽度。
+    // 按最长组名和两组尺寸控件计算分栏所需的最小宽度。实例的宽、高各自保留一个继承图标。
     let instance = local.is_some();
     let extra = if instance { 37. } else { 0. };
+    let column = [tr("游戏窗口"), tr("控制台"), tr("游戏时长")]
+        .map(|title| label_width(ui, title, 16.) + 42.)
+        .into_iter()
+        .fold(132., f32::max);
+    let needed = 243. + 2. * extra + label_width(ui, tr("窗口大小"), 15.) + 16.;
+    let stacked = ui.available_width() < column + needed;
+    // 窄窗口把三个组名放到各自的设置行上方，输入框保持可完整编辑五位数的宽度。
+    let heading = if stacked { 31. } else { 0. };
+    let gap = if height < 432. { 12. } else { 20. };
+    let h = ((height - 2. * gap - 3. * heading - 20.) / 11.).clamp(34., 42.);
+    let body = |mut row: Rect| {
+        if !stacked {
+            row.min.x += column;
+        }
+        row
+    };
+    // 宽屏首行与组名共用一条基线。窄屏额外分配标题高度，同组后续行与首行保持左对齐。
+    let first_row = |ui: &mut Ui, icon: &str, title: &str| {
+        let row = widgets::slot(ui, if stacked { heading } else { h });
+        if stacked {
+            group(ui, row, icon, title);
+            widgets::slot(ui, h)
+        } else {
+            group(ui, rect(row.left(), row.top(), column - 8., h), icon, title);
+            body(row)
+        }
+    };
+    ui.add_space(10.);
+    let field = first_row(ui, "screen", tr("游戏窗口"));
     line(
         ui,
         rect(
@@ -620,10 +591,9 @@ fn general(ui: &mut Ui, value: &mut Global, mut local: Option<&mut Overrides>, h
         tr("最后一个游戏正常结束并完成退出后命令后自动退出，崩溃时保留诊断"),
     );
     divider(ui, gap);
-    let row = widgets::slot(ui, h);
-    group(ui, row, "terminal", tr("控制台"));
+    let row = first_row(ui, "terminal", tr("控制台"));
     let title = tr("游戏启动时显示控制台");
-    field!(value, local, show_console).edit(ui, body(row), title, |ui, area, on| {
+    field!(value, local, show_console).edit(ui, row, title, |ui, area, on| {
         switch(
             ui,
             area,
@@ -651,14 +621,13 @@ fn general(ui: &mut Ui, value: &mut Global, mut local: Option<&mut Overrides>, h
         tr("只关闭对应实例的日志窗口"),
     );
     divider(ui, gap);
-    let row = widgets::slot(ui, h);
-    group(ui, row, "clock", tr("游戏时长"));
+    let row = first_row(ui, "clock", tr("游戏时长"));
     let title = if instance {
         tr("显示此实例的游戏时长")
     } else {
         tr("显示单个实例的游戏时长")
     };
-    field!(value, local, show_time).edit(ui, body(row), title, |ui, area, on| {
+    field!(value, local, show_time).edit(ui, row, title, |ui, area, on| {
         switch(ui, area, "show-time", title, on, true, "");
     });
     toggle(
@@ -727,11 +696,20 @@ fn tweaks(
     mut local: Option<&mut Overrides>,
     picker: &mut LibraryPicker,
 ) {
-    ui.add_space(14.);
-    let row = widgets::slot(ui, 36.);
-    group(ui, row, "globe", tr("旧版服务"));
-    let mut field = row;
-    field.min.x += 116.;
+    // 实验性标记属于旧版服务。让它与组名分居标题行两侧，英文长标题也不会覆盖开关。
+    ui.add_space(12.);
+    let header = widgets::slot(ui, 30.);
+    group(ui, header, "globe", tr("旧版服务"));
+    line(
+        ui,
+        header.shrink2(vec2(10., 0.)),
+        tr("实验性"),
+        13.,
+        true,
+        AMBER,
+        Align::Max,
+    );
+    let field = widgets::slot(ui, 38.);
     let title = tr("模拟旧版在线服务");
     field!(value, local, legacy_online).edit(ui, field, title, |ui, area, on| {
         switch(
@@ -744,37 +722,15 @@ fn tweaks(
             tr("只应用于使用早期在线服务的客户端"),
         );
     });
-    line(
+    note(
         ui,
-        rect(field.left() + 147., field.top(), 80., 36.),
-        tr("实验性"),
-        13.,
-        false,
-        AMBER,
-        Align::Min,
-    );
-    let note = widgets::slot(ui, 25.);
-    line(
-        ui,
-        rect(field.left() + 10., note.top(), field.width() - 15., 25.),
         tr("首次使用会下载 LegacyFix，用于旧版皮肤、披风和服务器登录。"),
-        13.,
-        false,
-        MUTED,
-        Align::Min,
     );
-    divider(ui, 30.);
-    let header = widgets::slot(ui, 33.);
+    divider(ui, 22.);
+    let header = widgets::slot(ui, 30.);
     group(ui, header, "cube", tr("本地库"));
-    line(
-        ui,
-        rect(field.left() + 10., header.top(), field.width() - 10., 33.),
-        tr("路径留空时优先查找系统库，找不到时使用游戏附带的库"),
-        13.,
-        false,
-        MUTED,
-        Align::Min,
-    );
+    note(ui, tr("路径留空时优先查找系统库，找不到时使用游戏附带的库"));
+    ui.add_space(4.);
 
     // 文件按钮和可编辑路径共用同一个字段。取消选择时保留原路径，没有额外的保存按钮。
     let suffix = if cfg!(windows) {
@@ -789,11 +745,18 @@ fn tweaks(
         let library = kind.field(value);
         let mut preference = local.as_deref_mut().map(|options| kind.local(options));
         let title = format!("{} {label}", tr("使用系统"));
-        let row = widgets::slot(ui, 38.);
-        let mut control = row;
-        control.min.x += 116.;
+        // 路径编辑框与库开关对齐，共享整行宽度，末端留给选择器和单项继承按钮。
+        let control = widgets::slot(ui, 38.);
         field!(library, preference, enabled).edit(ui, control, &title, |ui, area, on| {
-            switch(ui, area, label, &title, on, true, tr("关闭时使用游戏附带的库"));
+            switch(
+                ui,
+                area,
+                label,
+                &title,
+                on,
+                true,
+                tr("关闭时使用游戏附带的库"),
+            );
         });
         let entry = widgets::slot(ui, 42.);
         let field = rect(
@@ -930,29 +893,50 @@ fn commands(
         header.width() - 166.,
         34.,
     );
-    line(ui, info, tr("点击变量名复制"), 13., false, MUTED, Align::Max);
-    for pair in [
-        [("$INST_NAME", tr("实例名称")), ("$INST_ID", tr("实例目录名"))],
-        [
-            ("$INST_DIR", tr("实例绝对路径")),
-            ("$INST_MC_DIR", tr("游戏绝对路径")),
-        ],
-        [
-            ("$INST_JAVA", tr("Java 程序路径")),
-            ("$INST_JAVA_ARGS", tr("已脱敏的启动参数")),
-        ],
-    ] {
-        let row = widgets::slot(ui, 32.);
-        for (index, (name, detail)) in pair.into_iter().enumerate() {
-            let half = row.width() / 2.;
+    line(
+        ui,
+        info,
+        tr("点击变量名复制"),
+        13.,
+        false,
+        MUTED,
+        Align::Max,
+    );
+    // 变量名和说明都用实测宽度选列数，窄屏切为一列，完整保留点击复制的变量名。
+    let variables = [
+        ("$INST_NAME", tr("实例名称")),
+        ("$INST_ID", tr("实例目录名")),
+        ("$INST_DIR", tr("实例绝对路径")),
+        ("$INST_MC_DIR", tr("游戏绝对路径")),
+        ("$INST_JAVA", tr("Java 程序路径")),
+        ("$INST_JAVA_ARGS", tr("已脱敏的启动参数")),
+    ];
+    let name_span = variables
+        .iter()
+        .map(|(name, _)| label_width(ui, name, 13.))
+        .fold(0., f32::max);
+    let detail_span = variables
+        .iter()
+        .map(|(_, detail)| label_width(ui, detail, 13.))
+        .fold(0., f32::max);
+    let columns = if header.width() >= 2. * (name_span + detail_span + 48.) {
+        2
+    } else {
+        1
+    };
+    for items in variables.chunks(columns) {
+        let row = widgets::slot(ui, 34.);
+        let span = row.width() / columns as f32;
+        for (index, &(name, detail)) in items.iter().enumerate() {
             let slot = rect(
-                row.left() + index as f32 * half,
+                row.left() + index as f32 * span,
                 row.top(),
-                half - 4.,
+                span - 4.,
                 row.height(),
             );
             let response = hit(ui, slot, name, tr("复制为独立命令参数"));
-            // 复制图标只在当前行获得焦点或悬停时显示。
+            response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, name));
+            // 图标始终预留位置，悬停或键盘选择时不会挤动说明文字。
             if response.hovered() || response.has_focus() {
                 ui.painter().rect_filled(slot, 7, HOVER);
                 glyph(
@@ -964,7 +948,7 @@ fn commands(
             }
             line(
                 ui,
-                rect(slot.left() + 6., slot.top(), 133., 32.),
+                rect(slot.left() + 6., slot.top(), name_span, slot.height()),
                 name,
                 13.,
                 true,
@@ -973,7 +957,12 @@ fn commands(
             );
             line(
                 ui,
-                rect(slot.left() + 143., slot.top(), slot.width() - 168., 32.),
+                rect(
+                    slot.left() + name_span + 16.,
+                    slot.top(),
+                    slot.width() - name_span - 42.,
+                    slot.height(),
+                ),
                 detail,
                 13.,
                 false,
@@ -987,15 +976,9 @@ fn commands(
     }
     ui.add_space(10.);
     let path = root.display().to_string();
-    let line_area = widgets::slot(ui, 24.);
-    line(
+    note(
         ui,
-        line_area,
         tr("加载前仅提供已设的 JVM 参数，Java 路径尚未确定。包装器在游戏目录运行。"),
-        13.,
-        false,
-        MUTED,
-        Align::Min,
     );
     let work = widgets::slot(ui, 24.);
     let label = line(
@@ -1007,7 +990,7 @@ fn commands(
         MUTED,
         Align::Min,
     );
-    widgets::path_line(
+    if widgets::path_line(
         ui,
         rect(
             work.left() + label + 10.,
@@ -1018,9 +1001,10 @@ fn commands(
         &path,
         13.,
         MUTED,
-    );
-    ui.interact(work, ui.id().with("command-root"), Sense::hover())
-        .on_hover_text(path);
+    ) {
+        ui.interact(work, ui.id().with("command-root"), Sense::hover())
+            .on_hover_text(path);
+    }
     ui.add_space(8.);
 }
 
@@ -1038,7 +1022,7 @@ fn environment(
     ui.add_space(18.);
     let header = widgets::slot(ui, 30.);
     group(ui, header, "variable", tr("自定义变量"));
-    let note = rect(
+    let description = rect(
         header.left() + 160.,
         header.top(),
         header.width() - 166.,
@@ -1046,7 +1030,7 @@ fn environment(
     );
     line(
         ui,
-        note,
+        description,
         if local.is_some() {
             tr("停用继承的变量仅对此实例生效")
         } else {
@@ -1147,7 +1131,11 @@ fn environment(
                 field,
                 ("name", index.unwrap_or(new_index)),
                 &mut variable.name,
-                if blank { tr("添加变量") } else { tr("变量名") },
+                if blank {
+                    tr("添加变量")
+                } else {
+                    tr("变量名")
+                },
                 true,
             )
             .gained_focus()
@@ -1214,15 +1202,9 @@ fn environment(
         ui.ctx().request_repaint();
     }
     ui.add_space(10.);
-    let hint = widgets::slot(ui, 26.);
-    line(
+    note(
         ui,
-        hint,
         tr("变量值保存在本机配置文件中，请勿填写密码或访问令牌。"),
-        13.,
-        false,
-        MUTED,
-        Align::Min,
     );
     ui.add_space(8.);
 }

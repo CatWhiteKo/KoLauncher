@@ -93,6 +93,10 @@ impl Look {
             );
             d.insert_temp(Id::new("ko-still"), self.still);
         });
+        // egui 自带的窗口、菜单与折叠控件也遵守同一个辅助功能开关。
+        ctx.style_mut(|style| {
+            style.animation_time = if self.still { 0. } else { liquid::OPEN_TIME };
+        });
         ctx.set_zoom_factor(1. + self.zoom.clamp(-20, 25) as f32 / 100.);
         ctx.request_repaint();
     }

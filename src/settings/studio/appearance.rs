@@ -169,8 +169,8 @@ impl Panel {
             "pause",
             t("减少动态效果", "Reduce motion"),
             t(
-                "关闭切页、悬停和按压动画",
-                "Disable page, hover and press animations",
+                "关闭切页、侧栏、弹窗和控件动画",
+                "Disable page, sidebar, popup and control animations",
             ),
             Some(look.still),
             true,
@@ -240,6 +240,8 @@ impl Panel {
                     }
                 });
         });
+        // 月份和统计范围变化时仅过渡日历与汇总，新场次写入不触发切页。
+        crate::design::liquid::page(ui, "activity-month", (*month, &self.selected));
         // 一次遍历当前月，日历与版本列表使用同一聚合结果，永远不推算未记录的旧场次。
         let mut days = [Totals::default(); 32];
         let mut versions = BTreeMap::<&str, Totals>::new();

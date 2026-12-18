@@ -548,6 +548,8 @@ impl Launcher {
             view.frozen = None;
             view.follow = true;
         }
+        // 切换日志目标时只更新下方内容，持续写入的新行不会重播动画。
+        liquid::page(ui, "console-instance", &view.id);
         // 快照只克隆共享文本引用，搜索、复制和排版都在释放后台锁之后执行。
         let mut lines = view
             .frozen

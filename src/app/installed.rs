@@ -617,6 +617,8 @@ impl List {
                 .id_salt(("mod-list", &instance.id)),
         );
         view.set_clip_rect(body.intersect(ui.clip_rect()));
+        // 模组分类共用同一列表容器，切换时一起过渡空状态，扫描进度和勾选不参与。
+        liquid::page(&mut view, "installed-category", self.tab);
         if found.is_empty() {
             let (hint, color) = if self.scan.is_some() {
                 ("正在读取模组…", MUTED)

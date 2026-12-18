@@ -2,6 +2,11 @@
 use super::*;
 use std::collections::HashMap;
 
+mod motion;
+mod overlays;
+pub(super) const OPEN_TIME: f32 = 0.18;
+pub use motion::{content, page, rail, rail_item};
+
 // 导航留出完整的伸长、挤压和回弹时间。
 const SLIDE_TIME: f64 = 0.56;
 
@@ -25,6 +30,7 @@ struct State {
     slow: u8,
     values: HashMap<Id, Tween>,
     slides: HashMap<Id, Slide>,
+    pages: HashMap<Id, motion::Page>,
 }
 
 fn state<T>(ctx: &Context, f: impl FnOnce(&mut State) -> T) -> T {
@@ -40,7 +46,13 @@ pub(super) fn install(ctx: &Context) {
             let frame = ctx.cumulative_frame_nr();
             let (now, dt) = ctx.input(|i| (i.time, i.stable_dt));
             state(ctx, |s| {
-                s.still = still;
+                // 减少动态效果时立即结束旧过渡，重新启用也不会从半程继续播放。
+                if still != s.still {
+                    s.values.clear();
+                    s.slides.clear();
+                    s.pages.clear();
+                    s.still = still;
+                }
                 if frame != s.frame {
                     // 只统计连续动画帧。长时间静置、切换窗口或偶发网络等待不会触发降级。
                     if (s.moving || s.waiting) && dt < 0.20 {
@@ -54,6 +66,8 @@ pub(super) fn install(ctx: &Context) {
                     s.moving = false;
                     s.waiting = false;
                     // 回收滚出可见区域的条目。数千条版本列表只跟踪当前视口及刚离开的控件。
+                    // 翻页可能等待网络响应，页面身份比可见控件多保留一段时间。
+                    s.pages.retain(|_, v| frame.saturating_sub(v.last) <= 600);
                     s.values.retain(|_, v| frame.saturating_sub(v.last) <= 2);
                     s.slides.retain(|_, v| frame.saturating_sub(v.last) <= 2);
                 }
@@ -61,6 +75,7 @@ pub(super) fn install(ctx: &Context) {
             });
         }),
     );
+    overlays::install(ctx);
     ctx.on_end_pass("动效调度", Arc::new(finish));
 }
 
@@ -145,27 +160,6 @@ pub fn hover(ui: &Ui, id: Id, area: Rect, active: bool, color: Color32) {
             color.gamma_multiply(t),
         );
     }
-}
-
-/// 页面内容轻柔浮现，保留完整命中区。弹窗与下拉框由各自图层负责过渡。
-pub fn arrival(ctx: &Context, slot: Id, key: Id) -> f32 {
-    state(ctx, |s| {
-        if s.still { return 1.; }
-        let id = slot.with(key);
-        let enter = s.values.entry(id).or_insert(Tween {
-            from: 0.,
-            to: 0.,
-            start: s.now,
-            last: s.frame,
-        });
-        if s.frame.saturating_sub(enter.last) > 1 {
-            enter.start = s.now;
-        }
-        enter.last = s.frame;
-        let t = ((s.now - enter.start) / 0.30).clamp(0., 1.) as f32;
-        s.moving |= t < 1.;
-        smooth(t)
-    })
 }
 
 /// 弹簧的偏移和速度用逻辑像素及秒表示。切换目标时可以继承手感，无需从零加速。

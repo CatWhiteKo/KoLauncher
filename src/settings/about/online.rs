@@ -9,13 +9,20 @@ use crate::{
 };
 use anyhow::{Context as _, Result, ensure};
 use egui::{Context, Ui, ViewportCommand};
-use reqwest::blocking::Response;
+use reqwest::{
+    StatusCode,
+    blocking::Response,
+    header::{HeaderMap, LOCATION, RETRY_AFTER},
+};
 use semver::Version;
 use std::{
     fs::File,
     io::{Read, Write},
-    sync::Mutex,
-    time::Duration,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, UNIX_EPOCH},
 };
 use tempfile::TempDir;
 use url::Url;
@@ -24,6 +31,11 @@ pub(crate) use install::{handoff, ready, restarting, run_helper};
 
 const MAX: u64 = 256 * 1024 * 1024;
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
+const LATEST_API: &str = "https://api.github.com/repos/CatWhiteKo/KoLauncher/releases/latest";
+const LATEST_PAGE: &str = "https://github.com/CatWhiteKo/KoLauncher/releases/latest";
+const METADATA_TIMEOUT: Duration = Duration::from_secs(15);
+// 只在本进程内记住 GitHub 提供的恢复时间，绝不缓存“已是最新版”的结论。
+static API_RETRY_AT: AtomicU64 = AtomicU64::new(0);
 // 交接只在本进程内保存一次，不接受磁盘上遗留的安装指令。
 static PENDING: Mutex<Option<Package>> = Mutex::new(None);
 struct Package {
@@ -35,7 +47,8 @@ struct Release {
     notes: String,
     sums: Vec<u8>,
     sig: Vec<u8>,
-    size: u64,
+    // 发布页跳转只提供版本号，用户选择下载后再从响应中读取实际长度。
+    size: Option<u64>,
 }
 enum Outcome {
     Checked(Option<Release>),
@@ -56,8 +69,44 @@ fn newer(version: &Version) -> Result<bool> {
     Ok(*version > Version::parse(CURRENT)?)
 }
 
+/// 403 可能来自访问策略。只有配额或重试响应头明确指向限流时才提示稍后重试。
+fn limited(status: StatusCode, headers: &HeaderMap) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS
+        || (status == StatusCode::FORBIDDEN
+            && (headers.contains_key(RETRY_AFTER)
+                || headers
+                    .get("x-ratelimit-remaining")
+                    .is_some_and(|v| v == "0")))
+}
+
+fn retry_at(headers: &HeaderMap, now: u64) -> Option<u64> {
+    // GitHub 的 Retry-After 是相对秒数，配额重置时间则是 Unix 时间戳。
+    let seconds = |name: &str| headers.get(name)?.to_str().ok()?.parse::<u64>().ok();
+    seconds("retry-after")
+        .and_then(|delay| now.checked_add(delay))
+        .or_else(|| seconds("x-ratelimit-reset"))
+        .filter(|until| *until > now)
+}
+
+fn http_error(status: StatusCode, headers: &HeaderMap) -> anyhow::Error {
+    let detail = if limited(status, headers) {
+        t(
+            "GitHub 请求受限，请稍后重试",
+            "GitHub rate limit reached. Try again later.",
+        )
+    } else if status == StatusCode::FORBIDDEN {
+        t(
+            "GitHub 拒绝访问，请检查网络或代理",
+            "GitHub denied access. Check your network or proxy.",
+        )
+    } else {
+        t("GitHub 请求失败", "GitHub request failed")
+    };
+    anyhow::anyhow!("{detail} (HTTP {})", status.as_u16())
+}
+
 /// 不使用发布说明或上游返回的任意链接。仅允许 GitHub 自身及固定的发行资产域名跳转。
-fn fetch(address: &str, job: &Job) -> Result<Response> {
+fn fetch(address: &str, job: &Job, timeout: Duration) -> Result<Response> {
     let client = io::client()?;
     let mut url = Url::parse(address)?;
     for _ in 0..5 {
@@ -80,24 +129,26 @@ fn fetch(address: &str, job: &Job) -> Result<Response> {
         );
         let response = client
             .get(url.clone())
-            .timeout(Duration::from_secs(300))
+            .timeout(timeout)
             .send()
-            .map_err(|err| err.without_url())?;
+            .map_err(|err| err.without_url())
+            .context(t(
+                "无法连接 GitHub，请检查网络或代理",
+                "Cannot reach GitHub. Check your network or proxy.",
+            ))?;
         if response.status().is_redirection() {
             url = url.join(
                 response
                     .headers()
-                    .get(reqwest::header::LOCATION)
+                    .get(LOCATION)
                     .context("缺少跳转地址。")?
                     .to_str()?,
             )?;
             continue;
         }
-        ensure!(
-            response.status().as_u16() == 200,
-            "GitHub HTTP {}",
-            response.status().as_u16()
-        );
+        if response.status() != StatusCode::OK {
+            return Err(http_error(response.status(), response.headers()));
+        }
         return Ok(response);
     }
     anyhow::bail!("发布地址跳转次数过多。")
@@ -106,21 +157,161 @@ fn asset(version: &Version, name: &str) -> String {
     format!("https://github.com/CatWhiteKo/KoLauncher/releases/download/v{version}/{name}")
 }
 fn small(address: &str, limit: u64, job: &Job) -> Result<Vec<u8>> {
+    read_small(fetch(address, job, METADATA_TIMEOUT)?, limit)
+}
+fn read_small(response: Response, limit: u64) -> Result<Vec<u8>> {
     let mut data = Vec::new();
-    fetch(address, job)?
-        .take(limit + 1)
-        .read_to_end(&mut data)?;
+    response.take(limit + 1).read_to_end(&mut data)?;
     ensure!(data.len() as u64 <= limit, "发布元数据过大。");
     Ok(data)
 }
-fn check(job: &Job) -> Result<Outcome> {
-    // 元数据仅用于选择目标，必须随后通过独立签名检查才能展示更新操作。
-    let data = small(
-        "https://api.github.com/repos/CatWhiteKo/KoLauncher/releases/latest",
-        1024 * 1024,
-        job,
-    )?;
-    let doc: serde_json::Value = serde_json::from_slice(&data)?;
+/// 只解读固定仓库正式版入口的第一跳，不跟随返回的地址，也不抓取页面正文。
+fn page_version(status: StatusCode, headers: &HeaderMap) -> Result<Version> {
+    if !status.is_redirection() {
+        ensure!(status != StatusCode::OK, "GitHub 未返回正式版跳转。");
+        return Err(http_error(status, headers));
+    }
+    let location = headers
+        .get(LOCATION)
+        .context("缺少正式版跳转地址。")?
+        .to_str()?;
+    let tag = location
+        .strip_prefix("https://github.com/CatWhiteKo/KoLauncher/releases/tag/v")
+        .or_else(|| location.strip_prefix("/CatWhiteKo/KoLauncher/releases/tag/v"))
+        .context("GitHub 正式版跳转地址无效。")?;
+    // 严格解析剩余字符，拒绝额外路径、查询参数和片段。正式版限制由两个入口共用。
+    Version::parse(tag).context("GitHub 正式版本号无效。")
+}
+
+/// 仅在版本查询被拒绝、限流或临时不可用时改查发布页。解析和验签错误不能触发重试。
+fn use_page(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS | StatusCode::REQUEST_TIMEOUT
+    ) || status.is_server_error()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forbidden_uses_only_official_release_redirect() -> Result<()> {
+        // 模拟普通拒绝、限流和官方发布页的首跳，不依赖实际匿名配额。
+        let mut headers = HeaderMap::new();
+        assert!(use_page(StatusCode::FORBIDDEN));
+        assert!(use_page(StatusCode::TOO_MANY_REQUESTS));
+        assert!(!use_page(StatusCode::NOT_FOUND));
+        let denied = http_error(StatusCode::FORBIDDEN, &headers).to_string();
+        headers.insert("x-ratelimit-remaining", "0".parse()?);
+        headers.insert("x-ratelimit-reset", "150".parse()?);
+        assert_eq!(retry_at(&headers, 100), Some(150));
+        assert_eq!(retry_at(&headers, 150), None);
+        headers.insert(RETRY_AFTER, "30".parse()?);
+        assert_eq!(retry_at(&headers, 100), Some(130));
+        assert_ne!(
+            denied,
+            http_error(StatusCode::FORBIDDEN, &headers).to_string()
+        );
+        headers.insert(
+            LOCATION,
+            format!("https://github.com/CatWhiteKo/KoLauncher/releases/tag/v{CURRENT}").parse()?,
+        );
+        assert!(!newer(&page_version(StatusCode::FOUND, &headers)?)?);
+        // 非本仓库、额外路径、预发布和构建后缀均不能进入正式版下载流程。
+        for link in [
+            "https://example.org/CatWhiteKo/KoLauncher/releases/tag/v2.0.0",
+            "/other/KoLauncher/releases/tag/v2.0.0",
+            "/CatWhiteKo/KoLauncher/releases/tag/v2.0.0/extra",
+            "/CatWhiteKo/KoLauncher/releases/tag/v2.0.0-rc.1",
+            "/CatWhiteKo/KoLauncher/releases/tag/v2.0.0+build",
+        ] {
+            headers.insert(LOCATION, link.parse()?);
+            assert!(
+                page_version(StatusCode::FOUND, &headers)
+                    .and_then(|v| newer(&v))
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "需要访问 GitHub，仅手动检查正式版查询链路"]
+    fn live_release_check() -> Result<()> {
+        // 复用启动器的网络栈，只发起检查，不启动下载或安装任务。
+        let job = Job::new(&Context::default(), "检查启动器更新");
+        match check(&job)? {
+            Outcome::Checked(None) => eprintln!("当前版本 {CURRENT} 已是最新版"),
+            Outcome::Checked(Some(release)) => eprintln!("已验签新版 {}", release.version),
+            Outcome::Downloaded(_) => anyhow::bail!("检查阶段不应下载发布包"),
+        }
+        Ok(())
+    }
+}
+
+fn latest(job: &Job) -> Result<(Version, Option<serde_json::Value>)> {
+    let client = io::client()?;
+    // 公共客户端关闭自动跳转，两个请求都只访问编译时固定的 HTTPS 地址。
+    let request = |address: &str| {
+        client
+            .get(address)
+            .timeout(METADATA_TIMEOUT)
+            .send()
+            .map_err(|err| err.without_url())
+            .context(t(
+                "无法连接 GitHub，请检查网络或代理",
+                "Cannot reach GitHub. Check your network or proxy.",
+            ))
+    };
+    job.check()?;
+    let now = || UNIX_EPOCH.elapsed().unwrap_or_default().as_secs();
+    let primary = if now() < API_RETRY_AT.load(Ordering::Relaxed) {
+        anyhow::anyhow!(
+            "{}",
+            t("GitHub 接口仍在限流", "GitHub API rate limit still active")
+        )
+    } else {
+        match request(LATEST_API) {
+            Ok(response) if response.status() == StatusCode::OK => {
+                let data = read_small(response, 1024 * 1024)?;
+                return api_version(&data);
+            }
+            Ok(response) if !use_page(response.status()) => {
+                return Err(http_error(response.status(), response.headers()));
+            }
+            Ok(response) => {
+                if limited(response.status(), response.headers())
+                    && let Some(until) = retry_at(response.headers(), now())
+                {
+                    API_RETRY_AT.store(until, Ordering::Relaxed);
+                }
+                http_error(response.status(), response.headers())
+            }
+            Err(error) => error,
+        }
+    };
+    job.check()?;
+    job.progress(
+        t("正在查询 GitHub 发布页", "Checking GitHub Releases"),
+        0,
+        0,
+    );
+    eprintln!("更新接口不可用，改查 GitHub 发布页，{primary:#}");
+    // 两个入口都失败时保留首个错误供界面提示，日志同时显示备用入口失败原因。
+    let version = request(LATEST_PAGE)
+        .and_then(|response| page_version(response.status(), response.headers()))
+        .with_context(|| {
+            format!(
+                "{primary} · {}",
+                t("发布页也不可用", "Releases page unavailable")
+            )
+        })?;
+    Ok((version, None))
+}
+
+fn api_version(data: &[u8]) -> Result<(Version, Option<serde_json::Value>)> {
+    let doc: serde_json::Value = serde_json::from_slice(data)?;
     ensure!(
         doc["draft"] == false && doc["prerelease"] == false,
         "此版本尚未正式发布。"
@@ -129,17 +320,28 @@ fn check(job: &Job) -> Result<Outcome> {
         .as_str()
         .and_then(|v| v.strip_prefix('v'))
         .context("缺少正式版本号。")?;
-    let version = Version::parse(tag)?;
+    Ok((Version::parse(tag)?, Some(doc)))
+}
+
+fn check(job: &Job) -> Result<Outcome> {
+    // 两个来源只负责选择目标。新版必须通过同一套独立签名检查才能显示下载操作。
+    let (version, doc) = latest(job)?;
+    job.check()?;
     if !newer(&version)? {
         return Ok(Outcome::Checked(None));
     }
     let name = filename(&version)?;
-    let size = doc["assets"]
-        .as_array()
-        .and_then(|rows| rows.iter().find(|a| a["name"] == name))
-        .and_then(|a| a["size"].as_u64())
-        .context("未找到当前平台发布包。")?;
-    ensure!((1..=MAX).contains(&size), "发布包大小无效。");
+    let size = if let Some(doc) = &doc {
+        let size = doc["assets"]
+            .as_array()
+            .and_then(|rows| rows.iter().find(|a| a["name"] == name))
+            .and_then(|a| a["size"].as_u64())
+            .context("未找到当前平台发布包。")?;
+        ensure!((1..=MAX).contains(&size), "发布包大小无效。");
+        Some(size)
+    } else {
+        None
+    };
     let sums = small(&asset(&version, "SHA256SUMS"), 16384, job)?;
     let sig = small(&asset(&version, "SHA256SUMS.sig"), 64, job)?;
     verify::expected(
@@ -150,8 +352,9 @@ fn check(job: &Job) -> Result<Outcome> {
         verify::target()?,
     )?;
     // 说明按纯文本显示，不将网页内容解释成操作、路径或可执行命令。
-    let notes = doc["body"]
-        .as_str()
+    let notes = doc
+        .as_ref()
+        .and_then(|value| value["body"].as_str())
         .unwrap_or_default()
         .chars()
         .take(8192)
@@ -167,16 +370,30 @@ fn check(job: &Job) -> Result<Outcome> {
 fn download(release: Release, job: &Job) -> Result<Outcome> {
     let base = io::launcher_dir()?;
     install::layout(&base)?;
-    io::space::require(&base, release.size)?;
+    let name = filename(&release.version)?;
+    let mut response = fetch(
+        &asset(&release.version, &name),
+        job,
+        Duration::from_secs(300),
+    )?;
+    // 备用入口无包大小时要求下载响应提供长度。写入之前统一检查上下限和可用空间。
+    let size = release
+        .size
+        .or(response.content_length())
+        .context("无法确认发布包大小。")?;
+    ensure!((1..=MAX).contains(&size), "发布包大小无效。");
+    ensure!(
+        response.content_length().is_none_or(|n| n == size),
+        "发布包大小与声明不符。"
+    );
+    io::space::require(&base, size)?;
     let folder = tempfile::Builder::new()
         .prefix(".ko-update-")
         .tempdir_in(&base)?;
     // 签名清单、原始签名与发布包同目录，先逐块写入再调用离线验签共用的检查器。
-    let name = filename(&release.version)?;
     let path = folder.path().join(&name);
     std::fs::write(folder.path().join("SHA256SUMS"), release.sums)?;
     std::fs::write(folder.path().join("SHA256SUMS.sig"), release.sig)?;
-    let mut response = fetch(&asset(&release.version, &name), job)?;
     let mut file = File::create_new(&path)?;
     let mut buf = [0; 65536];
     let mut total = 0u64;
@@ -187,11 +404,11 @@ fn download(release: Release, job: &Job) -> Result<Outcome> {
             break;
         }
         total += n as u64;
-        ensure!(total <= release.size, "发布包超过声明大小。");
+        ensure!(total <= size, "发布包超过声明大小。");
         file.write_all(&buf[..n])?;
-        job.download_progress(&name, total, release.size);
+        job.download_progress(&name, total, size);
     }
-    ensure!(total == release.size, "发布包下载不完整。");
+    ensure!(total == size, "发布包下载不完整。");
     file.sync_all()?;
     drop(file);
     verify::check(&path, job)?;
@@ -339,11 +556,10 @@ impl Updater {
                 }
             });
         } else if let Some(release) = &self.release {
-            let title = format!(
-                "KoLauncher {CURRENT} → {}   ·   {:.1} MiB",
-                release.version,
-                release.size as f64 / 1048576.
-            );
+            let mut title = format!("KoLauncher {CURRENT} → {}", release.version);
+            if let Some(size) = release.size {
+                title.push_str(&format!("   ·   {:.1} MiB", size as f64 / 1048576.));
+            }
             let clicked = entry(
                 ui,
                 "download",

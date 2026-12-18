@@ -56,6 +56,9 @@ impl Job {
             state.last = None;
         }
     }
+    pub(crate) fn rate_limited(&self) -> bool {
+        self.0.group.flow.timing.lock().expect("下载计量锁异常").limit != 0
+    }
     /// 记录实际响应体字节，重试流量也计入。每次只等待一小段，随时响应调速、退出和暂停。
     pub(crate) fn received(&self, bytes: u64) -> Result<()> {
         let flow = &self.0.group.flow;

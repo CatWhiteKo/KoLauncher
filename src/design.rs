@@ -169,7 +169,7 @@ pub fn configure(ctx: &Context) {
     }
     ctx.set_visuals(visuals);
     ctx.style_mut(|style| {
-        style.animation_time = 0.24;
+        style.animation_time = liquid::OPEN_TIME;
         style.spacing.item_spacing = vec2(8., 8.);
         style.spacing.button_padding = vec2(10., 6.);
         style.spacing.window_margin = Margin::same(18);

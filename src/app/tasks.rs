@@ -374,7 +374,7 @@ impl Launcher {
             &self.ctx,
             phase,
             self.lib.download_limits(),
-            self.lib.mirror(),
+            self.lib.download_sources(),
         );
         job.limit_rate(self.downloads.rate);
         Task::spawn(job, work)
@@ -494,7 +494,7 @@ impl Launcher {
                 // 首次准备与整合包安装使用同一套文件明细和实时下载设置，检查缓存也可随时取消。
                 job.record_install();
                 item.check_repair_target(&root)?;
-                let version = game::install(&root, &json!({"id":item.version}), job.mirror(), job)?;
+                let version = game::install(&root, &json!({"id":item.version}), job)?;
                 let runtime = selection.repair(&root, &item, &version, true, job)?.1;
                 selection.hooks.send(Prompt::Prepared(item.id.clone()));
                 runtime
@@ -657,7 +657,7 @@ impl Launcher {
         let backup = self.lib.backup_enabled(Trigger::Change);
         let task = self.download_task("准备游戏文件", move |job| {
             // 所有加载器共享已核验的原版文件。安装需要 Java 时只使用本次清单所要求的主版本。
-            let version = game::install(&root, &entry, job.mirror(), job)?;
+            let version = game::install(&root, &entry, job)?;
             match request {
                 GameRequest::Install { .. } | GameRequest::Change { .. } => {
                     let (java, picked) = if uses_java {

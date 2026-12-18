@@ -1,7 +1,7 @@
 //! 原版版本目录与安装。可信版本列表、单个版本描述和资产索引形成逐层校验链。
 
 use super::{
-    MAX_JSON, checked_path, download, field, matches_file,
+    DownloadKind, MAX_JSON, checked_path, download, field, matches_file, network,
     plan::{Artifact, Plan, RESOURCES, manifest_source},
     read_limited, sha1, valid_version_id,
 };
@@ -19,13 +19,13 @@ use std::{
     fs,
     io::{BufWriter, Write},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
 use tokio::time::{sleep, timeout};
 use url::Url;
 
-const MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
+pub(super) const MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
 // 镜像失效时仍按原有次数切回官方，增加并发不应延长不可用镜像的等待。
 const MIRROR_FAILURE_LIMIT: usize = 6;
 
@@ -35,7 +35,7 @@ fn list_cache(root: &Path) -> Result<PathBuf> {
 }
 
 /// 每条记录都要校验官方来源。修复或导入时按确切版本号查找，保留 Mojang 的原始顺序。
-fn parse_list(bytes: &[u8]) -> Result<Vec<Value>> {
+pub(super) fn parse_list(bytes: &[u8]) -> Result<Vec<Value>> {
     let mut data: Value = serde_json::from_slice(bytes).context("无法解析 Mojang 版本清单。")?;
     // 不可信的列表可能返回标量或数组，使用 get_mut 拒绝这些情况，不走 Value 的隐式插入。
     let entries = data
@@ -59,17 +59,22 @@ fn cached_list(root: &Path) -> Result<Vec<Value>> {
 }
 
 async fn remote_list(root: &Path, client: &Client, mirror: bool, job: &Job) -> Result<Vec<Value>> {
+    network::check_rate_limit(DownloadKind::Manifest, mirror)?;
     let mut bytes = Vec::new();
     let url = Url::parse(MANIFEST)?;
-    timeout(
+    let start = Instant::now();
+    let result = timeout(
         Duration::from_millis(6500),
         download::mojang(
             client, &url, mirror, MAX_JSON, None, &mut bytes, None, job, None,
         ),
     )
     .await
-    .context("连接版本目录超时。")??;
-    let list = parse_list(&bytes)?;
+    .context("连接版本目录超时。")
+    .and_then(|value| value)
+    .and_then(|_| parse_list(&bytes));
+    download::observe_list(mirror, &result, start, bytes.len() as u64, job);
+    let list = result?;
     job.check()?;
     // 镜像仅能提供浏览列表。安装时的校验依据必须直接来自官方 HTTPS 或此前验证过的缓存。
     if !mirror {
@@ -79,35 +84,6 @@ async fn remote_list(root: &Path, client: &Client, mirror: bool, job: &Job) -> R
         }
     }
     Ok(list)
-}
-
-/// 主动测速仅使用两条固定的版本清单地址，结果不进入安装校验缓存。
-pub(crate) fn benchmark(job: &Job) -> Result<[Option<u64>; 2]> {
-    run(job, async {
-        let client = async_client()?;
-        let url = Url::parse(MANIFEST)?;
-        let sample = async |mirror| -> Result<u64> {
-            let mut bytes = Vec::new();
-            let start = std::time::Instant::now();
-            timeout(
-                Duration::from_secs(10),
-                download::mojang(
-                    &client, &url, mirror, MAX_JSON, None, &mut bytes, None, job, None,
-                ),
-            )
-            .await??;
-            let elapsed = start.elapsed().as_secs_f64();
-            // 代理门户、错误页和不完整 JSON 不能用来更改玩家的下载来源。
-            parse_list(&bytes)?;
-            Ok((bytes.len() as f64 / elapsed.max(0.000001)) as u64)
-        };
-        let (official, mirror) = tokio::join!(sample(false), sample(true));
-        job.check()?;
-        if let (Err(a), Err(b)) = (&official, &mirror) {
-            anyhow::bail!("下载源测速失败。官方 {a:#}，BMCLAPI {b:#}");
-        }
-        Ok([official.ok(), mirror.ok()])
-    })
 }
 
 /// 首次安装也能离线浏览。内置快照只交给界面，不能写入安装校验所用的官方缓存。
@@ -133,46 +109,32 @@ pub fn local_versions(root: &Path) -> Result<Vec<Value>> {
     })
 }
 
-/// 此请求只在后台运行。优先保留官方安装依据，缓存和内置目录不受网络等待影响。
+/// 浏览按所选来源刷新，官方结果可以写入安装缓存。镜像不可用时自动尝试 Mojang。
 pub fn versions(root: &Path, mirror: bool, job: &Job) -> Result<Vec<Value>> {
     let list = run(job, async {
         let client = async_client()?;
-        job.progress(
-            if mirror {
-                "BMCLAPI · 核对版本列表"
-            } else {
-                "官方 · 获取版本列表"
-            },
-            0,
-            0,
-        );
-        let upstream = remote_list(root, &client, false, job);
-        let replica = remote_list(root, &client, true, job);
-        tokio::pin!(upstream, replica);
-        let mut early = None;
-        let official = tokio::select! {
-            result = &mut upstream => result,
-            result = &mut replica, if mirror => {
-                early = Some(result);
-                upstream.await
-            }
+        let first = network::preferred(DownloadKind::Manifest, mirror);
+        let read = async |source: bool| {
+            job.check()?;
+            job.progress(
+                if source {
+                    "BMCLAPI · 获取版本列表"
+                } else {
+                    "官方 · 获取版本列表"
+                },
+                0,
+                0,
+            );
+            remote_list(root, &client, source, job).await
         };
-        let reason = match official {
-            Ok(list) => return Ok(list),
-            Err(reason) => reason,
-        };
-        job.check()?;
-        if mirror {
-            let result = match early {
-                Some(result) => result,
-                None => replica.await,
-            };
-            if let Ok(list) = result {
-                eprintln!("仅能浏览镜像版本清单，安装前仍须核对官方摘要，{reason:#}");
-                return Ok(list);
+        match read(first).await {
+            Err(error) if mirror && network::alternate_ready(DownloadKind::Manifest, !first) => {
+                eprintln!("版本列表暂不可用，将尝试另一来源，{error:#}");
+                read(!first).await
             }
+            result => result,
         }
-        Err(reason).context("无法加载游戏版本列表。")
+        .context("无法加载游戏版本列表。")
     })?;
     visible_versions(list)
 }
@@ -208,6 +170,7 @@ async fn json(
     root: &Path,
     artifact: &Artifact,
     mirror: bool,
+    kind: DownloadKind,
     phase: &str,
     job: &Job,
 ) -> Result<Value> {
@@ -220,18 +183,25 @@ async fn json(
         && expected.is_none_or(|n| cached.len() as u64 == n)
         && sha1(&cached)? == artifact.sha1
     {
-        return serde_json::from_slice(&cached).context("缓存中的游戏元数据无法解析。");
+        let data = serde_json::from_slice(&cached).context("缓存中的游戏元数据无法解析。")?;
+        job.track_file(&artifact.path, cached.len() as u64, FileAction::Reuse)
+            .finish();
+        return Ok(data);
     }
 
-    // 元数据需要在来源切换时清空已下载的半截内容，防止把两个响应拼到一起。
+    // 元数据和大文件一样记录实际来源。换源沿用该明细项，清空上一站的未完成正文。
+    job.progress(phase, 0, 0);
+    let progress = job.track_file(&artifact.path, expected.unwrap_or(0), FileAction::Download);
     let mut bytes = Vec::new();
-    for via_mirror in [true, false] {
-        if via_mirror && !mirror {
-            continue;
-        }
+    let first = network::preferred(kind, mirror);
+    let sources = [first, !first];
+    let count = if mirror && network::alternate_ready(kind, !first) {
+        2
+    } else {
+        1
+    };
+    for (i, &via_mirror) in sources[..count].iter().enumerate() {
         job.check()?;
-        let label = if via_mirror { "BMCLAPI" } else { "官方" };
-        job.progress(&format!("{label} · {phase}"), 0, 0);
         bytes.clear();
         let result = download::mojang(
             client,
@@ -240,16 +210,18 @@ async fn json(
             limit,
             Some(&artifact.sha1),
             &mut bytes,
-            None,
+            Some((&progress, kind, false, expected.is_some())),
             job,
             None,
         )
         .await;
         match result {
             Ok(size) if expected.is_none_or(|n| n == size) => break,
-            Err(error) if via_mirror => eprintln!("BMCLAPI 元数据不可用，改用官方源，{error:#}"),
+            Err(error) if i + 1 < count => {
+                eprintln!("游戏元数据下载失败，将尝试另一来源，{error:#}")
+            }
             Err(error) => return Err(error).with_context(|| format!("{phase}失败。")),
-            Ok(_) if via_mirror => eprintln!("BMCLAPI 元数据长度不匹配，改用官方源。"),
+            Ok(_) if i + 1 < count => eprintln!("游戏元数据长度不匹配，将尝试另一来源。"),
             Ok(_) => anyhow::bail!("{phase}失败，文件长度不匹配。"),
         }
     }
@@ -257,6 +229,8 @@ async fn json(
     let data =
         serde_json::from_slice(&bytes).with_context(|| format!("{phase}失败，JSON 格式无效。"))?;
     write_atomic(&path, &bytes)?;
+    progress.received(bytes.len() as u64);
+    progress.finish();
     Ok(data)
 }
 
@@ -268,7 +242,7 @@ async fn resource(
     name: &str,
     mirror: bool,
     failures: &Cell<usize>,
-    route: &download::AssetRoute,
+    kind: DownloadKind,
     job: &Job,
 ) -> Result<()> {
     job.check()?;
@@ -285,15 +259,14 @@ async fn resource(
     let parent = path.parent().context("无法定位游戏文件的父目录。")?;
     fs::create_dir_all(parent)?;
 
-    // 镜像连续失效后，本次安装剩余文件直接走官方。官方连接短暂失败时错开重试。
-    let via_mirror = || mirror && failures.get() < MIRROR_FAILURE_LIMIT;
-    // 音乐、贴图等哈希资源可以沿用同批次的测速结果，不影响客户端 JAR 和 Maven 依赖的选择。
-    let asset = file.url.host_str() == Some(RESOURCES);
-    let first = if via_mirror() && !(asset && route.prefer_official()) {
-        0
-    } else {
-        1
+    // 日志配置镜像实测不提供。直接用官方源，也不占用本类镜像的失败计数。
+    let via_mirror = || {
+        mirror
+            && !file.path.starts_with("assets/log_configs/")
+            && failures.get() < MIRROR_FAILURE_LIMIT
     };
+    // 短期故障和速度只改变本次的首选来源，不修改已保存的偏好。
+    let first = network::preferred(kind, via_mirror());
     // 共享摘要的大文件使用独占分片。若另一项恰好占用该分片，回退到独立的临时副本。
     let mut part = if size >= 1024 * 1024 {
         match crate::io::resume::Part::open(root, &file.sha1) {
@@ -307,12 +280,19 @@ async fn resource(
         None
     };
     let progress = job.track_file(name, size, FileAction::Download);
-    for attempt in first..=3 {
+    let tries = if via_mirror() { 4 } else { 2 };
+    for attempt in 0..tries {
         if attempt > 1 {
             sleep(Duration::from_millis(400 * (attempt - 1))).await;
         }
         job.check()?;
-        let from_mirror = attempt % 2 == 0 && via_mirror();
+        let alternate = if attempt % 2 == 0 { first } else { !first };
+        let from_mirror = via_mirror()
+            && if network::alternate_ready(kind, false) {
+                alternate && network::alternate_ready(kind, true)
+            } else {
+                network::alternate_ready(kind, true)
+            };
         let mut temp = NamedTempFile::new_in(parent)?;
         let capacity = size.min(super::BLOCK as u64) as usize;
         let mut writer = BufWriter::with_capacity(capacity, temp.as_file_mut());
@@ -323,14 +303,17 @@ async fn resource(
             size,
             Some(&file.sha1),
             &mut writer,
-            Some((&progress, (attempt == 0 && asset).then_some(route))),
+            Some((&progress, kind, attempt == 0 && via_mirror(), true)),
             job,
             part.as_mut(),
         )
         .await;
+        let result = result.and_then(|received| {
+            ensure!(received == size, "游戏文件大小不匹配。");
+            Ok(())
+        });
         match result {
-            Ok(received) => {
-                ensure!(received == size, "游戏文件大小不匹配。");
+            Ok(()) => {
                 writer.flush()?;
                 drop(writer);
                 job.check()?;
@@ -349,14 +332,17 @@ async fn resource(
                 return Ok(());
             }
             // 本地磁盘写入失败不能通过换源解决，立即上报并保留原文件。
-            Err(error) if error.is::<std::io::Error>() || attempt == 3 => return Err(error),
+            Err(error)
+                if error.is::<std::io::Error>()
+                    || attempt + 1 == tries
+                    || error.is::<network::RateLimited>() && !via_mirror() =>
+            {
+                return Err(error);
+            }
             Err(error) => {
                 progress.received(0);
-                if from_mirror {
+                if from_mirror && !error.is::<super::network::RateLimited>() {
                     failures.set(failures.get() + 1);
-                } else if asset && route.prefer_official() {
-                    // 换到官方后若节点出现故障，下一次重试仍可回镜像并重新验证完整内容。
-                    route.unavailable();
                 }
                 eprintln!("下载 {} 失败，将重试，{error:#}", file.path);
             }
@@ -366,7 +352,7 @@ async fn resource(
 }
 
 /// 下载和修复使用同一条路径。调用方完成加载器和整合包文件后再统一发布实例。
-pub fn install(root: &Path, entry: &Value, mirror: bool, job: &Job) -> Result<Value> {
+pub fn install(root: &Path, entry: &Value, job: &Job) -> Result<Value> {
     let id = field(entry, "id")?;
     ensure!(
         root.is_absolute() && valid_version_id(id),
@@ -374,12 +360,31 @@ pub fn install(root: &Path, entry: &Value, mirror: bool, job: &Job) -> Result<Va
     );
     run(job, async {
         let client = async_client()?;
+        let sources = job.download_sources();
         let entry = trusted_entry(&client, root, id, job).await?;
         let descriptor = Artifact::metadata(&entry)?;
-        let version = json(&client, root, &descriptor, mirror, "获取版本信息", job).await?;
+        let version = json(
+            &client,
+            root,
+            &descriptor,
+            sources.mirror(DownloadKind::Client),
+            DownloadKind::Client,
+            "获取版本信息",
+            job,
+        )
+        .await?;
         ensure!(version["id"] == id, "实际游戏版本与所选版本不一致。");
         let plan = Plan::parse(&version)?;
-        let index = json(&client, root, &plan.index, mirror, "获取资源索引", job).await?;
+        let index = json(
+            &client,
+            root,
+            &plan.index,
+            sources.mirror(DownloadKind::Assets),
+            DownloadKind::Assets,
+            "获取资源索引",
+            job,
+        )
+        .await?;
         // 只对下载队列排序。优先启动客户端和大资源，让小文件填满其余名额，不改变类路径顺序。
         let assets = Plan::assets(&index)?;
         let mut files: Vec<_> = plan
@@ -406,29 +411,34 @@ pub fn install(root: &Path, entry: &Value, mirror: bool, job: &Job) -> Result<Va
 
         // 限制同时打开的连接和临时文件数量，首个失败会终止其他未完成请求。已核验的资源可以复用。
         let total = files.len();
-        let failures = Cell::new(0);
-        let route = download::AssetRoute::default();
+        let failures = [const { Cell::new(0) }; 4];
         let report = |done| {
-            let source = if !mirror || failures.get() >= MIRROR_FAILURE_LIMIT {
-                "官方"
-            } else if failures.get() != 0 || route.prefer_official() {
-                "BMCLAPI / 官方"
-            } else {
-                "BMCLAPI"
-            };
-            job.progress(&format!("{source} · 校验与下载"), done, total);
+            job.progress(crate::locale::tr("校验与下载"), done, total);
         };
         report(0);
         // 文件按大小降序排列，直接在 1 MiB 边界切分，复用原有清单和去重结果。
         let cut = files.partition_point(|(file, _)| file.size.is_some_and(|n| n >= 1024 * 1024));
         let (large, small) = files.split_at(cut);
-        let task = |(file, name)| {
-            let (client, failures, route) = (&client, &failures, &route);
-            async move {
-                resource(client, root, file, name, mirror, failures, route, job)
-                    .await
-                    .with_context(|| format!("无法安装 {}。", file.path))
-            }
+        let task = async |(file, name): (&Artifact, &str)| {
+            let kind = match file.url.host_str() {
+                Some(RESOURCES) => DownloadKind::Assets,
+                Some(super::plan::LIBRARIES) => DownloadKind::Maven,
+                _ => DownloadKind::Client,
+            };
+            // 一个类别的镜像连续失败只影响同类文件，避免慢资源禁用正常的依赖库下载。
+            let (client, failures) = (&client, &failures[kind as usize]);
+            resource(
+                client,
+                root,
+                file,
+                name,
+                sources.mirror(kind),
+                failures,
+                kind,
+                job,
+            )
+            .await
+            .with_context(|| format!("无法安装 {}。", file.path))
         };
         let mut done = 0;
         download::queue(

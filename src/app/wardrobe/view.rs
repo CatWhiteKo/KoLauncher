@@ -32,6 +32,8 @@ impl Launcher {
             return;
         }
         let mut sidebar_ui = pane(ui, sidebar, "wardrobe-accounts", SURFACE);
+        // 账号列表保留选中反馈，换人时同步过渡中间的模型和右侧衣架。
+        liquid::page(ui, "wardrobe-account", &user.uuid);
         let mut rack_ui = pane(ui, rack, "wardrobe-rack", BG);
         if w.writing() {
             sidebar_ui.disable();
@@ -222,12 +224,7 @@ impl Wardrobe {
                     let (_, row) = ui.allocate_space(vec2(ui.available_width(), 58.));
                     let active = index == 0;
                     let r = hit(ui, row, ("switch", &account.uuid), &account.name);
-                    row_highlight(
-                        ui,
-                        row,
-                        active || r.hovered() || r.has_focus(),
-                        if active { SELECTED } else { HOVER },
-                    );
+                    liquid::rail_item(ui, &r, row, active);
                     self.shelf.portrait(
                         ui,
                         centered(row.left_center() + vec2(26., 0.), 30.),
@@ -513,6 +510,8 @@ impl Wardrobe {
         ) {
             p.set_cape_tab(&mut self.stage, cape);
         }
+        // 在衣架的固定容器上记录分类，皮肤和披风继续各自保留网格滚动位置。
+        liquid::page(ui, "wardrobe-outfits", p.cape_tab);
         let courier = self.courier.as_ref().expect("衣柜已装入示例皮肤");
         let footer = area.bottom() - if p.cape_tab { 78. } else { 138. };
         // 读取错误时为提示单独预留一行，不能遮住末行皮肤和滚动条。

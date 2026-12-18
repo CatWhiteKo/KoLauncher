@@ -2,6 +2,7 @@
 //! 原版安装、修复与进程启动共用依赖计划。只有加载器的锁定文件可补充启动参数。
 
 pub(crate) mod catalog;
+mod benchmark;
 mod commands;
 mod console;
 mod performance;
@@ -9,18 +10,21 @@ mod download;
 mod forge;
 mod install;
 mod launch;
+pub(crate) mod network;
 mod legacy_files;
 mod loader;
 mod online;
 mod plan;
 mod repair;
+mod sources;
 mod tweaks;
 mod window;
 
 pub(crate) use commands::Commands;
 pub use console::{Console, GameProcess, Stop};
 pub use install::{install, local_versions, versions};
-pub(crate) use install::benchmark;
+pub(crate) use benchmark::benchmark;
+pub(crate) use sources::{DownloadKind, DownloadSources, SourceRates};
 pub use launch::launch;
 pub(crate) use loader::liteloader;
 pub use loader::{loader_versions, prepare_loader};

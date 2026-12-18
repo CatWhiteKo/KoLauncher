@@ -1,7 +1,7 @@
-//! 选择模组加载器。弹窗固定用户点选的游戏版本，只有点到明确的安装项才创建下载任务。
-use crate::locale::tr;
+//! 选择模组加载器。创建面板绑定当前游戏版本，只有点到明确的安装项才创建下载任务。
 use super::*;
 use crate::game::{LoaderSelection, LoaderVersion, ModLoader};
+use crate::locale::tr;
 use home::loader_title;
 
 /// 加载器各有独立的请求和失败状态。任何来源出错都不影响纯原版和已查到的其他来源。
@@ -89,7 +89,6 @@ enum Action {
     Browse(usize),
     Retry(usize),
     Back,
-    Close,
 }
 
 fn picture(kind: ModLoader) -> &'static str {
@@ -120,122 +119,235 @@ impl Picker {
         }
     }
 
-    /// 一级列表和二级构建选择保持同一窗口尺寸，标题始终显示本次安装的游戏版本。
-    fn contents(&mut self, ui: &mut Ui, removing: bool) -> Option<Action> {
-        ui.set_width(456.);
-        ui.spacing_mut().item_spacing.y = 0.;
-        let (_, head) = ui.allocate_space(vec2(ui.available_width(), 38.));
-        let (x, y, w) = (head.left(), head.top(), head.width());
-        let (title, offset) = if let Some(index) = self.detail {
-            if btn(
-                ui,
-                rect(x, y, 36., 36.),
-                "back",
-                "",
-                tr("返回加载器列表"),
-                Tone::Tab,
-            )
-            .clicked()
-            {
-                return Some(Action::Back);
-            }
-            let kind = self.channels[index].kind;
-            glyph(
-                ui,
-                picture(kind),
-                rect(x + 45., y + 6., 26., 26.),
-                Color32::WHITE,
-            );
-            (loader_title(kind.id()), 80.)
+    /// 重复绘制与后台刷新均保留草稿，仅跨游戏版本时重置加载器与请求。
+    pub(super) fn version(&self) -> &str {
+        &self.mc
+    }
+    pub(super) fn retarget(&mut self, ctx: &Context, mc: &str) {
+        if self.mc != mc {
+            let name = std::mem::take(&mut self.instance_name);
+            *self = Self::new(ctx, mc);
+            self.instance_name = name;
+        }
+    }
+    /// 展开构建列表时接管 Ctrl+F 与 Esc。
+    pub(super) fn browsing(&self) -> bool {
+        self.detail.is_some()
+    }
+
+    /// 封面固定游戏版本，下方工具随可用高度调整。
+    pub(super) fn editor(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        removing: bool,
+        narrow: bool,
+    ) -> Option<GameRequest> {
+        let ctx = ui.ctx().clone();
+        // 外层编辑区标识固定，切换游戏版本时带上封面；窄窗口的版本切换已由上层接管。
+        if !narrow {
+            liquid::page(ui, "editor-version", &self.mc);
+        }
+        for channel in &mut self.channels {
+            channel.poll(&self.mc);
+        }
+        // 与版本目录共享左右内边距。矮窗口将插画收为标题，避免截断飞艇或遮挡操作。
+        let short = area.height() < 468.;
+        let pad = create::INSET.x;
+        let top = area.top() + create::INSET.y;
+        let h = if short {
+            38.
         } else {
-            (tr("创建实例"), 4.)
+            (area.height() - 418.).clamp(56., 126.)
         };
-        line(
+        let banner = rect(area.left() + pad, top, area.width() - pad * 2., h);
+        if !short {
+            scene(ui, "sky", banner);
+        }
+        let game = format!("Minecraft {}", self.mc);
+        let title = if short {
+            banner
+        } else {
+            banner.shrink2(vec2(pad, 0.))
+        };
+        if line(
             ui,
-            rect(x + offset, y, 203. - offset, 38.),
             title,
-            19.,
+            &game,
+            if short { 22. } else { 24. },
             true,
             TEXT,
             Align::Min,
-        );
-        let game = format!("Minecraft {}", self.mc);
-        let area = rect(x + 208., y, w - 256., 38.);
-        if line(ui, area, &game, 14., false, MUTED, Align::Max) >= area.width() - 10. {
-            ui.interact(area, ui.id().with("mc-version"), Sense::hover())
+        ) >= title.width() - 16.
+        {
+            ui.interact(title, ui.id().with("mc-version"), Sense::hover())
                 .on_hover_text(&game);
         }
-        if btn(
-            ui,
-            rect(head.right() - 34., y + 2., 34., 34.),
-            "close",
-            "",
-            tr("取消安装"),
-            Tone::Tab,
-        )
-        .clicked()
-        {
-            return Some(Action::Close);
-        }
-        ui.add_space(8.);
-        // 一级和二级列表共用同一个输入框。名称无效时仍可编辑和退出，禁止点击或回车触发安装。
-        let valid = dialogs::instance_name_field(ui, &mut self.instance_name, &game);
-        ui.add_space(10.);
-        if let Some(index) = self.detail {
-            return self.build_list(ui, index, removing);
-        }
-
-        // 每行只选择一种安装方式，固定位置的安装按钮统一提交名称与版本。
-        let (_, first) = ui.allocate_space(vec2(w, 48.));
-        let vanilla = hit(ui, first, "vanilla", tr("不安装模组加载器"));
-        let plain = self.selected.is_none();
-        let active = vanilla.hovered() || vanilla.has_focus() || plain;
-        paint_row(ui, first, "world", tr("纯原版"), active, true);
-        select_icon(ui, first, plain);
-        // 先绘制所有行再处理点击，防止选择瞬间弹窗只剩已经绘制的几行。
-        let mut pending = vanilla.clicked().then_some(Action::Select(None));
-        for (index, channel) in self.channels.iter().enumerate() {
-            let (_, row) = ui.allocate_space(vec2(w, 48.));
-            let selected = self
-                .selected
-                .as_ref()
-                .filter(|loader| loader.kind == channel.kind);
-            if let Some(action) = channel.row(
-                ui,
-                row,
-                index,
-                removing && game::installer_needs_java(&self.mc, channel.kind.id()),
-                selected,
-            ) {
-                pending = Some(action);
+        // 按游戏版本分配交互标识，避免版本改变后继承旧按钮的按下状态。
+        let mut bounds = area.shrink2(vec2(pad, 0.));
+        bounds.min.y = banner.bottom() + if short { 8. } else { 10. };
+        bounds.max.y -= create::INSET.y;
+        let mut pane = ui.new_child(
+            UiBuilder::new()
+                .id_salt(("instance-editor", &self.mc))
+                .max_rect(bounds)
+                .layout(Layout::top_down(Align::Min)),
+        );
+        pane.shrink_clip_rect(bounds);
+        pane.spacing_mut().item_spacing.y = 0.;
+        // 进入和退出构建选择只更新封面下方的内容，网络返回的构建版本不触发动画。
+        liquid::page(&mut pane, "loader-builds", self.detail);
+        let action = if let Some(index) = self.detail {
+            // 构建选择暂时使用名称与安装按钮的位置，返回后继续编辑。
+            let (_, head) = pane.allocate_space(vec2(bounds.width(), 40.));
+            let back = centered(head.left_center() + vec2(17., 0.), 34.);
+            let kind = self.channels[index].kind;
+            glyph(
+                &pane,
+                picture(kind),
+                centered(head.left_center() + vec2(56., 0.), 24.),
+                TEXT,
+            );
+            line(
+                &pane,
+                rect(
+                    head.left() + 78.,
+                    head.top(),
+                    head.width() - 78.,
+                    head.height(),
+                ),
+                loader_title(kind.id()),
+                18.,
+                true,
+                TEXT,
+                Align::Min,
+            );
+            let close = btn(&pane, back, "back", "", tr("返回加载器列表"), Tone::Tab).clicked()
+                || (accepts_shortcuts(&pane)
+                    && pane.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)));
+            pane.add_space(6.);
+            let selection = self.build_list(&mut pane, index, removing);
+            if close { Some(Action::Back) } else { selection }
+        } else {
+            self.options(&mut pane, bounds, &game, removing, narrow)
+        }?;
+        ctx.request_repaint();
+        match action {
+            Action::Back => self.detail = None,
+            Action::Browse(index) => {
+                self.detail = Some(index);
+                self.filter.clear();
+                self.reset = true;
+            }
+            Action::Retry(index) => {
+                let kind = self.channels[index].kind;
+                self.channels[index] = Channel::fetch(&ctx, &self.mc, kind);
+            }
+            Action::Select(loader) => {
+                self.selected = loader;
+                self.detail = None;
+            }
+            Action::Install => {
+                // 队列接收成功后再由工作区清空，校验或提交失败保留可编辑草稿。
+                return Some(GameRequest::Install {
+                    mc: self.mc.clone(),
+                    name: self.instance_name.trim().to_owned(),
+                    loader: self.selected.clone(),
+                });
             }
         }
-        // 名称无效时允许继续挑选，只有提交按钮不可用。Java 移除期间依旧禁止安装依赖它的构建。
-        ui.add_space(10.);
-        let (_, footer) = ui.allocate_space(vec2(w, 48.));
-        ui.painter().hline(
-            footer.x_range(),
-            footer.top(),
-            Stroke::new(1.0_f32, DIVIDER),
-        );
+        None
+    }
+
+    /// 从底部保留安装按钮的高度，名称和加载器独立滚动，短屏也可操作。
+    fn options(
+        &mut self,
+        ui: &mut Ui,
+        bounds: Rect,
+        game: &str,
+        removing: bool,
+        narrow: bool,
+    ) -> Option<Action> {
+        let short = bounds.height() < 358.;
+        let h = if short { 38. } else { 46. };
+        let action = rect(bounds.left(), bounds.bottom() - h, bounds.width(), h);
+        let available = action.top() - bounds.top() - if short { 8. } else { 14. };
+        let row_height = ((available - 82.) / 5.).clamp(42., if narrow { 52. } else { 56. });
+        let (valid, pending) = ScrollArea::vertical()
+            .id_salt("loader-options")
+            .max_height(available)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // 仅在确实需要滚动时给滚动条留白，常规高度使名称、列表和安装按钮同宽。
+                let reserve = if available < 76. + row_height * 5. {
+                    6.
+                } else {
+                    0.
+                };
+                ui.set_width((ui.available_width() - reserve).max(1.));
+                let w = ui.available_width();
+                let valid = dialogs::instance_name_field(ui, &mut self.instance_name, game);
+                ui.add_space(8.);
+                let (_, caption) = ui.allocate_space(vec2(w, 32.));
+                line(ui, caption, tr("模组加载器"), 15., true, MUTED, Align::Min);
+                // 每行只选择一种安装方式，固定位置的安装按钮统一提交名称与版本。
+                let (_, first) = ui.allocate_space(vec2(w, row_height));
+                let vanilla = hit(ui, first, "vanilla", tr("不安装模组加载器"));
+                let plain = self.selected.is_none();
+                let active = vanilla.hovered() || vanilla.has_focus();
+                paint_row(ui, first, "world", tr("纯原版"), active, true, plain);
+                select_icon(ui, first, plain);
+                // 先绘制所有行再处理点击，避免交互当帧面板下方出现空白。
+                let mut pending = vanilla.clicked().then_some(Action::Select(None));
+                for (index, channel) in self.channels.iter().enumerate() {
+                    let (_, row) = ui.allocate_space(vec2(w, row_height));
+                    let selected = self
+                        .selected
+                        .as_ref()
+                        .filter(|loader| loader.kind == channel.kind);
+                    if let Some(action) = channel.row(
+                        ui,
+                        row,
+                        index,
+                        removing && game::installer_needs_java(&self.mc, channel.kind.id()),
+                        selected,
+                    ) {
+                        pending = Some(action);
+                    }
+                }
+                (valid, pending)
+            })
+            .inner;
+        // 目录刷新后禁止提交已经消失的构建，等待用户明确选择。
         let allowed = valid
-            && !(removing
-                && self
-                    .selected
-                    .as_ref()
-                    .is_some_and(|l| game::installer_needs_java(&self.mc, l.kind.id())));
-        let action = rect(footer.right() - 146., footer.top() + 10., 146., 38.);
+            && self.selected.as_ref().is_none_or(|loader| {
+                !(removing && game::installer_needs_java(&self.mc, loader.kind.id()))
+                    && self.channels.iter().any(|channel| {
+                        channel.kind == loader.kind
+                            && channel
+                                .builds
+                                .iter()
+                                .any(|build| build.version == loader.version)
+                    })
+            });
         let mut controls = ui.new_child(UiBuilder::new().max_rect(action).id_salt("install"));
         if !allowed {
             controls.disable();
         }
         let label = self.selected.as_ref().map_or_else(
             || tr("安装原版").to_owned(),
-            |l| format!("安装 {}", loader_title(l.kind.id())),
+            |loader| {
+                let name = loader_title(loader.kind.id());
+                if crate::locale::english() {
+                    format!("Install {name}")
+                } else {
+                    format!("安装 {name}")
+                }
+            },
         );
-        // 同一帧内若刚好进行了键盘选择，优先应用选择，避免提交前一个版本。
         if btn(&controls, action, "download", &label, "", Tone::Primary).clicked()
             && pending.is_none()
+            && allowed
         {
             return Some(Action::Install);
         }
@@ -247,17 +359,11 @@ impl Picker {
         let channel = &self.channels[index];
         let w = ui.available_width();
         let (_, field) = ui.allocate_space(vec2(w, 36.));
-        let edit = search(
-            ui,
-            field,
-            "loader-query",
-            &mut self.filter,
-            &format!("筛选 {} 个加载器版本", channel.builds.len()),
-        );
+        let edit = search(ui, field, "loader-query", &mut self.filter, tr("筛选版本"));
         let submit =
             edit.lost_focus() && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         ui.add_space(10.);
-        let (_, list) = ui.allocate_space(vec2(w, 252.));
+        let (_, list) = ui.allocate_space(vec2(w, ui.available_height().max(1.)));
         let needle = self.filter.trim().to_ascii_lowercase();
         let items: Vec<_> = channel
             .builds
@@ -265,7 +371,15 @@ impl Picker {
             .filter(|item| needle.is_empty() || item.version.to_ascii_lowercase().contains(&needle))
             .collect();
         if items.is_empty() {
-            line(ui, list, tr("没有匹配的版本"), 15., false, MUTED, Align::Center);
+            line(
+                ui,
+                list,
+                tr("没有匹配的版本"),
+                15.,
+                false,
+                MUTED,
+                Align::Center,
+            );
             return None;
         }
         let blocked = game::installer_needs_java(&self.mc, channel.kind.id()) && removing;
@@ -285,7 +399,7 @@ impl Picker {
             for i in range {
                 let build = items[i];
                 let (_, row) = ui.allocate_space(vec2(ui.available_width() - 9., 42.));
-                let label = format!("选择 {} {}", loader_title(channel.kind.id()), build.version);
+                let label = format!("{} {}", loader_title(channel.kind.id()), build.version);
                 let area = row.shrink2(vec2(0., 2.));
                 let response = if blocked {
                     ui.interact(area, ui.id().with(&build.version), Sense::hover())
@@ -300,7 +414,7 @@ impl Picker {
                     rect(
                         area.left() + 14.,
                         area.top(),
-                        area.width() - 150.,
+                        area.width() - 178.,
                         area.height(),
                     ),
                     &build.version,
@@ -312,7 +426,7 @@ impl Picker {
                 if build.recommended || build.preview {
                     line(
                         ui,
-                        rect(area.right() - 121., area.top(), 65., area.height()),
+                        rect(area.right() - 157., area.top(), 106., area.height()),
                         if build.recommended {
                             tr("推荐")
                         } else {
@@ -351,24 +465,23 @@ impl Picker {
 }
 
 /// 纹理和字形公用当前 DPI。图标、名称、构建号和下载入口均有自己的固定区域。
-fn paint_row(ui: &Ui, row: Rect, image: &str, title: &str, active: bool, enabled: bool) {
-    let panel = row.shrink2(vec2(0., 2.));
-    // 可交互时直接显示高亮，禁用行保留分隔线。
-    if enabled && active {
-        ui.painter().rect(
-            panel,
-            10,
-            SELECTED,
-            Stroke::new(1.0_f32, OUTLINE),
-            StrokeKind::Inside,
-        );
-    } else {
-        ui.painter().hline(
-            row.left() + 55. ..=row.right() - 12.,
-            row.bottom() - 1.,
-            Stroke::new(1.0_f32, DIVIDER),
-        );
-    }
+fn paint_row(
+    ui: &Ui,
+    row: Rect,
+    image: &str,
+    title: &str,
+    hover: bool,
+    enabled: bool,
+    selected: bool,
+) {
+    // 选择使用与版本、整合包相同的底色，鼠标停留仅表示可点击。
+    create::list_row(
+        ui,
+        row.shrink2(vec2(0., 2.)),
+        selected,
+        enabled && hover,
+        false,
+    );
     glyph(
         ui,
         image,
@@ -377,11 +490,17 @@ fn paint_row(ui: &Ui, row: Rect, image: &str, title: &str, active: bool, enabled
     );
     line(
         ui,
-        rect(row.left() + 55., row.top(), 126., row.height()),
+        rect(row.left() + 47., row.top(), 90., row.height()),
         title,
         16.,
         true,
-        if enabled { TEXT } else { MUTED },
+        if selected {
+            MINT
+        } else if enabled {
+            TEXT
+        } else {
+            MUTED
+        },
         Align::Min,
     );
 }
@@ -390,8 +509,7 @@ fn paint_row(ui: &Ui, row: Rect, image: &str, title: &str, active: bool, enabled
 fn select_icon(ui: &Ui, row: Rect, selected: bool) {
     let center = row.right_center() - vec2(22., 0.);
     if selected {
-        ui.painter().circle_filled(center, 8., MINT);
-        glyph(ui, "check", centered(center, 13.), BG);
+        glyph(ui, "check", centered(center, 17.), MINT);
     } else {
         ui.painter()
             .circle_stroke(center, 7., Stroke::new(1.3_f32, MUTED));
@@ -411,9 +529,14 @@ impl Channel {
         let title = loader_title(key);
         let logo = picture(self.kind);
         let right = centered(row.right_center() - vec2(24., 0.), 21.);
-        let message = rect(row.right() - 232., row.top(), 182., row.height());
+        let message = rect(
+            row.left() + 132.,
+            row.top(),
+            row.width() - 180.,
+            row.height(),
+        );
         if self.request.is_some() {
-            paint_row(ui, row, logo, title, false, true);
+            paint_row(ui, row, logo, title, false, true, false);
             // 只在原操作图标位置显示等待进度条，多个源并行请求时共用刷新节奏。
             liquid::progress(
                 ui,
@@ -433,13 +556,13 @@ impl Channel {
                 &format!("点击重试\n{reason}"),
             );
             let hover = response.hovered() || response.has_focus();
-            paint_row(ui, row, logo, title, hover, true);
+            paint_row(ui, row, logo, title, hover, true, false);
             line(ui, message, tr("获取失败"), 14., false, ERROR, Align::Max);
             glyph(ui, "refresh", right, if hover { AMBER } else { TEXT });
             return response.clicked().then_some(Action::Retry(index));
         }
         if self.builds.is_empty() || blocked {
-            paint_row(ui, row, logo, title, false, false);
+            paint_row(ui, row, logo, title, false, false, false);
             let caption = if self.builds.is_empty() {
                 tr("暂无兼容版本")
             } else {
@@ -449,14 +572,18 @@ impl Channel {
             return None;
         }
         // 已明确选择的版本优先，避免从二级列表返回后被推荐构建覆盖。
-        let recommended = selected
-            .and_then(|l| self.builds.iter().find(|build| build.version == l.version))
-            .or_else(|| self.builds.iter().find(|build| build.recommended));
+        let recommended = match selected {
+            Some(loader) => self
+                .builds
+                .iter()
+                .find(|build| build.version == loader.version),
+            None => self.builds.iter().find(|build| build.recommended),
+        };
         let Some(build) = recommended else {
             // 只有预览版或官方未标注稳定版时不做静默选择，必须先进入版本列表确认具体构建。
             let response = hit(ui, row, ("browse-loader", key), tr("选择加载器版本"));
             let active = response.hovered() || response.has_focus();
-            paint_row(ui, row, logo, title, active, true);
+            paint_row(ui, row, logo, title, active, true, false);
             let previews = self.builds.iter().all(|item| item.preview);
             line(
                 ui,
@@ -476,17 +603,26 @@ impl Channel {
         };
 
         // 名称和右端单选圈选择当前构建。版本选择区独立命中，查看其他构建不会改变草稿。
-        let selector = rect(row.right() - 245., row.center().y - 17., 196., 34.);
+        // 保留图标、加载器名称和单选圈，中间宽度按面板动态分配。
+        let width = (row.width() - 184.).clamp(146., 218.);
+        let selector = rect(row.right() - width - 49., row.center().y - 17., width, 34.);
         let left = Rect::from_min_max(row.min, pos2(selector.left() - 3., row.bottom()));
         let tail = Rect::from_min_max(pos2(selector.right() + 3., row.top()), row.max);
-        let tip = format!("选择 {title} {}", build.version);
+        let badge = if build.recommended {
+            tr("推荐")
+        } else if build.preview {
+            tr("预览")
+        } else {
+            tr("指定")
+        };
+        let tip = format!("{title} {} · {badge}", build.version);
         let row_action = hit(ui, left, ("recommended-loader", key), &tip);
         let icon_action = hit(ui, tail, ("install-loader", key), &tip);
         let more = hit(
             ui,
             selector,
             ("loader-builds", key),
-            &format!("{} · 查看全部版本", build.version),
+            &format!("{badge} {} · {}", build.version, tr("选择加载器版本")),
         );
         let active = row_action.hovered()
             || row_action.has_focus()
@@ -494,40 +630,52 @@ impl Channel {
             || icon_action.has_focus();
         // 推荐构建与版本下拉各自响应焦点，不改变两者的命中边界。
         let open = more.hovered() || more.has_focus();
-        paint_row(ui, row, logo, title, active || selected.is_some(), true);
-        ui.painter().rect(
-            selector,
-            8,
-            if open { HOVER } else { BG },
-            Stroke::new(1.0_f32, if open { MINT } else { OUTLINE }),
-            StrokeKind::Inside,
-        );
+        paint_row(ui, row, logo, title, active, true, selected.is_some());
+        // 仅在操作构建号时强调下拉区，让版本信息和不可用状态保持同一视觉层级。
+        if open {
+            ui.painter().rect(
+                selector,
+                7,
+                BG,
+                Stroke::new(1_f32, MINT),
+                StrokeKind::Inside,
+            );
+        }
+        // 推荐词在英文界面较宽。只在标签和版本都放得下时并排显示，避免截断构建号。
+        let measure = |text: &str, bold: bool| {
+            ui.painter()
+                .layout_no_wrap(text.to_owned(), face(14., bold), TEXT)
+                .size()
+                .x
+                .ceil()
+        };
+        let badge_width = measure(badge, true) + 10.;
+        let label_width = selector.width() - 42.;
+        let offset = if badge_width + measure(&build.version, false) <= label_width {
+            line(
+                ui,
+                rect(
+                    selector.left() + 11.,
+                    selector.top(),
+                    badge_width,
+                    selector.height(),
+                ),
+                badge,
+                13.,
+                true,
+                if build.preview { AMBER } else { MINT },
+                Align::Min,
+            );
+            badge_width
+        } else {
+            0.
+        };
         line(
             ui,
             rect(
-                selector.left() + 11.,
+                selector.left() + 11. + offset,
                 selector.top(),
-                36.,
-                selector.height(),
-            ),
-            if build.recommended {
-                tr("推荐")
-            } else if build.preview {
-                tr("预览")
-            } else {
-                tr("指定")
-            },
-            13.,
-            true,
-            if build.preview { AMBER } else { MINT },
-            Align::Min,
-        );
-        line(
-            ui,
-            rect(
-                selector.left() + 50.,
-                selector.top(),
-                selector.width() - 81.,
+                label_width - offset,
                 selector.height(),
             ),
             &build.version,
@@ -550,57 +698,6 @@ impl Channel {
         } else {
             None
         }
-    }
-}
-
-impl Launcher {
-    pub(super) fn choose_loader(&mut self, ctx: &Context) {
-        let Some(picker) = &mut self.loader_picker else {
-            return;
-        };
-        for channel in &mut picker.channels {
-            channel.poll(&picker.mc);
-        }
-        let dialog = dialogs::modal("choose-mod-loader")
-            .show(ctx, |ui| picker.contents(ui, self.settings.removing()));
-        // Esc 从构建页退回选择框，再按一次才关闭。点击外部或关闭图标直接取消，不启动任务。
-        let action = if dialog.should_close() {
-            if picker.detail.is_some() && !dialog.backdrop_response.clicked() {
-                Action::Back
-            } else {
-                Action::Close
-            }
-        } else if let Some(action) = dialog.inner {
-            action
-        } else {
-            return;
-        };
-        match action {
-            Action::Back => picker.detail = None,
-            Action::Browse(index) => {
-                picker.detail = Some(index);
-                picker.filter.clear();
-                picker.reset = true;
-            }
-            Action::Retry(index) => {
-                let kind = picker.channels[index].kind;
-                picker.channels[index] = Channel::fetch(ctx, &picker.mc, kind);
-            }
-            Action::Close => self.loader_picker = None,
-            Action::Select(loader) => {
-                picker.selected = loader;
-                picker.detail = None;
-            }
-            Action::Install => {
-                let loader = picker.selected.take();
-                let mc = picker.mc.clone();
-                // 点击具体安装项时锁定名称，后续后台下载只读取本次选择。
-                let name = picker.instance_name.trim().to_owned();
-                self.loader_picker = None;
-                self.download(GameRequest::Install { mc, name, loader });
-            }
-        }
-        ctx.request_repaint();
     }
 }
 
@@ -643,6 +740,7 @@ impl Picker {
                 loader_title(kind.id()),
                 active,
                 ready || retry,
+                false,
             );
             let end = centered(row.right_center() - vec2(24., 0.), 20.);
             if channel.request.is_some() {

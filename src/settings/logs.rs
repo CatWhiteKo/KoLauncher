@@ -345,6 +345,10 @@ impl Archive {
         let text_area = Rect::from_min_max(pos2(x, y + 45.), pos2(right, area.bottom() - 30.));
         ui.painter().rect_filled(text_area, 8, BG);
         let mut pane = widgets::pane(ui, text_area.shrink(10.), "archive-preview");
+        // 仅切换日志文件时让预览正文入场，刷新同一文件、搜索和错误筛选都保持视图稳定。
+        if let Some(file) = self.files.get(self.chosen) {
+            crate::design::liquid::page(&mut pane, "archive-file", &file.path);
+        }
         if filtered.is_empty() {
             let hint = if self.read.is_some() || self.folder.is_some() {
                 tr("正在读取…")

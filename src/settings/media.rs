@@ -294,6 +294,11 @@ impl Panel {
             eprintln!("处理实例媒体文件失败，{error:#}");
             self.error = Some(error.to_string());
         }
+        // 只在图库与大图之间切换或翻到另一张截图时入场，异步解码完成后沿用原有动画。
+        if kind == Kind::Photo {
+            let index = self.preview.as_ref().map(|preview| preview.index);
+            design::liquid::page(ui, "screenshot-view", index);
+        }
         // 临时移出清单，绘制中不锁定任务状态。刷新的结果下一帧才替换现有索引。
         let inventory = self.inventory.take();
         let result = self.content(ui, area, item, busy, kind, inventory.as_ref());

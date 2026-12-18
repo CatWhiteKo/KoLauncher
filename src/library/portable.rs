@@ -30,7 +30,7 @@ pub(crate) struct Preferences {
     pub hours_only: bool,
     #[serde(rename = "memoryMiB")]
     pub memory_mib: u32,
-    pub mirror: bool,
+    pub mirror: crate::game::DownloadSources,
     pub parallelism: usize,
 }
 
@@ -112,7 +112,7 @@ impl Library {
             show_total: game.show_total,
             hours_only: game.hours_only,
             memory_mib: self.jvm("")?.memory.unwrap_or_default().mib,
-            mirror: self.mirror(),
+            mirror: self.download_sources(),
             parallelism: self.download_parallelism(),
         })
     }

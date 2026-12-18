@@ -1,9 +1,9 @@
-//! 每次整合包任务独立的内存记录。工作线程只更新进度，主窗口展开时才取快照。
+//! 每次安装任务独立的内存记录。工作线程只更新进度，主窗口按需获取快照。
 use super::Job;
 use std::{
     collections::VecDeque,
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// 文件的处理方式由实际执行的分支指定，不能根据扩展名或完成速度推断是否命中缓存。
@@ -22,6 +22,52 @@ pub struct FileProgress {
     pub action: FileAction,
     pub size: u64,
     pub received: u64,
+    pub source: Option<FileSource>,
+    sample: Option<(Instant, u64)>,
+    last_data: Option<Instant>,
+    rate: u64,
+}
+
+/// 只保留来源类型。不会把临时分发地址或凭据保存在进度记录里。
+#[derive(Clone, Copy)]
+pub struct FileSource {
+    pub mirror: bool,
+    pub previous: Option<bool>,
+}
+
+impl FileProgress {
+    pub fn speed(&self, now: Instant) -> Option<u64> {
+        // 连接没有收到数据后清除旧速率，重试、暂停和完成时不显示上一次的速率。
+        self.last_data
+            .filter(|last| now.saturating_duration_since(*last) < Duration::from_secs(2))
+            .filter(|_| self.rate != 0)
+            .map(|_| self.rate)
+    }
+
+    fn receive_at(&mut self, bytes: u64, now: Instant) {
+        if bytes < self.received {
+            // 使用全量响应重新下载时，更新基准并丢弃旧连接的速率。
+            self.restart(bytes, now);
+            return;
+        }
+        if bytes > self.received {
+            self.last_data = Some(now);
+        }
+        let (at, baseline) = *self.sample.get_or_insert((now, self.received));
+        let elapsed = now.saturating_duration_since(at);
+        if elapsed >= Duration::from_millis(500) {
+            self.rate = (bytes.saturating_sub(baseline) as f64 / elapsed.as_secs_f64()) as u64;
+            self.sample = Some((now, bytes));
+        }
+        self.received = bytes;
+    }
+
+    fn restart(&mut self, offset: u64, now: Instant) {
+        self.sample = Some((now, offset));
+        self.received = offset;
+        self.last_data = None;
+        self.rate = 0;
+    }
 }
 
 #[derive(Clone)]
@@ -33,7 +79,7 @@ pub struct InstallDetails {
     pub recent: VecDeque<FileProgress>,
     downloaded: u64,
     // 记录已完成文件的逻辑写入量，校验及复用不计为写入。
-    pub written:u64,
+    pub written: u64,
 }
 
 impl InstallDetails {
@@ -62,7 +108,7 @@ impl Job {
                 active: Vec::new(),
                 recent: VecDeque::new(),
                 downloaded: 0,
-                written:0,
+                written: 0,
             })
         });
     }
@@ -90,6 +136,10 @@ impl Job {
                     action,
                     size,
                     received: 0,
+                    source: None,
+                    sample: None,
+                    last_data: None,
+                    rate: 0,
                 });
             (log, path)
         });
@@ -101,17 +151,37 @@ impl Job {
 pub struct TrackedFile<'a>(Option<(&'a Mutex<InstallDetails>, Arc<str>)>);
 
 impl TrackedFile<'_> {
-    pub fn received(&self, bytes: u64) {
+    fn update(&self, update: impl FnOnce(&mut FileProgress)) {
         let Some((log, path)) = &self.0 else { return };
         let mut log = log.lock().expect("安装明细锁异常");
-        // 来源回调给出本次请求的累计量。换源后允许从零开始，不能把前一次的部分数据加回来。
         if let Some(item) = log
             .active
             .iter_mut()
             .find(|file| Arc::ptr_eq(&file.path, path))
         {
-            item.received = bytes;
+            update(item);
         }
+    }
+
+    /// 正式发起请求时登记实际来源，跳转到同一提供方的节点保持同一类型。
+    pub fn source(&self, mirror: bool, offset: u64) {
+        self.update(|item| {
+            let previous = item.source.and_then(|old| {
+                if old.mirror == mirror {
+                    old.previous
+                } else {
+                    Some(old.mirror)
+                }
+            });
+            item.source = Some(FileSource { mirror, previous });
+            // 续传的旧字节仍计入文件进度，但不参与新连接的实时速度。
+            item.restart(offset, Instant::now());
+        });
+    }
+
+    pub fn received(&self, bytes: u64) {
+        // 来源回调给出文件的累计接收量，允许断点失效时清零。
+        self.update(|item| item.receive_at(bytes, Instant::now()));
     }
 
     pub fn finish(mut self) {
@@ -137,8 +207,15 @@ impl TrackedFile<'_> {
                 }
                 log.downloaded += file.size;
             }
-            if matches!(file.action,FileAction::Download|FileAction::Write|FileAction::Extract){
-                log.written=log.written.saturating_add(file.size);
+            // 最近记录保留最终来源与换源过程，完成后速度不再变化。
+            file.sample = None;
+            file.last_data = None;
+            file.rate = 0;
+            if matches!(
+                file.action,
+                FileAction::Download | FileAction::Write | FileAction::Extract
+            ) {
+                log.written = log.written.saturating_add(file.size);
             }
             // 窗口只展示最近的操作，几千个原版资源也无需保留整份文件清单。
             log.recent.push_front(file);
@@ -151,4 +228,36 @@ impl Drop for TrackedFile<'_> {
     fn drop(&mut self) {
         self.remove(false);
     }
+}
+
+#[test]
+fn transfer_source_change_restarts_speed_sample() {
+    let job = Job::new(&egui::Context::default(), "下载测试");
+    job.record_install();
+    let tracked = job.track_file("client.jar", 4096, FileAction::Download);
+    tracked.source(true, 1024);
+    let now = Instant::now();
+    tracked.update(|item| {
+        // 构造固定时间窗口，断点以前的字节不会计入新连接速率。
+        item.restart(1024, now);
+        item.receive_at(2048, now + Duration::from_secs(1));
+        assert_eq!(item.speed(now + Duration::from_secs(1)), Some(1024));
+        assert_eq!(item.speed(now + Duration::from_secs(3)), None);
+    });
+    tracked.source(false, 2048);
+    tracked.source(false, 0);
+    let snapshot = job.install_details().unwrap();
+    let active = &snapshot.active[0];
+    let source = active.source.unwrap();
+    // 换源后从零重试，旧速率清零，同源重试保留最近一次换源方向。
+    assert!(!source.mirror && source.previous == Some(true));
+    assert_eq!(active.received, 0);
+    assert_eq!(active.speed(Instant::now()), None);
+
+    tracked.received(4096);
+    tracked.finish();
+    let snapshot = job.install_details().unwrap();
+    assert!(snapshot.active.is_empty());
+    assert_eq!(snapshot.recent[0].source.unwrap().previous, Some(true));
+    assert_eq!(snapshot.recent[0].speed(Instant::now()), None);
 }

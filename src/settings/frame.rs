@@ -4,8 +4,8 @@
 use super::{Dialog, Page, Settings, widgets};
 use crate::{
     design::{
-        self, ACCENT_FILL, AMBER, BG, DIVIDER, ERROR, MINT, MUTED, OUTLINE, PANEL, SURFACE, TEXT,
-        Tone, btn, centered, face, glyph, line, liquid, rect,
+        self, AMBER, DIVIDER, ERROR, MINT, MUTED, OUTLINE, PANEL, SURFACE, TEXT, Tone, btn,
+        centered, face, glyph, line, liquid, rect,
     },
     io, java,
     job::Task,
@@ -47,11 +47,9 @@ impl Settings {
                     + if dialog.error.is_empty() { 0.0 } else { 34.0 }
             };
             vec2(552.0, height)
-        } else if dialog.tools.is_some() {
-            // 实例窗口额外容纳常驻侧栏。窄屏时仍保留所有文字，列表只在正文中滚动。
-            vec2(958., 636.)
         } else {
-            vec2(796.0, 574.0)
+            // 共用窗口尺寸和侧栏宽度，切换全局与实例设置时保持编辑控件的位置。
+            vec2(964., 648.)
         };
         let size = desired.min((bounds.size() - Vec2::splat(2.0)).max(Vec2::splat(1.0)));
         let offset = Vec2::splat((index % 5) as f32 * 20.0);
@@ -83,19 +81,34 @@ impl Settings {
                 ui.set_min_size(size);
                 let mut body = Rect::from_min_size(ui.min_rect().min, size);
                 if !request {
-                    let h = 62.0;
+                    // 先划分导航，再按剩余宽度布置标题和工具；Java 补选仍独立显示。
+                    let identity = if dialog.scope.is_empty() {
+                        format!("KoLauncher  {}", env!("CARGO_PKG_VERSION"))
+                    } else {
+                        app.lib
+                            .instance(&dialog.scope)
+                            .map(|v| v.label().to_owned())
+                            .unwrap_or_default()
+                    };
+                    let compact =
+                        super::navigation::sidebar(ui, &mut body, dialog, tr(title), &identity);
+                    let h = if body.height() < 500. { 52. } else { 62. };
                     let top = rect(body.left(), body.top(), body.width(), h);
                     body.min.y = top.bottom();
-                    if dialog.tools.is_some() {
-                        super::instance::sidebar(ui, &mut body, dialog);
-                    }
-                    header(ui, top, tr(title), &app.lib, dialog);
+                    let subtitle = if !compact {
+                        ""
+                    } else if dialog.scope.is_empty() {
+                        tr(title)
+                    } else {
+                        &identity
+                    };
+                    header(ui, top, subtitle, &app.lib, dialog);
                     if dialog.tools.is_some() && !dialog.page.preference() {
                         body.min.y += 14.;
                         super::instance::header_action(ui, top, app, dialog, &mut self.command);
                     }
                 }
-                let pad = if body.width() < 450.0 { 12.0 } else { 18.0 };
+                let pad = if request { 18. } else { padding(body) };
                 body = body.shrink2(vec2(pad, 0.0));
                 body.max.y -= if request { 18.0 } else { 8.0 };
                 if !dialog.error.is_empty() {
@@ -103,28 +116,25 @@ impl Settings {
                     error_strip(ui, strip, dialog);
                     body.max.y -= 34.0;
                 }
-                // 设置页只淡入当前窗口正文，其他实例的设置窗口不受影响。
-                let show = liquid::arrival(
-                    ctx,
-                    ui.id().with("settings-content"),
-                    Id::new((dialog.page, dialog.downloads)),
-                );
-                ui.multiply_opacity(0.75 + show * 0.25);
-                let result = match dialog.page {
-                    Page::Game => super::game_ui::show(ui, body, &mut app.lib, dialog),
-                    Page::Java => {
-                        if !request && !dialog.deferred_java && dialog.metadata_error.is_empty() {
-                            self.start_search(ctx, &app.lib, true);
+                // 正文切换独立于窗口的进出动画，标题和左侧导航不随正文位移。
+                let key = (dialog.page, dialog.downloads);
+                let result = liquid::content(ui, "settings-content", key, body, |ui| {
+                    match dialog.page {
+                        Page::Game => super::game_ui::show(ui, body, &mut app.lib, dialog),
+                        Page::Java => {
+                            if !request && !dialog.deferred_java && dialog.metadata_error.is_empty() {
+                                self.start_search(ctx, &app.lib, true);
+                            }
+                            self.java_page(ui, body, &mut app.lib, dialog, busy)
                         }
-                        self.java_page(ui, body, &mut app.lib, dialog, busy)
+                        Page::Jvm => super::jvm::show(ui, body, &mut app.lib, dialog),
+                        Page::Downloads => download_page(ui, body, &mut app.lib, dialog),
+                        Page::Launcher => launcher_page(ui, body, app, dialog, self),
+                        Page::Studio => app.studio.show(ui, body, &mut app.lib, busy),
+                        Page::About => dialog.about.show(ui, body, app, self.active()),
+                        _ => super::instance::show(ui, body, app, dialog, &mut self.command),
                     }
-                    Page::Jvm => super::jvm::show(ui, body, &mut app.lib, dialog),
-                    Page::Downloads => download_page(ui, body, &mut app.lib, dialog),
-                    Page::Launcher => launcher_page(ui, body, app, dialog, self),
-                    Page::Studio => app.studio.show(ui, body, &mut app.lib, busy),
-                    Page::About => dialog.about.show(ui, body, app, self.active()),
-                    _ => super::instance::show(ui, body, app, dialog, &mut self.command),
-                };
+                });
                 if let Err(error) = result
                     && dialog.error != format!("{error:#}")
                 {
@@ -228,22 +238,16 @@ impl Settings {
     }
 }
 
-/// 左边固定标明作用范围，右边提供所有页面共用的目录入口；切换页签不会改变编辑对象。
-fn header(ui: &Ui, area: Rect, title: &str, lib: &Library, dialog: &mut Dialog) {
-    let global = dialog.scope.is_empty();
+/// 标题和正文始终沿同一条基线起排，最窄窗口让出更多空间给输入框。
+fn padding(area: Rect) -> f32 {
+    if area.width() < 610. { 14. } else { 22. }
+}
+
+/// 左侧展示当前功能，右侧保留目录、关闭以及实例管理操作。
+fn header(ui: &Ui, area: Rect, subtitle: &str, lib: &Library, dialog: &mut Dialog) {
     let mid = area.center().y;
-    let painter = ui.painter();
-    painter.rect_filled(
-        area,
-        CornerRadius {
-            nw: 11,
-            ne: 11,
-            sw: 0,
-            se: 0,
-        },
-        PANEL,
-    );
-    painter.hline(area.x_range(), area.bottom(), Stroke::new(1.0_f32, DIVIDER));
+    ui.painter()
+        .hline(area.x_range(), area.bottom(), Stroke::new(1_f32, DIVIDER));
     let close = centered(pos2(area.right() - 26., mid), 32.);
     if btn(ui, close, "close", "", tr("关闭设置  Esc"), Tone::Caption).clicked() {
         dialog.closed = true;
@@ -254,113 +258,25 @@ fn header(ui: &Ui, area: Rect, title: &str, lib: &Library, dialog: &mut Dialog) 
         ui.ctx().request_repaint();
     }
 
-    // 一级导航沿用主窗口的弹性选中块。实例设置不显示只作用于全局的下载服务。
-    let compact =
-        area.width() < if global { 764. } else { 660. } || crate::locale::english() && global;
-    let entries = [
-        (Page::Game, "screen", "游戏", 80.),
-        (Page::Java, "java", "Java", 80.),
-        (Page::Jvm, "memory", "内存与 JVM", 118.),
-        (Page::Downloads, "download", "下载", 80.),
-        (Page::Launcher, "translate", "启动器", 91.),
-        (Page::Studio, "grid", "工具", 74.),
-        (Page::About, "shield", "关于", 74.),
-    ];
-    let tabs = if global {
-        &entries[..]
-    } else if dialog.page.preference() {
-        &entries[..3]
-    } else {
-        &entries[..0]
+    // 来源按钮会跟随窗口收缩，预留区与按钮使用同一计算，禁止长实例名覆盖操作区。
+    let right = match dialog.page {
+        Page::Resources | Page::Shaders => area.right() - 104. - super::instance::media_width(area),
+        Page::Mods => area.right() - 252.,
+        _ => folder.left() - 12.,
     };
-    let span = tabs
-        .iter()
-        .map(|entry| if compact { 38. } else { entry.3 })
-        .sum::<f32>()
-        + 6.;
-    let track = rect(folder.left() - 14. - span, mid - 19., span, 38.);
-    if !tabs.is_empty() {
-        painter.rect_filled(track, 19, BG);
-    }
-    let mut x = track.left() + 3.;
-    let slots = entries.map(|(_, _, _, normal)| {
-        let width = if compact { 38. } else { normal };
-        let tab = rect(x, mid - 16., width, 32.);
-        x += width;
-        tab
-    });
-    let current = dialog.page;
-    if let Some(i) = tabs.iter().position(|entry| entry.0 == current) {
-        liquid::selection(ui, ui.id().with("settings-tabs"), slots[i], ACCENT_FILL);
-    }
-    for (&(page, icon, label, _), slot) in tabs.iter().zip(slots) {
-        let tone = if page == current {
-            Tone::Selected
-        } else {
-            Tone::Tab
-        };
-        if btn(
-            ui,
-            slot,
-            icon,
-            if compact { "" } else { tr(label) },
-            tr(label),
-            tone,
-        )
-        .clicked()
-            && current != page
-        {
-            dialog.page = page;
-            dialog.error.clear();
-            ui.ctx().request_repaint();
+    let x = area.left() + padding(area);
+    let width = right - x;
+    let title = dialog.page.heading();
+    let center = if subtitle.is_empty() { mid } else { mid - 9. };
+    let heading = rect(x, center - 15., width, 30.);
+    line(ui, heading, title, 24., true, TEXT, Align::Min);
+    if !subtitle.is_empty() {
+        let caption = rect(x, mid + 4., width, 20.);
+        if widgets::path_line(ui, caption, subtitle, 13., MINT) {
+            ui.interact(caption, ui.id().with("scope-caption"), Sense::hover())
+                .on_hover_text(subtitle);
         }
     }
-
-    // 实例名优先显示，完整名称通过悬停可查；全局页保留应用版本以便排查。
-    let identity = if global {
-        format!("KoLauncher  {}", env!("CARGO_PKG_VERSION"))
-    } else {
-        lib.instance(&dialog.scope)
-            .map(|v| v.label().replace(['\r', '\n'], " "))
-            .unwrap_or_default()
-    };
-    let x = area.left() + 18.;
-    glyph(
-        ui,
-        if global { "ko" } else { "world" },
-        centered(pos2(x + 13., mid), 27.),
-        TEXT,
-    );
-    let left = x + 38.;
-    // 非偏好页的右侧可能有目录、下载或导入操作，长实例名必须在操作区之前截断。
-    let width = track.left()
-        - left
-        - match dialog.page {
-            Page::Resources | Page::Shaders => super::instance::MEDIA_TABS + 6.,
-            Page::Mods => 185.,
-            _ => 12.,
-        };
-    line(
-        ui,
-        rect(left, mid - 21., width, 22.),
-        title,
-        17.,
-        true,
-        TEXT,
-        Align::Min,
-    );
-    let subtitle = rect(left, mid + 1., width, 20.);
-    line(
-        ui,
-        subtitle,
-        &identity,
-        13.,
-        false,
-        if global { MUTED } else { MINT },
-        Align::Min,
-    );
-    ui.interact(subtitle, ui.id().with("scope-caption"), Sense::hover())
-        .on_hover_text(identity);
 }
 
 fn error_strip(ui: &Ui, area: Rect, dialog: &mut Dialog) {
@@ -489,7 +405,7 @@ fn parallelism_row(ui: &mut Ui, value: &mut usize) -> bool {
     line(
         ui,
         rect(row.left(), mid + 2., width, 22.),
-        tr("立即生效，设为 1 路可关闭并行下载。"),
+        tr("游戏文件按网络调整，上限立即生效。"),
         13.,
         false,
         MUTED,
@@ -539,126 +455,196 @@ fn launcher_page(
     settings: &mut Settings,
 ) -> Result<()> {
     let mut pane = widgets::pane(ui, area, "launcher-preferences");
+    // 分类栏始终可见，维护详情、备份策略和配置差异各自保留滚动位置。
+    widgets::tabs(
+        &mut pane,
+        &[
+            ("settings", tr("常规")),
+            ("repair", tr("维护")),
+            ("history", tr("备份")),
+            ("folder", tr("配置管理")),
+        ],
+        &mut dialog.launcher_tab,
+    );
+    // 切换启动器分类时只过渡标签下方的滚动内容。
+    liquid::page(&mut pane, "launcher-section", dialog.launcher_tab);
     ScrollArea::vertical()
+        .id_salt(("launcher-content", dialog.launcher_tab))
         .auto_shrink([false, false])
         .show(&mut pane, |ui| {
-            ui.add_space(12.);
-            let mut language = app.lib.language();
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(tr("界面语言"))
+            match dialog.launcher_tab {
+                0 => {
+                    // 常规页首屏预览当前外观，主题、背景和语言使用同一配置作用域。
+                    ui.spacing_mut().item_spacing.y = 9.;
+                    app.studio.appearance(ui, &mut app.lib)?;
+                    // 左侧图标与通知行对齐，右侧语言选项直接切换，无需额外的确认操作。
+                    let mut language = app.lib.language();
+                    let row = widgets::slot(ui, 58.);
+                    glyph(
+                        ui,
+                        "translate",
+                        centered(row.left_center() + vec2(21., 0.), 20.),
+                        MINT,
+                    );
+                    line(
+                        ui,
+                        rect(
+                            row.left() + 46.,
+                            row.top(),
+                            row.width() - 250.,
+                            row.height(),
+                        ),
+                        tr("界面语言"),
+                        16.,
+                        true,
+                        TEXT,
+                        Align::Min,
+                    );
+                    for (i, (value, label)) in
+                        [(Language::ZhCn, "简体中文"), (Language::En, "English")]
+                            .into_iter()
+                            .enumerate()
+                    {
+                        let cell = rect(
+                            row.right() - 194. + i as f32 * 94.,
+                            row.center().y - 17.,
+                            90.,
+                            34.,
+                        );
+                        if btn(
+                            ui,
+                            cell,
+                            "",
+                            label,
+                            "",
+                            if language == value {
+                                Tone::Active
+                            } else {
+                                Tone::Tab
+                            },
+                        )
+                        .clicked()
+                        {
+                            language = value;
+                        }
+                    }
+                    if language != app.lib.language() {
+                        app.lib.set_language(language)?;
+                        dialog.error.clear();
+                        ui.ctx().request_repaint();
+                    }
+                    // 直接保存到当前便携目录，通知只含固定事件类型。
+                    let enabled = app.lib.notifications();
+                    let row = widgets::slot(ui, 58.);
+                    let english = crate::locale::english();
+                    if widgets::setting_row(
+                        ui,
+                        row,
+                        "bell",
+                        if english {
+                            "Desktop notifications"
+                        } else {
+                            "系统通知"
+                        },
+                        if english {
+                            "Install results and game crashes"
+                        } else {
+                            "安装完成、安装失败和游戏异常退出"
+                        },
+                        Some(enabled),
+                        true,
+                    ) {
+                        app.lib.set_notifications(!enabled)?;
+                    }
+                }
+                // 只有访问维护页才执行其绘制和任务状态检查。
+                1 => super::maintenance::show(ui, settings, dialog, app)?,
+                2 => {
+                    // 备份中心不依赖当前选中项，实例库为空时也能从本机或外部快照重建。
+                    use crate::library::backups::Trigger;
+                    let en = crate::locale::english();
+                    if super::about::entry(
+                        ui,
+                        "history",
+                        if en { "Backup center" } else { "备份中心" },
+                        if en {
+                            "Restore a snapshot or external backup as a new instance"
+                        } else {
+                            "从本地快照或外部备份恢复为新实例"
+                        },
+                        "folder",
+                        true,
+                    ) {
+                        app.open_backup_center();
+                    }
+                    ui.add_space(8.);
+                    ui.label(
+                        RichText::new(if en {
+                            "Automatic snapshots"
+                        } else {
+                            "自动快照"
+                        })
                         .font(face(16., true))
                         .color(TEXT),
-                );
-                ui.add_space(16.);
-                ui.selectable_value(&mut language, Language::ZhCn, "简体中文");
-                ui.selectable_value(&mut language, Language::En, "English");
-            });
-            if language != app.lib.language() {
-                app.lib.set_language(language)?;
-                dialog.error.clear();
-                ui.ctx().request_repaint();
-            }
-            ui.add_space(10.);
-            ui.separator();
-            // 直接保存到当前便携目录，通知只含固定事件类型。
-            let enabled = app.lib.notifications();
-            let row = widgets::slot(ui, 58.);
-            let english = crate::locale::english();
-            if widgets::setting_row(
-                ui, row, "bell",
-                if english { "Desktop notifications" } else { "系统通知" },
-                if english { "Install results and game crashes" } else { "安装完成、安装失败和游戏异常退出" },
-                Some(enabled), true,
-            ) {
-                app.lib.set_notifications(!enabled)?;
-            }
-            ui.separator();
-            // 三项维护入口按需展开。进入设置本身不会扫描磁盘、运行 Java 或联网。
-            super::maintenance::show(ui, settings, dialog, app)?;
-            ui.separator();
-            // 备份中心不依赖当前选中项，实例库为空时也能从本机或外部快照重建。
-            use crate::library::backups::Trigger;
-            let en = crate::locale::english();
-            if super::about::entry(
-                ui,
-                "history",
-                if en { "Backup center" } else { "备份中心" },
-                if en {
-                    "Restore a snapshot or external backup as a new instance"
-                } else {
-                    "从本地快照或外部备份恢复为新实例"
-                },
-                "folder",
-                true,
-            ) {
-                app.open_backup_center();
-            }
-            ui.add_space(8.);
-            ui.label(
-                RichText::new(if en {
-                    "Automatic snapshots"
-                } else {
-                    "自动快照"
-                })
-                .font(face(16., true))
-                .color(TEXT),
-            );
-            ui.colored_label(
-                MUTED,
-                if en {
-                    "Each snapshot keeps a full copy. Older snapshots are retained."
-                } else {
-                    "每次保存完整实例，保留所有历史快照。"
-                },
-            );
-            for (trigger, glyph, zh, english, detail, hint) in [
-                (
-                    Trigger::Change,
-                    "history",
-                    "切换版本前",
-                    "Before a version change",
-                    "包含游戏和加载器版本",
-                    "Includes Minecraft and loader changes",
-                ),
-                (
-                    Trigger::Update,
-                    "download",
-                    "批量更新模组前",
-                    "Before bulk mod updates",
-                    "发现可用更新后备份一次",
-                    "Once per batch with available updates",
-                ),
-                (
-                    Trigger::Exit,
-                    "play",
-                    "游戏退出后",
-                    "After playing",
-                    "仅在正常退出后执行",
-                    "Only after a clean exit",
-                ),
-            ] {
-                let enabled = app.lib.backup_enabled(trigger);
-                let area = widgets::slot(ui, 58.);
-                if widgets::setting_row(
-                    ui,
-                    area,
-                    glyph,
-                    if en { english } else { zh },
-                    if en { hint } else { detail },
-                    Some(enabled),
-                    true,
-                ) {
-                    app.lib.set_backup(trigger, !enabled)?;
+                    );
+                    ui.colored_label(
+                        MUTED,
+                        if en {
+                            "Each snapshot keeps a full copy. Older snapshots are retained."
+                        } else {
+                            "每次保存完整实例，保留所有历史快照。"
+                        },
+                    );
+                    for (trigger, glyph, zh, english, detail, hint) in [
+                        (
+                            Trigger::Change,
+                            "history",
+                            "切换版本前",
+                            "Before a version change",
+                            "包含游戏和加载器版本",
+                            "Includes Minecraft and loader changes",
+                        ),
+                        (
+                            Trigger::Update,
+                            "download",
+                            "批量更新模组前",
+                            "Before bulk mod updates",
+                            "发现可用更新后备份一次",
+                            "Once per batch with available updates",
+                        ),
+                        (
+                            Trigger::Exit,
+                            "play",
+                            "游戏退出后",
+                            "After playing",
+                            "仅在正常退出后执行",
+                            "Only after a clean exit",
+                        ),
+                    ] {
+                        let enabled = app.lib.backup_enabled(trigger);
+                        let area = widgets::slot(ui, 58.);
+                        if widgets::setting_row(
+                            ui,
+                            area,
+                            glyph,
+                            if en { english } else { zh },
+                            if en { hint } else { detail },
+                            Some(enabled),
+                            true,
+                        ) {
+                            app.lib.set_backup(trigger, !enabled)?;
+                        }
+                    }
                 }
-            }
-            ui.separator();
-            dialog.portable.show(ui, app);
-            // 导入后，下次进入对应页再从配置读取草稿，防止原来的输入覆盖刚导入的设置。
-            if dialog.portable.take_applied() {
-                dialog.game = None;
-                dialog.draft = None;
-                dialog.pending_parallelism = None;
+                _ => {
+                    dialog.portable.show(ui, app);
+                    // 导入后，下次进入对应页再从配置读取草稿，防止原来的输入覆盖刚导入的设置。
+                    if dialog.portable.take_applied() {
+                        dialog.game = None;
+                        dialog.draft = None;
+                        dialog.pending_parallelism = None;
+                    }
+                }
             }
             Ok(())
         })
@@ -667,12 +653,13 @@ fn launcher_page(
 
 /// 下载上限作用于所有来源。CurseForge 的补齐规则和下载目录仍按原有范围独立保存。
 fn download_page(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog) -> Result<()> {
-    // 只根据完整且通过格式校验的清单测速结果选择来源。两站均失败时保持原偏好。
+    // 各类别独立采用经过校验的测速结果。缺测项保留当时设置，整个结果只保存一次。
     if let Some(result) = Task::take(&mut dialog.speed_test) {
         let rates = result?;
-        let mirror = rates[1] > rates[0];
-        if mirror != lib.mirror() {
-            lib.set_mirror(mirror)?;
+        let old = lib.download_sources();
+        let selected = old.selected(rates);
+        if old != selected {
+            lib.set_download_sources(selected)?;
         }
         dialog.speed_result = Some(rates);
         dialog.error.clear();
@@ -691,26 +678,11 @@ fn download_page(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog
             if parallelism_row(ui, &mut parallelism) {
                 dialog.pending_parallelism = Some(parallelism);
             }
-            ui.add_space(8.0);
-            // 和首页共用同一份来源偏好，测速完成后由同一行展示两个实测结果。
-            let en = crate::locale::english();
-            let row = widgets::slot(ui, 62.);
-            let title = if en { "Benchmark and select source" } else { "测速并自动选源" };
-            let detail = if let Some(rates) = dialog.speed_result {
-                let speed = |n: Option<u64>| n.map_or_else(|| "—".to_owned(), |v| format!("{:.1} KiB/s", v as f64 / 1024.));
-                format!("{} {}   ·   BMCLAPI {}", tr("官方源"), speed(rates[0]), speed(rates[1]))
-            } else if dialog.speed_test.is_some() {
-                if en { "Downloading version manifests…" } else { "正在下载版本清单…" }.to_owned()
-            } else {
-                if en { "Compare Mojang and BMCLAPI on the version manifest" } else { "以版本清单的下载速度比较官方源与 BMCLAPI" }.to_owned()
-            };
-            if widgets::setting_row(ui, row, "signal", title, &detail, None, dialog.speed_test.is_none()) {
-                dialog.speed_result = None;
-                dialog.speed_test = Some(Task::start(ui.ctx(), title, crate::game::benchmark));
-                ui.ctx().request_repaint();
-            }
+            ui.add_space(2.0);
+            // 独立绘制选源和速率比较，沿用当前窗口的测速任务与结果。
+            super::source_table::show(ui, lib, dialog);
             ui.separator();
-            ui.add_space(10.0);
+            ui.add_space(4.0);
             ui.label(
                 RichText::new(tr("CurseForge · 文件下载与补齐"))
                     .font(face(18.0, true))
@@ -723,8 +695,7 @@ fn download_page(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog
                 .font(face(13.0, false))
                 .color(MUTED),
             );
-            ui.add_space(1.0);
-            let first = widgets::slot(ui, 62.0);
+            let first = widgets::slot(ui, 56.0);
             if widgets::setting_row(
                 ui,
                 first,
@@ -736,7 +707,7 @@ fn download_page(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog
             ) {
                 options.match_modrinth = !options.match_modrinth;
             }
-            let second = widgets::slot(ui, 62.0);
+            let second = widgets::slot(ui, 56.0);
             if widgets::setting_row(
                 ui,
                 second,
@@ -748,8 +719,7 @@ fn download_page(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog
             ) {
                 options.watch_downloads = !options.watch_downloads;
             }
-            ui.add_space(2.0);
-            let row = widgets::slot(ui, 62.0);
+            let row = widgets::slot(ui, 56.0);
             let explicit = !options.directory.as_os_str().is_empty();
             let location = if explicit {
                 Some(options.directory.clone())

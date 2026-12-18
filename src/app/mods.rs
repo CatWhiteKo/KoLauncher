@@ -226,6 +226,8 @@ impl Launcher {
             return;
         }
         let source = source.expect("已选中下载来源");
+        // 从加载器选择进入在线目录时，来源保持不变，正文独立过渡。
+        liquid::page(ui, "mods-picker", work.picker.is_some());
         if let Some(picker) = work.picker.as_mut() {
             let body = Rect::from_min_max(area.min + vec2(0., 100.), area.max);
             if let Some(loader) = picker.mod_filter(ui, body) {

@@ -1,6 +1,6 @@
 //! 两个整合包目录共用的筛选栏。控件只修改当前来源的查询，主列表统一负责刷新与分页。
-use crate::locale::tr;
 use super::*;
+use crate::locale::tr;
 use packs::filters::{self as tags, PackFilters};
 
 #[cfg(test)]
@@ -114,7 +114,7 @@ pub(super) struct Panel {
 }
 
 /// 使用固定的字段标识，避免选中首项时标题变化导致多选菜单意外关闭。
-fn picker(ui: &Ui, area: Rect, field: &str, value: &str, active: bool) -> Response {
+fn picker(ui: &Ui, area: Rect, icon: &str, field: &str, value: &str, active: bool) -> Response {
     let response = hit(ui, area, ("pack-field", field), "");
     let label = if value.is_empty() { field } else { value };
     // 标题随筛选实时变化，以控件 ID 持续跟踪高亮与悬浮两种状态。
@@ -129,11 +129,8 @@ fn picker(ui: &Ui, area: Rect, field: &str, value: &str, active: bool) -> Respon
     ui.painter().rect(
         area,
         7,
-        liquid::mix(liquid::mix(SURFACE, HOVER, hover), SELECTED, selected),
-        Stroke::new(
-            1.0_f32,
-            liquid::mix(DIVIDER, MINT.gamma_multiply(0.55), selected.max(hover)),
-        ),
+        liquid::mix(liquid::mix(BG, HOVER, hover), SELECTED, selected),
+        Stroke::new(1.0_f32, liquid::mix(OUTLINE, MINT, selected.max(hover))),
         StrokeKind::Inside,
     );
     let space = rect(
@@ -142,7 +139,19 @@ fn picker(ui: &Ui, area: Rect, field: &str, value: &str, active: bool) -> Respon
         area.width() - 34.,
         area.height(),
     );
-    line(ui, space, label, 14., false, color, Align::Min);
+    // 依据实际译文宽度折叠。图标位置和箭头共享同一点击区，完整条件仍能通过悬停查看。
+    let width = ui
+        .painter()
+        .layout_no_wrap(label.into(), face(14., false), color)
+        .size()
+        .x;
+    // 极窄英文布局整组折叠，避免同一排只有最短的一项仍显示文字。
+    let compact = crate::locale::english() && area.width() < 110.;
+    if !compact && width.ceil() <= space.width() {
+        line(ui, space, label, 14., false, color, Align::Min);
+    } else {
+        glyph(ui, icon, centered(space.center(), 17.), color);
+    }
     glyph(
         ui,
         "down",
@@ -150,7 +159,7 @@ fn picker(ui: &Ui, area: Rect, field: &str, value: &str, active: bool) -> Respon
         color,
     );
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), label));
-    response.on_hover_text(if active {
+    response.on_hover_text(if !value.is_empty() && value != field {
         format!("{field} · {label}")
     } else {
         field.to_owned()
@@ -434,7 +443,14 @@ impl Panel {
                 .to_owned(),
             many => format!("{} · {}", tr("分类"), many.len()),
         };
-        let pick = picker(ui, cell(0.), tr("全部分类"), &caption, !selected.is_empty());
+        let pick = picker(
+            ui,
+            cell(0.),
+            "grid",
+            tr("全部分类"),
+            &caption,
+            !selected.is_empty(),
+        );
         Popup::menu(&pick)
             .width(328.)
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
@@ -459,7 +475,14 @@ impl Panel {
                     changed |= choices(ui, options, selected, limit);
                 });
             });
-        let pick = picker(ui, cell(1.), tr("游戏版本"), &query.mc, !query.mc.is_empty());
+        let pick = picker(
+            ui,
+            cell(1.),
+            "cube",
+            tr("游戏版本"),
+            &query.mc,
+            !query.mc.is_empty(),
+        );
         changed |= self.versions(app, &pick, &mut query.mc);
         let caption = if query.loader.is_empty() {
             ""
@@ -469,6 +492,7 @@ impl Panel {
         let pick = picker(
             ui,
             cell(2.),
+            "mods",
             tr("全部加载器"),
             caption,
             !query.loader.is_empty(),
@@ -498,7 +522,14 @@ impl Panel {
             } else {
                 format!("{} · {extras}", tr("更多"))
             };
-            let pick = picker(ui, cell(3.), tr("更多筛选"), &caption, extras > 0);
+            let pick = picker(
+                ui,
+                cell(3.),
+                "settings",
+                tr("更多筛选"),
+                &caption,
+                extras > 0,
+            );
             let popup = Popup::menu(&pick)
                 .width(348.)
                 .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
@@ -519,7 +550,14 @@ impl Panel {
             .iter()
             .find(|(key, _)| *key == query.sort)
             .map_or(tr("排序"), |(_, label)| tr(label));
-        let pick = picker(ui, cell(count - 1.), tr("排序"), title, query.sort != 0);
+        let pick = picker(
+            ui,
+            cell(count - 1.),
+            "sort",
+            tr("排序"),
+            title,
+            query.sort != 0,
+        );
         Popup::menu(&pick).show(|ui| {
             ui.set_min_width(125.);
             for &(key, title) in sorts {
@@ -543,7 +581,7 @@ impl Panel {
         if !active {
             child.disable();
         }
-        if btn(&child, reset, "reset", "", tr("重置筛选和排序"), Tone::Plain).clicked() {
+        if btn(&child, reset, "reset", "", tr("重置筛选和排序"), Tone::Tab).clicked() {
             query.filters = PackFilters::default();
             query.mc.clear();
             query.loader.clear();

@@ -55,16 +55,23 @@ pub(super) fn instance_name_field(ui: &mut Ui, name: &mut String, default: &str)
         TextEdit::singleline(name)
             .id(id)
             .font(face(15., false))
-            .hint_text(format!("实例名称    {default}"))
+            .hint_text(format!("{}    {default}", tr("实例名称")))
             .frame(false)
             .margin(Margin::ZERO)
             .vertical_align(Align::Center)
             .desired_width(field.width()),
     )
-    .on_hover_text(format!("留空使用 {default}"));
+    .on_hover_text(if crate::locale::english() {
+        format!("Leave blank to use {default}")
+    } else {
+        format!("留空使用 {default}")
+    });
     // 与重命名共用校验。超长输入保留原文供修改，不能截断后直接安装。
     if let Err(error) = Instance::creation_name(name, default) {
-        ui.colored_label(ERROR, error.to_string());
+        // 错误保持单行，长路径的详细信息通过悬停展示，避免推走安装按钮。
+        let reason = error.to_string();
+        ui.add(Label::new(RichText::new(&reason).color(ERROR)).truncate())
+            .on_hover_text(reason);
         return false;
     }
     true
@@ -102,7 +109,6 @@ impl Launcher {
         if self.login.is_some()
             || self.before_download.is_some()
             || self.preview.is_some()
-            || self.loader_picker.is_some()
             || self.mod_dialog_active()
             || self.sidebar.edit.is_some()
             || self.sidebar.updates.is_some()
@@ -208,8 +214,6 @@ impl Launcher {
             self.confirm_download(ctx);
         } else if self.preview.is_some() {
             self.confirm_preview(ctx);
-        } else if self.loader_picker.is_some() {
-            self.choose_loader(ctx);
         } else if self.wardrobe.confirming() && self.login.is_none() {
             self.wardrobe_dialog(ctx);
         } else if self.login.is_none()

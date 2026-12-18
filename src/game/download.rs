@@ -1,6 +1,8 @@
 //! 游戏下载的公共传输层。无凭据请求按跳检查目的地，续传只接受与清单精确匹配的区间。
 
 use super::{
+    DownloadKind,
+    network::{self, Concurrency, Observation},
     plan::{LIBRARIES, RESOURCES, official, secure},
     valid_sha1,
 };
@@ -13,7 +15,6 @@ use anyhow::{Context, Result, ensure};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use reqwest::{Client, StatusCode, header};
 use std::{
-    cell::Cell,
     io::Write,
     time::{Duration, Instant},
 };
@@ -25,87 +26,6 @@ const MIRROR: &str = "bmclapi2.bangbang93.com";
 // 在完整窗口内每路不足 64 KiB/s 才考虑换源，避免刚握手或偶尔抖动就切换。
 const SAMPLE: Duration = Duration::from_secs(8);
 const SLOW_RATE: u64 = 64 * 1024;
-
-/// 原版声音、贴图等资源共享一次安装内的测速结果，不改写玩家下次安装的下载源偏好。
-#[derive(Default)]
-pub(super) struct AssetRoute {
-    official: Cell<bool>,
-    next_probe: Cell<Option<Instant>>,
-}
-
-impl AssetRoute {
-    pub(super) fn prefer_official(&self) -> bool {
-        self.official.get()
-    }
-
-    fn try_switch(&self, received: u64, remaining: u64, elapsed: Duration) -> bool {
-        // 接近完成或本轮传输正常的文件维持原连接，不消耗额外握手时间。
-        if remaining < 256 * 1024 || received as f64 >= SLOW_RATE as f64 * elapsed.as_secs_f64() {
-            return false;
-        }
-        if self.prefer_official() {
-            return true;
-        }
-        // 先用一个慢文件尝试官方源。其他请求继续传输，避免一批音乐文件同时切到不可达的节点。
-        let now = Instant::now();
-        if self.next_probe.get().is_some_and(|next| next > now) {
-            return false;
-        }
-        self.next_probe.set(Some(now + Duration::from_secs(30)));
-        true
-    }
-
-    pub(super) fn unavailable(&self) {
-        // 官方节点也可能不可用，让后续文件恢复使用镜像，短期内不重复测速。
-        self.official.set(false);
-        self.next_probe
-            .set(Some(Instant::now() + Duration::from_secs(30)));
-    }
-}
-
-/// 只对清单已经核实的原版资源发送续传请求。原镜像响应先释放，换源不额外占用下载名额。
-async fn resume_asset(
-    client: &Client,
-    origin: &Url,
-    offset: u64,
-    size: u64,
-) -> Result<reqwest::Response> {
-    ensure!(
-        official(origin) && origin.host_str() == Some(RESOURCES) && offset < size,
-        "原版资源续传地址无效。"
-    );
-    let mut request = client
-        .get(origin.clone())
-        .header(header::ACCEPT_ENCODING, "identity");
-    if offset != 0 {
-        request = request.header(header::RANGE, format!("bytes={offset}-"));
-    }
-    // 客户端禁用自动跳转。拒绝区间、地址改变或响应长度不符时，由外层重新下载完整文件。
-    let response = timeout(SAMPLE, request.send())
-        .await
-        .context("等待官方资源续传超时。")?
-        .map_err(reqwest::Error::without_url)?;
-    let matches = if offset == 0 {
-        response.status() == StatusCode::OK
-    } else {
-        let range = format!("bytes {offset}-{}/{size}", size - 1);
-        response.status() == StatusCode::PARTIAL_CONTENT
-            && response
-                .headers()
-                .get(header::CONTENT_RANGE)
-                .is_some_and(|value| value == range.as_str())
-    };
-    ensure!(
-        matches
-            && response.content_length().is_none_or(|n| n == size - offset)
-            && response
-                .headers()
-                .get(header::CONTENT_ENCODING)
-                .is_none_or(|v| v.as_bytes().eq_ignore_ascii_case(b"identity")),
-        "官方资源返回的续传区间不匹配。"
-    );
-    Ok(response)
-}
 
 /// 原版文件与加载器共用可调队列。只在存在空闲名额时才开始下一个文件，不提前打开临时文件。
 pub(super) async fn queue<T, F: Future<Output = Result<T>>>(
@@ -122,10 +42,22 @@ pub(super) async fn queue<T, F: Future<Output = Result<T>>>(
     let mut small_active = 0;
     let mut active = FuturesUnordered::new();
     let mut slice = Instant::now();
+    let mut tuning = Concurrency::new(slice, job.game_network_totals());
+    let mut observe = tokio::time::interval(Duration::from_secs(2));
+    observe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    struct Reset<'a>(&'a Job);
+    impl Drop for Reset<'_> {
+        fn drop(&mut self) {
+            self.0.set_game_slots(0);
+        }
+    }
+    let _reset = Reset(job);
     loop {
         job.check()?;
         // 调低时留住已下载的数据，仅暂停派发。调高时一次补齐空出的名额，仍遵守各类型的内存上限。
-        let limit = (*limits.borrow_and_update()).min(ceiling);
+        let maximum = (*limits.borrow_and_update()).min(ceiling);
+        let limit = tuning.limit(maximum);
+        job.set_game_slots(limit);
         while active.len() < limit {
             // 多路时给小资源留出约四分之一的名额，避免十几首音乐占满整个下载队列。
             // 任一队列用完，另一队列即可用满剩余名额。单路继续按原有的大文件优先顺序下载。
@@ -152,6 +84,17 @@ pub(super) async fn queue<T, F: Future<Output = Result<T>>>(
             update = limits.changed(), if subscribed && (pending.peek().is_some() || small.peek().is_some()) => {
                 subscribed = update.is_ok();
             }
+            _ = observe.tick() => {
+                let queued = pending.peek().is_some() || small.peek().is_some();
+                let now = Instant::now();
+                let totals = job.game_network_totals();
+                // 长暂停会使采样窗口失真。主动限速时不比较吞吐，仍处理真实服务端故障。
+                if job.paused() {
+                    tuning.reset_sample(now, totals);
+                } else {
+                    tuning.sample(now, totals, maximum, queued && active.len() >= limit && !job.rate_limited());
+                }
+            }
             Some((was_small, result)) = active.next() => {
                 if was_small {
                     small_active -= 1;
@@ -171,7 +114,9 @@ pub(super) async fn queue<T, F: Future<Output = Result<T>>>(
 /// NeoForge 的 releases 只属于原站，不能带进 BMCLAPI 的坐标目录。
 fn maven_path(origin: &Url) -> Option<&str> {
     match origin.host_str() {
-        Some(LIBRARIES) => origin.path().strip_prefix('/'),
+        Some(LIBRARIES | "maven.minecraftforge.net" | "maven.fabricmc.net") => {
+            origin.path().strip_prefix('/')
+        }
         Some("maven.neoforged.net") => origin.path().strip_prefix("/releases/"),
         _ => None,
     }
@@ -195,10 +140,19 @@ fn mirror_of(origin: &Url) -> Result<Url> {
 
 /// 允许镜像交给开放节点，但节点路径必须精确指向当前摘要，教育网 Maven 节点必须保持原坐标路径。
 fn mirror_redirect(next: &Url, origin: &Url, digest: Option<&str>) -> bool {
-    if !secure(next) {
+    let host = next.host_str().unwrap_or_default();
+    let open = open_bmcl_node(host);
+    // 开放分发平台的节点可使用自己的 HTTPS 端口。其他域名沿用标准端口的约束。
+    if !secure(next)
+        && !(open
+            && next.scheme() == "https"
+            && next.port().is_some_and(|port| port >= 1024)
+            && next.username().is_empty()
+            && next.password().is_none()
+            && next.fragment().is_none())
+    {
         return false;
     }
-    let host = next.host_str().unwrap_or_default();
     if host == MIRROR {
         return true;
     }
@@ -211,10 +165,30 @@ fn mirror_redirect(next: &Url, origin: &Url, digest: Option<&str>) -> bool {
         // 教育网入口可能再次按运营商分发，每一跳都必须指向原始清单中的同一份依赖。
         return next.path() == format!("/bmclapi/{path}");
     }
-    (host.starts_with("bmclapi") || host.contains(".bmclapi."))
+    (open || host.starts_with("bmclapi") || host.contains(".bmclapi."))
         && host.matches('.').count() >= 2
         && (next.path() == format!("/download/{hash}")
             || next.path() == format!("/openbmclapi/{}/{hash}", &hash[..2]))
+}
+
+fn open_bmcl_node(host: &str) -> bool {
+    // 只放行 OpenBMCLAPI 在分发平台域名下签发的节点子域。
+    host.strip_suffix(".openbmclapi.933.moe").is_some_and(|id| {
+        id.len() == 24
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+fn manifest_node_hash(origin: &Url, from: &Url, next: &Url) -> Option<String> {
+    // 版本总清单没有 Mojang 预发摘要。只从固定镜像入口的首个分发跳转获取摘要，
+    // 此摘要只用于确认本次浏览/测速的正文，不能成为安装、缓存或可执行文件的信任依据。
+    if origin.as_str() != super::install::MANIFEST || from != &mirror_of(origin).ok()? {
+        return None;
+    }
+    let hash = next.path().rsplit('/').next().filter(|s| valid_sha1(s))?;
+    mirror_redirect(next, origin, Some(hash)).then(|| hash.to_owned())
 }
 
 /// 仅向指定的加载器仓库请求资源。Prism 提供 Forge 系描述文件，Mojang 提供客户端库和摘要。
@@ -253,8 +227,33 @@ enum Source {
     LoaderRetry,
 }
 
-/// 错误页不会作为可执行文件写入。对有清单摘要的资源额外检查镜像持续低速的情况。
-async fn transfer(
+impl Source {
+    fn mirror(self) -> bool {
+        self == Self::Mirror
+    }
+
+    fn wait(self, large: bool) -> Duration {
+        Duration::from_secs(match self {
+            Self::Mirror if large => 18,
+            Self::Mirror => 8,
+            Self::Official if large => 35,
+            Self::Official => 15,
+            Self::Loader | Self::LoaderRetry => 30,
+        })
+    }
+}
+
+struct Attempt {
+    source: Source,
+    kind: Option<DownloadKind>,
+    switch_to: Option<Source>,
+    started: Instant,
+    bytes: u64,
+    previous: Option<(Source, u64)>,
+}
+
+/// 只有校验通过的实际网络正文参与近期速度统计。限流、超时与文件缺失分别处理。
+async fn observed_transfer(
     client: &Client,
     origin: &Url,
     source: Source,
@@ -262,34 +261,91 @@ async fn transfer(
     expected: Option<&str>,
     sink: &mut impl Write,
     progress: Option<&TrackedFile<'_>>,
-    asset: Option<&AssetRoute>,
+    kind: Option<DownloadKind>,
+    switch_to: Option<Source>,
+    job: Option<&Job>,
+    part: Option<&mut Part>,
+    exact: bool,
+) -> Result<u64> {
+    let mut attempt = Attempt {
+        source,
+        kind,
+        switch_to,
+        started: Instant::now(),
+        bytes: 0,
+        previous: None,
+    };
+    // 主动测速显式跳过近期记录。正常任务遵守同来源刚收到的限流等待时间。
+    if let Some(kind) = kind
+        && (source.mirror() || !matches!(kind, DownloadKind::Maven))
+    {
+        // 官方 Maven 文件来自多个独立仓库。某个仓库限流不应拦截另一个仓库的请求。
+        network::check_rate_limit(kind, source.mirror())?;
+    }
+    let result = transfer(
+        client,
+        origin,
+        &mut attempt,
+        limit,
+        expected,
+        sink,
+        progress,
+        job,
+        part,
+        exact,
+    )
+    .await;
+    if let Some(kind) = kind
+        && !job.is_some_and(Job::cancelled)
+    {
+        let outcome = match &result {
+            Ok(_) if attempt.bytes != 0 && !job.is_some_and(Job::rate_limited) => {
+                Some(Observation::Success(
+                    (attempt.bytes as f64 / attempt.started.elapsed().as_secs_f64().max(0.001))
+                        as u64,
+                ))
+            }
+            Err(error) => network_failure(error),
+            _ => None,
+        };
+        if let Some(outcome) = outcome {
+            if matches!(outcome, Observation::Success(_))
+                && let Some((source, speed)) = attempt.previous
+            {
+                // 只有拼接后的整文件校验通过，才把换源前的样本纳入统计。
+                record_outcome(kind, source, Observation::Success(speed), job);
+            }
+            record_outcome(kind, attempt.source, outcome, job);
+        }
+    }
+    result
+}
+
+fn record_outcome(kind: DownloadKind, source: Source, outcome: Observation, job: Option<&Job>) {
+    network::record(kind, source.mirror(), outcome);
+    if let Some(job) = job {
+        match outcome {
+            Observation::Throttled(_) => job.game_network_error(true),
+            Observation::Timeout => job.game_network_error(false),
+            Observation::Success(_) => (),
+        }
+    }
+}
+
+/// 错误页不会作为可执行文件写入。满足条件的大文件可以切换来源并保留断点。
+async fn transfer(
+    client: &Client,
+    origin: &Url,
+    attempt: &mut Attempt,
+    limit: u64,
+    expected: Option<&str>,
+    sink: &mut impl Write,
+    progress: Option<&TrackedFile<'_>>,
     job: Option<&Job>,
     mut part: Option<&mut Part>,
     exact: bool,
 ) -> Result<u64> {
     let large = limit >= 1024 * 1024;
-    let mut wait = Duration::from_secs(match source {
-        Source::Mirror => {
-            if large {
-                18
-            } else {
-                8
-            }
-        }
-        Source::Official => {
-            if large {
-                35
-            } else {
-                15
-            }
-        }
-        Source::Loader | Source::LoaderRetry => 30,
-    });
-    let mut url = match source {
-        Source::Mirror => mirror_of(origin)?,
-        _ => origin.clone(),
-    };
-
     // 客户端禁用自动重定向。仅标准跳转状态可继续，加载器仓库甚至不接受同站跳转。
     let mut offset = 0;
     if let Some(part) = part.as_deref_mut() {
@@ -310,14 +366,178 @@ async fn transfer(
             offset = 0;
         }
     }
+    // 有独占分片、可信摘要和已知总长度时才主动跨源。未知长度的包仍可在失败后按严格区间恢复。
+    let mut alternate = attempt
+        .switch_to
+        .filter(|_| large && exact && part.is_some() && expected.is_some());
+    let mut manifest_hash = None;
+    let (mut response, mut length) = request_body(
+        client,
+        origin,
+        attempt.source,
+        large,
+        limit,
+        expected,
+        &mut manifest_hash,
+        exact,
+        &mut offset,
+        part.as_deref_mut(),
+        progress,
+    )
+    .await?;
+    let mut received = offset;
+    let mut reported = Instant::now();
+    let trusted_hash = expected.or(manifest_hash.as_deref());
+    let mut digest = trusted_hash
+        .filter(|_| part.is_none())
+        .map(|hash| Digest::new((hash.len() * 4) as u16))
+        .transpose()?;
+    let mut sample = (Instant::now(), received);
+    let mut last_data = sample.0;
+    loop {
+        // 用固定窗口判断低速，收到少量字节不能持续推迟检测。主动限速的任务不会因此换源。
+        if let Some(other) = alternate
+            && sample.0.elapsed() >= SAMPLE
+        {
+            let speed = (received - sample.1) as f64 / sample.0.elapsed().as_secs_f64();
+            if length - received >= 256 * 1024
+                && speed < SLOW_RATE as f64
+                && !job.is_some_and(Job::rate_limited)
+                && attempt
+                    .kind
+                    .is_some_and(|kind| network::probe(kind, other.mirror()))
+            {
+                // 先释放旧响应，再用相同文件句柄请求剩余区间。忽略 Range 的 200 响应会重置该句柄。
+                eprintln!("游戏文件持续低速，从第 {received} 字节尝试另一下载源。");
+                drop(response);
+                offset = received;
+                let previous = attempt.source;
+                attempt.source = other;
+                attempt.started = Instant::now();
+                attempt.bytes = 0;
+                alternate = None;
+                (response, length) = request_body(
+                    client,
+                    origin,
+                    other,
+                    large,
+                    limit,
+                    expected,
+                    &mut None,
+                    exact,
+                    &mut offset,
+                    part.as_deref_mut(),
+                    progress,
+                )
+                .await?;
+                if offset == received && received > sample.1 {
+                    attempt.previous = Some((previous, speed as u64));
+                }
+                received = offset;
+                last_data = Instant::now();
+            }
+            sample = (Instant::now(), received);
+        }
+        let wait = attempt.source.wait(large);
+        let stalled = wait.saturating_sub(last_data.elapsed());
+        let duration = if alternate.is_some() {
+            SAMPLE.saturating_sub(sample.0.elapsed()).min(stalled)
+        } else {
+            stalled
+        };
+        let next = timeout(duration, response.chunk()).await;
+        if next.is_err() && alternate.is_some() && last_data.elapsed() < wait {
+            continue;
+        }
+        let Some(chunk) = next
+            .context("读取游戏文件超时。")?
+            .map_err(reqwest::Error::without_url)?
+        else {
+            break;
+        };
+        ensure!(
+            chunk.len() as u64 <= length - received,
+            "下载内容超出预期大小。"
+        );
+        if let Some(hasher) = &mut digest {
+            hasher.update(&chunk);
+        }
+        if let Some(job) = job {
+            if attempt.kind.is_some() {
+                job.game_bytes(chunk.len() as u64);
+            }
+            job.received(chunk.len() as u64)?;
+        }
+        if let Some(part) = part.as_deref_mut() {
+            part.file.write_all(&chunk).context("无法写入游戏分片。")?;
+        } else {
+            sink.write_all(&chunk).context("无法写入游戏文件。")?;
+        }
+        received += chunk.len() as u64;
+        attempt.bytes += chunk.len() as u64;
+        last_data = Instant::now();
+        if let Some(file) = progress
+            && reported.elapsed() >= Duration::from_millis(80)
+        {
+            file.received(received);
+            reported = last_data;
+        }
+    }
+    ensure!(
+        (!exact && offset == 0) || received == length,
+        "下载区间不完整。"
+    );
+    if let (Some(part), Some(hash), Some(job)) = (part, expected, job) {
+        part.file.flush()?;
+        if part.digest((hash.len() * 4) as u16, job)?.finish() != hash {
+            // 前半段和后半段可能来自不同站点。只有整份文件的可信摘要匹配才允许发布。
+            part.reset()?;
+            anyhow::bail!("下载文件摘要不一致，已重置断点。");
+        }
+    }
+    if let (Some(validator), Some(hash)) = (digest, trusted_hash)
+        && validator.finish() != hash
+    {
+        if manifest_hash.is_some() {
+            return Err(MirrorManifestDigest.into());
+        }
+        anyhow::bail!("游戏文件 SHA-1 校验失败。");
+    }
+    Ok(received)
+}
+
+/// 首次连接、断点恢复及换源共用同一套跳转和区间规则，不重复实现 Range 检查。
+async fn request_body(
+    client: &Client,
+    origin: &Url,
+    source: Source,
+    large: bool,
+    limit: u64,
+    expected: Option<&str>,
+    manifest_hash: &mut Option<String>,
+    exact: bool,
+    offset: &mut u64,
+    mut part: Option<&mut Part>,
+    progress: Option<&TrackedFile<'_>>,
+) -> Result<(reqwest::Response, u64)> {
+    let mut url = if source.mirror() {
+        mirror_of(origin)?
+    } else {
+        origin.clone()
+    };
+    let wait = source.wait(large);
     let mut length = limit;
     let mut hops = 0;
-    let mut response = loop {
+    let mut ranged = *offset != 0;
+    if let Some(file) = progress {
+        file.source(source.mirror(), *offset);
+    }
+    let response = loop {
         let mut request = client
             .get(url.clone())
             .header(header::ACCEPT_ENCODING, "identity")
             .header(header::CACHE_CONTROL, "no-store");
-        if offset != 0 {
+        if ranged {
             request = request.header(header::RANGE, format!("bytes={offset}-"));
         }
         if source == Source::LoaderRetry {
@@ -328,31 +548,52 @@ async fn transfer(
             .context("等待下载连接超时。")?
             .map_err(reqwest::Error::without_url)?;
         if reply.status() == StatusCode::OK {
+            // 先检查完整响应再丢弃断点，错误页或超长响应不应覆盖已收字节。
+            ensure!(
+                reply
+                    .content_length()
+                    .is_none_or(|n| if exact { n == limit } else { n <= limit })
+                    && reply
+                        .headers()
+                        .get_all(header::CONTENT_ENCODING)
+                        .iter()
+                        .all(|v| v.as_bytes().eq_ignore_ascii_case(b"identity")),
+                "完整响应的长度或编码与预期不符。"
+            );
             // 服务器忽略 Range 时完整响应从头写入，绝不拼接到旧断点之后。
-            if offset != 0 {
+            if *offset != 0 {
                 part.as_deref_mut().unwrap().reset()?;
-                offset = 0;
+                *offset = 0;
+                if let Some(file) = progress {
+                    file.source(source.mirror(), *offset);
+                }
             }
             break reply;
         }
-        if offset != 0
+        if ranged
             && matches!(
                 reply.status(),
                 StatusCode::PARTIAL_CONTENT | StatusCode::RANGE_NOT_SATISFIABLE
             )
         {
-            if let Some(total) = range_total(&reply, offset, limit, exact) {
+            if let Some(total) = range_total(&reply, *offset, limit, exact) {
                 length = total;
                 break reply;
             }
-            // 错误区间不参与写入。仅在有断点时允许一次无 Range 重试。
-            part.as_deref_mut().unwrap().reset()?;
-            offset = 0;
+            // 只重试一次完整请求。它通过响应头检查之前保留断点，方便再换站恢复。
+            ranged = false;
+            drop(reply);
             continue;
         }
         let status = reply.status().as_u16();
         if !matches!(status, 301 | 302 | 303 | 307 | 308) {
-            return Err(DownloadStatus(status).into());
+            let delay = reply
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse::<u64>().ok())
+                .map(Duration::from_secs);
+            return Err(DownloadStatus(status, delay).into());
         }
         ensure!(hops < 5, "下载重定向次数超限。");
         let location = reply
@@ -363,7 +604,12 @@ async fn transfer(
         let next = url.join(location)?;
         let allowed = match source {
             Source::Official => next.host_str() == origin.host_str() && official(&next),
-            Source::Mirror => mirror_redirect(&next, origin, expected),
+            Source::Mirror => {
+                if hops == 0 && expected.is_none() && next.host_str() != Some(MIRROR) {
+                    *manifest_hash = manifest_node_hash(origin, &url, &next);
+                }
+                mirror_redirect(&next, origin, expected.or(manifest_hash.as_deref()))
+            }
             _ => false,
         };
         ensure!(allowed, "分发节点不符合下载规则。");
@@ -371,121 +617,14 @@ async fn transfer(
         hops += 1;
     };
 
-    // 有无 Content-Length 都要累计真实字节数，连分块响应也不能超过上限。
+    // 先核对响应头，实际读取仍逐块计数，服务器无法用分块响应绕过上限。
     ensure!(
-        response.content_length().is_none_or(|n| n <= limit),
+        response
+            .content_length()
+            .is_none_or(|n| n <= length - *offset),
         "文件大小超过预期。"
     );
-    let limit = length;
-    let mut received = offset;
-    if let Some(file) = progress {
-        file.received(offset);
-    }
-    let mut reported = Instant::now();
-    // 小文件保持原有流式校验，大文件最后从同一分片句柄核验全部内容。
-    let mut digest = expected
-        .filter(|_| part.is_none())
-        .map(|hash| Digest::new((hash.len() * 4) as u16))
-        .transpose()?;
-    // 只有首轮镜像资源才允许测速切换，后续重试保留独立的完整下载机会。
-    let mut watch = asset.filter(|_| source == Source::Mirror && large);
-    let mut sample = (Instant::now(), offset);
-    let mut last_data = sample.0;
-    let mut probe = None;
-    loop {
-        // 每次收到小片段也不重置测速窗口，防止少量数据持续抵消读超时。
-        if let Some(route) = watch
-            && sample.0.elapsed() >= SAMPLE
-        {
-            let elapsed = sample.0.elapsed();
-            let bytes = received - sample.1;
-            if route.try_switch(bytes, limit - received, elapsed) {
-                let rate = bytes as f64 / elapsed.as_secs_f64();
-                eprintln!(
-                    "BMCLAPI 资源持续低速（{:.1} KiB/s），从第 {received} 字节切换到官方源。",
-                    rate / 1024.
-                );
-                drop(response);
-                let start = Instant::now();
-                response = resume_asset(client, origin, received, limit).await?;
-                wait = Duration::from_secs(35);
-                last_data = Instant::now();
-                watch = None;
-                probe = Some((route, start, received, rate));
-            } else {
-                sample = (Instant::now(), received);
-            }
-        }
-        // 连接彻底停住时也能触发测速。对无需测速的文件继续沿用原来的连续读超时。
-        let duration = if watch.is_some() {
-            SAMPLE
-                .saturating_sub(sample.0.elapsed())
-                .min(wait.saturating_sub(last_data.elapsed()))
-        } else {
-            wait
-        };
-        let next = timeout(duration, response.chunk()).await;
-        if next.is_err() && watch.is_some() {
-            ensure!(last_data.elapsed() < wait, "读取游戏文件超时。");
-            continue;
-        }
-        let Some(chunk) = next
-            .context("读取游戏文件超时。")?
-            .map_err(reqwest::Error::without_url)?
-        else {
-            break;
-        };
-        last_data = Instant::now();
-        ensure!(
-            chunk.len() as u64 <= limit - received,
-            "下载内容超出预期大小。"
-        );
-        if let Some(hasher) = &mut digest {
-            hasher.update(&chunk);
-        }
-        if let Some(job) = job {
-            job.received(chunk.len() as u64)?;
-        }
-        if let Some(part) = part.as_deref_mut() {
-            part.file.write_all(&chunk).context("无法写入游戏分片。")?;
-        } else {
-            sink.write_all(&chunk).context("无法写入游戏文件。")?;
-        }
-        received += chunk.len() as u64;
-        if let Some((route, start, offset, old_rate)) = probe
-            && received - offset >= 128 * 1024
-        {
-            // 把建连时间计入比较。确认官方节点更快后，后续资源才直接走官方，已完成的字节不重复计量。
-            if (received - offset) as f64 / start.elapsed().as_secs_f64() > old_rate * 1.25 {
-                route.official.set(true);
-            }
-            probe = None;
-        }
-        // 每块照常写入并计算摘要，跨线程只发送抽样后的累计字节。完成标记留给校验和落盘成功的调用方。
-        if let Some(file) = progress
-            && received < limit
-            && reported.elapsed() >= Duration::from_millis(80)
-        {
-            file.received(received);
-            reported = Instant::now();
-        }
-    }
-    if let (Some(part), Some(hash), Some(job)) = (part, expected, job) {
-        ensure!(
-            (!exact && offset == 0) || received == limit,
-            "下载区间不完整。"
-        );
-        part.file.flush()?;
-        if part.digest((hash.len() * 4) as u16, job)?.finish() != hash {
-            // 分片来自不受信任的本机缓存，核验失败后必须从头获取。
-            part.reset()?;
-            anyhow::bail!("下载文件摘要不一致，已重置断点。");
-        }
-    }
-    if let (Some(validator), Some(sha1)) = (digest, expected) {
-        ensure!(validator.finish() == sha1, "游戏文件 SHA-1 校验失败。");
-    }
-    Ok(received)
+    Ok((response, length))
 }
 
 /// 身份和长度都由安装计划固定，镜像无权改动。清单本身只有官方端点的应答可进入可信缓存。
@@ -496,7 +635,7 @@ pub(super) async fn mojang(
     limit: u64,
     sha1: Option<&str>,
     sink: &mut impl Write,
-    file: Option<(&TrackedFile<'_>, Option<&AssetRoute>)>,
+    file: Option<(&TrackedFile<'_>, DownloadKind, bool, bool)>,
     job: &Job,
     part: Option<&mut Part>,
 ) -> Result<u64> {
@@ -509,8 +648,22 @@ pub(super) async fn mojang(
     } else {
         Source::Official
     };
-    let (progress, asset) = file.map_or((None, None), |(file, route)| (Some(file), route));
-    transfer(
+    let (progress, kind, alternate, exact) = file.map_or(
+        (None, None, None, sha1.is_some()),
+        |(file, kind, allow_switch, exact)| {
+            (
+                Some(file),
+                Some(kind),
+                allow_switch.then_some(if mirror {
+                    Source::Official
+                } else {
+                    Source::Mirror
+                }),
+                exact,
+            )
+        },
+    );
+    observed_transfer(
         client,
         url,
         source,
@@ -518,10 +671,11 @@ pub(super) async fn mojang(
         sha1,
         sink,
         progress,
-        asset,
+        kind,
+        alternate,
         Some(job),
         part,
-        true,
+        exact,
     )
     .await
 }
@@ -533,6 +687,7 @@ fn neo_maven_origin(address: &str) -> Result<Url> {
     let path = maven_path(&origin).context("NeoForge 依赖仓库无效。")?;
     ensure!(
         secure(&origin)
+            && matches!(origin.host_str(), Some(LIBRARIES | "maven.neoforged.net"))
             && origin.as_str() == address
             && origin.query().is_none()
             && (path.ends_with(".jar") || path.ends_with(".zip"))
@@ -561,7 +716,7 @@ pub(super) async fn neo_maven(
     );
     let mut bytes = Vec::new();
     let mut part = loader_part(sha1, size)?;
-    let received = transfer(
+    let received = observed_transfer(
         client,
         &origin,
         Source::Mirror,
@@ -569,7 +724,8 @@ pub(super) async fn neo_maven(
         Some(sha1),
         &mut bytes,
         progress,
-        None,
+        Some(DownloadKind::Maven),
+        Some(Source::Loader),
         Some(job),
         part.as_mut(),
         true,
@@ -585,7 +741,7 @@ pub(super) async fn neo_maven(
 
 /// 保留状态码以便区分临时网关故障和已下架版本，不显示上游的错误正文。
 #[derive(Debug)]
-struct DownloadStatus(u16);
+struct DownloadStatus(u16, Option<Duration>);
 
 impl std::fmt::Display for DownloadStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -603,14 +759,63 @@ pub(super) fn missing(error: &anyhow::Error) -> bool {
         .is_some_and(|status| status.0 == 404)
 }
 
-fn transient(error: &anyhow::Error) -> bool {
+pub(super) fn transient(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<DownloadStatus>()
-        .is_some_and(|status| matches!(status.0, 408 | 502 | 503 | 504))
+        .is_some_and(|status| matches!(status.0, 408 | 502 | 503 | 504) && status.1.is_none())
         || error.is::<tokio::time::error::Elapsed>()
         || error
             .downcast_ref::<reqwest::Error>()
             .is_some_and(|e| e.is_connect() || e.is_timeout() || e.is_body())
+}
+
+#[derive(Debug)]
+struct MirrorManifestDigest;
+
+impl std::fmt::Display for MirrorManifestDigest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("镜像清单与分发节点声明的 SHA-1 不一致。")
+    }
+}
+
+impl std::error::Error for MirrorManifestDigest {}
+
+pub(super) fn retry_mirror_sample(error: &anyhow::Error) -> bool {
+    // 重新向镜像入口请求清单时仍验证新的分发摘要。普通游戏文件的摘要不匹配仍立即拒收。
+    transient(error) || error.is::<MirrorManifestDigest>()
+}
+
+fn network_failure(error: &anyhow::Error) -> Option<Observation> {
+    if let Some(DownloadStatus(status, delay)) = error.downcast_ref::<DownloadStatus>()
+        && (*status == 429 || matches!(*status, 403 | 503) && delay.is_some())
+    {
+        return Some(Observation::Throttled(
+            delay.unwrap_or(Duration::from_secs(30)),
+        ));
+    }
+    transient(error).then_some(Observation::Timeout)
+}
+
+pub(super) fn observe_list(
+    mirror: bool,
+    result: &Result<Vec<serde_json::Value>>,
+    start: Instant,
+    bytes: u64,
+    job: &Job,
+) {
+    // 清单必须完成结构校验才记为成功。缺少对象或校验错误也不会误报为网络限流。
+    if job.cancelled() {
+        return;
+    }
+    let outcome = match result {
+        Ok(_) => Some(Observation::Success(
+            (bytes as f64 / start.elapsed().as_secs_f64().max(0.001)) as u64,
+        )),
+        Err(error) => network_failure(error),
+    };
+    if let Some(outcome) = outcome {
+        network::record(DownloadKind::Manifest, mirror, outcome);
+    }
 }
 
 // 加载器以经过核验的固定摘要为键，暂存于当前启动器数据目录。
@@ -651,6 +856,53 @@ pub(super) async fn loader(client: &Client, address: &str, limit: u64) -> Result
     loader_file(client, address, limit, None, None).await
 }
 
+/// 仅替换已受信的 Maven 文件下载源，元数据和 SHA-1 均仍来自调用方核实的官方来源。
+pub(super) async fn mirror_loader_file(
+    client: &Client,
+    address: &str,
+    limit: u64,
+    progress: Option<&TrackedFile<'_>>,
+    (job, hash, exact): (&Job, &str, bool),
+) -> Result<Vec<u8>> {
+    let url = Url::parse(address)?;
+    let path = maven_path(&url).context("该加载器依赖没有受支持的镜像。")?;
+    ensure!(
+        loader_url(&url)
+            && url.as_str() == address
+            && valid_sha1(hash)
+            && (1..=256 * 1024 * 1024).contains(&limit)
+            && (path.ends_with(".jar") || path.ends_with(".zip"))
+            && crate::packs::safe_relative(path)
+            && path.split('/').all(super::valid_id),
+        "加载器镜像地址、文件大小或摘要无效。"
+    );
+    let mut bytes = Vec::new();
+    let mut part = loader_part(hash, limit)?;
+    let received = observed_transfer(
+        client,
+        &url,
+        Source::Mirror,
+        limit,
+        Some(hash),
+        &mut bytes,
+        progress,
+        Some(DownloadKind::Maven),
+        Some(Source::Loader),
+        Some(job),
+        part.as_mut(),
+        exact,
+    )
+    .await?;
+    ensure!(
+        received > 0 && (!exact || received == limit),
+        "加载器镜像文件长度不符。"
+    );
+    if let Some(part) = part {
+        bytes = read_part(part, limit, hash)?;
+    }
+    Ok(bytes)
+}
+
 /// 依赖下载与普通加载器请求共用仓库校验、大小上限和重试规则。元数据请求不登记文件明细。
 pub(super) async fn loader_file(
     client: &Client,
@@ -668,7 +920,20 @@ pub(super) async fn loader_file(
         None
     };
     for source in [Source::Loader, Source::LoaderRetry] {
-        match transfer(
+        let other = trusted.and_then(|(job, hash, exact)| {
+            (exact
+                && job.mirror()
+                && valid_sha1(hash)
+                && url.as_str() == address
+                && limit <= 256 * 1024 * 1024
+                && maven_path(&url).is_some_and(|p| {
+                    (p.ends_with(".jar") || p.ends_with(".zip"))
+                        && crate::packs::safe_relative(p)
+                        && p.split('/').all(super::valid_id)
+                }))
+            .then_some(Source::Mirror)
+        });
+        match observed_transfer(
             client,
             &url,
             source,
@@ -676,7 +941,8 @@ pub(super) async fn loader_file(
             trusted.map(|t| t.1),
             &mut bytes,
             progress,
-            None,
+            trusted.map(|_| DownloadKind::Maven),
+            other,
             trusted.map(|t| t.0),
             part.as_mut(),
             trusted.is_some_and(|t| t.2),
@@ -750,13 +1016,14 @@ fn game_resume_verifies_saved_prefix_and_range() -> Result<()> {
         });
         let result = crate::io::run(&job, async {
             let client = Client::builder().no_proxy().build()?;
-            transfer(
+            observed_transfer(
                 &client,
                 &url,
                 Source::Official,
                 3,
                 Some(hash),
                 &mut std::io::sink(),
+                None,
                 None,
                 None,
                 Some(&job),
@@ -813,6 +1080,121 @@ fn neo_maven_routes() -> Result<()> {
     let prism = Url::parse("https://meta.prismlauncher.org/v1/net.neoforged/21.1.1.json")?;
     assert!(loader_url(&prism));
     assert!(!loader_url(&prism.join("sub/21.1.1.json")?));
+    Ok(())
+}
+
+#[test]
+fn invalid_range_preserves_prefix_for_next_source() -> Result<()> {
+    use std::net::TcpListener;
+    // 首个节点返回错误区间且无法传完整文件。下一连接应继续请求原有断点。
+    let dir = tempfile::tempdir()?;
+    let hash = "a9993e364706816aba3e25717850c26c9cd0d89d";
+    let mut part = Part::open(dir.path(), hash)?;
+    part.file.write_all(b"a")?;
+    let job = Job::new(&egui::Context::default(), "测试跨源续传");
+    let replies: &[&[(&str, &[u8])]] = &[
+        &[
+            ("bytes=1-", b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 0-1/3\r\nConnection: close\r\n\r\naa"),
+            ("", b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+        ],
+        &[("bytes=1-", b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\nContent-Range: bytes 1-2/3\r\nConnection: close\r\n\r\nbc")],
+    ];
+    std::thread::scope(|scope| -> Result<()> {
+        for (index, replies) in replies.iter().enumerate() {
+            let server = TcpListener::bind("127.0.0.1:0")?;
+            let url = Url::parse(&format!("http://{}/file", server.local_addr()?))?;
+            let peer = scope.spawn(move || -> Result<()> {
+                server.set_nonblocking(true)?;
+                for (range, response) in *replies {
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    let mut socket = loop {
+                        match server.accept() {
+                            Ok((socket, _)) => break socket,
+                            Err(e)
+                                if e.kind() == std::io::ErrorKind::WouldBlock
+                                    && Instant::now() < deadline =>
+                            {
+                                std::thread::sleep(Duration::from_millis(5))
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
+                    };
+                    socket.set_nonblocking(false)?;
+                    socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+                    let mut actual = String::new();
+                    for line in std::io::BufRead::lines(std::io::BufReader::new(&socket)) {
+                        let line = line?.to_ascii_lowercase();
+                        if line.is_empty() {
+                            break;
+                        }
+                        if let Some(value) = line.strip_prefix("range: ") {
+                            actual = value.to_owned();
+                        }
+                    }
+                    assert_eq!(actual, *range);
+                    socket.write_all(response)?;
+                }
+                Ok(())
+            });
+            let result = crate::io::run(&job, async {
+                let client = Client::builder().no_proxy().build()?;
+                observed_transfer(
+                    &client,
+                    &url,
+                    Source::Official,
+                    3,
+                    Some(hash),
+                    &mut std::io::sink(),
+                    None,
+                    None,
+                    None,
+                    Some(&job),
+                    Some(&mut part),
+                    true,
+                )
+                .await
+            });
+            peer.join().unwrap()?;
+            if index == 0 {
+                assert!(result.is_err());
+                assert_eq!(part.file.as_file().metadata()?.len(), 1);
+            } else {
+                assert_eq!(result?, 3);
+                assert_eq!(part.digest(160, &job)?.finish(), hash);
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn open_bmcl_manifest_redirect_keeps_content_identity() -> Result<()> {
+    let origin = Url::parse(super::install::MANIFEST)?;
+    let first = mirror_of(&origin)?;
+    let hash = "25d4dc261aa72ffd55db2ee31a812a27f18a4540";
+    let address =
+        format!("https://5ef49eb972ffef712f7e5234.openbmclapi.933.moe:4000/download/{hash}");
+    let node = Url::parse(&address)?;
+    // 只允许已知节点结构及完整摘要。清单首跳可以提供本次浏览的摘要，之后的节点必须沿用。
+    assert_eq!(
+        manifest_node_hash(&origin, &first, &node).as_deref(),
+        Some(hash)
+    );
+    assert!(manifest_node_hash(&origin, &node, &node).is_none());
+    assert!(!mirror_redirect(
+        &node,
+        &origin,
+        Some("0000000000000000000000000000000000000000")
+    ));
+    for address in [
+        address.replace("https://", "http://"),
+        address.replace(":4000/", ":22/"),
+        address.replace(".933.moe:", ".933.moe.example.net:"),
+        address.replace("/download/", "/unexpected/"),
+    ] {
+        assert!(manifest_node_hash(&origin, &first, &Url::parse(&address)?).is_none());
+    }
+    assert!(manifest_node_hash(&origin.join("other.json")?, &first, &node).is_none());
     Ok(())
 }
 

@@ -16,7 +16,9 @@ mod logs;
 mod media;
 pub(crate) use media::MediaBatch;
 mod mod_import;
+mod navigation;
 mod notes;
+mod source_table;
 mod portable;
 mod rows;
 pub(crate) mod saves;
@@ -61,7 +63,7 @@ pub(crate) enum Page {
 }
 
 impl Page {
-    /// 侧栏中的「设置」包含三个可按实例覆盖的偏好页。下载设置只在全局窗口中出现。
+    /// 全局与实例侧栏共享三个可按实例覆盖的偏好页。下载设置只在全局窗口中出现。
     fn preference(self) -> bool {
         matches!(self, Page::Game | Page::Java | Page::Jvm)
     }
@@ -91,7 +93,7 @@ struct Dialog {
     deferred_java: bool,
     request: Option<Request>,
     page: Page,
-    // 只有真实实例的普通窗口才创建侧栏和页面状态。全局窗口、Java 补选均走原有流程。
+    // 实例工具只在普通实例窗口中初始化，全局与 Java 补选不持有实例资源。
     tools: Option<Box<instance::Tools>>,
     // 首页快捷入口在下一次实际绘制时切页，与窗口内切换共用草稿校验和失败回退。
     requested_page: Option<Page>,
@@ -113,11 +115,13 @@ struct Dialog {
     about: about::About,
     portable: portable::Portable,
     maintenance: maintenance::Panel,
+    // 每个设置窗口独立记住启动器子页，离开再返回时继续先前的操作。
+    launcher_tab: usize,
     // 拖动期间仅保留当前滑块刻度，松手后一次性写入，避免每一帧都重写启动器配置。
     pending_parallelism: Option<usize>,
     // 测速仅在用户主动操作时开始，关闭设置后丢弃尚未应用的请求。
-    speed_test: Option<Task<[Option<u64>; 2]>>,
-    speed_result: Option<[Option<u64>; 2]>,
+    speed_test: Option<Task<crate::game::SourceRates>>,
+    speed_result: Option<crate::game::SourceRates>,
     error: String,
     reveal: bool,
     closed: bool,
@@ -1060,6 +1064,7 @@ impl Settings {
                     && let Some(tools) = &mut dialog.tools
                 {
                     tools.media.leave(previous);
+                    tools.enter(dialog.page);
                 }
             }
         }

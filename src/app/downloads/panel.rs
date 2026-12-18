@@ -69,6 +69,28 @@ fn live(ui: &mut Ui, job: &Job, title: &str, controls: bool) {
         ));
     }
     if let Some(files) = job.install_details() {
+        if let Some(slots) = job.game_slots() {
+            detail.push_str(&format!("   ·   {} {slots}", t("并发上限", "Concurrency")));
+        }
+        // 汇总实际连接，不用全局偏好推断这一批正在从哪边下载。
+        let mut current = [0usize; 2];
+        let mut switched = 0;
+        for source in files.active.iter().filter_map(|file| file.source) {
+            current[usize::from(source.mirror)] += 1;
+            switched += usize::from(source.previous.is_some());
+        }
+        for mirror in [true, false] {
+            let count = current[usize::from(mirror)];
+            if count > 0 {
+                detail.push_str(&format!(
+                    "   ·   {} ×{count}",
+                    progress::source_name(mirror)
+                ));
+            }
+        }
+        if switched > 0 {
+            detail.push_str(&format!("   ·   {} {switched}", t("已换源", "Switched")));
+        }
         detail.push_str(&format!(
             "   ·   {} {}",
             t("写入", "Written"),

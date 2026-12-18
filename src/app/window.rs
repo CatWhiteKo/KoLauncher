@@ -2,31 +2,12 @@
 use super::*;
 use crate::locale::tr;
 
-const SOURCES: [(Page, &str, &str, Color32); 4] = [
-    (
-        Page::Vanilla,
-        "游戏下载",
-        "cube",
-        Color32::from_rgb(255, 218, 152),
-    ),
-    (
-        Page::Packs(Source::CurseForge),
-        "CurseForge",
-        "package",
-        Color32::from_rgb(255, 172, 133),
-    ),
-    (
-        Page::Packs(Source::Modrinth),
-        "Modrinth",
-        "mountain",
-        Color32::from_rgb(123, 227, 171),
-    ),
-    (
-        Page::Packs(Source::Ftb),
-        "FTB 官方",
-        "flame",
-        Color32::from_rgb(255, 192, 105),
-    ),
+// 各个来源沿用相同的中性色图标，薄荷色只用于当前来源。
+const SOURCES: [(Page, &str, &str); 4] = [
+    (Page::Vanilla, "游戏下载", "cube"),
+    (Page::Packs(Source::CurseForge), "CurseForge", "package"),
+    (Page::Packs(Source::Modrinth), "Modrinth", "mountain"),
+    (Page::Packs(Source::Ftb), "FTB 官方", "flame"),
 ];
 
 impl Launcher {
@@ -42,7 +23,7 @@ impl Launcher {
         }
     }
 
-    pub(super) fn mast(&mut self, ui: &mut Ui, body: Rect, workspace: Rect) {
+    pub(super) fn mast(&mut self, ui: &mut Ui, body: Rect, workspace: Rect, visible_left: f32) {
         let x = body.left();
         let y = body.top();
         let right = body.right() - 12.;
@@ -119,10 +100,21 @@ impl Launcher {
         }
         // 下载中心始终可达，缩短标题预留区，运行入口在窄窗口仅保留图标。
         let active = self.downloads.pending() || self.transfer.is_some();
-        if btn(ui, rect(x+162.,y+9.,34.,34.), "download", "",
-            if crate::locale::english(){"Download center"}else{"下载任务中心"},
-            if active {Tone::Active}else{Tone::Tab}).clicked(){
-            self.downloads.open=true;
+        if btn(
+            ui,
+            rect(x + 162., y + 9., 34., 34.),
+            "download",
+            "",
+            if crate::locale::english() {
+                "Download center"
+            } else {
+                "下载任务中心"
+            },
+            if active { Tone::Active } else { Tone::Tab },
+        )
+        .clicked()
+        {
+            self.downloads.open = true;
             self.ctx.request_repaint();
         }
         // 标题右侧与居中导航之间单独保留运行入口，不挤占昵称与窗口控制区。
@@ -224,78 +216,120 @@ impl Launcher {
                 }
             }
         }
+        // 只有第二层来源栏跟随侧栏裁剪，窗口标题和全局按钮始终占满原宽度。
+        let original_clip = ui.clip_rect();
+        ui.shrink_clip_rect(body.with_min_x(visible_left));
         if let Page::Mods(source) = self.page {
             self.mod_sources(ui, workspace, source);
         } else if self.page != Page::Library {
-            // 次级来源只出现一次，按实际文字宽度布局并整体居中。
-            let widths = SOURCES.map(|(_, text, _, _)| {
-                ui.painter()
-                    .layout_no_wrap(tr(text).into(), face(14., false), TEXT)
-                    .size()
-                    .x
-                    + 52.
-            });
-            // 两端各留 5 点空白，相邻来源之间保留 3 点间距。
-            let width = widths.iter().sum::<f32>() + 10. + (SOURCES.len() - 1) as f32 * 3.;
+            // 在线来源与本地导入属于同一层级，所有添加页面都可直接选择本地文件。
             let strip = rect(workspace.left(), y + 52., workspace.width(), 48.);
             ui.painter().rect_filled(strip, 0, SURFACE);
             ui.painter().hline(
                 strip.x_range(),
                 strip.bottom() - 0.5,
-                Stroke::new(1.0_f32, DIVIDER),
+                Stroke::new(1_f32, DIVIDER),
             );
-            let bar = Rect::from_center_size(strip.center(), vec2(width, 44.));
-            // 先按各来源实际宽度定位选中面，再绘制全部图标文字，跨多项时不会遮住中途标签。
-            let current = self.page;
-            let mut cursor = bar.left() + 5.;
-            for ((page, ..), w) in SOURCES.into_iter().zip(widths) {
-                if page == current {
+            let inset = create::workspace(workspace, false).left() - strip.left();
+            let import_width = if strip.width() < 620. { 36. } else { 120. };
+            let import = rect(
+                strip.right() - inset - import_width,
+                strip.center().y - 17.,
+                import_width,
+                34.,
+            );
+            let import_text = if import_width > 36. {
+                tr("导入实例")
+            } else {
+                ""
+            };
+            if btn(
+                ui,
+                import,
+                "folderAdd",
+                import_text,
+                tr("选择 .zip、.mrpack 或 MMC 实例配置，也可直接拖入实例目录"),
+                Tone::Plain,
+            )
+            .clicked()
+            {
+                self.choose_pack();
+            }
+            // 窄屏优先压缩来源间距，最长的英文标签也必须停在导入按钮左侧。
+            let labels = SOURCES.map(|(_, text, _)| {
+                ui.painter()
+                    .layout_no_wrap(tr(text).into(), face(15., true), TEXT)
+                    .size()
+                    .x
+                    .ceil()
+            });
+            let available = import.left() - 10. - strip.left() - inset;
+            let spacing =
+                ((available - labels.iter().sum::<f32>()) / SOURCES.len() as f32).min(56.);
+            let compact = spacing < 32.;
+            let mut x = strip.left() + inset;
+            for ((page, text, icon), label) in SOURCES.into_iter().zip(labels) {
+                let width = if compact {
+                    available / SOURCES.len() as f32
+                } else {
+                    label + spacing
+                };
+                let area = rect(x, strip.top(), width, strip.height());
+                let selected = self.page == page;
+                let title = tr(text);
+                let response = hit(ui, area, ("source", page), if compact { title } else { "" });
+                response.widget_info(|| {
+                    WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, title)
+                });
+                let hover = response.hovered() || response.has_focus();
+                liquid::hover(ui, response.id, area.shrink2(vec2(2., 6.)), hover, HOVER);
+                // 导航只移动下划线，切换平台时图文与点击区域始终对齐。
+                let span = if compact { 18. } else { label + 26. };
+                let left = area.center().x - span * 0.5;
+                if selected {
                     liquid::selection(
                         ui,
                         ui.id().with("pack-source"),
-                        rect(cursor, bar.top() + 6., w, 32.),
-                        ACCENT_FILL,
+                        rect(left - 2., strip.bottom() - 3., span + 4., 3.),
+                        MINT,
                     );
-                    break;
                 }
-                cursor += w + 3.;
-            }
-            let mut x = bar.left() + 5.;
-            for ((page, text, key, color), w) in SOURCES.into_iter().zip(widths) {
-                // 从同一词条测量和绘制，切换语言时整个导航条重新居中。
-                let text = tr(text);
-                let area = rect(x, bar.top() + 6., w, 32.);
-                let active = page == current;
-                let r = hit(ui, area, ("source", text), text);
-                liquid::hover(
-                    ui,
-                    r.id,
-                    area,
-                    !active && r.hovered(),
-                    HOVER.gamma_multiply(0.65),
-                );
-                let selected = liquid::ease(ui.ctx(), r.id.with("text"), active);
                 glyph(
                     ui,
-                    key,
-                    centered(area.left_center() + vec2(22., 0.), 17.),
-                    color,
+                    icon,
+                    centered(pos2(left + 9., area.center().y), 18.),
+                    if selected {
+                        MINT
+                    } else if hover {
+                        TEXT
+                    } else {
+                        MUTED
+                    },
                 );
-                line(
-                    ui,
-                    rect(x + 38., area.top(), w - 43., 32.),
-                    text,
-                    14.,
-                    false,
-                    liquid::mix(TEXT, MINT, selected),
-                    Align::Min,
-                );
-                if r.clicked() {
-                    self.switch(page)
+                if !compact {
+                    line(
+                        ui,
+                        rect(left + 25., strip.top(), label + 2., strip.height()),
+                        title,
+                        15.,
+                        true,
+                        if selected {
+                            MINT
+                        } else if hover {
+                            TEXT
+                        } else {
+                            MUTED
+                        },
+                        Align::Min,
+                    );
                 }
-                x += w + 3.;
+                if response.clicked() && !selected {
+                    self.switch(page);
+                }
+                x += width;
             }
         }
+        ui.set_clip_rect(original_clip);
     }
 
     fn account_entry(&mut self, ui: &mut Ui, area: Rect, account: &Account) {
@@ -413,7 +447,11 @@ impl Launcher {
             let phase = if job.cancelled() {
                 tr("正在取消")
             } else if job.paused() {
-                if crate::locale::english(){"Paused"}else{"已暂停"}
+                if crate::locale::english() {
+                    "Paused"
+                } else {
+                    "已暂停"
+                }
             } else {
                 &progress.phase
             };
