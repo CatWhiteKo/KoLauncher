@@ -1,4 +1,5 @@
 //! 整合包和实例内容共用的目录。各窗口独立保存来源、查询、项目、页码与浏览位置。
+use crate::locale::tr;
 mod filters;
 mod icons;
 use super::home::loader_title;
@@ -102,7 +103,7 @@ fn source_name(source: Source) -> &'static str {
     match source {
         Source::CurseForge => "CurseForge",
         Source::Modrinth => "Modrinth",
-        Source::Ftb => "FTB 官方",
+        Source::Ftb => tr("FTB 官方"),
     }
 }
 
@@ -114,7 +115,11 @@ fn downloads(n: u64) -> String {
         i -= 3;
         digits.insert(i, ',');
     }
-    format!("{digits} 次下载")
+    if crate::locale::english() {
+        format!("{digits} downloads")
+    } else {
+        format!("{digits} 次下载")
+    }
 }
 
 /// 发布版本常写在文件名末尾。右栏收窄时先省略扩展名，再从中间缩短，仍能区分相邻的构建。
@@ -547,13 +552,13 @@ impl Browser {
         let label = sorts
             .iter()
             .find(|(id, _)| *id == self.query.sort)
-            .map_or("排序", |(_, s)| *s);
-        let pick = btn(ui, area, "down", label, "排序方式", Tone::Plain);
+            .map_or(tr("排序"), |(_, s)| tr(s));
+        let pick = btn(ui, area, "down", label, tr("排序方式"), Tone::Plain);
         let mut changed = false;
         Popup::menu(&pick).show(|ui| {
             for &(value, name) in sorts {
                 if ui
-                    .add(Button::selectable(self.query.sort == value, name))
+                    .add(Button::selectable(self.query.sort == value, tr(name)))
                     .clicked()
                 {
                     changed = self.query.sort != value;
@@ -587,7 +592,7 @@ impl Browser {
         let drag = ui
             .interact(track, ui.id().with("pack-split"), Sense::click_and_drag())
             .on_hover_cursor(CursorIcon::ResizeHorizontal)
-            .on_hover_text("拖动调整版本栏宽度，双击恢复自动布局");
+            .on_hover_text(tr("拖动调整版本栏宽度，双击恢复自动布局"));
         // 拖动基于指针绝对位置，不累加帧间误差。双击后立即按当前窗口重算。
         let x = if drag.double_clicked() {
             self.version_width = None;
@@ -687,7 +692,7 @@ impl Browser {
                 rect(x, y, 38., 39.),
                 "back",
                 "",
-                "返回项目列表",
+                tr("返回项目列表"),
                 Tone::Plain,
             )
             .clicked()
@@ -759,7 +764,7 @@ impl Browser {
                     rect(left_end - 38., y, 38., 39.),
                     "link",
                     "",
-                    "打开项目主页",
+                    tr("打开项目主页"),
                     site_tone,
                 )
                 .clicked()
@@ -772,13 +777,13 @@ impl Browser {
                     (
                         rect(right - 38., y, 38., 39.),
                         "show-versions",
-                        "展开版本列表",
+                        tr("展开版本列表"),
                     )
                 } else {
                     (
                         rect(divider - 15., y, 30., 39.),
                         "fold-versions",
-                        "收起版本列表，展开介绍",
+                        tr("收起版本列表，展开介绍"),
                     )
                 };
                 if btn(ui, bounds, icon, "", tip, Tone::Tab).clicked() {
@@ -803,7 +808,7 @@ impl Browser {
                     end - right_start - 6. - if cf { 0. } else { field_width },
                     39.,
                 ),
-                "版本",
+                tr("版本"),
                 16.,
                 true,
                 TEXT,
@@ -815,9 +820,9 @@ impl Browser {
                     rect(end - field_width, y, field_width, 39.),
                     "versions",
                     if matches!(self.query.kind, Kind::Resource | Kind::Shader) {
-                        "筛选版本"
+                        tr("筛选版本")
                     } else {
-                        "筛选版本或加载器"
+                        tr("筛选版本或加载器")
                     },
                 );
             }
@@ -828,15 +833,15 @@ impl Browser {
                 ui,
                 rect(x, y, search_right - x, 36.),
                 "catalog-search",
-                &format!("搜索 {} 整合包", source_name(source)),
+                &format!("{} {} {}", tr("搜索"), source_name(source), tr("整合包")),
             );
             if cf
                 && btn(
                     ui,
                     rect(right - 115., y, 115., 36.),
                     "folder",
-                    "导入实例",
-                    "选择 .zip、.mrpack 或 MMC 实例配置，也可直接拖入实例目录",
+                    tr("导入实例"),
+                    tr("选择 .zip、.mrpack 或 MMC 实例配置，也可直接拖入实例目录"),
                     Tone::Plain,
                 )
                 .clicked()
@@ -855,15 +860,15 @@ impl Browser {
         } else if self.embedded {
             // 来源和实例已由标题栏标明。搜索、兼容版本和排序共占一行，右边留出操作区。
             let kind = if self.query.kind == Kind::Resource {
-                "资源包"
+                tr("资源包")
             } else {
-                "光影包"
+                tr("光影包")
             };
             (edited, refresh) = self.keyword(
                 ui,
                 rect(x, y, actions - x - 257., 36.),
                 "media-search",
-                &format!("搜索{kind}"),
+                &format!("{} {kind}", tr("搜索")),
             );
             let version = rect(actions - 247., y, 126., 36.);
             let text = format!("Minecraft {}", self.query.mc);
@@ -876,11 +881,11 @@ impl Browser {
             }
         } else {
             let kind = if self.query.kind == Kind::Mod {
-                "模组"
+                tr("模组")
             } else {
-                "整合包"
+                tr("整合包")
             };
-            let placeholder = format!("搜索 {} {kind}", source_name(source));
+            let placeholder = format!("{} {} {kind}", tr("搜索"), source_name(source));
             (edited, refresh) =
                 self.keyword(ui, rect(x, y, actions - x, 36.), "project", &placeholder);
         }
@@ -893,7 +898,7 @@ impl Browser {
                 rect(right - 82., refresh_y, 36., 36.),
                 "link",
                 "",
-                "在官网查看当前筛选结果",
+                tr("在官网查看当前筛选结果"),
                 site_tone,
             )
             .clicked()
@@ -912,7 +917,7 @@ impl Browser {
             rect(right - 36., refresh_y, 36., 36.),
             "refresh",
             "",
-            "刷新列表",
+            tr("刷新列表"),
             Tone::Plain,
         )
         .clicked()
@@ -1128,7 +1133,7 @@ impl Browser {
         let pending = pending || preview;
         if preview {
             let status = if self.error.is_empty() {
-                "正在核对版本…"
+                tr("正在核对版本…")
             } else {
                 &self.error
             };
@@ -1146,9 +1151,9 @@ impl Browser {
             let message = if !self.error.is_empty() {
                 &self.error
             } else if pending {
-                "正在获取目录…"
+                tr("正在获取目录…")
             } else {
-                "没有匹配的结果"
+                tr("没有匹配的结果")
             };
             nested.centered_and_justified(|ui| {
                 ui.add(Label::new(RichText::new(message).color(MUTED)).wrap());
@@ -1219,9 +1224,9 @@ impl Browser {
                                 release.map(|v| &v.id),
                             ),
                             if version {
-                                "指定此版本加入待安装列表"
+                                tr("指定此版本加入待安装列表")
                             } else {
-                                "选择最新兼容正式版 · Shift 连选 · Ctrl+A 全选本页"
+                                tr("选择最新兼容正式版 · Shift 连选 · Ctrl+A 全选本页")
                             },
                         );
                         check_hover = pick.hovered() || pick.has_focus();
@@ -1442,7 +1447,7 @@ impl Browser {
                         && !item.website.is_empty()
                     {
                         r.context_menu(|ui| {
-                            if ui.add(Button::new("查看版本详情")).clicked() {
+                            if ui.add(Button::new(tr("查看版本详情"))).clicked() {
                                 ui.close();
                                 app.open_site(&item.website);
                             }
@@ -1460,7 +1465,11 @@ impl Browser {
             ui.painter().rect_filled(footer, 7, SURFACE);
             let index = self.query.offset / self.query.limit;
             let last = total.div_ceil(self.query.limit);
-            let count = format!("共 {total} {}", if version { "个版本" } else { "项" });
+            let count = if crate::locale::english() {
+                format!("Total: {total}")
+            } else {
+                format!("共 {total} {}", if version { "个版本" } else { "项" })
+            };
             if !cart || version {
                 line(
                     ui,
@@ -1489,7 +1498,7 @@ impl Browser {
                         index > 0,
                         center - 80.,
                         "back",
-                        "上一页 · Page Up",
+                        tr("上一页 · Page Up"),
                         -1,
                         Key::PageUp,
                     ),
@@ -1497,7 +1506,7 @@ impl Browser {
                         index + 1 < last,
                         center + 48.,
                         "forward",
-                        "下一页 · Page Down",
+                        tr("下一页 · Page Down"),
                         1,
                         Key::PageDown,
                     ),
@@ -1601,8 +1610,8 @@ impl Launcher {
             return;
         }
         if let Some(file) = rfd::FileDialog::new()
-            .set_title("选择 .zip、.mrpack、instance.cfg 或 mmc-pack.json")
-            .add_filter("整合包与实例配置", &["zip", "mrpack", "cfg", "json"])
+            .set_title(tr("选择 .zip、.mrpack、instance.cfg 或 mmc-pack.json"))
+            .add_filter(tr("整合包与实例配置"), &["zip", "mrpack", "cfg", "json"])
             .pick_file()
         {
             self.local_pack(file);

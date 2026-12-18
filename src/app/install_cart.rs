@@ -1,4 +1,5 @@
 //! 模组、资源包和光影包共用待安装列表。每类按来源和项目编号去重，详情页可指定版本。
+use crate::locale::tr;
 use super::*;
 use std::sync::Arc;
 
@@ -120,7 +121,7 @@ impl Cart {
             area,
             "down",
             &format!("已选 {}", self.items.len()),
-            "查看待安装列表",
+            tr("查看待安装列表"),
             Tone::Tab,
         );
         Popup::menu(&pick).show(|ui| {
@@ -143,7 +144,7 @@ impl Cart {
                     let version = entry
                         .release
                         .as_ref()
-                        .map_or("最新兼容正式版", |v| v.name.as_str());
+                        .map_or(tr("最新兼容正式版"), |v| v.name.as_str());
                     for (offset, text, size, color) in [
                         (0., entry.project.name.as_str(), 14., TEXT),
                         (22., version, 13., MUTED),
@@ -167,7 +168,7 @@ impl Cart {
                             centered(row.right_center() - vec2(18., 0.), 30.),
                             "close",
                             "",
-                            "移出待安装列表",
+                            tr("移出待安装列表"),
                             Tone::Tab,
                         )
                         .clicked()
@@ -206,7 +207,7 @@ impl Launcher {
             rect(left + width, y, 32., 32.),
             "close",
             "",
-            "清空选择 · Esc",
+            tr("清空选择 · Esc"),
             Tone::Tab,
         )
         .clicked()
@@ -228,15 +229,15 @@ impl Launcher {
             controls.disable();
         }
         let tip = if busy {
-            "请先退出游戏或等待当前任务完成"
+            tr("请先退出游戏或等待当前任务完成")
         } else if key.1 == Kind::Shader {
-            "按游戏版本安装所选光影包，需自行启用并配置光影加载器"
+            tr("按游戏版本安装所选光影包，需自行启用并配置光影加载器")
         } else if key.1 == Kind::Resource {
-            "按游戏版本安装所选资源包，保留当前启用顺序"
+            tr("按游戏版本安装所选资源包，保留当前启用顺序")
         } else {
-            "安装已选模组和必需依赖，未指定版本时使用最新兼容正式版"
+            tr("安装已选模组和必需依赖，未指定版本时使用最新兼容正式版")
         };
-        if btn(&controls, area, "download", "一键安装", tip, Tone::Primary).clicked() {
+        if btn(&controls, area, "download", tr("一键安装"), tip, Tone::Primary).clicked() {
             let loader = cart.loader.clone();
             let picks = cart.items.clone();
             let result = self.install_batch(target, loader, picks);

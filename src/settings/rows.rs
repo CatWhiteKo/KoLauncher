@@ -1,5 +1,6 @@
 //! 本机 Java 单选行与在线版本行。正文、回收和选择指示器的命中区域彼此分离，宽度不足时先省略次要信息。
 
+use crate::locale::tr;
 use super::{Choice, widgets};
 use crate::{
     design::{
@@ -60,15 +61,15 @@ impl<'a> Local<'a> {
             return self.detail.to_owned();
         };
         let extra = if self.removing {
-            "正在移到回收站"
+            tr("正在移到回收站")
         } else if item.runtime.major < MIN_MAJOR {
-            "需要 Java 8 或更高版本"
+            tr("需要 Java 8 或更高版本")
         } else if !item.runtime.compatible(0) {
-            "处理器架构不匹配"
+            tr("处理器架构不匹配")
         } else if item.managed.is_some() {
-            "启动器目录"
+            tr("启动器目录")
         } else if item.runtime.portable {
-            "选用时检查此便携运行环境"
+            tr("选用时检查此便携运行环境")
         } else {
             ""
         };
@@ -264,7 +265,7 @@ impl<'a> Local<'a> {
             );
         }
         let detail = if self.removing {
-            "正在移到回收站…"
+            tr("正在移到回收站…")
         } else {
             self.detail
         };
@@ -279,7 +280,7 @@ impl<'a> Local<'a> {
         if self.removable {
             let key = ("recycle-java", self.key);
             let recycle = if self.reason.is_empty() {
-                hit(ui, trash, key, "移到回收站")
+                hit(ui, trash, key, tr("移到回收站"))
             } else {
                 ui.interact(trash, ui.id().with(key), Sense::hover())
                     .on_hover_text(self.reason)
@@ -380,7 +381,7 @@ pub(super) fn release(ui: &mut Ui, release: &Release, installed: bool, latest: b
         line(
             ui,
             rect(right - 57.0, area.top(), 47.0, area.height()),
-            "最新",
+            tr("最新"),
             13.0,
             false,
             AMBER,

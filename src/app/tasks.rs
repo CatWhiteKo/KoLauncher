@@ -1,6 +1,7 @@
 //! 安装、启动和 Java 补选之间的事务边界。每次请求独立持有目标、偏好和结果通道。
 use super::*;
 use crate::global::Global;
+use crate::locale::tr;
 use std::{process::ExitStatus, sync::Arc};
 
 pub(super) enum Prompt {
@@ -163,9 +164,9 @@ impl Play {
     pub(super) fn stop_label(&self) -> Option<&'static str> {
         self.stop.as_ref()?;
         match self.stop_state {
-            StopState::Ready => Some("停止游戏"),
-            StopState::Delayed if self.options.wrapper.trim().is_empty() => Some("强制结束"),
-            StopState::Delayed => Some("重试停止"),
+            StopState::Ready => Some(tr("停止游戏")),
+            StopState::Delayed if self.options.wrapper.trim().is_empty() => Some(tr("强制结束")),
+            StopState::Delayed => Some(tr("重试停止")),
             StopState::Waiting | StopState::Confirm => None,
         }
     }
@@ -224,13 +225,13 @@ impl Play {
 
     pub(super) fn label(&self) -> &'static str {
         if self.finishing {
-            return "退出处理中";
+            return tr("退出处理中");
         }
         if self.started.is_some() {
             return match self.stop_state {
-                StopState::Ready => "游戏运行中",
-                StopState::Waiting => "正在停止…",
-                StopState::Delayed | StopState::Confirm => "等待退出",
+                StopState::Ready => tr("游戏运行中"),
+                StopState::Waiting => tr("正在停止…"),
+                StopState::Delayed | StopState::Confirm => tr("等待退出"),
             };
         }
         if let Some(task) = &self.task
@@ -238,17 +239,18 @@ impl Play {
         {
             let phase = task.job.snapshot().phase;
             if phase.contains("Java") {
-                return "等待 Java…";
+                return tr("等待 Java…");
             }
             if phase.contains("校验") {
-                return "校验文件…";
+                return tr("校验文件…");
             }
         }
-        "正在启动…"
+        tr("正在启动…")
     }
 }
 
 pub(super) struct Confirmation {
+    pub candidates: Vec<Instance>,
     pub pack: packs::Preview,
     pub target: Option<Instance>,
     pub choices: Vec<packs::Choice>,
@@ -261,6 +263,7 @@ pub(super) struct Confirmation {
 impl Confirmation {
     fn new(pack: packs::Preview, target: Option<Instance>) -> Self {
         Self {
+            candidates: Vec::new(),
             pack,
             target,
             choices: vec![],
@@ -289,6 +292,7 @@ pub(super) enum GameRequest {
 }
 
 pub(super) enum ModChange {
+    Lock,
     Toggle,
     Recycle,
     Update(Box<(packs::Project, packs::Release)>),
@@ -303,6 +307,7 @@ pub(super) enum Batch {
 }
 
 enum Completed {
+    Compared(Box<library::history::upgrade::Plan>),
     ModChanged,
     BatchResult(String, Vec<String>),
     Preview(Box<Confirmation>),
@@ -318,6 +323,8 @@ pub(super) struct Transfer {
     pub uses_java: bool,
     pub target: String,
     pub repair: String,
+    // 复制、快照和目录替换期间不允许重新打开该实例的编辑器。
+    pub history: bool,
     batch_kind: Option<Kind>,
     task: Option<Task<Completed>>,
 }
@@ -330,6 +337,7 @@ impl Transfer {
             uses_java: false,
             target: String::new(),
             repair: String::new(),
+            history: false,
             batch_kind: None,
             task: Some(task),
         }
@@ -646,6 +654,53 @@ impl Launcher {
         self.transfer = Some(transfer);
     }
 
+    /// 快照和更新共用实例写锁，后台重新核对身份。提交开始后沿用下载任务的关窗等待策略。
+    pub(super) fn start_history(&mut self, item: Instance, op: history::Operation) -> Result<()> {
+        use crate::library::history as archive;
+        use history::Operation;
+        ensure!(
+            self.transfer.is_none()
+                && self.can_move_instance(&item)
+                && self.lib.instance(&item.id) == Some(&item),
+            "实例正在使用或已变化，请关闭实例设置并重试。"
+        );
+        let root = self.lib.root.clone();
+        let id = item.id.clone();
+        let title = tr(match &op {
+            Operation::Duplicate(_) => "复制实例",
+            Operation::Save(None) => "创建快照",
+            Operation::Save(Some(_)) => "备份到…",
+            Operation::Restore(_) => "恢复",
+            Operation::Upgrade(_) => "更新整合包",
+        });
+        let task = Task::start(&self.ctx, title, move |job| {
+            let published = match op {
+                Operation::Save(destination) => {
+                    archive::save(&root, &item, destination.as_deref(), job)?;
+                    return Ok(Completed::Exported);
+                }
+                Operation::Duplicate(name) => archive::duplicate(&root, &item, &name, job)?,
+                Operation::Restore(entry) => {
+                    archive::restore(&root, &item, &entry, job)?;
+                    item.id
+                }
+                Operation::Upgrade(plan) => {
+                    plan.apply(&root, &item, job)?;
+                    item.id
+                }
+            };
+            Ok(Completed::Published {
+                id: published,
+                java: None,
+            })
+        });
+        let mut transfer = Transfer::new(format!("{title} · {id}"), task);
+        transfer.history = true;
+        transfer.target = id;
+        self.transfer = Some(transfer);
+        Ok(())
+    }
+
     /// 导出复用主窗口的后台进度与取消通道。只读源实例，保存位置由用户明确选择。
     pub(super) fn start_export(&mut self, draft: export::Draft, destination: PathBuf) {
         let root = self.lib.root.clone();
@@ -722,6 +777,12 @@ impl Launcher {
             self.warn("请先退出目标实例，再安装模组或资源。");
             return;
         }
+        // 在后台检查来源，避免安装弹窗每一帧读取所有实例的项目文件。
+        let instances = if project.kind == Kind::Pack {
+            self.lib.instances.clone()
+        } else {
+            vec![]
+        };
         let task = self.download_task("核对版本", move |job| {
             // 部分平台需要先下载整包才能预览，下载期间就允许展开查看。
             if project.kind == Kind::Pack {
@@ -738,9 +799,16 @@ impl Launcher {
                 &|manual| hooks.send(Prompt::Manual(manual)),
                 job,
             )?;
-            Ok(Completed::Preview(Box::new(Confirmation::new(
-                pack, target,
-            ))))
+            let mut dialog = Confirmation::new(pack, target);
+            for item in instances {
+                job.check()?;
+                if library::history::upgrade::identity(&item)
+                    .is_ok_and(|record| dialog.pack.matches_pack(&record))
+                {
+                    dialog.candidates.push(item);
+                }
+            }
+            Ok(Completed::Preview(Box::new(dialog)))
         });
         let mut transfer = Transfer::new(title, task);
         transfer.target = target_id;
@@ -750,7 +818,7 @@ impl Launcher {
     pub(super) fn install_pack(&mut self, confirmation: Confirmation) -> Result<()> {
         ensure!(self.transfer.is_none(), "当前已有安装任务。");
         let Confirmation {
-            pack,
+            mut pack,
             target,
             chosen,
             ..
@@ -766,6 +834,20 @@ impl Launcher {
             target.is_none() || !self.in_use(&target_id),
             "目标实例正在启动或运行。"
         );
+        if pack.kind == Kind::Pack
+            && let Some(item) = &target
+        {
+            ensure!(
+                self.can_move_instance(item),
+                "请先关闭实例设置并结束使用该实例的任务。"
+            );
+            // 更新沿用原名称，用户此前在新建表单中留下的无效草稿不能影响差异比较。
+            pack.instance_name.clear();
+            ensure!(
+                item.path.join("pack-files.json").try_exists()?,
+                "此实例没有原始文件清单，无法安全比较。请安装为新实例。"
+            );
+        }
         let needs_java = pack.needs_java();
         ensure!(
             !needs_java || !self.settings.removing(),
@@ -782,6 +864,30 @@ impl Launcher {
             // 从处理整合包文件开始跟踪，切换到其他页面或收起面板不会中止记录。
             if pack.kind == Kind::Pack {
                 job.record_install();
+                // 仅在明确选中已有项目时转入差异确认。暂存区由比较结果持有，取消即释放。
+                if let Some(item) = target.as_ref() {
+                    let record = library::history::upgrade::identity(item)?;
+                    ensure!(pack.matches_pack(&record), "整合包来源已改变。");
+                    let workspace = tempfile::Builder::new()
+                        .prefix(".ko-upgrade-")
+                        .tempdir_in(&root)?;
+                    packs::stage_upgrade(
+                        &root,
+                        &workspace.path().join("candidate"),
+                        &pack,
+                        &chosen,
+                        &options,
+                        &|manual| hooks.send(Prompt::Manual(manual)),
+                        job,
+                    )?;
+                    let plan = library::history::upgrade::Plan::compare(
+                        &root,
+                        item.clone(),
+                        workspace,
+                        job,
+                    )?;
+                    return Ok(Completed::Compared(Box::new(plan)));
+                }
             }
             // ZIP 安装要求目标与确认时为同一个实体目录。持有目录句柄直到本轮发布或回退结束。
             let media = matches!(pack.kind, Kind::Resource | Kind::Shader);
@@ -852,6 +958,8 @@ impl Launcher {
         let instance = target.clone();
         let title = item.name.clone();
         let phase = match &change {
+            ModChange::Lock if item.locked => "解除模组版本锁",
+            ModChange::Lock => "锁定模组版本",
             ModChange::Toggle if item.enabled => "禁用模组",
             ModChange::Toggle => "启用模组",
             ModChange::Recycle => "移到回收站",
@@ -860,6 +968,7 @@ impl Launcher {
         let task = self.download_task(phase, move |job| {
             let dest = instance.target();
             match change {
+                ModChange::Lock => packs::managed::toggle_lock(&root, &dest, &item, job)?,
                 ModChange::Toggle => packs::managed::toggle(&root, &dest, &item, job)?,
                 ModChange::Recycle => packs::managed::remove(&root, &dest, &item, job)?,
                 ModChange::Update(selected) => {
@@ -1282,7 +1391,10 @@ impl Launcher {
         if !media
             && !matches!(
                 &result,
-                Ok(Completed::Preview(_) | Completed::Media(_) | Completed::Exported)
+                Ok(Completed::Preview(_)
+                    | Completed::Compared(_)
+                    | Completed::Media(_)
+                    | Completed::Exported)
             )
         {
             self.settings
@@ -1298,6 +1410,11 @@ impl Launcher {
             }
         }
         match result? {
+            Completed::Compared(plan) => {
+                if !self.closing {
+                    self.upgrade = Some(plan);
+                }
+            }
             Completed::ModChanged => {}
             Completed::Exported => {
                 // 导出不会切换当前实例或重载模组列表。
@@ -1455,6 +1572,10 @@ impl Launcher {
                         && self.login.is_none()
                         && self.transfer.is_none()
                         && self.warnings.is_empty()
+                        && self.diagnoses.is_empty()
+                        && self.history.is_none()
+                        && self.upgrade.is_none()
+                        && !self.running_open
                     {
                         self.hidden_for_games = true;
                         self.ctx.send_viewport_cmd(ViewportCommand::Visible(false));
@@ -1541,17 +1662,16 @@ impl Launcher {
                 if let Some(console) = self.consoles.get(id) {
                     console.push(&message, crashed);
                 }
-                if crashed && options.crash_console {
-                    // 崩溃日志优先于退出时收起控制台，避免自动退出将诊断一起关闭。
+                if crashed {
+                    // 主动停止和正常退出不会进入诊断。退出后命令启动前，日志仍只属于这次运行。
                     self.restore_launcher();
+                    self.diagnose_game(&play.item, status.code(), options);
+                }
+                if crashed && options.crash_console {
                     self.open_console(id);
-                } else {
-                    if options.hide_console && self.log_view.as_ref().is_some_and(|v| v.id == id) {
-                        self.log_view = None;
-                    }
-                    if crashed {
-                        self.warn(format!("{name}\n{message}，可打开实例的实时日志查看输出。"));
-                    }
+                } else if options.hide_console && self.log_view.as_ref().is_some_and(|v| v.id == id)
+                {
+                    self.log_view = None;
                 }
                 play.quit = !crashed && options.quit_launcher;
                 if !options.post_exit.trim().is_empty() {
@@ -1589,6 +1709,9 @@ impl Launcher {
             && self.transfer.is_none()
             && !self.settings.active()
             && self.warnings.is_empty()
+            && self.diagnoses.is_empty()
+            && self.history.is_none()
+            && self.upgrade.is_none()
         {
             self.ctx.send_viewport_cmd(ViewportCommand::Close);
         }

@@ -1,4 +1,5 @@
 //! 实例媒体管理。资源包、光影包和截图分别保留筛选状态，不共享文件选择器或图片任务。
+use crate::locale::tr;
 mod config;
 mod files;
 mod selection;
@@ -43,10 +44,10 @@ impl Kind {
 
     fn title(self) -> &'static str {
         match self {
-            Self::Pack(Format::Texture) => "材质包",
-            Self::Pack(_) => "资源包",
-            Self::Shaders => "光影包",
-            Self::Photo => "截图",
+            Self::Pack(Format::Texture) => tr("材质包"),
+            Self::Pack(_) => tr("资源包"),
+            Self::Shaders => tr("光影包"),
+            Self::Photo => tr("截图"),
         }
     }
 
@@ -369,7 +370,7 @@ impl Panel {
                         let message = if data.rows.is_empty() {
                             format!("还没有{}", kind.title())
                         } else {
-                            "没有匹配的文件".to_owned()
+                            tr("没有匹配的文件").to_owned()
                         };
                         placeholder(ui, body, kind.icon(), &message);
                     } else {
@@ -423,7 +424,7 @@ impl Panel {
             ui,
             centered(pos2(x, y), 34.),
             "refresh",
-            "重新扫描",
+            tr("重新扫描"),
             Tone::Tab,
             self.scan.is_none(),
         ) {
@@ -442,7 +443,7 @@ impl Panel {
                 !busy,
             ) {
                 let item = item.clone();
-                self.picker = Some(Task::start(ui.ctx(), "导入压缩包", move |job| {
+                self.picker = Some(Task::start(ui.ctx(), tr("导入压缩包"), move |job| {
                     files::Import::pick(&item, kind, job)
                 }));
             }
@@ -460,7 +461,7 @@ impl Panel {
                         slot,
                         "down",
                         c.format.name(),
-                        "选择光影加载器配置",
+                        tr("选择光影加载器配置"),
                         Tone::Plain,
                     );
                     Popup::menu(&pick).show(|ui| {
@@ -479,10 +480,10 @@ impl Panel {
                 }
             } else {
                 let slot = rect(x - 125., top.top(), 120., 34.);
-                line(ui, slot, "未检测到加载器", 13., false, AMBER, Align::Center);
+                line(ui, slot, tr("未检测到加载器"), 13., false, AMBER, Align::Center);
                 ui.interact(slot, ui.id().with("shader-status"), Sense::hover())
                     .on_hover_text(
-                        "安装 Iris、Oculus 或 OptiFine 并启动一次游戏后，可在此切换光影包。",
+                        tr("安装 Iris、Oculus 或 OptiFine 并启动一次游戏后，可在此切换光影包。"),
                     );
             }
             x -= 127.;
@@ -579,7 +580,7 @@ impl Panel {
         }
         body.min.y += 40.;
         if ids.is_empty() {
-            placeholder(ui, body, kind.icon(), "没有匹配的文件");
+            placeholder(ui, body, kind.icon(), tr("没有匹配的文件"));
             return Ok(self.selection.confirmation(ui, busy));
         }
         let enabled = ids
@@ -607,15 +608,15 @@ impl Panel {
                     self.selection.row(ui, label, ids, p, entry);
                     let switch = rect(label.right(), row.top(), 48., row.height());
                     let tip = if busy {
-                        "请先退出游戏"
+                        tr("请先退出游戏")
                     } else if entry.error {
                         &entry.note
                     } else if active {
-                        "停用"
+                        tr("停用")
                     } else if config.is_none() {
-                        "当前没有可用配置"
+                        tr("当前没有可用配置")
                     } else {
-                        "启用"
+                        tr("启用")
                     };
                     let detail = format!("{}   ·   {}", entry.size(), entry.note);
                     let response = if writable {
@@ -675,18 +676,18 @@ impl Panel {
                         && config.is_some_and(Config::multiple)
                         && self.query.trim().is_empty()
                     {
-                        if tool(143., "up", "提高优先级", !busy && p > 0) {
+                        if tool(143., "up", tr("提高优先级"), !busy && p > 0) {
                             action = Some((i, Some(ids[p - 1])));
                         }
-                        if tool(113., "down", "降低优先级", !busy && p + 1 < enabled) {
+                        if tool(113., "down", tr("降低优先级"), !busy && p + 1 < enabled) {
                             action = Some((i, Some(ids[p + 1])));
                         }
                     }
                     if entry.stamp.folder {
-                        if tool(78., "folder", "查看包目录", true) {
+                        if tool(78., "folder", tr("查看包目录"), true) {
                             action = Some((i, Some(i)));
                         }
-                    } else if tool(78., "download", "另存压缩包", self.export.is_none()) {
+                    } else if tool(78., "download", tr("另存压缩包"), self.export.is_none()) {
                         self.save_as(ui, item, kind, entry);
                     }
                     // 其他光影加载器也可能引用这一项，不能仅凭当前开关判断是否可删除。
@@ -695,9 +696,9 @@ impl Panel {
                         32.,
                         "trash",
                         if in_use {
-                            "请先在对应配置中停用"
+                            tr("请先在对应配置中停用")
                         } else {
-                            "移到回收站"
+                            tr("移到回收站")
                         },
                         !busy && !in_use && data.problem.is_none(),
                     ) {
@@ -859,7 +860,7 @@ impl Panel {
             centered(pos2(top.left() + 16., y), 32.),
             "grid",
             "",
-            "返回截图列表  Esc",
+            tr("返回截图列表  Esc"),
             Tone::Tab,
         )
         .clicked()
@@ -881,7 +882,7 @@ impl Panel {
             ui,
             centered(pos2(top.right() - 126., y), 32.),
             "open",
-            "使用系统应用打开",
+            tr("使用系统应用打开"),
             Tone::Tab,
             true,
         ) {
@@ -892,7 +893,7 @@ impl Panel {
             ui,
             centered(pos2(top.right() - 90., y), 32.),
             "copy",
-            "复制原图",
+            tr("复制原图"),
             Tone::Tab,
             preview.texture.is_some() && self.clipboard.is_none(),
         ) {
@@ -900,7 +901,7 @@ impl Panel {
             let ctx = ui.ctx().clone();
             let item = item.clone();
             let entry = current.clone();
-            self.clipboard = Some(Task::start(ui.ctx(), "复制原图", move |job| {
+            self.clipboard = Some(Task::start(ui.ctx(), tr("复制原图"), move |job| {
                 let (image, _) = files::picture(&item, Kind::Photo, &entry, None, job)?;
                 job.check()?;
                 ctx.copy_image(image);
@@ -911,7 +912,7 @@ impl Panel {
             ui,
             centered(pos2(top.right() - 54., y), 32.),
             "download",
-            "另存图片",
+            tr("另存图片"),
             Tone::Tab,
             self.export.is_none(),
         );
@@ -919,7 +920,7 @@ impl Panel {
             ui,
             centered(pos2(top.right() - 18., y), 32.),
             "trash",
-            "移到回收站",
+            tr("移到回收站"),
             Tone::Tab,
             !busy,
         ) {
@@ -962,7 +963,7 @@ impl Panel {
             ui,
             centered(bottom.left_center() + vec2(17., 0.), 32.),
             "back",
-            "上一张",
+            tr("上一张"),
             Tone::Tab,
             pos > 0,
         ) || prev)
@@ -974,7 +975,7 @@ impl Panel {
             ui,
             centered(bottom.right_center() - vec2(17., 0.), 32.),
             "forward",
-            "下一张",
+            tr("下一张"),
             Tone::Tab,
             pos + 1 < ids.len(),
         ) || next)
@@ -988,7 +989,7 @@ impl Panel {
     fn save_as(&mut self, ui: &Ui, item: &Instance, kind: Kind, row: &Entry) {
         let item = item.clone();
         let entry = row.clone();
-        self.export = Some(Task::start(ui.ctx(), "另存为", move |job| {
+        self.export = Some(Task::start(ui.ctx(), tr("另存为"), move |job| {
             files::export(&item, kind, &entry, job)
         }));
     }
@@ -1005,14 +1006,14 @@ impl Panel {
             ui.add_space(8.);
             ui.label(&row.name);
             if row.stamp.folder {
-                ui.colored_label(AMBER, "该文件夹及其所有内容都将一起移动。");
+                ui.colored_label(AMBER, tr("该文件夹及其所有内容都将一起移动。"));
             }
             ui.add_space(12.);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 yes = ui
-                    .add_enabled(!busy, Button::new("移到回收站").fill(ERROR))
+                    .add_enabled(!busy, Button::new(tr("移到回收站")).fill(ERROR))
                     .clicked();
-                cancel = ui.button("取消").clicked();
+                cancel = ui.button(tr("取消")).clicked();
             });
         });
         if yes && !busy {

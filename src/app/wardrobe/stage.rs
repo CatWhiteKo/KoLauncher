@@ -1,4 +1,5 @@
 //! 山谷试衣台。背景、地台和交互控件不参与角色旋转，脚下投影随视角和缩放移动。
+use crate::locale::tr;
 use super::*;
 use model::Pace;
 
@@ -104,20 +105,20 @@ impl Stage {
         let walking = self.pace == Pace::Walk;
         let running = self.pace == Pace::Run;
         for (index, (key, tip, on)) in [
-            ("walk", if walking { "站立" } else { "行走" }, walking),
-            ("run", if running { "站立" } else { "跑步" }, running),
+            ("walk", if walking { tr("站立") } else { tr("行走") }, walking),
+            ("run", if running { tr("站立") } else { tr("跑步") }, running),
             (
                 if self.paused { "play" } else { "pause" },
                 if self.paused {
-                    "继续动作"
+                    tr("继续动作")
                 } else {
-                    "暂停动作"
+                    tr("暂停动作")
                 },
                 false,
             ),
-            ("turn", "查看正面或背面", false),
-            ("focus", "复位视角 · 拖动旋转，滚轮缩放，右键平移", false),
-            ("mountain", "切换山谷或纯色背景", !self.plain),
+            ("turn", tr("查看正面或背面"), false),
+            ("focus", tr("复位视角 · 拖动旋转，滚轮缩放，右键平移"), false),
+            ("mountain", tr("切换山谷或纯色背景"), !self.plain),
         ]
         .into_iter()
         .enumerate()

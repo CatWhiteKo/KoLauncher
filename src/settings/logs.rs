@@ -1,4 +1,5 @@
 //! 磁盘日志只在本机读取。目录枚举与解压在后台完成，预览和复制共用游戏控制台的脱敏规则。
+use crate::locale::tr;
 use super::widgets;
 use crate::{
     design::{
@@ -215,7 +216,7 @@ impl Archive {
         if self.files.is_empty() || self.folder.is_some() {
             menu.disable();
         }
-        let button = btn(&menu, pick, "", "", "选择日志文件", Tone::Plain);
+        let button = btn(&menu, pick, "", "", tr("选择日志文件"), Tone::Plain);
         glyph(
             ui,
             "down",
@@ -224,9 +225,9 @@ impl Archive {
         );
         let selected = self.files.get(self.chosen);
         let caption = if self.folder.is_some() {
-            "读取日志目录…"
+            tr("读取日志目录…")
         } else {
-            selected.map_or("暂无日志文件", |f| f.label.as_str())
+            selected.map_or(tr("暂无日志文件"), |f| f.label.as_str())
         };
         widgets::path_line(
             ui,
@@ -264,7 +265,7 @@ impl Archive {
             ui,
             rect(right - 78., y, 35., 36.),
             "folder",
-            "打开所选日志的目录",
+            tr("打开所选日志的目录"),
             Tone::Plain,
             !self.files.is_empty(),
         ) {
@@ -280,7 +281,7 @@ impl Archive {
             rect(right - 36., y, 36., 36.),
             "refresh",
             "",
-            "刷新日志文件",
+            tr("刷新日志文件"),
             Tone::Plain,
         )
         .clicked()
@@ -293,15 +294,15 @@ impl Archive {
             rect(x, y, area.width() - 175., 34.),
             "history-filter",
             &mut self.filter,
-            "搜索当前日志",
+            tr("搜索当前日志"),
         )
         .changed();
         if btn(
             ui,
             rect(right - 166., y, 121., 34.),
             "notice",
-            "警告和错误",
-            "仅查看警告和错误",
+            tr("警告和错误"),
+            tr("仅查看警告和错误"),
             if self.problems {
                 Tone::Active
             } else {
@@ -329,7 +330,7 @@ impl Archive {
             ui,
             rect(right - 36., y, 36., 34.),
             "copy",
-            "复制筛选后的日志",
+            tr("复制筛选后的日志"),
             Tone::Plain,
             !filtered.is_empty(),
         ) {
@@ -346,13 +347,13 @@ impl Archive {
         let mut pane = widgets::pane(ui, text_area.shrink(10.), "archive-preview");
         if filtered.is_empty() {
             let hint = if self.read.is_some() || self.folder.is_some() {
-                "正在读取…"
+                tr("正在读取…")
             } else if self.files.is_empty() {
-                "此实例还没有游戏日志或崩溃报告"
+                tr("此实例还没有游戏日志或崩溃报告")
             } else if self.lines.is_empty() {
-                "暂无可预览的内容"
+                tr("暂无可预览的内容")
             } else {
-                "没有匹配的日志"
+                tr("没有匹配的日志")
             };
             pane.centered_and_justified(|ui| ui.colored_label(MUTED, hint));
         } else {

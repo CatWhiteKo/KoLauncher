@@ -1,4 +1,5 @@
 //! 选择模组加载器。弹窗固定用户点选的游戏版本，只有点到明确的安装项才创建下载任务。
+use crate::locale::tr;
 use super::*;
 use crate::game::{LoaderSelection, LoaderVersion, ModLoader};
 use home::loader_title;
@@ -131,7 +132,7 @@ impl Picker {
                 rect(x, y, 36., 36.),
                 "back",
                 "",
-                "返回加载器列表",
+                tr("返回加载器列表"),
                 Tone::Tab,
             )
             .clicked()
@@ -147,7 +148,7 @@ impl Picker {
             );
             (loader_title(kind.id()), 80.)
         } else {
-            ("创建实例", 4.)
+            (tr("创建实例"), 4.)
         };
         line(
             ui,
@@ -169,7 +170,7 @@ impl Picker {
             rect(head.right() - 34., y + 2., 34., 34.),
             "close",
             "",
-            "取消安装",
+            tr("取消安装"),
             Tone::Tab,
         )
         .clicked()
@@ -186,10 +187,10 @@ impl Picker {
 
         // 每行只选择一种安装方式，固定位置的安装按钮统一提交名称与版本。
         let (_, first) = ui.allocate_space(vec2(w, 48.));
-        let vanilla = hit(ui, first, "vanilla", "不安装模组加载器");
+        let vanilla = hit(ui, first, "vanilla", tr("不安装模组加载器"));
         let plain = self.selected.is_none();
         let active = vanilla.hovered() || vanilla.has_focus() || plain;
-        paint_row(ui, first, "world", "纯原版", active, true);
+        paint_row(ui, first, "world", tr("纯原版"), active, true);
         select_icon(ui, first, plain);
         // 先绘制所有行再处理点击，防止选择瞬间弹窗只剩已经绘制的几行。
         let mut pending = vanilla.clicked().then_some(Action::Select(None));
@@ -229,7 +230,7 @@ impl Picker {
             controls.disable();
         }
         let label = self.selected.as_ref().map_or_else(
-            || "安装原版".to_owned(),
+            || tr("安装原版").to_owned(),
             |l| format!("安装 {}", loader_title(l.kind.id())),
         );
         // 同一帧内若刚好进行了键盘选择，优先应用选择，避免提交前一个版本。
@@ -264,7 +265,7 @@ impl Picker {
             .filter(|item| needle.is_empty() || item.version.to_ascii_lowercase().contains(&needle))
             .collect();
         if items.is_empty() {
-            line(ui, list, "没有匹配的版本", 15., false, MUTED, Align::Center);
+            line(ui, list, tr("没有匹配的版本"), 15., false, MUTED, Align::Center);
             return None;
         }
         let blocked = game::installer_needs_java(&self.mc, channel.kind.id()) && removing;
@@ -288,7 +289,7 @@ impl Picker {
                 let area = row.shrink2(vec2(0., 2.));
                 let response = if blocked {
                     ui.interact(area, ui.id().with(&build.version), Sense::hover())
-                        .on_hover_text("正在移除 Java，请稍后再试")
+                        .on_hover_text(tr("正在移除 Java，请稍后再试"))
                 } else {
                     hit(ui, area, &build.version, &label)
                 };
@@ -313,9 +314,9 @@ impl Picker {
                         ui,
                         rect(area.right() - 121., area.top(), 65., area.height()),
                         if build.recommended {
-                            "推荐"
+                            tr("推荐")
                         } else {
-                            "预览版"
+                            tr("预览版")
                         },
                         13.,
                         true,
@@ -433,16 +434,16 @@ impl Channel {
             );
             let hover = response.hovered() || response.has_focus();
             paint_row(ui, row, logo, title, hover, true);
-            line(ui, message, "获取失败", 14., false, ERROR, Align::Max);
+            line(ui, message, tr("获取失败"), 14., false, ERROR, Align::Max);
             glyph(ui, "refresh", right, if hover { AMBER } else { TEXT });
             return response.clicked().then_some(Action::Retry(index));
         }
         if self.builds.is_empty() || blocked {
             paint_row(ui, row, logo, title, false, false);
             let caption = if self.builds.is_empty() {
-                "暂无兼容版本"
+                tr("暂无兼容版本")
             } else {
-                "正在移除 Java"
+                tr("正在移除 Java")
             };
             line(ui, message, caption, 14., false, MUTED, Align::Max);
             return None;
@@ -453,7 +454,7 @@ impl Channel {
             .or_else(|| self.builds.iter().find(|build| build.recommended));
         let Some(build) = recommended else {
             // 只有预览版或官方未标注稳定版时不做静默选择，必须先进入版本列表确认具体构建。
-            let response = hit(ui, row, ("browse-loader", key), "选择加载器版本");
+            let response = hit(ui, row, ("browse-loader", key), tr("选择加载器版本"));
             let active = response.hovered() || response.has_focus();
             paint_row(ui, row, logo, title, active, true);
             let previews = self.builds.iter().all(|item| item.preview);
@@ -461,9 +462,9 @@ impl Channel {
                 ui,
                 message,
                 if previews {
-                    "仅预览版"
+                    tr("仅预览版")
                 } else {
-                    "选择版本"
+                    tr("选择版本")
                 },
                 14.,
                 false,
@@ -510,11 +511,11 @@ impl Channel {
                 selector.height(),
             ),
             if build.recommended {
-                "推荐"
+                tr("推荐")
             } else if build.preview {
-                "预览"
+                tr("预览")
             } else {
-                "指定"
+                tr("指定")
             },
             13.,
             true,
@@ -612,7 +613,7 @@ impl Picker {
         line(
             ui,
             rect(x, y, 432., 38.),
-            "选择模组加载器",
+            tr("选择模组加载器"),
             20.,
             true,
             TEXT,
@@ -629,7 +630,7 @@ impl Picker {
                     ui,
                     row,
                     ("filter", kind.id()),
-                    channel.error.as_deref().unwrap_or("浏览兼容模组"),
+                    channel.error.as_deref().unwrap_or(tr("浏览兼容模组")),
                 )
             });
             let active = response
@@ -657,9 +658,9 @@ impl Picker {
                 glyph(ui, "forward", end, MINT);
             } else {
                 let label = if retry {
-                    "重试"
+                    tr("重试")
                 } else {
-                    "暂无兼容版本"
+                    tr("暂无兼容版本")
                 };
                 line(
                     ui,

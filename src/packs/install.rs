@@ -1446,6 +1446,7 @@ pub(crate) fn update(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     root: &Path,
+    upgrade: Option<&Path>,
     preview: &super::Preview,
     selected: &[u64],
     vanilla: Option<&Value>,
@@ -1517,6 +1518,16 @@ pub(super) fn run(
             && instance.extra_lite.as_deref() == preview.extra_lite(),
         "整合包组件与确认时不一致。"
     );
+    // 仅在线整合包记录作者文件摘要。比较版本时不从玩家当前目录反推原始内容。
+    if !plan.project.is_empty() {
+        crate::library::history::upgrade::record(&stage, job)?;
+    }
+    // 更新候选只移动到调用方的临时工作区，等待差异确认，不发布到实例列表。
+    if let Some(destination) = upgrade {
+        job.check()?;
+        io::move_directory(&stage, destination)?;
+        return Ok(destination.to_owned());
+    }
     // 整合包与原版共用按名称发布和同名避让规则。
     files::check_dir(&parent)?;
     job.progress("发布整合包实例", 0, 0);

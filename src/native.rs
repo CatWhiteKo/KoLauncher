@@ -2,6 +2,8 @@
 //! 游戏进程、后台任务与关闭前的保存流程仍由 Launcher 统一管理。
 pub(crate) mod explorer;
 mod painter;
+mod tray;
+pub(crate) use tray::wake;
 pub(crate) mod video;
 
 use crate::{app::Launcher, design, library::Library};
@@ -23,7 +25,7 @@ use winit::{
 const FRAME_TIME: Duration = Duration::from_nanos(1_000_000_000 / 60);
 
 pub(crate) fn run(library: Library, icon: IconData, profile: Option<Instant>) -> Result<()> {
-    let event_loop = EventLoop::<Instant>::with_user_event().build()?;
+    let event_loop = EventLoop::<Event>::with_user_event().build()?;
     let ctx = Context::default();
     ctx.set_embed_viewports(true);
     design::configure(&ctx);
@@ -37,10 +39,14 @@ pub(crate) fn run(library: Library, icon: IconData, profile: Option<Instant>) ->
             && let Some(time) = Instant::now().checked_add(info.delay)
         {
             // 退出后任务仍可能完成，此时原生消息队列已销毁，不再需要其绘制结果。
-            let _ = proxy.lock().expect("重绘队列锁异常").send_event(time);
+            let _ = proxy
+                .lock()
+                .expect("重绘队列锁异常")
+                .send_event(Event::Repaint(time));
         }
     });
     let mut desktop = Desktop {
+        proxy: event_loop.create_proxy(),
         app: Launcher::new(ctx.clone(), library, profile),
         ctx,
         icon: Some(icon),
@@ -53,7 +59,17 @@ pub(crate) fn run(library: Library, icon: IconData, profile: Option<Instant>) ->
     desktop.error.map_or(Ok(()), Err)
 }
 
+// 原生回调只投递命令，避免在 Shell 菜单的嵌套消息循环中重入 egui。
+enum Event {
+    Repaint(Instant),
+    Show,
+    Hide,
+    Quit,
+    TaskbarCreated,
+}
+
 struct Desktop {
+    proxy: winit::event_loop::EventLoopProxy<Event>,
     app: Launcher,
     ctx: Context,
     icon: Option<IconData>,
@@ -67,6 +83,9 @@ struct Desktop {
 struct View {
     // Rust 按字段顺序释放资源。播放器必须在父窗口和它的 STA 消息环境之前关闭。
     video: video::Host,
+    // 先撤下通知图标及窗口子类，最后由 winit 销毁 HWND。
+    tray: Option<tray::Tray>,
+    fallback_minimized: bool,
     window: Window,
     input: State,
     painter: painter::Painter,
@@ -118,6 +137,8 @@ impl View {
         );
         Ok(Self {
             video: video::Host::default(),
+            tray: None,
+            fallback_minimized: false,
             window,
             input,
             painter: painter::Painter::default(),
@@ -164,7 +185,7 @@ impl View {
         // 系统输入法候选框、复制文字/图片、浏览器跳转和鼠标样式沿用 egui-winit。
         self.input
             .handle_platform_output(&self.window, output.platform_output);
-        let root = output
+        let mut root = output
             .viewport_output
             .remove(&ViewportId::ROOT)
             .context("主窗口缺少视口信息。")?;
@@ -180,6 +201,23 @@ impl View {
             .viewports
             .entry(ViewportId::ROOT)
             .or_default();
+        // Explorer 不可用时保留任务栏入口。只自动还原为游戏隐藏而最小化的窗口。
+        for command in &mut root.commands {
+            match command {
+                ViewportCommand::Visible(false)
+                    if !self.tray.as_ref().is_some_and(tray::Tray::available) =>
+                {
+                    self.fallback_minimized = true;
+                    *command = ViewportCommand::Minimized(true);
+                }
+                ViewportCommand::Visible(true) if self.fallback_minimized => {
+                    self.fallback_minimized = false;
+                    self.window.set_visible(true);
+                    *command = ViewportCommand::Minimized(false);
+                }
+                _ => {}
+            }
+        }
         egui_winit::process_viewport_commands(
             ctx,
             viewport,
@@ -264,14 +302,18 @@ impl Desktop {
     }
 }
 
-impl ApplicationHandler<Instant> for Desktop {
+impl ApplicationHandler<Event> for Desktop {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         // Windows 初次进入消息循环后建立唯一窗口，后续恢复事件无需重建应用状态。
         let Some(icon) = self.icon.take() else {
             return;
         };
         match View::create(events, &self.ctx, icon) {
-            Ok(view) => {
+            Ok(mut view) => {
+                match tray::Tray::attach(&view.window, &self.app.lib.root, self.proxy.clone()) {
+                    Ok(tray) => view.tray = Some(tray),
+                    Err(error) => eprintln!("无法注册托盘，已保留任务栏入口，{error:#}"),
+                }
                 view.window.set_visible(true);
                 self.view = Some(view);
                 self.redraw(events);
@@ -316,8 +358,41 @@ impl ApplicationHandler<Instant> for Desktop {
         }
     }
 
-    fn user_event(&mut self, _: &ActiveEventLoop, time: Instant) {
-        self.schedule(time);
+    fn user_event(&mut self, _: &ActiveEventLoop, event: Event) {
+        if let Event::Repaint(time) = event {
+            self.schedule(time);
+            return;
+        }
+        let Some(view) = &mut self.view else { return };
+        match event {
+            Event::TaskbarCreated => {
+                // 资源管理器重启会清除图标，重建失败时主动让隐藏窗口重新出现在任务栏。
+                if let Some(tray) = &mut view.tray {
+                    tray.register();
+                    if !tray.available() && view.window.is_visible() == Some(false) {
+                        view.window.set_visible(true);
+                    }
+                }
+            }
+            Event::Show | Event::Quit => {
+                view.fallback_minimized = false;
+                view.window.set_visible(true);
+                if view.window.is_minimized() == Some(true) {
+                    view.window.set_minimized(false);
+                }
+                view.window.focus_window();
+                view.painter.invalidate();
+                if matches!(event, Event::Quit) {
+                    // 退出同样检查游戏、传输和设置写入，不能直接终止进程。
+                    view.close_request();
+                }
+            }
+            Event::Hide if view.tray.as_ref().is_some_and(tray::Tray::available) => {
+                view.window.set_visible(false)
+            }
+            _ => {}
+        }
+        self.schedule(Instant::now());
     }
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {

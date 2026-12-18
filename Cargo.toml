@@ -31,6 +31,8 @@ regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots", "gzip", "system-proxy", "http2"] }
 resvg = { version = "0.45", default-features = false }
 rfd = "0.16"
+# 使用依赖树中已有的 Ed25519 实现验证更新清单，启动器只持有发布公钥。
+ring = "0.17.14"
 # Fabric 和 Quilt 的构建按语义版本比较，不能按字符串顺序排列 beta.9 和 beta.10。
 semver = "1"
 serde = { version = "1", features = ["derive"] }
@@ -75,7 +77,7 @@ winreg = "0.56"
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 egui-winit = { version = "0.33.3", default-features = false, features = ["clipboard", "links"] }
 # RtlGetVersion 提供内核构建号，用于清单中的 os.version 和 os.versionRange。
-windows-sys = { version = "0.61", features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Memory", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_WindowsProgramming", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Memory", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_WindowsProgramming", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_LibraryLoader"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

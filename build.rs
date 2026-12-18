@@ -2,6 +2,18 @@
 use std::env;
 
 fn main() {
+    // 发布公钥只能由构建环境指定，绝不接受下载目录中的密钥。开发版允许留空并禁用验签。
+    println!("cargo:rerun-if-env-changed=KO_UPDATE_PUBLIC_KEY");
+    let public = env::var("KO_UPDATE_PUBLIC_KEY").unwrap_or_default();
+    assert!(
+        public.is_empty()
+            || (public.len() == 64
+                && public.bytes().all(|b| b.is_ascii_hexdigit())
+                && public.bytes().any(|b| b != b'0')),
+        "KO_UPDATE_PUBLIC_KEY 必须是 32 字节 Ed25519 公钥的十六进制表示"
+    );
+    println!("cargo:rustc-env=KO_UPDATE_PUBLIC_KEY={public}");
+
     // 应用标识或构建脚本发生变化时，通知 Cargo 重新校验并生成编译环境变量。
     println!("cargo:rerun-if-env-changed=KO_CLIENT_ID");
     println!("cargo:rerun-if-changed=build.rs");

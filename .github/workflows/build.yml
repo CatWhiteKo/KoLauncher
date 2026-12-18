@@ -5,6 +5,15 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+  # 只有发布工作流显式传入 package 才会运行归档步骤，普通手动检查也不打包。
+  workflow_call:
+    inputs:
+      package:
+        type: boolean
+        required: true
+      public_key:
+        type: string
+        required: true
 
 # 编译只需读取源码，不需要发布版本或写入仓库的权限。
 permissions:
@@ -12,14 +21,18 @@ permissions:
 
 # 同一分支或拉取请求连续更新时，只保留最新检查。手动运行与自动检查互不取消。
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: native-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ !inputs.package }}
 
 jobs:
   build:
     name: ${{ matrix.platform }} Release
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
+    env:
+      # 手动发布时固定为预检过的同一公钥。所有构建任务均无法访问签名私钥。
+      KO_UPDATE_PUBLIC_KEY: ${{ inputs.public_key || vars.KO_UPDATE_PUBLIC_KEY }}
+      KO_CLIENT_ID: ${{ vars.KO_CLIENT_ID }}
     strategy:
       # 一个系统编译失败时，其他系统继续执行，便于一次确认所有受影响的平台。
       fail-fast: false
@@ -82,8 +95,6 @@ jobs:
 
       # 复用本机的 CMake 入口，由项目执行 cargo build --release --locked，验证最终链接。
       - name: 编译并链接启动器
-        env:
-          KO_CLIENT_ID: ${{ vars.KO_CLIENT_ID }}
         run: |
           cmake -S . -B build-ci -G Ninja -DCMAKE_BUILD_TYPE=Release -DKO_CLIENT_ID="$KO_CLIENT_ID"
           cmake --build build-ci --parallel
@@ -104,3 +115,42 @@ jobs:
             otool -hv "$program" | grep -w EXECUTE
             otool -L "$program"
           fi
+
+      # 各平台使用同一版 Python 读取清单。只在原生构建和文件核验都通过后执行。
+      - name: 准备打包工具
+        if: inputs.package
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: 收集许可并在原生平台归档 Linux 和 macOS
+        if: inputs.package
+        run: |
+          export KO_NOTICES=build-ci/THIRD_PARTY_NOTICES.txt
+          python packaging/notices.py "$KO_NOTICES"
+          case "$RUNNER_OS" in
+            Linux)   bash packaging/linux.sh build-ci ;;
+            macOS)   bash packaging/macos.sh build-ci ;;
+          esac
+
+      # Windows 在隔离的签名任务中归档。此处只传递可核验的构建结果，绝不传入签名凭据。
+      - name: 将 Windows 程序与许可交给签名任务
+        if: inputs.package && runner.os == 'Windows'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-signing-input
+          path: |
+            build-ci/kolauncher.exe
+            build-ci/THIRD_PARTY_NOTICES.txt
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: 将本平台的归档交给独立签名任务
+        if: inputs.package && runner.os != 'Windows'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: portable-${{ matrix.platform }}
+          path: dist/KoLauncher-*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3

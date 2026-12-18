@@ -1,0 +1,403 @@
+//! 只分析当前游戏进程已脱敏的缓冲区，不读取其他实例的日志，也不上传或额外保存崩溃信息。
+use super::*;
+use crate::{
+    locale::{english, tr},
+    settings::Page as SettingsPage,
+};
+
+// 只保留规则类型、实例身份、退出状态和命中行号。日志本身继续由原有的有界控制台管理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Cause {
+    Heap,
+    Reservation,
+    NativeMemory,
+    Java,
+    Jvm,
+    Dependency,
+    Conflict,
+    Mixin,
+    Driver,
+    Glfw,
+    Files,
+    Disk,
+    Unknown,
+}
+
+pub(super) struct Report {
+    item: Instance,
+    status: String,
+    cause: Cause,
+    evidence: Option<u64>,
+    // 只在确实使用了外部库时记住当时的选项，应用修复前与当前值再次核对。
+    custom_glfw: Option<crate::global::NativeLib>,
+}
+
+// 由具体错误签名判断问题，不能把普通的 Java 版本信息、模组清单或 GLFW 文件名误判为异常。
+// 最近的明确错误优先。通用加载失败和类缺失只在缺少更具体线索时才使用。
+fn classify(
+    lines: impl Iterator<Item = (u64, bool, std::sync::Arc<str>)> + DoubleEndedIterator,
+) -> (Cause, Option<u64>) {
+    let mut secondary = None;
+    for (number, _, text) in lines.rev() {
+        let line = text.to_ascii_lowercase();
+        let has = |terms: &[&str]| terms.iter().any(|s| line.contains(s));
+        let cause = if has(&[
+            "java.lang.outofmemoryerror: java heap space",
+            "outofmemoryerror: gc overhead limit exceeded",
+            "outofmemoryerror: requested array size exceeds vm limit",
+        ]) {
+            Cause::Heap
+        } else if has(&[
+            "could not reserve enough space for",
+            "invalid maximum heap size",
+            "invalid initial heap size",
+        ]) {
+            Cause::Reservation
+        } else if has(&[
+            "native memory allocation (malloc) failed",
+            "unable to create native thread",
+            "outofmemoryerror: direct buffer memory",
+            "outofmemoryerror: metaspace",
+        ]) {
+            Cause::NativeMemory
+        } else if has(&[
+            "unsupportedclassversionerror",
+            "compiled by a more recent version of the java runtime",
+            "unsupported major.minor version",
+        ]) {
+            Cause::Java
+        } else if has(&[
+            "unrecognized vm option",
+            "unrecognized option:",
+            "improperly specified vm option",
+        ]) {
+            Cause::Jvm
+        } else if has(&[
+            "duplicate mods found",
+            "duplicatemodsexception",
+            "duplicate mod id",
+            "found duplicate mods",
+            "incompatible mod set!",
+            "incompatible mods found!",
+        ]) {
+            Cause::Conflict
+        } else if has(&[
+            "missing mandatory dependencies",
+            "missing or unsupported mandatory dependencies",
+            "requires a version of",
+            "missing dependency:",
+            "missing required mod",
+        ]) || (line.contains("requires") && line.contains("which is missing"))
+        {
+            Cause::Dependency
+        } else if has(&[
+            "glfw error 65542",
+            "glfw error 65543",
+            "driver does not appear to support opengl",
+            "pixel format not accelerated",
+        ]) {
+            Cause::Driver
+        } else if has(&[
+            "failed to load library: glfw",
+            "failed to load library: libglfw",
+            "could not load glfw",
+            "指定的 glfw 库文件无效",
+        ]) || (line.contains("unsatisfiedlinkerror") && line.contains("glfw"))
+        {
+            Cause::Glfw
+        } else if has(&[
+            "no space left on device",
+            "there is not enough space on the disk",
+            "磁盘空间不足",
+        ]) {
+            Cause::Disk
+        } else if has(&[
+            "could not find or load main class net.minecraft.client.main.main",
+            "classnotfoundexception: net.minecraft.client.main.main",
+            "invalid or corrupt jarfile",
+        ]) {
+            Cause::Files
+        } else {
+            if has(&[
+                "mixin apply failed",
+                "mixintransformererror",
+                "mixin injection failed",
+                "invalidmixinexception",
+            ]) {
+                secondary.get_or_insert((Cause::Mixin, Some(number)));
+            }
+            continue;
+        };
+        return (cause, Some(number));
+    }
+    secondary.unwrap_or((Cause::Unknown, None))
+}
+
+// 与日志内容分离，按钮和提示由启动器提供，模组打印的文本不能构造网址、命令或路径。
+fn text(zh: &'static str, en: &'static str) -> &'static str {
+    if english() { en } else { zh }
+}
+impl Cause {
+    fn explanation(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Heap => (
+                text("Java 堆内存不足", "Java heap exhausted"),
+                text(
+                    "检查系统可用内存，适当调高此实例的内存分配。若同一场景反复出现，请检查最近添加的模组和资源包。",
+                    "Check available RAM and increase this instance’s allocation if possible. If it keeps happening, review recent mods and resource packs.",
+                ),
+            ),
+            Self::Reservation => (
+                text("Java 无法预留内存", "Java could not reserve memory"),
+                text(
+                    "调低此实例的内存分配或切回自动，并检查 Java 架构是否与系统匹配。",
+                    "Lower this instance’s allocation or switch to automatic. Check the Java architecture.",
+                ),
+            ),
+            Self::NativeMemory => (
+                text("Java 堆外资源不足", "JVM resource limit reached"),
+                text(
+                    "关闭占用内存较大的程序，为系统和本机库留出空间。检查线程、元空间或直接内存限制。",
+                    "Free up system memory and check thread, metaspace and direct memory limits.",
+                ),
+            ),
+            Self::Java => (
+                text(
+                    "Java 无法加载此字节码版本",
+                    "Unsupported Java class version",
+                ),
+                text(
+                    "核对实例要求的 Java 主版本。若已匹配，请检查模组是否需要更高的 Java 版本。",
+                    "Check the required Java version. A mod may have been built for a newer runtime.",
+                ),
+            ),
+            Self::Jvm => (
+                text("JVM 参数不受支持", "Unsupported JVM option"),
+                text(
+                    "核对当前 Java 支持的参数，移除最近添加的不兼容参数。",
+                    "Review custom JVM arguments and remove options unsupported by this Java runtime.",
+                ),
+            ),
+            Self::Conflict => (
+                text("模组不兼容或重复", "Incompatible or duplicate mods"),
+                text(
+                    "核对冲突和模组编号，停用重复版本。修改前请备份存档。",
+                    "Check conflicts and mod IDs, then disable duplicates. Back up your worlds before making changes.",
+                ),
+            ),
+            Self::Dependency => (
+                text("模组依赖不满足", "Unsatisfied mod dependency"),
+                text(
+                    "检查缺失或被禁用的依赖，核对 Minecraft 和加载器版本。",
+                    "Check for missing or disabled dependencies and verify Minecraft and loader versions.",
+                ),
+            ),
+            Self::Mixin => (
+                text("模组注入失败", "Mixin application failed"),
+                text(
+                    "查看日志中的 Mixin 名称，检查关联模组和加载器的版本。可逐个停用近期新增的模组排查。",
+                    "Find the mixin name in the log, verify the related mods and loader, and check recent changes one at a time.",
+                ),
+            ),
+            Self::Driver => (
+                text("无法创建 OpenGL 上下文", "OpenGL context unavailable"),
+                text(
+                    "检查显卡是否支持游戏所需的 OpenGL 版本，更新显卡驱动。使用远程桌面时请在本机重试。",
+                    "Check GPU OpenGL support and update your graphics driver. If connected remotely, try a local session.",
+                ),
+            ),
+            Self::Glfw => (
+                text("GLFW 加载失败", "Could not load GLFW"),
+                text(
+                    "在游戏设置的「微调」中检查系统 GLFW 路径和库架构，或使用游戏附带的库。",
+                    "Check the system GLFW path and architecture under Game → Tweaks, or use the bundled library.",
+                ),
+            ),
+            Self::Files => (
+                text(
+                    "游戏主类或程序包加载失败",
+                    "Game class or archive unavailable",
+                ),
+                text(
+                    "校验并修复会重新检查此版本的游戏文件。若异常来自模组，请核对它对应的版本。",
+                    "Verify and repair the game files. If the error refers to a mod, check its version.",
+                ),
+            ),
+            Self::Disk => (
+                text("可用磁盘空间不足", "Not enough disk space"),
+                text(
+                    "检查游戏目录和临时目录所在磁盘的剩余空间，腾出空间后再启动。",
+                    "Check free space on the game and temporary drives before trying again.",
+                ),
+            ),
+            Self::Unknown => (
+                text("游戏异常退出", "Game exited unexpectedly"),
+                text(
+                    "本次输出没有明确的故障特征。查看实时日志，或在实例设置的其他日志中打开崩溃报告。",
+                    "No specific cause was identified. Check the live log or open the crash report in the instance logs.",
+                ),
+            ),
+        }
+    }
+}
+
+impl Launcher {
+    pub(super) fn diagnose_game(
+        &mut self,
+        item: &Instance,
+        code: Option<i32>,
+        options: &crate::global::Global,
+    ) {
+        let lines = self
+            .consoles
+            .get(&item.id)
+            .map(game::Console::lines)
+            .unwrap_or_default();
+        let (cause, evidence) = classify(lines.into_iter());
+        let status = match code {
+            Some(code) => format!("{} {code}", text("退出码", "Exit code")),
+            None => text("进程异常终止", "Process terminated").to_owned(),
+        };
+        self.diagnoses.push_back(Report {
+            item: item.clone(),
+            status,
+            cause,
+            evidence,
+            custom_glfw: (cause == Cause::Glfw && options.glfw.enabled)
+                .then(|| options.glfw.clone()),
+        });
+        self.ctx.request_repaint();
+    }
+
+    pub(super) fn show_diagnosis(&mut self, ctx: &Context) {
+        let Some(report) = self.diagnoses.front() else {
+            return;
+        };
+        let item = &report.item;
+        let current = self.lib.instance(&item.id) == Some(item);
+        let (title, advice) = report.cause.explanation();
+        // 修复只作用于发生故障的那个实例，退出后命令结束前仍按占用处理。
+        let can_restore = report
+            .custom_glfw
+            .as_ref()
+            .is_some_and(|saved| self.lib.game_options(&item.id).glfw == *saved)
+            && !self.settings.uses_instance(&item.id);
+        let mut close = false;
+        let mut log = false;
+        let mut fix = false;
+        let action = match report.cause {
+            Cause::Heap | Cause::Reservation | Cause::NativeMemory | Cause::Jvm => {
+                Some(("memory", tr("内存与 JVM"), Some(SettingsPage::Jvm)))
+            }
+            Cause::Java => Some(("java", tr("选择 Java"), Some(SettingsPage::Java))),
+            Cause::Conflict | Cause::Dependency | Cause::Mixin => {
+                Some(("mods", tr("模组管理"), Some(SettingsPage::Mods)))
+            }
+            Cause::Glfw if can_restore => {
+                Some(("reset", text("改用游戏自带 GLFW", "Use bundled GLFW"), None))
+            }
+            Cause::Glfw => Some(("gear", tr("游戏"), Some(SettingsPage::Game))),
+            Cause::Files => Some(("repair", tr("校验并修复"), None)),
+            Cause::Unknown => Some(("log", tr("其他日志"), Some(SettingsPage::Logs))),
+            _ => None,
+        };
+        let dialog = dialogs::modal("game-diagnosis").show(ctx, |ui| {
+            ui.set_width(484.);
+            dialogs::heading(ui, "notice", title, AMBER);
+            let info = format!("{}   ·   {}", item.label(), report.status);
+            ui.add(Label::new(RichText::new(&info).color(MUTED)).truncate())
+                .on_hover_text(info);
+            ui.add_space(6.);
+            ui.add(Label::new(advice).wrap());
+            // 只展示被命中的已脱敏输出，限制高度，避免超长异常占据整个界面。
+            if current
+                && let Some(number) = report.evidence
+                && let Some(console) = self.consoles.get(&item.id)
+                && let Some((_, _, line)) = console.lines().into_iter().find(|row| row.0 == number)
+            {
+                ui.add_space(4.);
+                ScrollArea::vertical()
+                    .id_salt("evidence")
+                    .max_height(92.)
+                    .show(ui, |ui| {
+                        ui.add(
+                            Label::new(RichText::new(line.as_ref()).color(MUTED))
+                                .wrap()
+                                .selectable(true),
+                        );
+                    });
+            }
+            ui.add_space(10.);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if let Some((icon, label, page)) = action {
+                    let enabled = current
+                        && (page.is_some()
+                            || (!self.instance_busy(item)
+                                && (report.cause != Cause::Files || self.can_repair(item))));
+                    ui.add_enabled_ui(enabled, |ui| fix = button(ui, icon, label, true).clicked());
+                }
+                if current && self.consoles.contains_key(&item.id) {
+                    log = button(ui, "terminal", tr("实时日志"), action.is_none()).clicked();
+                }
+                close = button(ui, "", tr("关闭"), false).clicked();
+            });
+        });
+        if close || dialog.should_close() || log || fix {
+            let Some(report) = self.diagnoses.pop_front() else {
+                return;
+            };
+            let item = report.item;
+            if log && current {
+                self.open_console(&item.id);
+            }
+            if fix && current {
+                self.leave_transfer();
+                if let Some((_, _, Some(page))) = action {
+                    let result = self
+                        .settings
+                        .open_page(&self.ctx, &self.lib, &item.id, page);
+                    self.report(result);
+                } else if report.cause == Cause::Files && self.can_repair(&item) {
+                    self.download(GameRequest::Repair(item));
+                } else if report.cause == Cause::Glfw && can_restore && !self.instance_busy(&item) {
+                    // 保留原始路径，用户可以随时在「微调」里重新启用。全局和其他实例不受影响。
+                    let mut local = self
+                        .lib
+                        .game_overrides(&item.id)
+                        .cloned()
+                        .unwrap_or_default();
+                    local.glfw.enabled = Some(false);
+                    let result = self.lib.set_game_overrides(&item.id, &local);
+                    self.report(result);
+                }
+            }
+            ctx.request_repaint();
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn distinguishes_game_crash_causes() {
+    let console = game::Console::default();
+    console.push("Java version 21; GLFW library glfw.dll loaded", false);
+    assert_eq!(
+        classify(console.lines().into_iter()),
+        (Cause::Unknown, None)
+    );
+    console.push("java.lang.OutOfMemoryError: Java heap space", true);
+    assert_eq!(
+        classify(console.lines().into_iter()),
+        (Cause::Heap, Some(2))
+    );
+    console.push("Could not reserve enough space for object heap", true);
+    assert_eq!(
+        classify(console.lines().into_iter()),
+        (Cause::Reservation, Some(3))
+    );
+    console.push("GLFW error 65542: WGL", true);
+    assert_eq!(
+        classify(console.lines().into_iter()),
+        (Cause::Driver, Some(4))
+    );
+}

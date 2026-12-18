@@ -157,6 +157,7 @@ fn curse_versions(
 
 /// 单项检查仍提供同一项目全部较新的兼容版本，让用户自行选择发布渠道。
 pub fn check(item: &Item, target: &Target, job: &Job) -> Result<Available> {
+    ensure!(!item.locked, "此模组已锁定，请先解除版本锁。");
     lookup(item, target, None, job)
 }
 
@@ -164,7 +165,7 @@ pub fn check(item: &Item, target: &Target, job: &Job) -> Result<Available> {
 fn identify_group(chunk: &[Item], job: &Job) -> Result<Option<Value>> {
     let hashes: Vec<_> = chunk
         .iter()
-        .filter(|i| i.source.is_none())
+        .filter(|i| !i.locked && i.source.is_none())
         .map(|i| &i.sha1)
         .collect();
     if hashes.len() <= 1 {
@@ -199,6 +200,11 @@ pub fn check_many(
         let group = identify_group(chunk, job)?;
         for item in chunk {
             job.check()?;
+            if item.locked {
+                done += 1;
+                job.progress(&item.name, done, items.len());
+                continue;
+            }
             let result = lookup(item, target, group.as_ref(), job);
             if let Err(error) = &result
                 && limited(error)
@@ -366,6 +372,11 @@ fn collect_updates<'a>(
             job.check()?;
             job.progress(&format!("检查更新 · {}", item.name), checked, items.len());
             checked += 1;
+            // 锁定的本地文件不发送摘要，也不进入候选替换队列。
+            if item.locked {
+                summary.skipped += 1;
+                continue;
+            }
             // 分组没有命中或单文件查询明确未收录时正常跳过。网络错误、校验不符仍然要告知用户。
             if item.source.is_none() && group.as_ref().is_some_and(|g| g.get(&item.sha1).is_none())
             {

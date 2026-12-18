@@ -1,4 +1,5 @@
 //! 全局和实例共用同一套游戏控件。实例只保存玩家明确修改的字段，每帧从最新全局值补齐其余项。
+use crate::locale::tr;
 use super::{Dialog, widgets};
 use crate::{
     design::{
@@ -180,10 +181,10 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
         }
     }
     let sections = [
-        (Section::General, "settings", "常规"),
-        (Section::Tweaks, "repair", "微调"),
-        (Section::Commands, "terminal", "自定义命令"),
-        (Section::Environment, "variable", "环境变量"),
+        (Section::General, "settings", tr("常规")),
+        (Section::Tweaks, "repair", tr("微调")),
+        (Section::Commands, "terminal", tr("自定义命令")),
+        (Section::Environment, "variable", tr("环境变量")),
     ];
     for (i, (section, symbol, title)) in sections.into_iter().enumerate() {
         let tab = if instance {
@@ -329,28 +330,28 @@ fn inheritance_menu(ui: &Ui, area: Rect, local: &mut Overrides) -> bool {
                 area.width() - 35.,
                 area.height(),
             ),
-            "跟随全局",
+            tr("跟随全局"),
             14.,
             false,
             MINT,
             Align::Min,
         );
         ui.interact(area, ui.id().with("all-inherited"), Sense::hover())
-            .on_hover_text("直接修改任意一项，即可单独设置此实例");
+            .on_hover_text(tr("直接修改任意一项，即可单独设置此实例"));
         return false;
     }
     let response = btn(
         ui,
         area,
         "reset",
-        "独立设置",
-        "恢复此实例的游戏设置",
+        tr("独立设置"),
+        tr("恢复此实例的游戏设置"),
         Tone::Plain,
     );
     let mut reset = false;
     Popup::menu(&response).show(|ui| {
-        if ui.button("全部游戏设置恢复跟随全局")
-            .on_hover_text("仅清除此实例在四个游戏页签的独立设置，包括自定义命令和环境变量。保留游戏时长、Java 和 JVM 设置。")
+        if ui.button(tr("全部游戏设置恢复跟随全局"))
+            .on_hover_text(tr("仅清除此实例在四个游戏页签的独立设置，包括自定义命令和环境变量。保留游戏时长、Java 和 JVM 设置。"))
             .clicked() {
             *local = Overrides::default();
             reset = true;
@@ -526,7 +527,7 @@ fn general(ui: &mut Ui, value: &mut Global, mut local: Option<&mut Overrides>, h
     };
     ui.add_space(9.);
     let row = widgets::slot(ui, h);
-    group(ui, row, "screen", "游戏窗口");
+    group(ui, row, "screen", tr("游戏窗口"));
     let field = body(row);
     // 宽和高可以分别继承。为两个独立图标留出空间，数字控件仍保持原有的编辑宽度。
     let instance = local.is_some();
@@ -539,7 +540,7 @@ fn general(ui: &mut Ui, value: &mut Global, mut local: Option<&mut Overrides>, h
             field.width() - 243. - 2. * extra,
             h,
         ),
-        "窗口大小",
+        tr("窗口大小"),
         14.,
         false,
         TEXT,
@@ -551,7 +552,7 @@ fn general(ui: &mut Ui, value: &mut Global, mut local: Option<&mut Overrides>, h
         ui,
         rect(right - 225. - 2. * extra, y, 77. + extra, 28.),
         field!(value, local, width),
-        "宽度（像素）",
+        tr("宽度（像素）"),
     );
     glyph(
         ui,
@@ -563,7 +564,7 @@ fn general(ui: &mut Ui, value: &mut Global, mut local: Option<&mut Overrides>, h
         ui,
         rect(right - 116. - extra, y, 77. + extra, 28.),
         field!(value, local, height),
-        "高度（像素）",
+        tr("高度（像素）"),
     );
     line(
         ui,
@@ -587,41 +588,41 @@ fn general(ui: &mut Ui, value: &mut Global, mut local: Option<&mut Overrides>, h
     toggle(
         ui,
         "maximize",
-        "启动时最大化游戏窗口",
+        tr("启动时最大化游戏窗口"),
         field!(value, local, maximize),
         available && !cfg!(target_os = "macos"),
         if cfg!(target_os = "macos") {
-            "macOS 不支持自动最大化"
+            tr("macOS 不支持自动最大化")
         } else if cfg!(target_os = "linux") {
-            "需要 X11 或 XWayland"
+            tr("需要 X11 或 XWayland")
         } else {
-            "还原后使用上方窗口大小"
+            tr("还原后使用上方窗口大小")
         },
     );
     toggle(
         ui,
         "hide-launcher",
-        "游戏窗口出现时隐藏启动器",
+        tr("游戏窗口出现时隐藏启动器"),
         field!(value, local, hide_launcher),
         available,
         if cfg!(target_os = "linux") {
-            "需要 X11 或 XWayland"
+            tr("需要 X11 或 XWayland")
         } else {
-            "游戏结束后恢复启动器"
+            tr("游戏结束后恢复启动器")
         },
     );
     toggle(
         ui,
         "quit-launcher",
-        "游戏关闭时退出启动器",
+        tr("游戏关闭时退出启动器"),
         field!(value, local, quit_launcher),
         true,
-        "最后一个游戏正常结束并完成退出后命令后自动退出，崩溃时保留诊断",
+        tr("最后一个游戏正常结束并完成退出后命令后自动退出，崩溃时保留诊断"),
     );
     divider(ui, gap);
     let row = widgets::slot(ui, h);
-    group(ui, row, "terminal", "控制台");
-    let title = "游戏启动时显示控制台";
+    group(ui, row, "terminal", tr("控制台"));
+    let title = tr("游戏启动时显示控制台");
     field!(value, local, show_console).edit(ui, body(row), title, |ui, area, on| {
         switch(
             ui,
@@ -630,32 +631,32 @@ fn general(ui: &mut Ui, value: &mut Global, mut local: Option<&mut Overrides>, h
             title,
             on,
             true,
-            "自动打开该实例的实时日志",
+            tr("自动打开该实例的实时日志"),
         );
     });
     toggle(
         ui,
         "crash",
-        "游戏崩溃时显示控制台",
+        tr("游戏崩溃时显示控制台"),
         field!(value, local, crash_console),
         true,
-        "崩溃时优先保留诊断日志",
+        tr("崩溃时优先保留诊断日志"),
     );
     toggle(
         ui,
         "close-log",
-        "游戏退出时隐藏控制台",
+        tr("游戏退出时隐藏控制台"),
         field!(value, local, hide_console),
         true,
-        "只关闭对应实例的日志窗口",
+        tr("只关闭对应实例的日志窗口"),
     );
     divider(ui, gap);
     let row = widgets::slot(ui, h);
-    group(ui, row, "clock", "游戏时长");
+    group(ui, row, "clock", tr("游戏时长"));
     let title = if instance {
-        "显示此实例的游戏时长"
+        tr("显示此实例的游戏时长")
     } else {
-        "显示单个实例的游戏时长"
+        tr("显示单个实例的游戏时长")
     };
     field!(value, local, show_time).edit(ui, body(row), title, |ui, area, on| {
         switch(ui, area, "show-time", title, on, true, "");
@@ -664,33 +665,33 @@ fn general(ui: &mut Ui, value: &mut Global, mut local: Option<&mut Overrides>, h
         ui,
         "record",
         if instance {
-            "记录此实例的游戏时长"
+            tr("记录此实例的游戏时长")
         } else {
-            "记录每个实例的游戏时长"
+            tr("记录每个实例的游戏时长")
         },
         field!(value, local, record_time),
         true,
-        "关闭后保留已有记录，下次启动起生效",
+        tr("关闭后保留已有记录，下次启动起生效"),
     );
     toggle(
         ui,
         "total",
-        "显示所有实例的总时长",
+        tr("显示所有实例的总时长"),
         field!(value, local, show_total),
         true,
         if instance {
-            "选中此实例时，显示整个实例库的总时长"
+            tr("选中此实例时，显示整个实例库的总时长")
         } else {
-            "包含实例库中的所有实例"
+            tr("包含实例库中的所有实例")
         },
     );
     toggle(
         ui,
         "hours",
-        "始终以小时为单位显示",
+        tr("始终以小时为单位显示"),
         field!(value, local, hours_only),
         value.show_time || value.show_total,
-        "小时数保留两位小数",
+        tr("小时数保留两位小数"),
     );
     ui.add_space(8.);
 }
@@ -728,10 +729,10 @@ fn tweaks(
 ) {
     ui.add_space(14.);
     let row = widgets::slot(ui, 36.);
-    group(ui, row, "globe", "旧版服务");
+    group(ui, row, "globe", tr("旧版服务"));
     let mut field = row;
     field.min.x += 116.;
-    let title = "模拟旧版在线服务";
+    let title = tr("模拟旧版在线服务");
     field!(value, local, legacy_online).edit(ui, field, title, |ui, area, on| {
         switch(
             ui,
@@ -740,13 +741,13 @@ fn tweaks(
             title,
             on,
             true,
-            "只应用于使用早期在线服务的客户端",
+            tr("只应用于使用早期在线服务的客户端"),
         );
     });
     line(
         ui,
         rect(field.left() + 147., field.top(), 80., 36.),
-        "实验性",
+        tr("实验性"),
         13.,
         false,
         AMBER,
@@ -756,7 +757,7 @@ fn tweaks(
     line(
         ui,
         rect(field.left() + 10., note.top(), field.width() - 15., 25.),
-        "首次使用会下载 LegacyFix，用于旧版皮肤、披风和服务器登录。",
+        tr("首次使用会下载 LegacyFix，用于旧版皮肤、披风和服务器登录。"),
         13.,
         false,
         MUTED,
@@ -764,11 +765,11 @@ fn tweaks(
     );
     divider(ui, 30.);
     let header = widgets::slot(ui, 33.);
-    group(ui, header, "cube", "本地库");
+    group(ui, header, "cube", tr("本地库"));
     line(
         ui,
         rect(field.left() + 10., header.top(), field.width() - 10., 33.),
-        "路径留空时优先查找系统库，找不到时使用游戏附带的库",
+        tr("路径留空时优先查找系统库，找不到时使用游戏附带的库"),
         13.,
         false,
         MUTED,
@@ -787,12 +788,12 @@ fn tweaks(
         let label = kind.label();
         let library = kind.field(value);
         let mut preference = local.as_deref_mut().map(|options| kind.local(options));
-        let title = format!("使用系统 {label}");
+        let title = format!("{} {label}", tr("使用系统"));
         let row = widgets::slot(ui, 38.);
         let mut control = row;
         control.min.x += 116.;
         field!(library, preference, enabled).edit(ui, control, &title, |ui, area, on| {
-            switch(ui, area, label, &title, on, true, "关闭时使用游戏附带的库");
+            switch(ui, area, label, &title, on, true, tr("关闭时使用游戏附带的库"));
         });
         let entry = widgets::slot(ui, 42.);
         let field = rect(
@@ -825,7 +826,7 @@ fn tweaks(
         field!(library, preference, path).edit(
             ui,
             field,
-            &format!("{label} 库路径"),
+            &format!("{label} {}", tr("库路径")),
             |ui, area, path| {
                 let mut text = area;
                 text.max.x -= 46.;
@@ -839,11 +840,11 @@ fn tweaks(
                     Tone::Tab,
                     enabled && picker.is_none(),
                 ) {
-                    *picker = Some(Task::start(ui.ctx(), "选择本地库", move |job| {
+                    *picker = Some(Task::start(ui.ctx(), tr("选择本地库"), move |job| {
                         let path = rfd::FileDialog::new()
                             .set_title(format!("选择 {label} 库"))
-                            .add_filter("动态库", &[suffix])
-                            .add_filter("所有文件", &["*"])
+                            .add_filter(tr("动态库"), &[suffix])
+                            .add_filter(tr("所有文件"), &["*"])
                             .pick_file();
                         job.check()?;
                         Ok(path.map(|path| (kind, path)))
@@ -887,58 +888,58 @@ fn commands(
                 key,
                 text,
                 if overridden {
-                    "此实例不执行该命令"
+                    tr("此实例不执行该命令")
                 } else {
                     hint
                 },
                 true,
             )
-            .on_hover_text("填写程序路径和参数，含空格的路径用引号括起");
+            .on_hover_text(tr("填写程序路径和参数，含空格的路径用引号括起"));
         });
     };
     command_row(
         "pre-load",
-        "加载前命令",
-        "读取实例元数据之前运行",
+        tr("加载前命令"),
+        tr("读取实例元数据之前运行"),
         field!(value, local, pre_load),
     );
     command_row(
         "pre-launch",
-        "启动前命令",
-        "Java 和游戏文件就绪后运行",
+        tr("启动前命令"),
+        tr("Java 和游戏文件就绪后运行"),
         field!(value, local, pre_launch),
     );
     command_row(
         "wrapper",
-        "包装器命令",
-        "程序及参数后自动追加 Java 路径和游戏参数",
+        tr("包装器命令"),
+        tr("程序及参数后自动追加 Java 路径和游戏参数"),
         field!(value, local, wrapper),
     );
     command_row(
         "post-exit",
-        "退出后命令",
-        "游戏正常退出或崩溃后运行",
+        tr("退出后命令"),
+        tr("游戏正常退出或崩溃后运行"),
         field!(value, local, post_exit),
     );
     divider(ui, 24.);
     let header = widgets::slot(ui, 34.);
-    group(ui, header, "variable", "命令变量");
+    group(ui, header, "variable", tr("命令变量"));
     let info = rect(
         header.left() + 160.,
         header.top(),
         header.width() - 166.,
         34.,
     );
-    line(ui, info, "点击变量名复制", 13., false, MUTED, Align::Max);
+    line(ui, info, tr("点击变量名复制"), 13., false, MUTED, Align::Max);
     for pair in [
-        [("$INST_NAME", "实例名称"), ("$INST_ID", "实例目录名")],
+        [("$INST_NAME", tr("实例名称")), ("$INST_ID", tr("实例目录名"))],
         [
-            ("$INST_DIR", "实例绝对路径"),
-            ("$INST_MC_DIR", "游戏绝对路径"),
+            ("$INST_DIR", tr("实例绝对路径")),
+            ("$INST_MC_DIR", tr("游戏绝对路径")),
         ],
         [
-            ("$INST_JAVA", "Java 程序路径"),
-            ("$INST_JAVA_ARGS", "已脱敏的启动参数"),
+            ("$INST_JAVA", tr("Java 程序路径")),
+            ("$INST_JAVA_ARGS", tr("已脱敏的启动参数")),
         ],
     ] {
         let row = widgets::slot(ui, 32.);
@@ -950,7 +951,7 @@ fn commands(
                 half - 4.,
                 row.height(),
             );
-            let response = hit(ui, slot, name, "复制为独立命令参数");
+            let response = hit(ui, slot, name, tr("复制为独立命令参数"));
             // 复制图标只在当前行获得焦点或悬停时显示。
             if response.hovered() || response.has_focus() {
                 ui.painter().rect_filled(slot, 7, HOVER);
@@ -990,7 +991,7 @@ fn commands(
     line(
         ui,
         line_area,
-        "加载前仅提供已设的 JVM 参数，Java 路径尚未确定。包装器在游戏目录运行。",
+        tr("加载前仅提供已设的 JVM 参数，Java 路径尚未确定。包装器在游戏目录运行。"),
         13.,
         false,
         MUTED,
@@ -1000,7 +1001,7 @@ fn commands(
     let label = line(
         ui,
         work,
-        "其余命令的工作目录",
+        tr("其余命令的工作目录"),
         13.,
         false,
         MUTED,
@@ -1036,7 +1037,7 @@ fn environment(
         .map(|overrides| overrides.variable_sources(global));
     ui.add_space(18.);
     let header = widgets::slot(ui, 30.);
-    group(ui, header, "variable", "自定义变量");
+    group(ui, header, "variable", tr("自定义变量"));
     let note = rect(
         header.left() + 160.,
         header.top(),
@@ -1047,9 +1048,9 @@ fn environment(
         ui,
         note,
         if local.is_some() {
-            "停用继承的变量仅对此实例生效"
+            tr("停用继承的变量仅对此实例生效")
         } else {
-            "仅传给游戏与自定义命令，不修改系统环境"
+            tr("仅传给游戏与自定义命令，不修改系统环境")
         },
         13.,
         false,
@@ -1062,8 +1063,8 @@ fn environment(
     let span = (labels.width() - 118.) * 0.38;
     let right = left + span + 10.;
     for (offset, w, title) in [
-        (left, span, "变量名"),
-        (right, labels.right() - right - 45., "值"),
+        (left, span, tr("变量名")),
+        (right, labels.right() - right - 45., tr("值")),
     ] {
         line(
             ui,
@@ -1121,9 +1122,9 @@ fn environment(
                 &mut variable.enabled,
                 true,
                 if enabled {
-                    "停用变量"
+                    tr("停用变量")
                 } else {
-                    "启用变量"
+                    tr("启用变量")
                 },
             );
         }
@@ -1146,7 +1147,7 @@ fn environment(
                 field,
                 ("name", index.unwrap_or(new_index)),
                 &mut variable.name,
-                if blank { "添加变量" } else { "变量名" },
+                if blank { tr("添加变量") } else { tr("变量名") },
                 true,
             )
             .gained_focus()
@@ -1156,7 +1157,7 @@ fn environment(
             rect(right, y, row.right() - right - 45., 36.),
             ("value", key),
             &mut variable.value,
-            if blank { "输入变量值" } else { "" },
+            if blank { tr("输入变量值") } else { "" },
             true,
         );
         // 仅在键盘焦点刚移入时滚动到目标，用户随后仍可自由滚动检查其他行。
@@ -1217,7 +1218,7 @@ fn environment(
     line(
         ui,
         hint,
-        "变量值保存在本机配置文件中，请勿填写密码或访问令牌。",
+        tr("变量值保存在本机配置文件中，请勿填写密码或访问令牌。"),
         13.,
         false,
         MUTED,

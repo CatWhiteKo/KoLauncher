@@ -1,4 +1,5 @@
 //! 有外部影响的重置和改名、移除本地资料都需要明确确认。试穿与文件选择不执行写操作。
+use crate::locale::tr;
 use super::*;
 use crate::app::dialogs::{heading, modal};
 
@@ -41,7 +42,7 @@ impl Launcher {
             let (key, title, description, action) = match &prompt {
                 Prompt::Forget => (
                     "signout",
-                    "从本机移除账号",
+                    tr("从本机移除账号"),
                     if user.offline() {
                         format!("将移除离线角色 {}。存档与本机收藏会保留。", user.name)
                     } else {
@@ -50,25 +51,25 @@ impl Launcher {
                             user.name
                         )
                     },
-                    "移除",
+                    tr("移除"),
                 ),
                 Prompt::Reset => (
                     "reset",
-                    "恢复默认皮肤",
+                    tr("恢复默认皮肤"),
                     format!(
                         "{} 的正版皮肤将恢复为游戏默认外观。要保留当前皮肤，请先将它收藏到本机。",
                         user.name
                     ),
-                    "恢复默认",
+                    tr("恢复默认"),
                 ),
                 Prompt::Unstar(look) => (
                     "favorite",
-                    "取消收藏",
+                    tr("取消收藏"),
                     format!(
                         "将从本机衣柜移除「{}」的收藏副本。原始 PNG 和线上穿戴不受影响。",
                         look.name
                     ),
-                    "取消收藏",
+                    tr("取消收藏"),
                 ),
                 Prompt::Rename(_) => unreachable!(),
             };
@@ -77,7 +78,7 @@ impl Launcher {
             ui.add_space(7.);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 submit = button(ui, "", action, true).clicked();
-                cancel = button(ui, "", "返回", false).clicked();
+                cancel = button(ui, "", tr("返回"), false).clicked();
             });
         });
         if cancel || result.should_close() {
@@ -118,7 +119,7 @@ impl Rename {
         cancel: &mut bool,
         submit: &mut bool,
     ) {
-        heading(ui, "edit", "更改 Java 版玩家名", MINT);
+        heading(ui, "edit", tr("更改 Java 版玩家名"), MINT);
         ui.label(format!(
             "当前玩家名为 {}，改名后需等待 30 天才能再次更改。",
             user.name
@@ -126,7 +127,7 @@ impl Rename {
         let edit = ui.add_sized(
             vec2(ui.available_width(), 36.),
             TextEdit::singleline(&mut self.value)
-                .hint_text("3–16 位英文字母、数字或下划线")
+                .hint_text(tr("3–16 位英文字母、数字或下划线"))
                 .vertical_align(Align::Center)
                 .margin(Margin::symmetric(10, 6)),
         );
@@ -158,14 +159,14 @@ impl Rename {
                 format!("{} 可用。确认将正版玩家名改为此名称？", self.value),
             );
         } else if self.checking.is_some() {
-            ui.colored_label(MUTED, "正在检查玩家名…");
+            ui.colored_label(MUTED, tr("正在检查玩家名…"));
         } else if !self.value.is_empty() && !valid {
             ui.colored_label(
                 ERROR,
                 if self.value == user.name {
-                    "请输入不同的玩家名。"
+                    tr("请输入不同的玩家名。")
                 } else {
-                    "请检查长度和字符。"
+                    tr("请检查长度和字符。")
                 },
             );
         } else {
@@ -177,8 +178,8 @@ impl Rename {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_enabled_ui(ready, |ui| {
                 if verified {
-                    *submit = button(ui, "", "确认改名", true).clicked();
-                } else if (button(ui, "", "检查可用性", true).clicked() || enter)
+                    *submit = button(ui, "", tr("确认改名"), true).clicked();
+                } else if (button(ui, "", tr("检查可用性"), true).clicked() || enter)
                     && ready
                     && let Some(player) = player.cloned()
                 {
@@ -189,7 +190,7 @@ impl Rename {
                     }));
                 }
             });
-            *cancel = button(ui, "", "取消", false).clicked();
+            *cancel = button(ui, "", tr("取消"), false).clicked();
         });
     }
 }

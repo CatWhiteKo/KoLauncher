@@ -1,4 +1,5 @@
 //! 每个实例窗口都有自己的功能侧栏、列表、筛选条件和后台任务，切换主界面实例不会改变操作目标。
+use crate::locale::tr;
 use super::{Command, Dialog, Page, components, logs, media, mod_import, notes, saves, widgets};
 use crate::{
     app::{Browser, Launcher, LogView, ModList},
@@ -109,6 +110,7 @@ pub(super) fn sidebar(ui: &mut Ui, body: &mut Rect, dialog: &mut Dialog) {
         dialog.page
     };
     for (i, (page, icon, label)) in PAGES.into_iter().enumerate() {
+        let label = tr(label);
         let row = slot(i);
         let response = hit(ui, row, ("instance-section", page), "");
         let selected = page == current;
@@ -183,18 +185,18 @@ fn media_sources(
         rect(track.left() + 3. + w * i as f32, track.top() + 3., w, 32.)
     };
     let tabs = [
-        (None, "folder", "已安装", "查看本地文件"),
+        (None, "folder", tr("已安装"), tr("查看本地文件")),
         (
             Some(Source::Modrinth),
             "mountain",
             "Modrinth",
-            "从 Modrinth 直接下载并安装",
+            tr("从 Modrinth 直接下载并安装"),
         ),
         (
             Some(Source::CurseForge),
             "package",
             "CurseForge",
-            "从 CurseForge 直接下载并安装",
+            tr("从 CurseForge 直接下载并安装"),
         ),
     ];
     let selected = tools.catalog.as_ref().map(|b| b.source());
@@ -278,8 +280,8 @@ pub(super) fn header_action(
             ui,
             area,
             "download",
-            "下载模组",
-            "浏览可下载的项目",
+            tr("下载模组"),
+            tr("浏览可下载的项目"),
             Tone::Active,
         )
         .clicked()

@@ -1,4 +1,5 @@
 //! 登录表单只展示授权入口和用户短码。替换任务时旧通道失效，不能意外切换玩家。
+use crate::locale::tr;
 use super::*;
 
 /// 只记录当前会话已成功写入的短码，设备长码从未进入此模块。
@@ -94,7 +95,7 @@ impl Login {
         let repaint = ctx.clone();
         let expected = self.expected.clone();
         self.events = Some(events);
-        self.task = Some(Task::start(ctx, "登录微软", move |job| {
+        self.task = Some(Task::start(ctx, tr("登录微软"), move |job| {
             account::authenticate(
                 method,
                 expected,
@@ -212,7 +213,7 @@ impl Launcher {
                 rect(split + 16., panel.top() + 14., 34., 34.),
                 "back",
                 "",
-                "返回启动器",
+                tr("返回启动器"),
                 Tone::Tab,
             )
             .clicked()
@@ -228,11 +229,11 @@ impl Launcher {
         let extra = if login.error.is_empty() { 0. } else { 54. };
         let mut y = (panel.center().y - (274. + extra) * 0.5).max(panel.top() + 54.);
         let title = if verifying {
-            "验证微软账号"
+            tr("验证微软账号")
         } else if back {
-            "添加账号"
+            tr("添加账号")
         } else {
-            "登录游戏"
+            tr("登录游戏")
         };
         glyph(ui, "fox", rect(x, y, 64., 46.), TEXT);
         y += 58.;
@@ -257,7 +258,7 @@ impl Launcher {
                 slot(previous as usize),
                 ACCENT_FILL,
             );
-            for (index, label) in ["微软账号", "离线角色"].into_iter().enumerate() {
+            for (index, label) in [tr("微软账号"), tr("离线角色")].into_iter().enumerate() {
                 let selected = previous == (index == 1);
                 if btn(
                     ui,
@@ -279,23 +280,23 @@ impl Launcher {
             y += 44.;
         }
         let detail = if login.offline {
-            "可用于单人游戏和支持离线登录的服务器。"
+            tr("可用于单人游戏和支持离线登录的服务器。")
         } else if login.checking {
-            "正在验证游戏许可…"
+            tr("正在验证游戏许可…")
         } else if login.link.is_some() && login.device {
             if login.copied.is_some() {
-                "设备码已复制，请在微软验证页粘贴。"
+                tr("设备码已复制，请在微软验证页粘贴。")
             } else {
-                "请点击设备码重试复制，或手动输入。"
+                tr("请点击设备码重试复制，或手动输入。")
             }
         } else if login.link.is_some() {
-            "请在浏览器中登录，授权后会自动继续。"
+            tr("请在浏览器中登录，授权后会自动继续。")
         } else if busy && login.device {
-            "正在获取设备代码…"
+            tr("正在获取设备代码…")
         } else if busy {
-            "正在打开微软登录页…"
+            tr("正在打开微软登录页…")
         } else {
-            "请使用拥有 Minecraft Java 版的账号。"
+            tr("请使用拥有 Minecraft Java 版的账号。")
         };
         line(
             ui,
@@ -336,7 +337,7 @@ impl Launcher {
                 area,
                 TextEdit::singleline(&mut login.input)
                     .frame(false)
-                    .hint_text("玩家名，3–16 位字母、数字或下划线")
+                    .hint_text(tr("玩家名，3–16 位字母、数字或下划线"))
                     .font(face(15., false))
                     .margin(Margin::symmetric(12, 10))
                     .vertical_align(Align::Center)
@@ -351,7 +352,7 @@ impl Launcher {
                 login.error.clear();
             }
             y += 50.;
-            if btn(ui, rect(x, y, w, 40.), "", "使用此角色", "", Tone::Primary).clicked()
+            if btn(ui, rect(x, y, w, 40.), "", tr("使用此角色"), "", Tone::Primary).clicked()
                 || (input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
             {
                 match Account::local(&login.input).and_then(|user| self.lib.choose(user)) {
@@ -380,7 +381,7 @@ impl Launcher {
                         "copy"
                     },
                     code,
-                    "复制设备代码",
+                    tr("复制设备代码"),
                     Tone::Plain,
                 )
                 .clicked()
@@ -392,7 +393,7 @@ impl Launcher {
                 ui,
                 rect(x + left, y, w - left, 40.),
                 "link",
-                "打开浏览器",
+                tr("打开浏览器"),
                 "",
                 Tone::Primary,
             )
@@ -403,14 +404,14 @@ impl Launcher {
             y += 48.;
         }
         if busy {
-            if btn(ui, rect(x, y, w, 40.), "", "取消验证", "", Tone::Plain).clicked() {
+            if btn(ui, rect(x, y, w, 40.), "", tr("取消验证"), "", Tone::Plain).clicked() {
                 login.stop();
             }
         } else if btn(
             ui,
             rect(x, y, w, 40.),
             "microsoft",
-            "在浏览器中登录",
+            tr("在浏览器中登录"),
             "",
             Tone::Login,
         )
@@ -420,16 +421,16 @@ impl Launcher {
         }
         if !busy || (!login.device && login.link.is_some()) {
             let device = if busy {
-                "改用设备码登录"
+                tr("改用设备码登录")
             } else {
-                "使用设备码登录"
+                tr("使用设备码登录")
             };
             if btn(
                 ui,
                 rect(x, y + 48., w, 34.),
                 "",
                 device,
-                "在其他设备上验证",
+                tr("在其他设备上验证"),
                 Tone::Link,
             )
             .clicked()

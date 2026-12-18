@@ -2203,6 +2203,7 @@ dependencies = [
  "reqwest",
  "resvg",
  "rfd",
+ "ring",
  "scraper",
  "semver",
  "serde",

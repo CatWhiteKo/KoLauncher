@@ -1,0 +1,365 @@
+//! 仅读取模组描述中的依赖声明，用于本地诊断。声明不作为安装来源，也不决定下载或删除操作。
+use super::label;
+use crate::{
+    job::Job,
+    packs::{Target, fabric_range, managed::Item},
+};
+use anyhow::Result;
+use serde_json::Value;
+use std::{collections::HashMap, sync::Arc};
+
+#[derive(Default)]
+pub(in crate::packs) struct Declarations {
+    // 同一个 Forge 归档可包含多个模组，Fabric / Quilt 还可声明替代其他组件的别名。
+    providers: Vec<(String, String, bool)>,
+    rules: Vec<Rule>,
+    server: bool,
+}
+
+struct Rule {
+    id: String,
+    range: Value,
+    conflict: bool,
+    optional: bool,
+    maven: bool,
+}
+
+// 只显示有限的可读范围，防止把不受信任的多行元数据带到列表中。
+fn ranges(value: &Value) -> Option<Value> {
+    if let Some(raw) = value.as_str() {
+        return Some(Value::String(label(raw)?));
+    }
+    let entries = value.as_array()?;
+    if entries.is_empty() || entries.len() > 16 {
+        return None;
+    }
+    let choices = entries
+        .iter()
+        .map(|v| Some(Value::String(label(v.as_str()?)?)))
+        .collect::<Option<Vec<_>>>()?;
+    Some(Value::Array(choices))
+}
+
+impl Declarations {
+    pub(super) fn json(root: &Value, quilt: bool, version: &str) -> Self {
+        let mut data = Self {
+            server: root["environment"] == "server",
+            ..Default::default()
+        };
+        if let Some(id) = root["id"].as_str().and_then(label) {
+            data.providers.push((id, version.into(), false));
+        }
+        for alias in root["provides"].as_array().into_iter().flatten().take(128) {
+            if let Some(id) = alias
+                .as_str()
+                .or_else(|| alias["id"].as_str())
+                .and_then(label)
+            {
+                data.providers.push((
+                    id,
+                    alias["version"]
+                        .as_str()
+                        .and_then(label)
+                        .unwrap_or_else(|| version.to_owned()),
+                    true,
+                ));
+            }
+        }
+        for key in ["depends", "breaks", "conflicts"] {
+            let mut add = |id: &str, rule: Value| {
+                if let Some(id) = label(id) {
+                    data.rules.push(Rule {
+                        id,
+                        range: rule,
+                        conflict: key != "depends",
+                        optional: key == "conflicts",
+                        maven: false,
+                    });
+                }
+            };
+            if quilt {
+                // 条件依赖和嵌套任选组合由加载器求解，不能误判为全部必需。
+                for dep in root[key].as_array().into_iter().flatten().take(256) {
+                    if dep["optional"] == true || dep.get("unless").is_some() {
+                        continue;
+                    }
+                    if let Some(id) = dep.as_str().or_else(|| dep["id"].as_str()) {
+                        let range = match dep.get("versions") {
+                            Some(v) => ranges(v).unwrap_or(Value::Null),
+                            None => Value::String("*".into()),
+                        };
+                        add(id, range);
+                    }
+                }
+            } else if let Some(deps) = root[key].as_object() {
+                for (id, rule) in deps.iter().take(256) {
+                    add(id, ranges(rule).unwrap_or(Value::Null));
+                }
+            }
+        }
+        data
+    }
+
+    pub(super) fn forge(table: &toml::Table, first: Option<&str>) -> Self {
+        let mut data = Self::default();
+        let mods = table.get("mods").and_then(toml::Value::as_array);
+        for (index, entry) in mods.into_iter().flatten().take(128).enumerate() {
+            let Some(id) = entry
+                .get("modId")
+                .and_then(toml::Value::as_str)
+                .and_then(label)
+            else {
+                continue;
+            };
+            // 首个组件可沿用主清单解析出的版本，其他组件缺少版本就保留未知状态。
+            let version = if index == 0 {
+                first.unwrap_or_default().to_owned()
+            } else {
+                entry
+                    .get("version")
+                    .and_then(toml::Value::as_str)
+                    .and_then(label)
+                    .unwrap_or_default()
+            };
+            let deps = table
+                .get("dependencies")
+                .and_then(|v| v.get(id.as_str()))
+                .and_then(toml::Value::as_array);
+            data.providers.push((id, version, false));
+            for dep in deps.into_iter().flatten().take(256) {
+                let field = |s: &str| dep.get(s).and_then(toml::Value::as_str);
+                let Some(id) = field("modId").and_then(label) else {
+                    continue;
+                };
+                if field("side").is_some_and(|s| s.eq_ignore_ascii_case("SERVER")) {
+                    continue;
+                }
+                let (conflict, optional) = match field("type") {
+                    Some("incompatible") => (true, false),
+                    Some("discouraged") => (true, true),
+                    Some("optional") => (false, true),
+                    Some("required") => (false, false),
+                    None => (
+                        false,
+                        dep.get("mandatory").and_then(toml::Value::as_bool) == Some(false),
+                    ),
+                    _ => continue,
+                };
+                let range = field("versionRange")
+                    .and_then(label)
+                    .unwrap_or_else(|| "*".into());
+                data.rules.push(Rule {
+                    id,
+                    range: Value::String(range),
+                    conflict,
+                    optional,
+                    maven: true,
+                });
+            }
+        }
+        data
+    }
+}
+
+// Maven 常用单一区间只比较纯数字分段。联合范围、构建限定符和扩展语法留给实际加载器判断。
+fn maven_matches(range: &str, actual: &str) -> Option<bool> {
+    if range == "*" {
+        return Some(true);
+    }
+    if !range.starts_with(['[', '(']) || !range.ends_with([']', ')']) {
+        return None;
+    }
+    let parts = |s: &str| {
+        let mut n = s
+            .trim()
+            .split('.')
+            .map(|v| v.parse::<u64>().ok())
+            .collect::<Option<Vec<_>>>()?;
+        while n.last() == Some(&0) {
+            n.pop();
+        }
+        Some(n)
+    };
+    let inner = &range[1..range.len() - 1];
+    let value = parts(actual)?;
+    let Some((lo, hi)) = inner.split_once(',') else {
+        return if range.starts_with('[') && range.ends_with(']') {
+            Some(value == parts(inner)?)
+        } else {
+            None
+        };
+    };
+    let lower = lo.trim().is_empty()
+        || if range.starts_with('[') {
+            value >= parts(lo)?
+        } else {
+            value > parts(lo)?
+        };
+    let upper = hi.trim().is_empty()
+        || if range.ends_with(']') {
+            value <= parts(hi)?
+        } else {
+            value < parts(hi)?
+        };
+    Some(lower && upper)
+}
+
+#[derive(Default)]
+struct Provider {
+    active: Option<(String, String)>,
+    disabled: Option<String>,
+    primary: usize,
+}
+
+impl Rule {
+    fn inspect(&self, provider: Option<&Provider>, enabled: bool) -> (bool, String) {
+        let range = match &self.range {
+            Value::String(v) => v.clone(),
+            Value::Array(a) => a
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" / "),
+            _ => "范围未知".into(),
+        };
+        let name = if self.conflict {
+            if self.optional {
+                "建议避开"
+            } else {
+                "冲突"
+            }
+        } else if self.optional {
+            "可选"
+        } else {
+            "需要"
+        };
+        let title = format!("{name}  {}  {range}", self.id);
+        let Some((file, version)) = provider.and_then(|p| p.active.as_ref()) else {
+            let detail = if let Some(disabled) = provider.and_then(|p| p.disabled.as_ref()) {
+                format!("已禁用 · {disabled}")
+            } else if self.id == "java" {
+                "启动时检查".into()
+            } else {
+                "未在顶层清单找到".into()
+            };
+            return (
+                enabled && !self.conflict && !self.optional && self.id != "java",
+                format!("{title}   ·   {detail}"),
+            );
+        };
+        let matched = if self.maven {
+            self.range.as_str().and_then(|r| maven_matches(r, version))
+        } else {
+            fabric_range::matches(&self.range, version)
+        };
+        let issue = matched == Some(self.conflict);
+        let note = match matched {
+            None => "范围待核实",
+            Some(_) if issue && self.conflict => "命中冲突",
+            Some(_) if issue => "版本不符",
+            Some(_) if self.conflict => "未命中",
+            Some(_) => "已满足",
+        };
+        (
+            enabled && issue,
+            format!("{title}   ·   {note}   ·   {file} {version}"),
+        )
+    }
+}
+
+/// 先索引所有启用项，再逐个核对依赖。禁用项仅用于定位可重新启用的 JAR，不会参与满足版本或触发冲突。
+pub(in crate::packs) fn analyse(items: &mut [Item], target: &Target, job: &Job) -> Result<()> {
+    let mut index = HashMap::<String, Provider>::new();
+    let mut reverse = HashMap::<String, Vec<String>>::new();
+    let loader = match target.loader.as_str() {
+        "fabric" => "fabricloader",
+        "quilt" => "quilt_loader",
+        other => other,
+    };
+    for (id, version) in [("minecraft", &target.mc), (loader, &target.loader_version)] {
+        if !id.is_empty() {
+            index.entry(id.into()).or_default().active = Some((id.into(), version.clone()));
+        }
+    }
+    for item in items.iter() {
+        job.check()?;
+        let data = &item.declarations;
+        if data.server {
+            continue;
+        }
+        for (id, version, alias) in &data.providers {
+            let p = index.entry(id.clone()).or_default();
+            if item.enabled {
+                if !alias {
+                    p.primary += 1;
+                }
+                if !alias || p.active.is_none() {
+                    p.active = Some((item.file.clone(), version.clone()));
+                }
+            } else {
+                p.disabled = Some(item.file.clone());
+            }
+        }
+        if item.enabled {
+            for rule in data.rules.iter().filter(|r| !r.conflict && !r.optional) {
+                let names = reverse.entry(rule.id.clone()).or_default();
+                if names.len() < 128 {
+                    names.push(item.file.clone());
+                }
+            }
+        }
+    }
+    for item in items {
+        job.check()?;
+        let mut rows = Vec::new();
+        let data = &item.declarations;
+        let active = item.enabled && !data.server;
+        if data.server {
+            rows.push((false, "仅在服务端加载".into()));
+        }
+        for (id, version, alias) in &data.providers {
+            let duplicate = active && !alias && index.get(id).is_some_and(|p| p.primary > 1);
+            let title = if duplicate {
+                "重复的模组 ID"
+            } else if *alias {
+                "别名"
+            } else {
+                "提供"
+            };
+            rows.push((duplicate, format!("{title}  {id} {version}")));
+            if let Some(users) = reverse.get(id) {
+                for user in users.iter().filter(|file| *file != &item.file).take(128) {
+                    rows.push((false, format!("被依赖  {user}")));
+                }
+            }
+        }
+        for rule in &data.rules {
+            rows.push(rule.inspect(index.get(&rule.id), active));
+        }
+        rows.sort_by_key(|(issue, _)| !issue);
+        item.issues = rows.iter().filter(|r| r.0).count();
+        item.relations = Arc::new(rows);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn mod_dependency_diagnostics() {
+    // 从真实描述结构读取规则，分别核对缺失、版本边界和显式冲突。
+    let desc = Declarations::json(
+        &serde_json::json!({"id":"test","depends":{"api":">=1.2"},"breaks":{"other":"<2"}}),
+        false,
+        "1",
+    );
+    let api = Provider {
+        active: Some(("api.jar".into(), "1.2.0".into())),
+        ..Default::default()
+    };
+    assert!(desc.rules[0].inspect(None, true).0);
+    assert!(!desc.rules[0].inspect(Some(&api), true).0);
+    assert!(desc.rules[1].inspect(Some(&api), true).0);
+    assert!(!desc.rules[1].inspect(Some(&api), false).0);
+    assert_eq!(maven_matches("[1.2,2)", "2.0"), Some(false));
+    assert_eq!(maven_matches("[1.2,2)", "1.2"), Some(true));
+}

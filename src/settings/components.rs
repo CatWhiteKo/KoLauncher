@@ -1,4 +1,5 @@
 //! 每个实例一份组件页。列表直接来自当前原版清单和加载器锁，切换时重新查询官方版本。
+use crate::locale::tr;
 mod change;
 mod picker;
 
@@ -44,7 +45,7 @@ fn loader_label(id: &str) -> (&'static str, &'static str) {
         "forge" => ("Forge", "loader-forge"),
         "neoforge" => ("NeoForge", "loader-neoforge"),
         "liteloader" => ("LiteLoader", "mods"),
-        _ => ("纯原版", "mods"),
+        _ => (tr("纯原版"), "mods"),
     }
 }
 
@@ -217,9 +218,9 @@ impl Components {
             ui,
             toolbar,
             if deferred {
-                "实例组件"
+                tr("实例组件")
             } else {
-                "已安装组件"
+                tr("已安装组件")
             },
             17.,
             true,
@@ -234,9 +235,9 @@ impl Components {
             tool(17.),
             if deferred { "download" } else { "repair" },
             if deferred {
-                "立即准备游戏文件与加载器"
+                tr("立即准备游戏文件与加载器")
             } else {
-                "校验并修复游戏文件与加载器"
+                tr("校验并修复游戏文件与加载器")
             },
             Tone::Tab,
             !busy,
@@ -247,11 +248,11 @@ impl Components {
             &mut body,
             tool(54.),
             "refresh",
-            "重新读取组件清单",
+            tr("重新读取组件清单"),
             Tone::Tab,
             self.scan.is_none(),
         );
-        if btn(ui, tool(91.), "folder", "", "打开实例组件目录", Tone::Tab).clicked() {
+        if btn(ui, tool(91.), "folder", "", tr("打开实例组件目录"), Tone::Tab).clicked() {
             let _guard = item.cover_guard()?;
             open::that_detached(&item.path)?;
         }
@@ -261,7 +262,7 @@ impl Components {
                 tool(128.),
                 "history",
                 "",
-                "查看切换前的组件清单备份",
+                tr("查看切换前的组件清单备份"),
                 Tone::Tab,
             )
             .clicked()
@@ -286,12 +287,12 @@ impl Components {
         let load_title = if item.extra_lite.is_some() {
             "Forge + LiteLoader"
         } else if item.loader.is_empty() {
-            "模组加载器"
+            tr("模组加载器")
         } else {
             loader
         };
         let build = if item.loader.is_empty() {
-            "未安装"
+            tr("未安装")
         } else {
             &item.loader_version
         };
@@ -299,7 +300,7 @@ impl Components {
             .map(|r| format!("Java {}", r.major))
             .unwrap_or_else(|| {
                 if deferred {
-                    "首次启动时确认".into()
+                    tr("首次启动时确认").into()
                 } else {
                     String::new()
                 }
@@ -311,15 +312,15 @@ impl Components {
                 "Minecraft",
                 item.version.as_str(),
                 release,
-                "更换 Minecraft 版本",
+                tr("更换 Minecraft 版本"),
             ),
-            (logo, load_title, build, "", "选择加载器与构建版本"),
+            (logo, load_title, build, "", tr("选择加载器与构建版本")),
             (
                 "java",
-                "所需运行环境",
+                tr("所需运行环境"),
                 major.as_str(),
                 "",
-                "管理此实例的 Java",
+                tr("管理此实例的 Java"),
             ),
         ]
         .into_iter()
@@ -397,7 +398,7 @@ impl Components {
                 line(
                     &body,
                     info,
-                    "首次启动时自动下载游戏文件并准备加载器",
+                    tr("首次启动时自动下载游戏文件并准备加载器"),
                     14.,
                     false,
                     MUTED,
@@ -445,7 +446,7 @@ fn dependencies(ui: &mut Ui, item: &Instance, report: &Report, filter: &mut Stri
     }
     let search = rect(header.right() - 229., header.top() + 4., 229., 34.);
     let changed =
-        design::search(ui, search, "dependency-filter", filter, "搜索文件或组件").changed();
+        design::search(ui, search, "dependency-filter", filter, tr("搜索文件或组件")).changed();
     ui.add_space(4.);
     let query = filter.trim().to_ascii_lowercase();
     let matches: Vec<_> = report
@@ -461,7 +462,7 @@ fn dependencies(ui: &mut Ui, item: &Instance, report: &Report, filter: &mut Stri
         line(
             ui,
             ui.available_rect_before_wrap(),
-            "没有匹配的依赖库",
+            tr("没有匹配的依赖库"),
             15.,
             false,
             MUTED,
@@ -517,7 +518,7 @@ fn dependencies(ui: &mut Ui, item: &Instance, report: &Report, filter: &mut Stri
             line(
                 ui,
                 rect(row.right() - 142., row.top(), 99., 36.),
-                if jar.found { jar.owner } else { "文件缺失" },
+                if jar.found { jar.owner } else { tr("文件缺失") },
                 13.,
                 false,
                 color,

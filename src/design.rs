@@ -1,4 +1,5 @@
 //! 原生界面的公共字体、插画、图标和交互控件。尺寸均以逻辑像素计，在高 DPI 下由渲染器缩放。
+use crate::locale::tr;
 #[cfg(windows)]
 mod fonts;
 mod icons;
@@ -755,7 +756,7 @@ pub fn search_field(
     }
     if !value.is_empty() {
         let clear = centered(area.right_center() - vec2(17., 0.), 26.);
-        let r = hit(ui, clear, (id, "clear"), "清空");
+        let r = hit(ui, clear, (id, "clear"), tr("清空"));
         glyph(
             ui,
             "close",

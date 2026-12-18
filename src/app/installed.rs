@@ -4,6 +4,7 @@ use super::{
     browser::bytes_text,
     tasks::{Batch, ModChange},
 };
+use crate::locale::tr;
 use packs::{managed::Item, updates::Available};
 
 #[derive(Default)]
@@ -34,6 +35,7 @@ struct Dialog {
 }
 
 enum Action {
+    Relations,
     Delete,
     DeleteMany(Vec<Item>),
     Checking(Option<Task<Available>>),
@@ -41,6 +43,8 @@ enum Action {
 }
 
 enum Click {
+    Relations,
+    Lock,
     Select,
     Toggle,
     Update,
@@ -137,7 +141,7 @@ impl Selection {
         let count = self.files.len();
         let all = count > 0 && count == found.len();
         let label = if count == 0 {
-            "全选".to_owned()
+            tr("全选").to_owned()
         } else {
             format!("已选 {count} / {}", found.len())
         };
@@ -162,7 +166,7 @@ impl Selection {
         });
         // 混合选择时两个方向都可用，只处理需要变更的文件。
         if count > 0 {
-            for (index, enabled, label) in [(0., true, "启用"), (1., false, "禁用")] {
+            for (index, enabled, label) in [(0., true, tr("启用")), (1., false, tr("禁用"))] {
                 let button = rect(x + 174. + index * 80., y, 72., 36.);
                 let mut child = ui.new_child(UiBuilder::new().max_rect(button));
                 if !found
@@ -207,10 +211,10 @@ impl Selection {
         // 表头与下方版本、体积列对齐。点击大小即可在体积降序与默认名称顺序间切换。
         let right = area.right();
         // 小窗口将版本合并到模组名称下方，留出足够空间区分名称相近的模组。
-        if area.width() >= 680. {
+        if area.width() >= 740. {
             line(
                 ui,
-                rect(right - 410., y, 104., 36.),
+                rect(right - 476., y, 104., 36.),
                 "版本",
                 13.,
                 false,
@@ -218,7 +222,7 @@ impl Selection {
                 Align::Min,
             );
         }
-        let size = rect(right - 290., y, 100., 36.);
+        let size = rect(right - 356., y, 100., 36.);
         let sort = hit(
             ui,
             size,
@@ -256,8 +260,8 @@ impl Selection {
             &child,
             update,
             "update",
-            "全部更新",
-            "更新整个实例的兼容模组，保留启用状态",
+            tr("全部更新"),
+            tr("更新整个实例的兼容模组，跳过版本锁并保留启用状态"),
             Tone::Active,
         )
         .clicked()
@@ -359,14 +363,16 @@ impl List {
         let busy = app.transfer.is_some() || app.in_use(&instance.id) || self.scan.is_some();
         let total = self.items.len();
         let active = self.items.iter().filter(|i| i.enabled).count();
+        let issues = self.items.iter().filter(|i| i.issues > 0).count();
+        let locked = self.items.iter().filter(|i| i.locked).count();
         let newer = self
             .items
             .iter()
-            .filter(|i| matches!(self.checks.get(&i.sha1), Some(Ok(true))))
+            .filter(|i| !i.locked && matches!(self.checks.get(&i.sha1), Some(Ok(true))))
             .count();
         // 顶栏固定宽度，异步返回的计数不会推动搜索框或工具按钮。
-        let show_updates = newer > 0 || self.tab == 3 || self.batch.is_some();
-        let tabs = if show_updates { 4 } else { 3 };
+        let show_updates = newer > 0 || self.tab == 5 || self.batch.is_some();
+        let tabs = if show_updates { 6 } else { 5 };
         let split = right - x < tabs as f32 * 82. + 387.;
         let y = top + if split { 43. } else { 0. };
         let width = if split {
@@ -386,10 +392,12 @@ impl List {
             ACCENT_FILL,
         );
         for (i, (label, count)) in [
-            ("全部", total),
-            ("已启用", active),
-            ("已禁用", total - active),
-            ("可更新", newer),
+            (tr("全部"), total),
+            (tr("已启用"), active),
+            (tr("已禁用"), total - active),
+            (tr("需检查"), issues),
+            (tr("已锁定"), locked),
+            (tr("可更新"), newer),
         ]
         .into_iter()
         .take(tabs)
@@ -411,14 +419,14 @@ impl List {
             rect(search_left, y, right - search_left - 204., 36.),
             "local-mods",
             &mut self.filter,
-            "模组、文件名或版本",
+            tr("模组、文件名或版本"),
         )
         .changed();
         let check = rect(right - 194., y, 106., 36.);
         if let Some(task) = &self.batch {
             let progress = task.job.snapshot();
             let tip = format!("正在检查 {}/{}，点击停止", progress.done, total);
-            if btn(ui, check, "close", "停止检查", &tip, Tone::Plain).clicked() {
+            if btn(ui, check, "close", tr("停止检查"), &tip, Tone::Plain).clicked() {
                 self.batch = None;
                 self.results = None;
             }
@@ -433,15 +441,15 @@ impl List {
             );
         } else {
             let mut controls = ui.new_child(UiBuilder::new().max_rect(check));
-            if busy || total == 0 || instance.loader.is_empty() {
+            if busy || locked == total || instance.loader.is_empty() {
                 controls.disable();
             }
             if btn(
                 &controls,
                 check,
                 "inspect",
-                "检查更新",
-                "检查全部更新，未登记的模组按 SHA-1 在 Modrinth 上识别",
+                tr("检查更新"),
+                tr("跳过锁定项，未登记的模组按 SHA-1 在 Modrinth 上识别"),
                 Tone::Plain,
             )
             .clicked()
@@ -454,7 +462,7 @@ impl List {
             rect(right - 80., y, 36., 36.),
             "folder",
             "",
-            "打开 mods 目录",
+            tr("打开 mods 目录"),
             Tone::Plain,
         )
         .clicked()
@@ -484,14 +492,20 @@ impl List {
                 let visible = match self.tab {
                     1 => item.enabled,
                     2 => !item.enabled,
-                    3 => matches!(self.checks.get(&item.sha1), Some(Ok(true))),
+                    3 => item.issues > 0,
+                    4 => item.locked,
+                    5 => !item.locked && matches!(self.checks.get(&item.sha1), Some(Ok(true))),
                     _ => true,
                 };
                 visible
                     && (query.is_empty()
                         || [&item.name, &item.file, &item.version]
                             .iter()
-                            .any(|s| s.to_lowercase().contains(&query)))
+                            .any(|s| s.to_lowercase().contains(&query))
+                        || item
+                            .relations
+                            .iter()
+                            .any(|(_, s)| s.to_lowercase().contains(&query)))
             })
             .collect();
         // 文件列表和批量工具栏共用同一份可见顺序，Shift 连选与实际看到的行一致。
@@ -513,7 +527,7 @@ impl List {
         if busy || total == 0 {
             bar.disable();
         }
-        let can_update = self.batch.is_none() && !instance.loader.is_empty();
+        let can_update = self.batch.is_none() && !instance.loader.is_empty() && locked < total;
         if let Some(action) =
             self.selection
                 .toolbar(&mut bar, strip, &found, can_update, &mut self.by_size)
@@ -530,6 +544,10 @@ impl List {
             };
             // 固定用户点击时的目标清单，后续检查结果和筛选变化不能增加待删除的项目。
             if matches!(action, Batch::Recycle) {
+                if items.iter().any(|item| item.locked) {
+                    app.warn("选择中包含锁定的模组，请先解锁或取消选择。");
+                    return;
+                }
                 if let Some(first) = items.first() {
                     self.dialog = Some(Dialog {
                         target: instance.clone(),
@@ -563,9 +581,13 @@ impl List {
                 (self.error.as_str(), ERROR)
             } else if total == 0 {
                 ("此实例尚未安装模组", MUTED)
-            } else if self.tab == 3 && self.batch.is_some() {
-                ("正在检查模组更新…", MUTED)
             } else if self.tab == 3 && query.is_empty() {
+                ("在已识别的清单中未发现问题", MUTED)
+            } else if self.tab == 4 && query.is_empty() {
+                ("没有锁定的模组", MUTED)
+            } else if self.tab == 5 && self.batch.is_some() {
+                ("正在检查模组更新…", MUTED)
+            } else if self.tab == 5 && query.is_empty() {
                 ("暂无可用更新", MUTED)
             } else {
                 ("没有匹配的模组", MUTED)
@@ -622,6 +644,14 @@ impl List {
         });
         let Some((item, click)) = action else { return };
         let action = match click {
+            Click::Relations => Action::Relations,
+            Click::Lock => {
+                self.batch = None;
+                self.results = None;
+                let result = app.change_mod(instance, item, ModChange::Lock);
+                app.report(result);
+                return;
+            }
             Click::Select => {
                 self.selection
                     .click(&found, item.file, ui.input(|i| i.modifiers.shift));
@@ -682,7 +712,7 @@ impl List {
         let (symbol, color, source) = match item.source {
             Some(Source::Modrinth) => ("mountain", MINT, "Modrinth"),
             Some(Source::CurseForge) => ("package", AMBER, "CurseForge"),
-            _ => ("mods", MUTED, "本地模组"),
+            _ => ("mods", MUTED, tr("本地模组")),
         };
         // 行首复选框和标题均可多选，右侧操作区保留独立命中范围。
         let pick = hit(
@@ -731,8 +761,8 @@ impl List {
             .on_hover_text(source);
 
         // 名称、文件、版本独立截断。顶栏和列表共享右侧坐标，短名称也能垂直比较版本。
-        let narrow = row.width() < 670.;
-        let width = row.width() - if narrow { 386. } else { 506. };
+        let narrow = row.width() < 738.;
+        let width = row.width() - if narrow { 452. } else { 572. };
         let tint = if item.enabled { TEXT } else { MUTED };
         line(
             ui,
@@ -757,13 +787,13 @@ impl List {
             MUTED,
             Align::Min,
         );
-        let column = rect(right - 410., y - 17., 116., 34.);
+        let column = rect(right - 476., y - 17., 116., 34.);
         if !narrow && !item.version.is_empty() {
             line(ui, column, &item.version, 14., false, tint, Align::Min);
         }
         let title_click = hit(
             ui,
-            rect(x + 79., row.top(), row.width() - 373., row.height()),
+            rect(x + 79., row.top(), row.width() - 439., row.height()),
             "details",
             "",
         )
@@ -777,7 +807,7 @@ impl List {
         }
         line(
             ui,
-            rect(right - 289., y - 16., 99., 32.),
+            rect(right - 355., y - 16., 99., 32.),
             &if item.size < 1024 {
                 format!("{} B", item.size)
             } else {
@@ -789,25 +819,71 @@ impl List {
             Align::Max,
         );
 
+        // 图标状态来自同一份后台快照。提示只展示首个问题，点击查看完整依赖和被依赖项。
+        let detail = item
+            .relations
+            .first()
+            .filter(|r| r.0)
+            .map_or(tr("查看依赖与冲突"), |r| r.1.as_str());
+        let issue = item.issues > 0;
+        if btn(
+            ui,
+            centered(pos2(right - 228., y), 34.),
+            if issue { "notice" } else { "relations" },
+            "",
+            detail,
+            if issue { Tone::Active } else { Tone::Tab },
+        )
+        .clicked()
+        {
+            return Some(Click::Relations);
+        }
+        if btn(
+            ui,
+            centered(pos2(right - 189., y), 34.),
+            if item.locked {
+                "mod-lock"
+            } else {
+                "mod-unlock"
+            },
+            "",
+            if item.locked {
+                tr("解除版本锁")
+            } else {
+                tr("锁定当前版本")
+            },
+            if item.locked { Tone::Active } else { Tone::Tab },
+        )
+        .clicked()
+        {
+            return Some(Click::Lock);
+        }
         let (key, tip, tone) = match check {
-            Some(Ok(true)) => ("update", "选择更新版本", Tone::Active),
+            Some(Ok(true)) => ("update", tr("选择更新版本"), Tone::Active),
             Some(Ok(false)) => ("check", "未发现兼容更新，点击重新检查", Tone::Tab),
             Some(Err(error)) => ("notice", error.as_str(), Tone::Tab),
             None if instance.loader.is_empty() => ("update", "需先安装加载器", Tone::Tab),
             None if item.source.is_none() => {
                 ("update", "通过文件 SHA-1 在 Modrinth 检查更新", Tone::Tab)
             }
-            None => ("update", "检查更新", Tone::Tab),
+            None => ("update", tr("检查更新"), Tone::Tab),
         };
-        if btn(ui, centered(pos2(right - 149., y), 38.), key, "", tip, tone).clicked() {
+        if item.locked {
+            // 锁定只限制替换及回收，仍能用同一行的开关临时禁用。
+            for (offset, icon) in [(149., "update"), (103., "trash")] {
+                let slot = centered(pos2(right - offset, y), 36.);
+                glyph(ui, icon, slot.shrink(9.), OUTLINE);
+                ui.interact(slot, ui.id().with(("locked", icon)), Sense::hover())
+                    .on_hover_text(tr("请先解除版本锁"));
+            }
+        } else if btn(ui, centered(pos2(right - 149., y), 38.), key, "", tip, tone).clicked() {
             return Some(Click::Update);
-        }
-        if btn(
+        } else if btn(
             ui,
             centered(pos2(right - 103., y), 38.),
             "trash",
             "",
-            "删除模组",
+            tr("删除模组"),
             Tone::Tab,
         )
         .clicked()
@@ -820,9 +896,9 @@ impl List {
             track.expand(7.),
             "toggle",
             if item.enabled {
-                "禁用模组"
+                tr("禁用模组")
             } else {
-                "启用模组"
+                tr("启用模组")
             },
         );
         toggle.widget_info(|| {
@@ -886,15 +962,22 @@ impl Launcher {
                 let (area, _) = ui.allocate_exact_size(Vec2::splat(24.), Sense::hover());
                 glyph(
                     ui,
-                    if deleting { "trash" } else { "update" },
+                    if deleting {
+                        "trash"
+                    } else if matches!(d.action, Action::Relations) {
+                        "relations"
+                    } else {
+                        "update"
+                    },
                     area,
                     if deleting { ERROR } else { MINT },
                 );
                 ui.label(
                     RichText::new(match &d.action {
+                        Action::Relations => tr("依赖与冲突").to_owned(),
                         Action::DeleteMany(items) => format!("删除 {} 个模组", items.len()),
-                        Action::Delete => "删除模组".to_owned(),
-                        _ => "更新模组".to_owned(),
+                        Action::Delete => tr("删除模组").to_owned(),
+                        _ => tr("更新模组").to_owned(),
                     })
                     .font(face(19., true)),
                 );
@@ -926,6 +1009,34 @@ impl Launcher {
             }
             ui.add_space(8.);
             match &d.action {
+                Action::Relations => {
+                    // 不解包内嵌 JAR，不执行加载器代码；未知关系不得被描述成已验证兼容。
+                    if d.item.relations.is_empty() {
+                        ui.colored_label(MUTED, tr("没有可识别的依赖声明。"));
+                    } else {
+                        ScrollArea::vertical()
+                            .max_height(246.)
+                            .id_salt("mod-relations")
+                            .show(ui, |ui| {
+                                for (issue, detail) in d.item.relations.iter() {
+                                    ui.add(
+                                        Label::new(RichText::new(detail).color(if *issue {
+                                            AMBER
+                                        } else {
+                                            TEXT
+                                        }))
+                                        .wrap()
+                                        .selectable(true),
+                                    );
+                                    ui.add_space(3.);
+                                }
+                            });
+                    }
+                    ui.colored_label(
+                        MUTED,
+                        tr("仅检查顶层模组声明。内嵌依赖和动态条件由加载器判断。"),
+                    );
+                }
                 Action::DeleteMany(_) => {
                     ui.label("只将所选文件移到回收站，依赖它们的模组可能无法运行。");
                 }

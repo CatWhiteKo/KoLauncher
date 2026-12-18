@@ -1,4 +1,5 @@
 //! 运行状态、控制台和回收操作以实例目录标识关联，重命名或切换账号不会串到其他进程。
+use crate::locale::tr;
 use super::*;
 use crate::io::RecycleIssue;
 use std::sync::Arc;
@@ -74,12 +75,12 @@ impl Launcher {
         let item = &request.item;
         let stage = request.stage;
         let retry = matches!(stage, RemovalStage::Blocked(_));
-        let label = if retry { "重试" } else { "移到回收站" };
+        let label = if retry { tr("重试") } else { tr("移到回收站") };
         let mut accept = false;
         let mut cancel = false;
         let dialog = dialogs::modal("remove-instance").show(ctx, |ui| {
             ui.set_width(410.);
-            dialogs::heading(ui, "trash", "删除实例", ERROR);
+            dialogs::heading(ui, "trash", tr("删除实例"), ERROR);
             // 名称与目录用于辨认对象，悬停可核对完整路径，同名目录显示实际编号。
             let (_, row) = ui.allocate_space(vec2(ui.available_width(), 54.));
             ui.painter().rect_filled(row, 8, PANEL);
@@ -112,7 +113,7 @@ impl Launcher {
             // 失败后在原位置给出下一步，保留目标名称和取消入口，不再叠加第二个提示框。
             match stage {
                 RemovalStage::Confirm => {
-                    ui.add(Label::new("存档、模组和配置将随整个实例移到系统回收站。其他实例和共享游戏文件不受影响。").wrap());
+                    ui.add(Label::new(tr("存档、模组和配置将随整个实例移到系统回收站。其他实例和共享游戏文件不受影响。")).wrap());
                 }
                 RemovalStage::Waiting(until) => {
                     let remaining = until.saturating_duration_since(Instant::now());
@@ -120,7 +121,7 @@ impl Launcher {
                     ctx.request_repaint_after(remaining);
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("正在重试…");
+                        ui.label(tr("正在重试…"));
                     });
                 }
                 RemovalStage::Blocked(issue) => {
@@ -138,7 +139,7 @@ impl Launcher {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 // 等待期间允许取消，但不接受第二次提交。
                 if matches!(stage, RemovalStage::Waiting(_)) {
-                    cancel = button(ui, "", "取消", false).clicked();
+                    cancel = button(ui, "", tr("取消"), false).clicked();
                     return;
                 }
                 // 危险操作使用独立的红色按钮，保留显式点击和关闭取消语义。
@@ -171,7 +172,7 @@ impl Launcher {
                     Align::Center,
                 );
                 accept = r.clicked();
-                cancel = button(ui, "", "取消", false).clicked();
+                cancel = button(ui, "", tr("取消"), false).clicked();
             });
         });
         if cancel || dialog.should_close() {
@@ -229,7 +230,7 @@ impl Launcher {
         };
         let mut open = true;
         // 非模态浮窗允许用户一边查看输出，一边选择或启动另一个实例。
-        Window::new("实时日志")
+        Window::new(tr("实时日志"))
             .id(Id::new("instance-console"))
             .open(&mut open)
             .collapsible(false)
@@ -298,9 +299,9 @@ impl Launcher {
         let console = self.consoles.get(&view.id);
         let state = run.as_deref().map_or(
             if console.is_some() {
-                "已结束"
+                tr("已结束")
             } else {
-                "未启动"
+                tr("未启动")
             },
             Play::label,
         );
@@ -340,9 +341,9 @@ impl Launcher {
                     "close",
                     "",
                     if play.finishing {
-                        "取消退出后命令"
+                        tr("取消退出后命令")
                     } else {
-                        "取消启动"
+                        tr("取消启动")
                     },
                     Tone::Plain,
                 )
@@ -357,13 +358,13 @@ impl Launcher {
             rect(choice.right() + 90., y, tools - choice.right() - 97., 34.),
             "log-query",
             &mut view.filter,
-            "筛选日志",
+            tr("筛选日志"),
         );
         view.follow |= field.changed();
         let (key, tip) = if view.frozen.is_some() {
-            ("play", "继续显示")
+            ("play", tr("继续显示"))
         } else {
-            ("pause", "暂停显示")
+            ("pause", tr("暂停显示"))
         };
         if btn(
             ui,
@@ -386,7 +387,7 @@ impl Launcher {
             rect(right - 34., y, 34., 34.),
             "trash",
             "",
-            "清空内存日志",
+            tr("清空内存日志"),
             Tone::Plain,
         )
         .clicked()
@@ -409,8 +410,8 @@ impl Launcher {
             ui,
             rect(filters.left(), filters.top(), 114., 28.),
             "notice",
-            "警告和错误",
-            "仅显示警告和错误",
+            tr("警告和错误"),
+            tr("仅显示警告和错误"),
             if view.issues_only {
                 Tone::Active
             } else {
@@ -438,7 +439,7 @@ impl Launcher {
             rect(right - 73., y, 34., 34.),
             "copy",
             "",
-            "复制筛选结果",
+            tr("复制筛选结果"),
             Tone::Plain,
         )
         .clicked()
@@ -475,12 +476,12 @@ impl Launcher {
                 if lines.is_empty() {
                     let hint = if term.is_empty() && !view.issues_only {
                         if console.is_some() {
-                            "暂无输出"
+                            tr("暂无输出")
                         } else {
-                            "启动游戏后，输出会显示在这里"
+                            tr("启动游戏后，输出会显示在这里")
                         }
                     } else {
-                        "没有匹配的日志"
+                        tr("没有匹配的日志")
                     };
                     ui.centered_and_justified(|ui| ui.colored_label(MUTED, hint));
                     return;

@@ -1,0 +1,88 @@
+//! 当前启动器管理的运行实例。运行、准备、退出后处理共享同一张状态表，不重复轮询系统进程。
+use super::*;
+use crate::locale::tr;
+
+impl Launcher {
+    pub(super) fn running_dialog(&mut self, ctx: &Context) {
+        // 按实例名稳定排序，后台任务结束时其他行仍绑定原标识，不按可见行号发送停止请求。
+        let mut ids: Vec<_> = self.runs.keys().cloned().collect();
+        ids.sort();
+        let mut logs = None;
+        let mut close = false;
+        let dialog = dialogs::modal("running-games").show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 80.).clamp(280., 480.));
+            dialogs::heading(ui, "screen", tr("运行中的实例"), MINT);
+            ScrollArea::vertical()
+                .max_height((ctx.content_rect().height() - 194.).clamp(80., 364.))
+                .show(ui, |ui| {
+                    for id in &ids {
+                        let Some(play) = self.runs.get_mut(id) else {
+                            continue;
+                        };
+                        ui.push_id(id, |ui| {
+                            let (_, row) = ui.allocate_space(vec2(ui.available_width(), 58.));
+                            let width = (row.width() - 94.).max(1.);
+                            let name = play.item.label();
+                            let title = rect(row.left() + 5., row.top() + 4., width, 25.);
+                            line(ui, title, name, 16., true, TEXT, Align::Min);
+                            ui.interact(title, ui.id().with("name"), Sense::hover())
+                                .on_hover_text(name);
+                            // 游戏时间从 Java 进程就绪起算，不计入准备和退出命令。
+                            let mut status = play.label().to_owned();
+                            if let Some(start) = play.started {
+                                let seconds = start.elapsed().as_secs();
+                                status.push_str(&format!(
+                                    "   ·   {:02}:{:02}:{:02}",
+                                    seconds / 3600,
+                                    seconds / 60 % 60,
+                                    seconds % 60
+                                ));
+                            }
+                            line(
+                                ui,
+                                rect(title.left(), title.bottom(), width, 21.),
+                                &status,
+                                13.,
+                                false,
+                                MUTED,
+                                Align::Min,
+                            );
+                            let stop = centered(row.right_center() - vec2(19., 0.), 34.);
+                            let console = stop.translate(vec2(-40., 0.));
+                            if btn(ui, console, "terminal", "", tr("实时日志"), Tone::Tab).clicked()
+                            {
+                                logs = Some(id.clone());
+                            }
+                            // 沿用游戏窗口的正常停止、超时和强制确认策略。准备期只能撤销任务。
+                            if let Some(label) = play.stop_label() {
+                                if btn(ui, stop, "stop", "", label, Tone::Stop).clicked() {
+                                    play.request_stop();
+                                }
+                            } else if play.can_cancel() && !play.finishing {
+                                if btn(ui, stop, "close", "", tr("取消"), Tone::Tab).clicked() {
+                                    play.cancel();
+                                }
+                            } else {
+                                glyph(ui, "clock", centered(stop.center(), 17.), MUTED);
+                            }
+                            ui.painter().hline(
+                                row.x_range(),
+                                row.bottom(),
+                                Stroke::new(1_f32, DIVIDER),
+                            );
+                        });
+                    }
+                });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                close = button(ui, "", tr("关闭"), false).clicked();
+            });
+        });
+        if close || dialog.should_close() || logs.is_some() {
+            self.running_open = false;
+            if let Some(id) = logs {
+                self.open_console(&id);
+            }
+            ctx.request_repaint();
+        }
+    }
+}

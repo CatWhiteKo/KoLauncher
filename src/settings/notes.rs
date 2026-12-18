@@ -1,4 +1,5 @@
 //! 备注与实例一起移动，保存在实例根目录，不写入游戏存档或打包清单。
+use crate::locale::tr;
 use super::{Dialog, widgets};
 use crate::{
     design::{BG, DIVIDER, MINT, MUTED, TEXT, Tone, btn, centered, face, glyph, line, rect},
@@ -108,14 +109,14 @@ pub(super) fn show(ui: &mut Ui, area: Rect, dialog: &mut Dialog, lib: &Library) 
     line(
         ui,
         rect(bar.left() + 31., bar.top(), bar.width() - 180., 36.),
-        "纯文本",
+        tr("纯文本"),
         14.,
         true,
         TEXT,
         Align::Min,
     );
     let copy = centered(bar.right_center() - vec2(18., 0.), 34.);
-    if btn(ui, copy, "copy", "", "复制全部备注", Tone::Plain).clicked() && !note.text.is_empty()
+    if btn(ui, copy, "copy", "", tr("复制全部备注"), Tone::Plain).clicked() && !note.text.is_empty()
     {
         ui.ctx().copy_text(note.text.clone());
     }
@@ -123,7 +124,7 @@ pub(super) fn show(ui: &mut Ui, area: Rect, dialog: &mut Dialog, lib: &Library) 
         ui,
         copy.translate(vec2(-42., 0.)),
         "refresh",
-        "从文件重新读取",
+        tr("从文件重新读取"),
         Tone::Plain,
         !note.dirty,
     ) {
@@ -149,7 +150,7 @@ pub(super) fn show(ui: &mut Ui, area: Rect, dialog: &mut Dialog, lib: &Library) 
                     .frame(false)
                     .desired_width(ui.available_width())
                     .min_size(vec2(ui.available_width(), body.height() - 30.))
-                    .hint_text("记录这个实例的安装说明、联机约定或待办事项…"),
+                    .hint_text(tr("记录这个实例的安装说明、联机约定或待办事项…")),
             )
             .changed()
         })

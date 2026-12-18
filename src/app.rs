@@ -2,9 +2,12 @@
 mod article;
 mod browser;
 mod cover;
+mod diagnose;
+mod running;
 mod dialogs;
 mod export;
 mod home;
+mod history;
 mod install_cart;
 mod installed;
 mod instances;
@@ -84,11 +87,18 @@ pub struct Launcher {
     // 只有登录界面独占授权流程。获得身份后，每个实例分别持有进程任务和内存输出。
     authorizing: Option<Play>,
     runs: HashMap<String, Play>,
+    // 并行运行的游戏可独立退出。按完成顺序展示诊断，保留每次崩溃的实例身份。
+    diagnoses: VecDeque<diagnose::Report>,
+    running_open: bool,
     consoles: HashMap<String, game::Console>,
     log_view: Option<instances::LogView>,
     remove: Option<instances::Removal>,
     // 导出对话框只持有本次实例和表单草稿，确认保存位置后才会启动后台任务。
     export: Option<export::Draft>,
+    // 文件操作绑定发起时的实例，避免切换选中项后误覆盖其他存档。
+    history: Option<history::Dialog>,
+    // 确认差异前只保留临时目录，取消不会碰到已安装实例。
+    upgrade: Option<Box<library::history::upgrade::Plan>>,
     mods: Option<mods::Workspace>,
     // 按实例和内容类型保留选择，不同下载来源共用列表。
     carts: HashMap<(String, Kind), install_cart::Cart>,
@@ -145,10 +155,14 @@ impl Launcher {
             wardrobe,
             authorizing: None,
             runs: HashMap::new(),
+            diagnoses: VecDeque::new(),
+            running_open: false,
             consoles: HashMap::new(),
             log_view: None,
             remove: None,
             export: None,
+            history: None,
+            upgrade: None,
             mods: None,
             carts: HashMap::new(),
             minimized_for_games: false,
@@ -320,7 +334,16 @@ impl Launcher {
         self.ctx.request_repaint();
     }
 
+    // 所有目录写入入口共用同一判断，避免只禁用右键菜单却仍能通过快捷入口写入。
+    fn history_busy(&self, id: &str) -> bool {
+        self.transfer.as_ref().is_some_and(|t| t.history && t.target == id)
+    }
+
     fn open_settings(&mut self, id: &str) {
+        if self.history_busy(id) {
+            self.warn("正在复制或替换实例，请等任务完成后再打开实例设置。");
+            return;
+        }
         self.leave_transfer();
         let result = self.settings.open(&self.ctx, &self.lib, id);
         self.report(result);

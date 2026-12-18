@@ -1,4 +1,5 @@
 //! 弹窗只处理确认、补齐和错误。下载、解压、身份验证均由对应工作线程执行。
+use crate::locale::tr;
 use super::*;
 use super::{browser::bytes_text, home::loader_title};
 
@@ -105,6 +106,10 @@ impl Launcher {
             || self.mod_dialog_active()
             || self.remove.is_some()
             || self.export.is_some()
+            || self.history.is_some()
+            || self.running_open
+            || !self.diagnoses.is_empty()
+            || self.upgrade.is_some()
             || self.rename.is_some()
             || self.transfer.is_some()
         {
@@ -125,13 +130,13 @@ impl Launcher {
         if let Some(text) = self.warnings.front() {
             let result = modal("notice").show(ctx, |ui| {
                 ui.set_width(390.);
-                heading(ui, "notice", "操作提示", AMBER);
+                heading(ui, "notice", tr("操作提示"), AMBER);
                 ScrollArea::vertical().max_height(210.).show(ui, |ui| {
                     ui.add(Label::new(text).wrap().selectable(true));
                 });
                 ui.add_space(5.);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    button(ui, "", "确定", true).clicked()
+                    button(ui, "", tr("确定"), true).clicked()
                 })
                 .inner
             });
@@ -147,20 +152,20 @@ impl Launcher {
             let mut cancel = false;
             let result = modal("force-stop-game").show(ctx, |ui| {
                 ui.set_width(380.);
-                heading(ui, "stop", "强制结束游戏？", ERROR);
+                heading(ui, "stop", tr("强制结束游戏？"), ERROR);
                 ui.add(Label::new(RichText::new(play.item.label()).strong()).truncate())
                     .on_hover_text(play.item.label());
                 ui.add(
                     Label::new(
-                        "游戏可能还在保存世界。强制结束会丢失未保存的进度，也可能损坏存档。",
+                        tr("游戏可能还在保存世界。强制结束会丢失未保存的进度，也可能损坏存档。"),
                     )
                     .wrap(),
                 );
                 ui.add_space(6.);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let (_, area) = ui.allocate_space(vec2(116., 34.));
-                    force = btn(ui, area, "stop", "强制结束", "", Tone::Stop).clicked();
-                    cancel = button(ui, "", "继续等待", false).clicked();
+                    force = btn(ui, area, "stop", tr("强制结束"), "", Tone::Stop).clicked();
+                    cancel = button(ui, "", tr("继续等待"), false).clicked();
                 });
             });
             if force || cancel || result.should_close() {
@@ -168,12 +173,20 @@ impl Launcher {
             }
         } else if let Some(request) = self.manual.front().cloned() {
             self.missing_files(ctx, &request);
+        } else if !self.diagnoses.is_empty() {
+            self.show_diagnosis(ctx);
+        } else if self.running_open && !self.runs.is_empty() {
+            self.running_dialog(ctx);
         } else if self.mod_dialog_active() {
             self.mod_dialog(ctx);
         } else if self.remove.is_some() {
             self.confirm_removal(ctx);
         } else if self.export.is_some() {
             self.export_dialog(ctx);
+        } else if self.history.is_some() {
+            self.history_dialog(ctx);
+        } else if self.upgrade.is_some() {
+            self.upgrade_dialog(ctx);
         } else if self.rename.is_some() {
             self.rename_dialog(ctx);
         } else if self.before_download.is_some() {
@@ -202,9 +215,9 @@ impl Launcher {
                 area.center(),
                 Align2::CENTER_CENTER,
                 if self.wardrobe.open {
-                    "松开以试穿 PNG 皮肤"
+                    tr("松开以试穿 PNG 皮肤")
                 } else {
-                    "松开以预览整合包"
+                    tr("松开以预览整合包")
                 },
                 face(22., true),
                 TEXT,
@@ -220,7 +233,7 @@ impl Launcher {
         let mut confirm = false;
         let dialog = modal("rename").show(ctx, |ui| {
             ui.set_width(360.);
-            heading(ui, "edit", "重命名实例", MINT);
+            heading(ui, "edit", tr("重命名实例"), MINT);
             let edit = ui.add(
                 TextEdit::singleline(name)
                     .desired_width(f32::INFINITY)
@@ -245,9 +258,9 @@ impl Launcher {
             confirm = valid && edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_enabled_ui(valid, |ui| {
-                    confirm |= button(ui, "", "重命名", true).clicked();
+                    confirm |= button(ui, "", tr("重命名"), true).clicked();
                 });
-                cancel = button(ui, "", "取消", false).clicked();
+                cancel = button(ui, "", tr("取消"), false).clicked();
             });
         });
         if cancel || dialog.should_close() {
@@ -304,8 +317,8 @@ impl Launcher {
                 .on_hover_text(release.file_name());
             ui.add_space(5.);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                accept = button(ui, "download", "下载并预览", true).clicked();
-                cancel = button(ui, "", "取消", false).clicked();
+                accept = button(ui, "download", tr("下载并预览"), true).clicked();
+                cancel = button(ui, "", tr("取消"), false).clicked();
             });
         });
         // 下载只为读取清单。选装文件和最终发布仍需用户在内容预览中选择和确认。
@@ -356,10 +369,21 @@ impl Launcher {
             ui.add(Label::new(RichText::new(&info).color(MUTED)).truncate())
                 .on_hover_text(info);
             // 在线整合包、本地 ZIP 和目录导入共用此处。给现有实例添加内容时不提供改名入口。
-            let valid_name = !package
+            // 新建为默认行为，用户显式选择同一来源、同一项目的实例才进入更新预览。
+            if package && !current.candidates.is_empty() {
+                ComboBox::from_id_salt("upgrade-target").width(ui.available_width())
+                    .selected_text(current.target.as_ref().map_or(tr("安装为新实例"),Instance::label))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut current.target, None, tr("安装为新实例"));
+                        for item in &current.candidates {
+                            ui.selectable_value(&mut current.target, Some(item.clone()), format!("{} · {}", tr("更新整合包"), item.label()));
+                        }
+                    });
+            }
+            let valid_name = !package || current.target.is_some()
                 || instance_name_field(ui, &mut current.pack.instance_name, &current.pack.name);
             let pack = &current.pack;
-            if let Some(inst) = &current.target {
+            if let Some(inst) = &current.target && !package {
                 // 安装现有实例内容时，以高对比目标栏标出实际接收文件的实例。
                 let (_, area) = ui.allocate_space(vec2(ui.available_width(), 34.));
                 ui.painter().rect_filled(area, 7, PANEL);
@@ -393,11 +417,11 @@ impl Launcher {
                                 loader_title(&pack.loader)
                             ));
                         } else {
-                            ui.label("同时安装此模组所需的依赖。");
+                            ui.label(tr("同时安装此模组所需的依赖。"));
                         }
                     }
                     Kind::Shader => {
-                        ui.label("光影需在游戏中通过兼容的渲染模组启用。");
+                        ui.label(tr("光影需在游戏中通过兼容的渲染模组启用。"));
                     }
                     _ => {}
                 }
@@ -428,9 +452,9 @@ impl Launcher {
                 }
                 // 提前说明启动时仍需联网，让纯本地导入和在线安装的预期保持一致。
                 let preparation = if pack.loader.is_empty() {
-                    "首次启动时下载所需的原版游戏文件。"
+                    tr("首次启动时下载所需的原版游戏文件。")
                 } else {
-                    "首次启动时下载原版游戏文件并安装加载器。"
+                    tr("首次启动时下载原版游戏文件并安装加载器。")
                 };
                 ui.add(Label::new(RichText::new(preparation).size(13.).color(MUTED)).wrap());
             }
@@ -442,7 +466,7 @@ impl Launcher {
             if matches!(current.pack.kind, Kind::Pack | Kind::Mod) {
                 ui.add(
                     Label::new(
-                        RichText::new("模组和加载器可以运行第三方代码，请确认来源可信。")
+                        RichText::new(tr("模组和加载器可以运行第三方代码，请确认来源可信。"))
                             .size(13.)
                             .color(MUTED),
                     )
@@ -453,11 +477,13 @@ impl Launcher {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let local = current.pack.source.is_none();
                 let action = if local {
-                    "导入为新实例"
+                    tr("导入为新实例")
+                } else if package && current.target.is_some() {
+                    tr("文件差异")
                 } else if package {
-                    "安装为新实例"
+                    tr("安装为新实例")
                 } else {
-                    "安装"
+                    tr("安装")
                 };
                 let ready = valid_name && (!self.settings.removing() || !current.pack.needs_java());
                 ui.add_enabled_ui(ready, |ui| {
@@ -469,7 +495,7 @@ impl Launcher {
                     )
                     .clicked();
                 });
-                cancel = button(ui, "", "取消", false).clicked();
+                cancel = button(ui, "", tr("取消"), false).clicked();
             });
         });
         if cancel || dialog.should_close() {
@@ -492,12 +518,12 @@ impl Launcher {
             let total = request.files.len();
             ui.set_width(520.);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("补齐缺失文件").font(face(19., true)));
+                ui.label(RichText::new(tr("补齐缺失文件")).font(face(19., true)));
                 ui.colored_label(MINT, format!("{} / {total}", total - left.len()));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    cancel = icon(ui, "close", "取消安装").clicked();
+                    cancel = icon(ui, "close", tr("取消安装")).clicked();
                     if !left.is_empty()
-                        && icon(ui, "download", "打开下一组未匹配的下载页，每次最多五个").clicked()
+                        && icon(ui, "download", tr("打开下一组未匹配的下载页，每次最多五个")).clicked()
                     {
                         let group =
                             Id::new(("manual-group", request.files.first().map(|f| &f.sha1)));
@@ -522,7 +548,7 @@ impl Launcher {
                     }
                 });
             });
-            ui.colored_label(MUTED, "点击文件前往 CurseForge 下载，全部匹配后自动继续。");
+            ui.colored_label(MUTED, tr("点击文件前往 CurseForge 下载，全部匹配后自动继续。"));
             // 已匹配文件数量变化时平滑移动，不为静止的人工下载列表持续重绘。
             let (id, track) = ui.allocate_space(vec2(ui.available_width(), 4.));
             ui.painter().rect_filled(track, 2, OUTLINE);
@@ -601,7 +627,7 @@ impl Launcher {
                 line(
                     ui,
                     area,
-                    "拖入文件或点击选择",
+                    tr("拖入文件或点击选择"),
                     14.,
                     false,
                     MINT,
@@ -612,7 +638,7 @@ impl Launcher {
                 {
                     request.add(paths);
                 }
-                if icon(ui, "folderAdd", "临时添加下载目录").clicked()
+                if icon(ui, "folderAdd", tr("临时添加下载目录")).clicked()
                     && let Some(dir) = rfd::FileDialog::new().pick_folder()
                 {
                     request.add(vec![dir]);
@@ -647,7 +673,7 @@ fn choices(ui: &mut Ui, current: &mut Confirmation) {
             if current.expanded && current.choices.is_empty() && current.loading.is_none() {
                 current.error.clear();
                 let pack = current.pack.clone();
-                current.loading = Some(Task::start(ui.ctx(), "获取可选文件", move |job| {
+                current.loading = Some(Task::start(ui.ctx(), tr("获取可选文件"), move |job| {
                     packs::choices(&pack, job)
                 }));
             }
@@ -658,9 +684,9 @@ fn choices(ui: &mut Ui, current: &mut Confirmation) {
                 ui,
                 if all { "reset" } else { "check" },
                 if all {
-                    "取消全选"
+                    tr("取消全选")
                 } else {
-                    "全选可用文件"
+                    tr("全选可用文件")
                 },
             )
             .clicked()

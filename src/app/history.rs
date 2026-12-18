@@ -1,0 +1,228 @@
+//! 实例历史窗口。只在明确选择实例后读取快照索引，复制与恢复交由后台任务执行。
+use super::*;
+use crate::{
+    library::history as archive,
+    locale::{english, tr},
+};
+
+pub(super) struct Dialog {
+    item: Instance,
+    entries: Vec<archive::Entry>,
+    loading: Option<Task<Vec<archive::Entry>>>,
+    picking: Option<Task<Option<archive::Entry>>>,
+    copy_name: Option<String>,
+    restore: Option<archive::Entry>,
+    error: String,
+}
+
+pub(super) enum Operation {
+    Duplicate(String),
+    Save(Option<PathBuf>),
+    Restore(archive::Entry),
+    Upgrade(archive::upgrade::Plan),
+}
+
+impl Launcher {
+    pub(super) fn open_history(&mut self, item: &Instance) {
+        let root = self.lib.root.clone();
+        let id = item.id.clone();
+        self.history = Some(Dialog {
+            item: item.clone(),
+            entries: vec![],
+            loading: Some(Task::start(&self.ctx, "读取实例历史", move |job| {
+                archive::list(&root, &id, job)
+            })),
+            picking: None,
+            copy_name: None,
+            restore: None,
+            error: String::new(),
+        });
+    }
+
+    pub(super) fn history_dialog(&mut self, ctx: &Context) {
+        // 暂借弹窗状态，避免选择文件时把另一个实例当成恢复目标。
+        let Some(mut d) = self.history.take() else {
+            return;
+        };
+        if let Some(result) = Task::take(&mut d.loading) {
+            match result {
+                Ok(entries) => d.entries = entries,
+                Err(e) => d.error = format!("{e:#}"),
+            }
+        }
+        if let Some(result) = Task::take(&mut d.picking) {
+            match result {
+                Ok(entry) => d.restore = entry,
+                Err(e) => d.error = format!("{e:#}"),
+            }
+        }
+        let mut action = None;
+        let mut close = false;
+        let result=dialogs::modal("instance-history").show(ctx,|ui|{
+            ui.set_width((ctx.content_rect().width()-80.).clamp(280.,590.));
+            dialogs::heading(ui,"history",&format!("{}   ·   {}",tr("实例历史"),d.item.label()),MINT);
+            if let Some(entry)=&d.restore {
+                ui.label(format!("{}   ·   {}",entry.id,entry.label));
+                ui.colored_label(AMBER,if english(){"Restore the entire instance, including worlds? The current state will be kept as a snapshot. Only use trusted backups."}else{"将替换整个实例，包括存档。当前版本会自动保留为快照。请仅恢复可信来源的备份。"});
+                ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
+                    if button(ui,"reset",tr("恢复"),true).clicked(){action=Some(Operation::Restore(entry.clone()));}
+                    if button(ui,"",tr("取消"),false).clicked(){close=true;}
+                });
+            }else if let Some(name)=&mut d.copy_name {
+                let valid=dialogs::instance_name_field(ui,name,&d.item.name);
+                ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
+                    if ui.add_enabled_ui(valid,|ui| button(ui,"copy",tr("复制实例"),true)).inner.clicked(){
+                        action=Some(Operation::Duplicate(if name.trim().is_empty(){d.item.name.clone()}else{name.trim().to_owned()}));
+                    }
+                    if button(ui,"",tr("取消"),false).clicked(){close=true;}
+                });
+            }else{
+                ui.horizontal_wrapped(|ui|{
+                    if button(ui,"add",tr("创建快照"),true).clicked(){action=Some(Operation::Save(None));}
+                    if button(ui,"copy",tr("复制实例"),false).clicked(){d.copy_name=Some(String::new());}
+                    if icon(ui,"upload",tr("备份到…")).clicked() && let Some(path)=rfd::FileDialog::new().set_title(tr("备份到…")).pick_folder(){action=Some(Operation::Save(Some(path)));}
+                    if icon(ui,"download",tr("从备份恢复…")).clicked() && d.picking.is_none(){
+                        d.error.clear();
+                        d.picking=Some(Task::start(ctx,"读取备份",move |_| {
+                            rfd::FileDialog::new().set_title(tr("从备份恢复…")).pick_folder().map(|p|archive::entry(&p)).transpose()
+                        }));
+                    }
+                });
+                ui.separator();
+                if d.loading.is_some()||d.picking.is_some(){ui.spinner();}
+                else if d.entries.is_empty(){ui.colored_label(MUTED,if english(){"No snapshots yet"}else{"暂无快照"});}
+                // 按可见行绘制，历史数量不影响窗口高度。
+                ScrollArea::vertical().max_height((ctx.content_rect().height()-290.).clamp(92.,320.)).show_rows(ui,40.,d.entries.len(),|ui,range|{
+                    for i in range{
+                        let entry=&d.entries[i];
+                        let (_,row)=ui.allocate_space(vec2(ui.available_width(),40.));
+                        let title=rect(row.left()+4.,row.top(),(row.width()-90.).max(1.),40.);
+                        line(ui,title,&entry.label,14.,false,TEXT,Align::Min);
+                        ui.interact(title,ui.id().with(i),Sense::hover()).on_hover_text(&entry.label);
+                        let restore=centered(row.right_center()-vec2(18.,0.),34.);
+                        // 操作键按快照路径区分，滚动和多条同名快照不会共用点击状态。
+                        let controls=ui.new_child(UiBuilder::new().id_salt(&entry.path).max_rect(row));
+                        if btn(&controls,restore.translate(vec2(-40.,0.)),"folder","",tr("打开目录"),Tone::Tab).clicked(){self.folder(&entry.path);}
+                        if btn(&controls,restore,"reset","",tr("恢复"),Tone::Tab).clicked(){d.restore=Some(entry.clone());}
+                    }
+                });
+                if !d.error.is_empty(){ui.colored_label(ERROR,&d.error);}
+                ui.with_layout(Layout::right_to_left(Align::Center),|ui|{close=button(ui,"",tr("关闭"),false).clicked();});
+            }
+        });
+        if close || result.should_close() {
+            if d.restore.take().is_some() || d.copy_name.take().is_some() {
+                self.history = Some(d);
+            }
+        } else if let Some(action) = action {
+            let result = self.start_history(d.item, action);
+            self.report(result);
+        } else {
+            self.history = Some(d);
+        }
+    }
+}
+
+impl Launcher {
+    /// 预览和提交共享同一份暂存目录。确认之前只读原实例，关闭时由临时目录回收候选文件。
+    pub(super) fn upgrade_dialog(&mut self, ctx: &Context) {
+        use archive::upgrade::Change;
+        let Some(plan) = self.upgrade.as_ref() else {
+            return;
+        };
+        let en = english();
+        let mut accept = false;
+        let mut cancel = false;
+        let result = dialogs::modal("pack-comparison").show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 76.).clamp(320., 692.));
+            dialogs::heading(
+                ui,
+                "inspect",
+                &format!(
+                    "{}   ·   {}   ·   {}",
+                    tr("文件差异"),
+                    plan.item.label(),
+                    plan.version
+                ),
+                MINT,
+            );
+            // 图标与颜色同时区分更改类型，路径太长时悬停显示完整内容。
+            let style = |kind| match kind {
+                Change::Add => ("add", MINT, if en { "Add" } else { "新增" }),
+                Change::Update => ("refresh", TEXT, if en { "Replace" } else { "替换" }),
+                Change::Remove => ("trash", AMBER, if en { "Remove" } else { "移除" }),
+                Change::Keep => ("shield", MUTED, if en { "Keep local" } else { "保持本地" }),
+                Change::Locked => ("mod-lock", ERROR, if en { "Locked" } else { "版本锁定" }),
+                Change::Conflict => ("notice", ERROR, if en { "Conflict" } else { "文件冲突" }),
+            };
+            ScrollArea::vertical()
+                .id_salt("pack-file-diff")
+                .max_height((ctx.content_rect().height() - 260.).clamp(100., 370.))
+                .show_rows(ui, 28., plan.changes.len(), |ui, range| {
+                    for i in range {
+                        let (kind, path) = &plan.changes[i];
+                        let (icon, color, label) = style(*kind);
+                        let (_, row) = ui.allocate_space(vec2(ui.available_width(), 28.));
+                        glyph(
+                            ui,
+                            icon,
+                            centered(row.left_center() + vec2(12., 0.), 16.),
+                            color,
+                        );
+                        line(
+                            ui,
+                            rect(row.left() + 30., row.top(), 89., 28.),
+                            label,
+                            14.,
+                            true,
+                            color,
+                            Align::Min,
+                        );
+                        line(
+                            ui,
+                            rect(row.left() + 124., row.top(), row.width() - 128., 28.),
+                            path,
+                            14.,
+                            false,
+                            TEXT,
+                            Align::Min,
+                        );
+                        ui.interact(row, ui.id().with(i), Sense::hover())
+                            .on_hover_text(path);
+                    }
+                });
+            ui.separator();
+            if plan.blocked {
+                ui.colored_label(
+                    AMBER,
+                    if en {
+                        "Resolve local conflicts or unlock the affected mods before updating."
+                    } else {
+                        "请先处理标出的文件冲突或解除相关模组的版本锁，再重新比较。"
+                    },
+                );
+            } else {
+                ui.colored_label(
+                    MUTED,
+                    if en {
+                        "The current instance, including worlds, will be kept in History."
+                    } else {
+                        "更新前会在实例历史中保留完整快照，包含当前存档。"
+                    },
+                );
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !plan.blocked {
+                    accept = button(ui, "update", tr("更新整合包"), true).clicked();
+                }
+                cancel = button(ui, "", tr("取消"), false).clicked();
+            });
+        });
+        if cancel || result.should_close() {
+            self.upgrade = None;
+        } else if accept && let Some(plan) = self.upgrade.take() {
+            let result = self.start_history(plan.item.clone(), Operation::Upgrade(*plan));
+            self.report(result);
+        }
+    }
+}

@@ -1,4 +1,5 @@
 //! 整合包导出表单。打开时只在后台扫描本机文件，用户确认保存后才查询平台。
+use crate::locale::tr;
 mod tree;
 use super::*;
 use packs::ExportFormat;
@@ -30,7 +31,7 @@ impl Draft {
     fn scan(item: &Instance, ctx: &Context, root: &Path) -> Task<Tree> {
         let item = item.clone();
         let root = root.to_owned();
-        Task::start(ctx, "读取可导出文件", move |job| {
+        Task::start(ctx, tr("读取可导出文件"), move |job| {
             let files = packs::export_files(&root, &item, job)?;
             job.check()?;
             Ok(Tree::new(files))
@@ -68,8 +69,8 @@ impl Draft {
                     ui.centered_and_justified(|ui| {
                         if self.scan.is_some() {
                             ui.add(Spinner::new().color(MINT).size(26.))
-                                .on_hover_text("正在读取可导出文件");
-                        } else if button(ui, "refresh", "读取失败，重新扫描", false).clicked()
+                                .on_hover_text(tr("正在读取可导出文件"));
+                        } else if button(ui, "refresh", tr("读取失败，重新扫描"), false).clicked()
                         {
                             self.scan = Some(Self::scan(&self.item, ui.ctx(), root));
                         }
@@ -192,13 +193,13 @@ impl Draft {
             ui,
             version,
             "pack-version",
-            "整合包版本号",
+            tr("整合包版本号"),
             &mut self.version,
-            "必填",
+            tr("必填"),
         );
         if self.format == ExportFormat::CurseForge {
             let author = version.translate(vec2(version.width() + 10., 0.));
-            edit(ui, author, "pack-author", "作者", &mut self.author, "选填");
+            edit(ui, author, "pack-author", tr("作者"), &mut self.author, tr("选填"));
         }
     }
 }
@@ -236,29 +237,29 @@ impl Launcher {
             // 在明确选择保存位置之前告知外发的内容，避免让用户误以为导出等同于上传整合包。
             match draft.format {
                 ExportFormat::Modrinth => {
-                    ui.label("仅向 Modrinth 发送已选模组和资源的文件摘要，未匹配的文件随包附带。");
+                    ui.label(tr("仅向 Modrinth 发送已选模组和资源的文件摘要，未匹配的文件随包附带。"));
                 }
                 ExportFormat::CurseForge => {
-                    ui.label("未匹配到 CurseForge 安装记录的已选文件会随包附带。");
+                    ui.label(tr("未匹配到 CurseForge 安装记录的已选文件会随包附带。"));
                 }
                 ExportFormat::Mmc => {}
             }
-            ui.colored_label(AMBER, "分享前请核对分发许可和所选文件中的个人信息。");
+            ui.colored_label(AMBER, tr("分享前请核对分发许可和所选文件中的个人信息。"));
             ui.add_space(5.);
             let ready = self.can_export(&draft.item);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_enabled_ui(ready && valid.is_ok() && draft.tree.is_some(), |ui| {
-                    let response = button(ui, "folder", "选择保存位置", true);
+                    let response = button(ui, "folder", tr("选择保存位置"), true);
                     confirm = response.clicked();
                     if !ready {
-                        response.on_disabled_hover_text("请等待实例空闲。");
+                        response.on_disabled_hover_text(tr("请等待实例空闲。"));
                     } else if draft.tree.is_none() {
-                        response.on_disabled_hover_text("请先完成文件扫描。");
+                        response.on_disabled_hover_text(tr("请先完成文件扫描。"));
                     } else if let Err(error) = valid {
                         response.on_disabled_hover_text(error.to_string());
                     }
                 });
-                cancel = button(ui, "", "取消", false).clicked();
+                cancel = button(ui, "", tr("取消"), false).clicked();
                 ui.label(RichText::new(format!(".{}", draft.format.extension())).color(MUTED));
             });
         });
@@ -269,8 +270,8 @@ impl Launcher {
         if confirm {
             let extension = draft.format.extension();
             if let Some(mut path) = rfd::FileDialog::new()
-                .set_title("导出整合包")
-                .add_filter("整合包", &[extension])
+                .set_title(tr("导出整合包"))
+                .add_filter(tr("整合包"), &[extension])
                 .set_file_name(format!(
                     "{}.{extension}",
                     packs::instance_stem(&draft.item.name)

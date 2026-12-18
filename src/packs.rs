@@ -18,6 +18,13 @@ mod fabric_range;
 mod files;
 pub mod filters;
 pub(crate) use files::{instance_stem, relative as safe_relative};
+// 本地快照与包安装使用同一种文件句柄校验，拒绝链接、远程路径及设备文件。
+pub(crate) fn open_local(path: &Path) -> Result<std::fs::File> {
+    files::open(path)
+}
+pub(crate) fn check_local(path: &Path) -> Result<()> {
+    files::local_root(path)
+}
 mod ftb;
 mod install;
 mod jarinfo;
@@ -1007,7 +1014,60 @@ pub fn install(
         selected.is_empty() || matches!(plan.payload, Payload::Curse(_)),
         "此来源不支持选装文件。"
     );
-    install::run(root, preview, selected, vanilla, java, options, prompt, job)
+    install::run(
+        root, None, preview, selected, vanilla, java, options, prompt, job,
+    )
+}
+
+/// 只按平台核验过的项目编号匹配安装目标，不使用标题或文件名推断项目归属。
+impl Preview {
+    pub(crate) fn matches_pack(&self, record: &Value) -> bool {
+        let source = match self.source {
+            Some(Source::CurseForge) => "curseforge",
+            Some(Source::Modrinth) => "modrinth",
+            Some(Source::Ftb) => "ftb",
+            None => return false,
+        };
+        self.kind == Kind::Pack
+            && !self.plan.project.is_empty()
+            && record["source"] == source
+            && record["project"].as_str() == Some(self.plan.project.as_str())
+            && record["release"].as_str() != Some(self.plan.release.as_str())
+    }
+}
+
+/// 更新沿用安装阶段的平台校验、下载缓存与手动补齐机制，跳过新建实例的最终发布步骤。
+pub(crate) fn stage_upgrade(
+    root: &Path,
+    destination: &Path,
+    preview: &Preview,
+    selected: &[u64],
+    options: &Options,
+    prompt: &dyn Fn(Manual),
+    job: &Job,
+) -> Result<()> {
+    ensure!(
+        preview.kind == Kind::Pack
+            && preview.source.is_some()
+            && !matches!(preview.plan.payload, Payload::Single { .. }),
+        "请选择在线整合包。"
+    );
+    ensure!(
+        selected.is_empty() || matches!(preview.plan.payload, Payload::Curse(_)),
+        "此来源不支持选装文件。"
+    );
+    install::run(
+        root,
+        Some(destination),
+        preview,
+        selected,
+        None,
+        None,
+        options,
+        prompt,
+        job,
+    )?;
+    Ok(())
 }
 
 /// 只为离线批量安装测试生成精确的发布快照和内容缓存，不访问在线服务。

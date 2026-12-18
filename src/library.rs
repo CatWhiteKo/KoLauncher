@@ -1,6 +1,8 @@
 //! 本机实例库与偏好。主线程在配置目录写 launcher.json，安装线程只在数据目录发布实例文件。
 mod index;
+pub(crate) mod history;
 mod names;
+pub(crate) mod portable;
 pub(crate) use names::publish_directory;
 
 use crate::{
@@ -513,6 +515,8 @@ fn instance_id(id: &str) -> bool {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Config {
+    // 界面语言保存在便携配置，与 Minecraft 客户端的语言选项相互独立。
+    language: crate::locale::Language,
     accounts: Vec<Value>,
     mirror: bool,
     // 并发数仅由启动器的全局下载设置指定，实例与导入的整合包不能影响请求数量。
@@ -537,6 +541,7 @@ impl Default for Config {
     fn default() -> Self {
         // 对齐首次使用的行为，启动时不主动写空配置。
         Self {
+            language: crate::locale::Language::default(),
             accounts: vec![],
             mirror: true,
             download_parallelism: io::DEFAULT_DOWNLOAD_PARALLELISM,
@@ -593,6 +598,18 @@ pub struct Removal {
     pub inherited: Vec<String>,
 }
 
+/// 只有锁竞争才能触发重复启动唤醒。权限错误和文件系统异常仍交给正常的诊断流程。
+#[derive(Debug)]
+pub(crate) struct DirectoryInUse;
+
+impl std::fmt::Display for DirectoryInUse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("数据目录已占用，请检查是否已启动 KoLauncher。")
+    }
+}
+
+impl std::error::Error for DirectoryInUse {}
+
 pub struct Library {
     pub root: PathBuf,
     // 保存配置目录的绝对路径，读取、冲突检查、原子写入都从这里定位同一份文件。
@@ -610,6 +627,12 @@ pub struct Library {
 }
 
 impl Library {
+    /// Unix 唤醒端点只登记在已独占的锁文件，不能由另一个实例更换路径后写入外部文件。
+    #[cfg(unix)]
+    pub(crate) fn wake_lock(&self) -> &File {
+        &self._lock
+    }
+
     /// 数据和配置并列放在当前启动器旁，使用同一把锁保护这套实例与偏好。
     pub fn open_portable(base: &Path) -> Result<Self> {
         Self::open_dirs(base.join("data"), base.join("config"))
@@ -635,8 +658,11 @@ impl Library {
             .write(true)
             .open(game::checked_path(&root, "launcher.lock", false)?)
             .with_context(|| format!("无法锁定数据目录 {}，请检查写入权限。", root.display()))?;
-        lock.try_lock()
-            .map_err(|_| anyhow::anyhow!("数据目录已占用，请检查是否已启动 KoLauncher。"))?;
+        match lock.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Err(DirectoryInUse.into()),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error).context("无法锁定启动器目录。"),
+        }
         let path = game::checked_path(&config_dir, "launcher.json", false)?;
         let saved = read_config(&path)?;
         ensure!(
@@ -873,6 +899,17 @@ impl Library {
         self.instance(self.last())
             .or(self.instances.first())
             .map_or("", |item| item.id.as_str())
+    }
+
+    pub fn language(&self) -> crate::locale::Language {
+        self.config.language
+    }
+
+    pub fn set_language(&mut self, value: crate::locale::Language) -> Result<()> {
+        // 配置原子写入成功后再切换显示，失败时保留原语言及控件选中状态。
+        self.edit(|c| c.language = value)?;
+        crate::locale::set_language(value);
+        Ok(())
     }
 
     pub fn mirror(&self) -> bool {

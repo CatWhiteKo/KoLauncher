@@ -1,5 +1,6 @@
 //! JVM 两块配置独立继承和校验。无效的编辑只保留在当前窗口，其他字段仍可即时保存。
 
+use crate::locale::tr;
 use super::{Dialog, widgets};
 use crate::{
     design::{
@@ -86,7 +87,7 @@ pub(super) fn flush(dialog: &mut Dialog, lib: &mut Library) -> Result<()> {
     lib.set_jvm(&dialog.scope, pending).with_context(|| {
         let scope = lib
             .instance(&dialog.scope)
-            .map_or("全局", |i| i.name.as_str());
+            .map_or(tr("全局"), |i| i.name.as_str());
         format!("无法保存「{scope}」的内存与 JVM 设置。")
     })?;
     draft.pending = None;
@@ -144,14 +145,14 @@ fn heading(ui: &mut Ui, symbol: &str, title: &str, global: bool, follows: bool) 
     let (key, caption, tip, tone) = if follows {
         (
             "inherit",
-            "跟随全局",
+            tr("跟随全局"),
             format!("{title}改为独立设置"),
             Tone::Active,
         )
     } else {
         (
             "settings",
-            "独立设置",
+            tr("独立设置"),
             format!("{title}恢复跟随全局"),
             Tone::Plain,
         )
@@ -213,13 +214,13 @@ fn amount_field(
             .hint_text(if focused {
                 ""
             } else if has_track && !follows {
-                "输入 MiB"
+                tr("输入 MiB")
             } else {
-                "自动"
+                tr("自动")
             }),
     );
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, !follows, "内存分配"));
-    let response = response.on_hover_text("留空由 JVM 自动分配");
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, !follows, tr("内存分配")));
+    let response = response.on_hover_text(tr("留空由 JVM 自动分配"));
     if !follows
         && response.lost_focus()
         && value.bytes().all(|b| b.is_ascii_digit())
@@ -369,7 +370,7 @@ fn memory_slider(ui: &mut Ui, area: Rect, draft: &mut Draft, follows: bool) -> R
         response.mark_changed();
         ui.ctx().request_repaint();
     }
-    response.widget_info(|| WidgetInfo::slider(response.enabled(), value as f64, "内存分配"));
+    response.widget_info(|| WidgetInfo::slider(response.enabled(), value as f64, tr("内存分配")));
 
     // 一条连续的容量轴，自动档为空轨。达到物理容量时手柄与下方的预警使用同一种颜色。
     let painter = rail.painter();
@@ -413,7 +414,7 @@ fn memory_slider(ui: &mut Ui, area: Rect, draft: &mut Draft, follows: bool) -> R
         );
         if labeled(i) {
             let label = if i == 0 {
-                "自动".to_owned()
+                tr("自动").to_owned()
             } else if mib.is_multiple_of(1024) {
                 format!("{} GiB", mib / 1024)
             } else {
@@ -449,11 +450,11 @@ fn memory_slider(ui: &mut Ui, area: Rect, draft: &mut Draft, follows: bool) -> R
         response = response
             .on_hover_text_at_pointer(format!("本机物理内存 {capacity} MiB，请为系统预留空间"));
     } else if hover == Some(0) {
-        response = response.on_hover_text_at_pointer("由 JVM 自动分配内存");
+        response = response.on_hover_text_at_pointer(tr("由 JVM 自动分配内存"));
     }
     response
         .on_hover_and_drag_cursor(cursor)
-        .on_disabled_hover_text("切换为独立设置后可调整内存")
+        .on_disabled_hover_text(tr("切换为独立设置后可调整内存"))
 }
 
 /// 数值与手柄在同一水平线上。窄窗口将输入框移到轨道上面，给刻度保留完整宽度。
@@ -548,7 +549,7 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.add_space(12.0);
             let mut follow_memory = !global && local.memory.is_none();
-            if heading(ui, "memory", "内存分配", global, follow_memory) {
+            if heading(ui, "memory", tr("内存分配"), global, follow_memory) {
                 // 解除继承时从当前生效值开始，恢复继承只移除当前这一项。
                 edited = true;
                 flush_now = true;
@@ -575,7 +576,7 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
                     if draft.physical > 0 && memory.mib >= draft.physical {
                         message(
                             ui,
-                            "所设内存已达到或超过物理内存，请为系统和其他程序预留空间。",
+                            tr("所设内存已达到或超过物理内存，请为系统和其他程序预留空间。"),
                             AMBER,
                         );
                     }
@@ -593,7 +594,7 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
             ui.painter().rect_filled(rule, 0, DIVIDER);
             ui.add_space(12.0);
             let mut follow_arguments = !global && local.arguments.is_none();
-            if heading(ui, "terminal", "JVM 参数", global, follow_arguments) {
+            if heading(ui, "terminal", tr("JVM 参数"), global, follow_arguments) {
                 edited = true;
                 flush_now = true;
                 local.arguments = if follow_arguments {
@@ -623,9 +624,9 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
                         .margin(Margin::same(12))
                         .text_color(if follow_arguments { MUTED } else { TEXT })
                         .hint_text(if follow_arguments {
-                            "全局未添加参数"
+                            tr("全局未添加参数")
                         } else {
-                            "用空格或换行分隔参数，例如 -XX:+UseG1GC"
+                            tr("用空格或换行分隔参数，例如 -XX:+UseG1GC")
                         })
                         .desired_rows(3)
                         .desired_width((width - 24.0).max(1.0)),
@@ -638,7 +639,7 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
             } else {
                 editor(&mut draft.arguments)
             };
-            let response = response.on_hover_text("含空格的值用引号括起");
+            let response = response.on_hover_text(tr("含空格的值用引号括起"));
             flush_now |= !follow_arguments && response.lost_focus();
             if !follow_arguments && response.changed() {
                 edited = true;

@@ -70,7 +70,7 @@ fn predicate(term: &str, actual: &str) -> Option<bool> {
 }
 
 // 数组中的范围为任选一个，字符串中按空格分开的条件必须同时成立。未知表达式不能当作满足条件。
-fn matches(rule: &Value, version: &str) -> Option<bool> {
+pub(super) fn matches(rule: &Value, version: &str) -> Option<bool> {
     let test = |expression: &str| {
         if expression.trim().is_empty() {
             return None;

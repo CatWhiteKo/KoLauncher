@@ -1,0 +1,110 @@
+//! 只校验玩家选中的本地发布包。先验证原始清单签名，再核对平台、版本和文件摘要。
+use crate::{io, job::Job};
+use anyhow::{Context, Result, ensure};
+use ring::signature::{ED25519, UnparsedPublicKey};
+use semver::Version;
+use sha2::{Digest, Sha256};
+use std::{fs, io::Read, path::Path};
+
+// 公钥随启动器编译，不能从发布资产、用户配置或运行时环境中替换。
+pub(super) const PUBLIC_KEY: &str = env!("KO_UPDATE_PUBLIC_KEY");
+
+/// 从受信任的清单中提取唯一匹配项，版本和目标平台均是签名覆盖的文件名的一部分。
+fn expected(
+    key: &[u8],
+    sums: &[u8],
+    signature: &[u8],
+    name: &str,
+    target: &str,
+) -> Result<[u8; 32]> {
+    UnparsedPublicKey::new(&ED25519, key)
+        .verify(sums, signature)
+        .map_err(|_| anyhow::anyhow!("发布签名无效，请勿安装此文件。"))?;
+    let version = name
+        .strip_prefix("KoLauncher-")
+        .and_then(|s| s.strip_suffix(target))
+        .context("请选择与当前系统和架构匹配的 KoLauncher 发布包。")?;
+    let version = Version::parse(version).context("发布包版本格式不正确。")?;
+    ensure!(
+        version.pre.is_empty()
+            && version.build.is_empty()
+            && version >= Version::parse(env!("CARGO_PKG_VERSION"))?,
+        "版本早于当前版本或不属于正式版，未通过更新检查。"
+    );
+    // 与 sha256sum 的两空格格式一致，只按文件名精确匹配，不解释清单中的路径。
+    let mut result = None;
+    for line in std::str::from_utf8(sums)?.lines() {
+        let (digest, file) = line.split_once("  ").context("发布清单格式错误。")?;
+        if file == name {
+            ensure!(result.is_none(), "发布清单中存在重复的文件名。");
+            let mut value = [0; 32];
+            hex::decode_to_slice(digest, &mut value).context("清单中的 SHA-256 格式错误。")?;
+            result = Some(value);
+        }
+    }
+    result.context("已签名的清单中没有此文件，请核对版本和原始文件名。")
+}
+
+pub(super) fn check(path: &Path, job: &Job) -> Result<String> {
+    // 使用本程序的编译目标，避免将其他架构或其他平台的压缩包标记为可用。
+    let target = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => "-Windows-x86_64.zip",
+        ("linux", "x86_64") => "-Linux-x86_64.tar.gz",
+        ("macos", "aarch64") => "-macOS-arm64.zip",
+        _ => anyhow::bail!("当前平台没有匹配的官方发布包。"),
+    };
+    ensure!(!PUBLIC_KEY.is_empty(), "当前构建没有内置发布公钥。");
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("文件名不正确。")?;
+    let sums = io::read_limited(&path.with_file_name("SHA256SUMS"), 16384)
+        .context("无法读取同目录的 SHA256SUMS，请下载对应版本的校验清单。")?;
+    let signature = io::read_limited(&path.with_file_name("SHA256SUMS.sig"), 64)
+        .context("无法读取同目录的 SHA256SUMS.sig，请下载对应版本的签名。")?;
+    let digest = expected(&hex::decode(PUBLIC_KEY)?, &sums, &signature, name, target)?;
+
+    // 在工作线程逐块计算哈希，关闭窗口后及时取消。仅读取普通文件，不解压或执行包内内容。
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(
+        io::regular(&metadata) && metadata.is_file() && metadata.len() > 0,
+        "需要选择非空的常规文件。"
+    );
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        job.check()?;
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+    ensure!(
+        hasher.finalize()[..] == digest,
+        "SHA-256 与已签名的清单不符，请勿安装此文件。"
+    );
+    Ok(name.to_owned())
+}
+
+#[cfg(test)]
+#[test]
+fn signed_manifest_binds_name_hash_and_platform() -> Result<()> {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    // 一次性内存测试密钥。无真实发布凭据、网络请求或磁盘文件。
+    let pair = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+    let pair = Ed25519KeyPair::from_pkcs8(pair.as_ref()).unwrap();
+    let key = pair.public_key().as_ref();
+    let target = "-Windows-x86_64.zip";
+    let name = format!("KoLauncher-{}{target}", env!("CARGO_PKG_VERSION"));
+    let hash = Sha256::digest(b"example");
+    let mut sums = format!("{}  {name}\n", hex::encode(hash)).into_bytes();
+    let signature = pair.sign(&sums);
+    let sig = signature.as_ref();
+    assert_eq!(expected(key, &sums, sig, &name, target)?[..], hash[..]);
+    assert!(expected(key, &sums, sig, &name, "-macOS-arm64.zip").is_err());
+    sums[0] ^= 1;
+    assert!(expected(key, &sums, sig, &name, target).is_err());
+    Ok(())
+}

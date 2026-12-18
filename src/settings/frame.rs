@@ -10,6 +10,7 @@ use crate::{
     io, java,
     job::Task,
     library::{Library, Removal},
+    locale::{Language, tr},
 };
 use anyhow::{Context as _, Result, ensure};
 use egui::*;
@@ -88,7 +89,7 @@ impl Settings {
                     if dialog.tools.is_some() {
                         super::instance::sidebar(ui, &mut body, dialog);
                     }
-                    header(ui, top, title, &app.lib, dialog);
+                    header(ui, top, tr(title), &app.lib, dialog);
                     if dialog.tools.is_some() && !dialog.page.preference() {
                         body.min.y += 14.;
                         super::instance::header_action(ui, top, app, dialog, &mut self.command);
@@ -119,6 +120,8 @@ impl Settings {
                     }
                     Page::Jvm => super::jvm::show(ui, body, &mut app.lib, dialog),
                     Page::Downloads => download_page(ui, body, &mut app.lib, dialog),
+                    Page::Launcher => launcher_page(ui, body, app, dialog),
+                    Page::About => dialog.about.show(ui, body),
                     _ => super::instance::show(ui, body, app, dialog, &mut self.command),
                 };
                 if let Err(error) = result
@@ -241,7 +244,7 @@ fn header(ui: &Ui, area: Rect, title: &str, lib: &Library, dialog: &mut Dialog) 
     );
     painter.hline(area.x_range(), area.bottom(), Stroke::new(1.0_f32, DIVIDER));
     let close = centered(pos2(area.right() - 26., mid), 32.);
-    if btn(ui, close, "close", "", "关闭设置  Esc", Tone::Caption).clicked() {
+    if btn(ui, close, "close", "", tr("关闭设置  Esc"), Tone::Caption).clicked() {
         dialog.closed = true;
     }
     let folder = close.translate(vec2(-36., 0.));
@@ -251,12 +254,15 @@ fn header(ui: &Ui, area: Rect, title: &str, lib: &Library, dialog: &mut Dialog) 
     }
 
     // 一级导航沿用主窗口的弹性选中块。实例设置不显示只作用于全局的下载服务。
-    let compact = area.width() < 660.;
+    let compact =
+        area.width() < if global { 764. } else { 660. } || crate::locale::english() && global;
     let entries = [
         (Page::Game, "screen", "游戏", 80.),
         (Page::Java, "java", "Java", 80.),
         (Page::Jvm, "memory", "内存与 JVM", 118.),
         (Page::Downloads, "download", "下载", 80.),
+        (Page::Launcher, "translate", "启动器", 91.),
+        (Page::About, "shield", "关于", 80.),
     ];
     let tabs = if global {
         &entries[..]
@@ -295,8 +301,8 @@ fn header(ui: &Ui, area: Rect, title: &str, lib: &Library, dialog: &mut Dialog) 
             ui,
             slot,
             icon,
-            if compact { "" } else { label },
-            label,
+            if compact { "" } else { tr(label) },
+            tr(label),
             tone,
         )
         .clicked()
@@ -427,7 +433,7 @@ fn error_strip(ui: &Ui, area: Rect, dialog: &mut Dialog) {
             dialog.draft = None;
             dialog.error.clear();
         }
-    } else if btn(ui, close, "close", "", "收起提示", Tone::Tab).clicked() {
+    } else if btn(ui, close, "close", "", tr("收起提示"), Tone::Tab).clicked() {
         dialog.error.clear();
     }
 }
@@ -446,7 +452,7 @@ fn directory_action(ui: &Ui, area: Rect, lib: &Library, dialog: &Dialog) -> Resu
         };
         ("实例目录", folder)
     };
-    let tip = format!("打开{title}\n{}", folder.display());
+    let tip = format!("{}\n{}", tr(title), folder.display());
     if btn(ui, area, "folder", "", &tip, Tone::Tab).clicked() {
         let meta = fs::symlink_metadata(&folder).context("无法访问游戏目录。")?;
         ensure!(
@@ -472,7 +478,7 @@ fn parallelism_row(ui: &mut Ui, value: &mut usize) -> bool {
     line(
         ui,
         rect(row.left(), mid - 26., width, 26.),
-        "下载并发数",
+        tr("下载并发数"),
         18.,
         true,
         TEXT,
@@ -481,7 +487,7 @@ fn parallelism_row(ui: &mut Ui, value: &mut usize) -> bool {
     line(
         ui,
         rect(row.left(), mid + 2., width, 22.),
-        "立即生效，设为 1 路可关闭并行下载。",
+        tr("立即生效，设为 1 路可关闭并行下载。"),
         13.,
         false,
         MUTED,
@@ -503,11 +509,11 @@ fn parallelism_row(ui: &mut Ui, value: &mut usize) -> bool {
         .put(
             area,
             Slider::new(value, 1..=io::MAX_DOWNLOAD_PARALLELISM)
-                .suffix(" 路")
+                .suffix(tr(" 路"))
                 .trailing_fill(true)
                 .update_while_editing(false),
         )
-        .on_hover_text("拖动或点击数字输入，分段下载也计入并发上限");
+        .on_hover_text(tr("拖动或点击数字输入，分段下载也计入并发上限"));
     // 始终保留重置位置，恢复默认值时滑轨不会跳动。
     if widgets::tool(
         ui,
@@ -520,6 +526,48 @@ fn parallelism_row(ui: &mut Ui, value: &mut usize) -> bool {
         *value = io::DEFAULT_DOWNLOAD_PARALLELISM;
     }
     response.dragged()
+}
+
+/// 语言和便携工具只影响启动器本身，放在同一独立页面，不混入游戏的实例覆盖设置。
+fn launcher_page(
+    ui: &mut Ui,
+    area: Rect,
+    app: &mut crate::app::Launcher,
+    dialog: &mut Dialog,
+) -> Result<()> {
+    let mut pane = widgets::pane(ui, area, "launcher-preferences");
+    ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(&mut pane, |ui| {
+            ui.add_space(12.);
+            let mut language = app.lib.language();
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(tr("界面语言"))
+                        .font(face(16., true))
+                        .color(TEXT),
+                );
+                ui.add_space(16.);
+                ui.selectable_value(&mut language, Language::ZhCn, "简体中文");
+                ui.selectable_value(&mut language, Language::En, "English");
+            });
+            if language != app.lib.language() {
+                app.lib.set_language(language)?;
+                dialog.error.clear();
+                ui.ctx().request_repaint();
+            }
+            ui.add_space(10.);
+            ui.separator();
+            dialog.portable.show(ui, app);
+            // 导入后，下次进入对应页再从配置读取草稿，防止原来的输入覆盖刚导入的设置。
+            if dialog.portable.take_applied() {
+                dialog.game = None;
+                dialog.draft = None;
+                dialog.pending_parallelism = None;
+            }
+            Ok(())
+        })
+        .inner
 }
 
 /// 下载上限作用于所有来源。CurseForge 的补齐规则和下载目录仍按原有范围独立保存。
@@ -542,14 +590,16 @@ fn download_page(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog
             ui.separator();
             ui.add_space(10.0);
             ui.label(
-                RichText::new("CurseForge · 文件下载与补齐")
+                RichText::new(tr("CurseForge · 文件下载与补齐"))
                     .font(face(18.0, true))
                     .color(TEXT),
             );
             ui.label(
-                RichText::new("用于 CurseForge 整合包、单独安装的资源和 FTB 引用的文件。")
-                    .font(face(13.0, false))
-                    .color(MUTED),
+                RichText::new(tr(
+                    "用于 CurseForge 整合包、单独安装的资源和 FTB 引用的文件。",
+                ))
+                .font(face(13.0, false))
+                .color(MUTED),
             );
             ui.add_space(1.0);
             let first = widgets::slot(ui, 62.0);
@@ -557,8 +607,8 @@ fn download_page(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog
                 ui,
                 first,
                 "globe",
-                "在 Modrinth 查找同一文件",
-                "分流大文件并补齐缺件，仅发送 SHA-1。",
+                tr("在 Modrinth 查找同一文件"),
+                tr("分流大文件并补齐缺件，仅发送 SHA-1。"),
                 Some(options.match_modrinth),
                 true,
             ) {
@@ -569,8 +619,8 @@ fn download_page(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog
                 ui,
                 second,
                 "automatic",
-                "自动识别本地文件",
-                "仅在等待补齐时检查下载目录。关闭后仍可拖入文件。",
+                tr("自动识别本地文件"),
+                tr("仅在等待补齐时检查下载目录。关闭后仍可拖入文件。"),
                 Some(options.watch_downloads),
                 true,
             ) {
@@ -587,7 +637,7 @@ fn download_page(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog
             let text = location
                 .as_deref()
                 .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "选择目录".into());
+                .unwrap_or_else(|| tr("选择目录").into());
             let folder = rect(
                 row.left(),
                 row.top(),
@@ -595,33 +645,35 @@ fn download_page(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog
                 row.height(),
             );
             let enabled = options.watch_downloads && dialog.directory.is_none();
-            if widgets::setting_row(ui, folder, "download", "下载目录", &text, None, enabled) {
-                dialog.directory = Some(Task::start(ui.ctx(), "选择下载目录", move |job| {
-                    let mut picker = rfd::FileDialog::new().set_title("选择下载目录");
-                    if let Some(location) = location {
-                        picker = picker.set_directory(location);
-                    }
-                    let Some(path) = picker.pick_folder() else {
-                        return Ok(None);
-                    };
-                    job.check()?;
-                    let meta = fs::symlink_metadata(&path)?;
-                    ensure!(
-                        path.is_absolute()
-                            && io::regular(&meta)
-                            && meta.is_dir()
-                            && fs::read_dir(&path).is_ok(),
-                        "请选择可读取的普通目录。"
-                    );
-                    Ok(Some(path))
-                }));
+            if widgets::setting_row(ui, folder, "download", tr("下载目录"), &text, None, enabled)
+            {
+                dialog.directory =
+                    Some(Task::start(ui.ctx(), tr("选择下载目录"), move |job| {
+                        let mut picker = rfd::FileDialog::new().set_title(tr("选择下载目录"));
+                        if let Some(location) = location {
+                            picker = picker.set_directory(location);
+                        }
+                        let Some(path) = picker.pick_folder() else {
+                            return Ok(None);
+                        };
+                        job.check()?;
+                        let meta = fs::symlink_metadata(&path)?;
+                        ensure!(
+                            path.is_absolute()
+                                && io::regular(&meta)
+                                && meta.is_dir()
+                                && fs::read_dir(&path).is_ok(),
+                            "请选择可读取的普通目录。"
+                        );
+                        Ok(Some(path))
+                    }));
             }
             if explicit
                 && widgets::tool(
                     ui,
                     centered(row.right_center() - vec2(19.0, 0.0), 38.0),
                     "reset",
-                    "恢复系统下载目录",
+                    tr("恢复系统下载目录"),
                     Tone::Tab,
                     enabled,
                 )

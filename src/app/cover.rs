@@ -1,5 +1,6 @@
 //! 实例封面。优先读取用户选定的图片，仅在需要时请求整合包项目图。
 //! 自动缓存与个人图片分开保存，恢复自动时无需重新下载，也不会修改用户选择的原文件。
+use crate::locale::tr;
 use super::*;
 use crate::io;
 use sha2::{Digest, Sha256};
@@ -146,7 +147,7 @@ impl Covers {
         }
         self.target = Some(item.clone());
         let instance = item.clone();
-        self.saving = Some(Task::start(ctx, "更换实例封面", move |job| {
+        self.saving = Some(Task::start(ctx, tr("更换实例封面"), move |job| {
             save(&instance, path.as_deref(), job)
         }));
     }
@@ -186,6 +187,11 @@ impl Covers {
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui, area: Rect, item: &Instance) {
+        if !ui.is_enabled() && self.selected.as_ref() != Some(item) {
+            // 目录操作尚未完成时不展示其他实例的缓存，也不启动会回写图片的任务。
+            scene(ui, "valley", area);
+            return;
+        }
         if self.selected.as_ref() != Some(item) {
             self.refresh();
             self.selected = Some(item.clone());
@@ -231,10 +237,10 @@ impl Covers {
             );
             return;
         }
-        if btn(ui, photo, "photo", "", "更换实例封面", Tone::Glass).clicked()
+        if btn(ui, photo, "photo", "", tr("更换实例封面"), Tone::Glass).clicked()
             && let Some(path) = rfd::FileDialog::new()
-                .set_title("选择实例封面")
-                .add_filter("图片", EXTENSIONS)
+                .set_title(tr("选择实例封面"))
+                .add_filter(tr("图片"), EXTENSIONS)
                 .pick_file()
         {
             self.replace(ui.ctx(), item, Some(path));
@@ -245,11 +251,11 @@ impl Covers {
             .as_ref()
             .is_some_and(|(_, origin)| *origin == Origin::Custom)
         {
-            if btn(ui, reset, "reset", "", "恢复自动封面", Tone::Glass).clicked() {
+            if btn(ui, reset, "reset", "", tr("恢复自动封面"), Tone::Glass).clicked() {
                 self.replace(ui.ctx(), item, None);
             }
         } else if self.failed
-            && btn(ui, reset, "refresh", "", "重新读取封面", Tone::Glass).clicked()
+            && btn(ui, reset, "refresh", "", tr("重新读取封面"), Tone::Glass).clicked()
         {
             self.refresh();
             ui.ctx().request_repaint();

@@ -1,7 +1,9 @@
 //! 非模态设置窗口与 Java 补选。配置按实例目录标识绑定，窗口之间共享一次本机搜索、
 //! 每个主版本的在线清单、一个下载任务和一份回收凭据队列，不共享编辑草稿或等待中的回复。
 
+use crate::locale::tr;
 pub(crate) mod components;
+mod about;
 mod frame;
 mod game_ui;
 mod instance;
@@ -12,6 +14,7 @@ mod media;
 pub(crate) use media::MediaBatch;
 mod mod_import;
 mod notes;
+mod portable;
 mod rows;
 mod saves;
 mod widgets;
@@ -48,6 +51,8 @@ pub(crate) enum Page {
     Java,
     Jvm,
     Downloads,
+    Launcher,
+    About,
 }
 
 impl Page {
@@ -98,6 +103,9 @@ struct Dialog {
     verify_revision: u64,
     picker: Option<Task<Option<PathBuf>>>,
     directory: Option<Task<Option<PathBuf>>>,
+    // 与 Java 路径选择分离，校验结果只在发起操作的全局设置窗口显示。
+    about: about::About,
+    portable: portable::Portable,
     // 拖动期间仅保留当前滑块刻度，松手后一次性写入，避免每一帧都重写启动器配置。
     pending_parallelism: Option<usize>,
     error: String,
@@ -592,7 +600,7 @@ impl Settings {
         if let Some(plan) = &self.removing_plan {
             return format!("正在移除 Java {}", plan.id);
         }
-        "全局设置".to_owned()
+        tr("全局设置").to_owned()
     }
 
     fn cancel_search(&mut self) {

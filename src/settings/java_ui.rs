@@ -1,5 +1,6 @@
 //! 本机 Java 列表、手动路径、补选以及精确版本下载。浏览和选择分开，任何列表刷新都不触发自动改选。
 
+use crate::locale::tr;
 use super::{Dialog, Settings, rows, widgets};
 use crate::{
     design::{
@@ -41,7 +42,7 @@ impl Settings {
             line(
                 ui,
                 info,
-                "首次启动时会自动检测所需的 Java 版本",
+                tr("首次启动时会自动检测所需的 Java 版本"),
                 16.,
                 true,
                 TEXT,
@@ -61,7 +62,7 @@ impl Settings {
                         let row = widgets::slot(ui, 36.0);
                         glyph(ui, "notice", centered(row.center(), 30.0), ERROR);
                         ui.label(
-                            RichText::new("无法确认此实例所需的 Java 版本")
+                            RichText::new(tr("无法确认此实例所需的 Java 版本"))
                                 .font(face(16.0, true))
                                 .color(TEXT),
                         );
@@ -74,7 +75,7 @@ impl Settings {
                             .wrap(),
                         );
                         ui.add_space(8.0);
-                        retry = design::button(ui, "refresh", "修复后重新检查", false).clicked();
+                        retry = design::button(ui, "refresh", tr("修复后重新检查"), false).clicked();
                     });
                 });
             if retry {
@@ -146,7 +147,7 @@ impl Settings {
             self.transfer(ui, footer);
             area.max.y -= 50.0;
         } else if request {
-            let text = format!("下载 Java {}", dialog.required);
+            let text = format!("{} {}", tr("下载 Java"), dialog.required);
             let mut button = widgets::pane(ui, footer, "request-download");
             if self.removing() {
                 button.disable();
@@ -156,7 +157,7 @@ impl Settings {
                 footer,
                 "download",
                 &text,
-                "选择要安装的 Java 小版本",
+                tr("选择要安装的 Java 小版本"),
                 Tone::Primary,
             )
             .clicked()
@@ -213,14 +214,14 @@ impl Settings {
         let mid = area.center().y;
         if request {
             let close = centered(pos2(right - 19.0, mid), 38.0);
-            if btn(ui, close, "close", "", "取消本次操作", Tone::Tab).clicked() {
+            if btn(ui, close, "close", "", tr("取消本次操作"), Tone::Tab).clicked() {
                 dialog.closed = true;
             }
             right -= 44.0;
         }
         if dialog.downloads {
             let back = centered(pos2(left + 19.0, mid), 38.0);
-            if btn(ui, back, "back", "", "返回本机 Java", Tone::Tab).clicked() {
+            if btn(ui, back, "back", "", tr("返回本机 Java"), Tone::Tab).clicked() {
                 dialog.downloads = false;
             }
             left += 43.0;
@@ -230,7 +231,7 @@ impl Settings {
                 ui,
                 refresh,
                 "refresh",
-                "刷新可下载的版本",
+                tr("刷新可下载的版本"),
                 Tone::Tab,
                 catalog.loading.is_none(),
             ) {
@@ -248,11 +249,11 @@ impl Settings {
                 &action,
                 download,
                 "download",
-                "下载 Java",
-                "选择并安装 Java 版本",
+                tr("下载 Java"),
+                tr("选择并安装 Java 版本"),
                 Tone::Primary,
             )
-            .on_disabled_hover_text("请先等待当前 Java 任务结束")
+            .on_disabled_hover_text(tr("请先等待当前 Java 任务结束"))
             .clicked()
             {
                 dialog.downloads = true;
@@ -266,7 +267,7 @@ impl Settings {
                 ui,
                 refresh,
                 "refresh",
-                "重新查找本机 Java",
+                tr("重新查找本机 Java"),
                 Tone::Tab,
                 !self.scanning() && dialog.verify.is_none(),
             ) {
@@ -281,7 +282,7 @@ impl Settings {
                 add,
                 "folderAdd",
                 "",
-                "指定本机 Java 路径",
+                tr("指定本机 Java 路径"),
                 if dialog.manual {
                     Tone::Active
                 } else {
@@ -302,10 +303,10 @@ impl Settings {
 
         // 标题只显示当前范围需要的版本；全局下载页由分段控件切换主版本。
         let title = match (dialog.downloads, dialog.required) {
-            (false, _) if !request => "本机 Java".to_owned(),
-            (false, _) => "选择 Java".to_owned(),
-            (true, 0) => "下载 Java".to_owned(),
-            (true, major) => format!("下载 Java {major}"),
+            (false, _) if !request => tr("本机 Java").to_owned(),
+            (false, _) => tr("选择 Java").to_owned(),
+            (true, 0) => tr("下载 Java").to_owned(),
+            (true, major) => format!("{} {major}", tr("下载 Java")),
         };
         let used = line(
             ui,
@@ -321,9 +322,13 @@ impl Settings {
         } else if request {
             lib.instance(&dialog.scope)
                 .map(|instance| instance.label().to_owned())
-                .unwrap_or_else(|| "安装加载器".to_owned())
+                .unwrap_or_else(|| tr("安装加载器").to_owned())
         } else if dialog.required > 0 {
-            format!("需要 Java {}", dialog.required)
+            if crate::locale::english() {
+                format!("Java {} required", dialog.required)
+            } else {
+                format!("需要 Java {}", dialog.required)
+            }
         } else {
             String::new()
         };
@@ -376,7 +381,7 @@ impl Settings {
             edit,
             TextEdit::singleline(&mut dialog.path)
                 .id(id)
-                .hint_text("输入 Java 目录或程序路径，按回车确认")
+                .hint_text(tr("输入 Java 目录或程序路径，按回车确认"))
                 .font(face(14.0, false))
                 .frame(false)
                 .margin(Margin::ZERO)
@@ -407,14 +412,14 @@ impl Settings {
             ui,
             pick,
             "folder",
-            "选择 Java 可执行文件",
+            tr("选择 Java 可执行文件"),
             Tone::Tab,
             dialog.picker.is_none(),
         ) {
             dialog.verify = None;
-            dialog.picker = Some(Task::start(ui.ctx(), "选择 Java", |job| {
+            dialog.picker = Some(Task::start(ui.ctx(), tr("选择 Java"), |job| {
                 job.check()?;
-                let picker = rfd::FileDialog::new().set_title("选择 Java 可执行文件");
+                let picker = rfd::FileDialog::new().set_title(tr("选择 Java 可执行文件"));
                 #[cfg(windows)]
                 let picker = picker.add_filter("Java", &["exe"]);
                 let selected = picker.pick_file();
@@ -436,7 +441,7 @@ impl Settings {
             MINT,
         );
         let phase = if task.job.cancelled() {
-            "正在取消"
+            tr("正在取消")
         } else {
             progress.phase.trim_end_matches(" Java")
         };
@@ -453,7 +458,7 @@ impl Settings {
                 centered(pos2(right - 19.0, mid), 38.0),
                 "close",
                 "",
-                "取消 Java 下载",
+                tr("取消 Java 下载"),
                 Tone::Tab,
             )
             .clicked()
@@ -486,7 +491,7 @@ impl Settings {
     /// 跟随全局只选中一行，副标题显示当前实际来源，兼容性由实例要求决定。
     fn inherited_text(&self, lib: &Library, required: u32) -> String {
         let Some(global) = lib.choice("") else {
-            return "自动匹配".to_owned();
+            return tr("自动匹配").to_owned();
         };
         if let Some(choice) = self
             .choices
@@ -500,9 +505,9 @@ impl Settings {
             };
         }
         if self.checking_paths() {
-            "正在检查全局配置…".to_owned()
+            tr("正在检查全局配置…").to_owned()
         } else {
-            "全局路径不可用，启动时自动匹配".to_owned()
+            tr("全局路径不可用，启动时自动匹配").to_owned()
         }
     }
 
@@ -543,11 +548,11 @@ impl Settings {
                     let (symbol, title, detail) = if dialog.scope.is_empty() {
                         (
                             "automatic",
-                            "自动匹配",
-                            "根据游戏要求选择可用版本".to_owned(),
+                            tr("自动匹配"),
+                            tr("根据游戏要求选择可用版本").to_owned(),
                         )
                     } else {
-                        ("inherit", "跟随全局", self.inherited_text(lib, required))
+                        ("inherit", tr("跟随全局"), self.inherited_text(lib, required))
                     };
                     let row = rows::Local::plain(symbol, title, &detail, saved.is_none(), true);
                     if row.draw(ui, &mut dialog.reveal).choose {
@@ -556,9 +561,9 @@ impl Settings {
                     // 等待核验或路径已失效时仍保留原选择，不能静默把另一版本显示为已选。
                     if unavailable && let Some(path) = saved {
                         let (symbol, title) = if self.checking_paths() {
-                            ("refresh", "正在检查已选 Java…")
+                            ("refresh", tr("正在检查已选 Java…"))
                         } else {
-                            ("notice", "已选 Java 不可用")
+                            ("notice", tr("已选 Java 不可用"))
                         };
                         let detail = path.display().to_string();
                         let row = rows::Local::plain(symbol, title, &detail, true, false);
@@ -586,11 +591,11 @@ impl Settings {
                             .as_ref()
                             .is_some_and(|id| self.verified.contains_key(id));
                     let reason = if busy {
-                        "游戏、启动或安装任务正在使用 Java"
+                        tr("游戏、启动或安装任务正在使用 Java")
                     } else if self.download.is_some() {
-                        "请等待 Java 安装完成"
+                        tr("请等待 Java 安装完成")
                     } else if self.removing() {
-                        "正在移除 Java"
+                        tr("正在移除 Java")
                     } else {
                         ""
                     };
@@ -634,7 +639,7 @@ impl Settings {
                     line(
                         ui,
                         rect(space.left(), space.center().y + 20.0, space.width(), 24.0),
-                        "未找到匹配的 Java 运行环境",
+                        tr("未找到匹配的 Java 运行环境"),
                         14.0,
                         false,
                         MUTED,
@@ -716,7 +721,7 @@ impl Settings {
             filter,
             "release-filter",
             &mut dialog.filter,
-            "筛选小版本或构建号",
+            tr("筛选小版本或构建号"),
         )
         .changed();
         area.min.y += 49.0;
@@ -760,11 +765,11 @@ impl Settings {
         if entries.is_empty() {
             if catalog.error.is_empty() {
                 let message = if catalog.loading.is_some() {
-                    "正在获取可用版本…"
+                    tr("正在获取可用版本…")
                 } else if catalog.entries.is_empty() {
-                    "官方暂未提供适合本机的 Java 运行环境"
+                    tr("官方暂未提供适合本机的 Java 运行环境")
                 } else {
-                    "没有匹配的小版本"
+                    tr("没有匹配的小版本")
                 };
                 line(ui, area, message, 14.0, false, MUTED, Align::Center);
             }

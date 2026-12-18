@@ -1,4 +1,5 @@
 //! 常驻实例索引、游戏管理区与版本选择。所有入口按实例标识定位操作目标。
+use crate::locale::tr;
 use super::*;
 use std::rc::Rc;
 
@@ -12,6 +13,22 @@ const CHANNELS: [(&str, &str); 4] = [
 
 /// 只在展示时换算单位，运行中继续按秒累加。很短的游戏不会被四舍五入成从未运行。
 fn time_label(seconds: u64, hours_only: bool) -> String {
+    // 英文使用紧凑的时长单位，窄侧栏也能同时显示小时与分钟。
+    if crate::locale::english() {
+        if hours_only {
+            return match seconds {
+                0 => "0 h".to_owned(),
+                1..36 => "< 0.01 h".to_owned(),
+                _ => format!("{:.2} h", seconds as f64 / 3600.0),
+            };
+        }
+        return match seconds / 60 {
+            0 => format!("{seconds} s"),
+            minutes @ 1..60 => format!("{minutes} min"),
+            m if m.is_multiple_of(60) => format!("{} h", m / 60),
+            m => format!("{} h {} min", m / 60, m % 60),
+        };
+    }
     if hours_only {
         return match seconds {
             0 => "0 小时".to_owned(),
@@ -61,7 +78,7 @@ pub(super) fn loader_title(value: &str) -> &str {
         "quilt" => "Quilt",
         "neoforge" => "NeoForge",
         "liteloader" => "LiteLoader",
-        "" => "原版",
+        "" => tr("原版"),
         _ => value,
     }
 }
@@ -175,7 +192,7 @@ impl Launcher {
         line(
             ui,
             rect(x + 18., y, w - 206., h),
-            "Minecraft Java 版",
+            tr("Minecraft Java 版"),
             24.,
             true,
             TEXT,
@@ -185,8 +202,8 @@ impl Launcher {
             ui,
             rect(right - 138., banner.center().y - 17., 120., 34.),
             "folderAdd",
-            "导入实例",
-            "选择 .zip、.mrpack 或 MMC 实例配置，也可直接拖入实例目录",
+            tr("导入实例"),
+            tr("选择 .zip、.mrpack 或 MMC 实例配置，也可直接拖入实例目录"),
             Tone::Glass,
         )
         .clicked()
@@ -195,11 +212,18 @@ impl Launcher {
         }
         let y = banner.bottom() + 12.;
         let channel = self.catalog.channel;
+        // 英文快照标签更宽，宽度从两侧较短的 Alpha/Beta 页签中借用。
         let group = rect(x, y, 258., 36.);
         ui.painter().rect_filled(group, 8, SURFACE);
-        let tab = |i: usize| rect(x + 3. + 63. * i as f32, y + 3., 63., 30.);
+        let offsets = if crate::locale::english() {
+            [0., 66., 142., 197., 252.]
+        } else {
+            [0., 63., 126., 189., 252.]
+        };
+        let tab = |i: usize| rect(x + 3. + offsets[i], y + 3., offsets[i + 1] - offsets[i], 30.);
         liquid::selection(ui, ui.id().with("channels"), tab(channel), ACCENT_FILL);
         for (i, (_, title)) in CHANNELS.into_iter().enumerate() {
+            let title = tr(title);
             let selected = channel == i;
             if btn(
                 ui,
@@ -224,14 +248,14 @@ impl Launcher {
             ui,
             rect(right - 151., y + 1., 109., 34.),
             "server",
-            if mirror { "BMCLAPI" } else { "官方源" },
-            "下载源",
+            if mirror { "BMCLAPI" } else { tr("官方源") },
+            tr("下载源"),
             Tone::Plain,
         );
         Popup::menu(&source).show(|ui| {
             for (flag, label) in [
-                (true, "BMCLAPI 优先，失败回退官方"),
-                (false, "仅使用官方源"),
+                (true, tr("BMCLAPI 优先，失败回退官方")),
+                (false, tr("仅使用官方源")),
             ] {
                 if ui.selectable_label(flag == mirror, label).clicked() {
                     ui.close();
@@ -250,7 +274,7 @@ impl Launcher {
             rect(right - 34., y + 1., 34., 34.),
             "refresh",
             "",
-            "刷新版本",
+            tr("刷新版本"),
             Tone::Plain,
         )
         .clicked()
@@ -263,7 +287,7 @@ impl Launcher {
             rect(right - 160. - width, y + 1., width, 34.),
             "version-search",
             &mut self.catalog.filter,
-            "搜索游戏版本",
+            tr("搜索游戏版本"),
         );
         if edit.changed() {
             self.catalog.selected.clear();
@@ -275,13 +299,13 @@ impl Launcher {
         if rows.is_empty() {
             let waiting = self.catalog.items.is_empty() && self.catalog.request.is_some();
             let text = if waiting {
-                "正在获取版本列表…"
+                tr("正在获取版本列表…")
             } else if !self.catalog.error.is_empty() {
                 &self.catalog.error
             } else if self.catalog.filter.is_empty() {
-                "暂无可用版本"
+                tr("暂无可用版本")
             } else {
-                "没有匹配的版本"
+                tr("没有匹配的版本")
             };
             line(
                 ui,
@@ -304,11 +328,11 @@ impl Launcher {
             return;
         }
         let head = rect(x + 18., panel.top(), w - 36., 34.);
-        line(ui, head, "游戏版本", 13., false, MUTED, Align::Min);
+        line(ui, head, tr("游戏版本"), 13., false, MUTED, Align::Min);
         line(
             ui,
             rect(right - 245., head.top(), 120., 34.),
-            "发布日期",
+            tr("发布日期"),
             13.,
             false,
             MUTED,
@@ -372,7 +396,7 @@ impl Launcher {
                 if v.latest {
                     let tag = rect(x + len + 69., row.center().y - 10., 42., 20.);
                     ui.painter().rect_filled(tag, 5, ACCENT_FILL);
-                    line(ui, tag, "最新", 12., false, MINT, Align::Center);
+                    line(ui, tag, tr("最新"), 12., false, MINT, Align::Center);
                 }
                 line(
                     ui,
@@ -387,7 +411,7 @@ impl Launcher {
                     line(
                         ui,
                         rect(right - 124., row.top(), 72., row.height()),
-                        "选择版本",
+                        tr("选择版本"),
                         13.,
                         false,
                         MINT,
@@ -433,6 +457,7 @@ enum Action {
     Logs,
     Rename,
     Repair,
+    History,
     Export,
     Remove,
 }
@@ -445,6 +470,10 @@ impl Launcher {
             && ui.is_enabled()
             && self.rename.is_none()
             && self.export.is_none()
+            && self.history.is_none()
+            && self.upgrade.is_none()
+            && !self.running_open
+            && self.diagnoses.is_empty()
             && self.remove.is_none()
             && self.loader_picker.is_none()
             && self.preview.is_none()
@@ -457,9 +486,11 @@ impl Launcher {
         match action {
             Action::Launch => self.can_launch(item) || self.runs.contains_key(&item.id),
             Action::Stop => self.runs.get(&item.id).and_then(Play::stop_label).is_some(),
-            Action::Mods => !self.in_use(&item.id),
+            Action::Mods => !self.in_use(&item.id) && !self.history_busy(&item.id),
+            Action::Settings | Action::Folder => !self.history_busy(&item.id),
             Action::Repair => self.can_repair(item),
             Action::Export => self.can_export(item),
+            Action::History => self.transfer.is_none() && self.can_move_instance(item),
             Action::Remove | Action::Rename => self.can_move_instance(item),
             _ => true,
         }
@@ -511,6 +542,7 @@ impl Launcher {
                 self.rename = Some((item.clone(), item.name.clone(), true));
             }
             Action::Repair => self.download(GameRequest::Repair(item.clone())),
+            Action::History => self.open_history(item),
             Action::Export => {
                 self.export = Some(export::Draft::new(item, &self.ctx, &self.lib.root))
             }
@@ -528,20 +560,21 @@ impl Launcher {
         ui.spacing_mut().item_spacing.y = 2.;
         let mut result = None;
         for (op, key, name) in [
-            (Action::Launch, "play", "启动游戏"),
-            (Action::Mods, "mods", "模组管理"),
-            (Action::Settings, "settings", "实例设置"),
-            (Action::Logs, "terminal", "实时日志"),
-            (Action::Folder, "folder", "打开游戏目录"),
-            (Action::Rename, "edit", "重命名"),
-            (Action::Repair, "repair", "校验并修复"),
-            (Action::Export, "upload", "导出整合包"),
-            (Action::Remove, "trash", "删除实例"),
+            (Action::Launch, "play", tr("启动游戏")),
+            (Action::Mods, "mods", tr("模组管理")),
+            (Action::Settings, "settings", tr("实例设置")),
+            (Action::Logs, "terminal", tr("实时日志")),
+            (Action::Folder, "folder", tr("打开游戏目录")),
+            (Action::Rename, "edit", tr("重命名")),
+            (Action::Repair, "repair", tr("校验并修复")),
+            (Action::History, "history", tr("实例历史")),
+            (Action::Export, "upload", tr("导出整合包")),
+            (Action::Remove, "trash", tr("删除实例")),
         ] {
             if !full
                 && !matches!(
                     op,
-                    Action::Rename | Action::Repair | Action::Export | Action::Remove
+                    Action::Rename | Action::Repair | Action::History | Action::Export | Action::Remove
                 )
             {
                 continue;
@@ -608,12 +641,12 @@ impl Launcher {
             }
             // 右键菜单只介绍导出范围，格式和分享注意事项集中到下一步。
             let r = if allowed && op == Action::Export {
-                r.on_hover_text("自选文件和文件夹，存档与设置默认不勾选。")
+                r.on_hover_text(tr("自选文件和文件夹，存档与设置默认不勾选。"))
             } else {
                 r
             };
             if !allowed {
-                r.on_hover_text("实例或相关任务正在使用中");
+                r.on_hover_text(tr("实例或相关任务正在使用中"));
             } else if r.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                 result = Some(op);
                 ui.close();
@@ -658,7 +691,7 @@ impl Launcher {
         let (list, submit) = if compact {
             (side.shrink2(vec2(6., 10.)), false)
         } else {
-            let caption = format!("我的实例   {}", self.lib.instances.len());
+            let caption = format!("{}   {}", tr("我的实例"), self.lib.instances.len());
             line(
                 ui,
                 rect(x + 3., y, w - 75., 30.),
@@ -673,12 +706,12 @@ impl Launcher {
                 rect(x + w - 62., y, 30., 30.),
                 "sort",
                 "",
-                "排序",
+                tr("排序"),
                 Tone::Tab,
             );
             Popup::menu(&sort).show(|ui| {
                 ui.set_min_width(125.);
-                for (n, title) in ["默认顺序", "名称", "游戏时长", "运行中优先"]
+                for (n, title) in [tr("默认顺序"), tr("名称"), tr("游戏时长"), tr("运行中优先")]
                     .into_iter()
                     .enumerate()
                 {
@@ -697,7 +730,7 @@ impl Launcher {
                 rect(x + w - 30., y, 30., 30.),
                 "refresh",
                 "",
-                "刷新实例  F5",
+                tr("刷新实例  F5"),
                 Tone::Tab,
             )
             .clicked()
@@ -716,7 +749,7 @@ impl Launcher {
                 rect(x, y + 39., w, 34.),
                 "library-search",
                 &mut self.filter,
-                "搜索实例、版本",
+                tr("搜索实例、版本"),
                 library,
             );
             if edit.changed() {
@@ -745,8 +778,8 @@ impl Launcher {
                     ui,
                     rect(x + 4., list.bottom() + 3., w - 8., 43.),
                     "",
-                    &format!("总时长   {}", time_label(sum, display.hours_only)),
-                    "所有实例的游戏总时长",
+                    &format!("{}   {}", tr("总时长"), time_label(sum, display.hours_only)),
+                    tr("所有实例的游戏总时长"),
                     MUTED,
                 );
             }
@@ -784,9 +817,9 @@ impl Launcher {
                 ui,
                 rect(x, list.top() + 12., w, 30.),
                 if self.lib.instances.is_empty() {
-                    "暂无实例"
+                    tr("暂无实例")
                 } else {
-                    "没有匹配的实例"
+                    tr("没有匹配的实例")
                 },
                 14.,
                 false,
@@ -980,7 +1013,7 @@ impl Launcher {
             line(
                 ui,
                 rect(x, y, view.width() - 60., 40.),
-                "创建第一个实例",
+                tr("创建第一个实例"),
                 30.,
                 true,
                 TEXT,
@@ -990,7 +1023,7 @@ impl Launcher {
                 ui,
                 rect(x, y + 56., 128., 39.),
                 "add",
-                "添加实例",
+                tr("添加实例"),
                 "",
                 Tone::Primary,
             )
@@ -1002,8 +1035,8 @@ impl Launcher {
                 ui,
                 rect(x + 140., y + 56., 116., 39.),
                 "folderAdd",
-                "导入实例",
-                "选择 .zip、.mrpack 或 MMC 实例配置，也可直接拖入实例目录",
+                tr("导入实例"),
+                tr("选择 .zip、.mrpack 或 MMC 实例配置，也可直接拖入实例目录"),
                 Tone::Glass,
             )
             .clicked()
@@ -1029,10 +1062,10 @@ impl Launcher {
         let h = if tight { 34. } else { 38. };
         let y = tools.center().y - h * 0.5;
         for (n, (op, key, title)) in [
-            (Action::Mods, "mods", "模组管理"),
-            (Action::Settings, "settings", "实例设置"),
-            (Action::Logs, "terminal", "实时日志"),
-            (Action::Folder, "folder", "游戏目录"),
+            (Action::Mods, "mods", tr("模组管理")),
+            (Action::Settings, "settings", tr("实例设置")),
+            (Action::Logs, "terminal", tr("实时日志")),
+            (Action::Folder, "folder", tr("游戏目录")),
         ]
         .into_iter()
         .enumerate()
@@ -1047,7 +1080,7 @@ impl Launcher {
                 child.disable();
             }
             if btn(&child, zone, key, title, "", Tone::Plain)
-                .on_disabled_hover_text("请先关闭正在运行的实例")
+                .on_disabled_hover_text(tr("请先关闭正在运行的实例"))
                 .clicked()
             {
                 self.perform(&item, op);
@@ -1058,7 +1091,7 @@ impl Launcher {
             rect(view.right() - 36., y, 36., h),
             "more",
             "",
-            "更多实例操作",
+            tr("更多实例操作"),
             Tone::Plain,
         );
         Popup::menu(&extra).show(|ui| {
@@ -1081,13 +1114,20 @@ impl Launcher {
             region.width() * 0.5 - 12.,
             region.height(),
         );
-        self.environment(ui, left, &item);
-        self.shortcuts(ui, right, &item);
+        // 备份期间保留运行配置的显示，同时冻结能打开实例编辑器的快捷入口。
+        let mut preferences = ui.new_child(UiBuilder::new().max_rect(left));
+        if self.history_busy(&item.id) { preferences.disable(); }
+        self.environment(&mut preferences, left, &item);
+        let mut shortcuts = ui.new_child(UiBuilder::new().max_rect(right));
+        if self.history_busy(&item.id) { shortcuts.disable(); }
+        self.shortcuts(&mut shortcuts, right, &item);
     }
 
     fn instance_cover(&mut self, ui: &mut Ui, area: Rect, item: &Instance) {
         // 展示真实版本和加载器。长名称在编辑图标前截断，悬停可看全名。
-        self.covers.show(ui, area, item);
+        let mut cover = ui.new_child(UiBuilder::new().max_rect(area));
+        if self.history_busy(&item.id) { cover.disable(); }
+        self.covers.show(&mut cover, area, item);
         let pad = if area.width() < 600. { 18. } else { 25. };
         let x = area.left() + pad;
         let launch = rect(
@@ -1111,7 +1151,7 @@ impl Launcher {
             .on_hover_text(item.label());
         let edit = rect(x + width + 3., title.center().y - 14., 28., 28.);
         if self.can_move_instance(item)
-            && btn(ui, edit, "edit", "", "重命名  F2", Tone::Tab).clicked()
+            && btn(ui, edit, "edit", "", tr("重命名  F2"), Tone::Tab).clicked()
         {
             self.perform(item, Action::Rename);
         }
@@ -1157,7 +1197,7 @@ impl Launcher {
                 chip.shrink2(vec2(9., 0.)),
                 &item.id,
                 &value,
-                "游戏时长",
+                tr("游戏时长"),
                 TEXT,
             );
         }
@@ -1175,17 +1215,17 @@ impl Launcher {
         }
         // 启动准备、等待退出和退出后命令期间，主入口显示进度并允许查看实时日志。
         let (key, text, tip) = if let Some(play) = self.runs.get(&item.id) {
-            ("terminal", play.label(), "查看实时日志")
+            ("terminal", play.label(), tr("查看实时日志"))
         } else if self.lib.accounts.first().is_some_and(Account::offline) {
-            ("play", "离线启动", "启动游戏  Enter")
+            ("play", tr("离线启动"), tr("启动游戏  Enter"))
         } else {
-            ("play", "启动游戏", "启动游戏  Enter")
+            ("play", tr("启动游戏"), tr("启动游戏  Enter"))
         };
         if !self.allowed(item, Action::Launch) {
             child.disable();
         }
         if btn(&child, launch, key, text, tip, Tone::Primary)
-            .on_disabled_hover_text("实例或相关任务正在使用中")
+            .on_disabled_hover_text(tr("实例或相关任务正在使用中"))
             .clicked()
         {
             self.perform(item, Action::Launch);
@@ -1196,7 +1236,7 @@ impl Launcher {
         line(
             ui,
             rect(area.left(), area.top(), area.width(), 30.),
-            "运行配置",
+            tr("运行配置"),
             16.,
             true,
             TEXT,
@@ -1211,9 +1251,9 @@ impl Launcher {
                     .and_then(Path::parent)
                     .and_then(Path::file_name)
                     .and_then(|x| x.to_str())
-                    .unwrap_or("指定路径")
+                    .unwrap_or(tr("指定路径"))
             })
-            .unwrap_or("自动选择");
+            .unwrap_or(tr("自动选择"));
         // 未指定内存时明确显示自动分配。读取失败保留进入修正页面的入口。
         let heap = match self
             .lib
@@ -1221,16 +1261,16 @@ impl Launcher {
             .and_then(|j| self.lib.jvm("").map(|global| j.effective(&global)))
         {
             Ok(options) => match options.memory.unwrap_or_default().mib {
-                0 => "自动分配".to_owned(),
+                0 => tr("自动分配").to_owned(),
                 n if n % 1024 == 0 => format!("{} GiB", n / 1024),
                 n => format!("{n} MiB"),
             },
-            Err(_) => "检查配置".to_owned(),
+            Err(_) => tr("检查配置").to_owned(),
         };
         let global = self.lib.global();
         let local = self.lib.game_overrides(&item.id);
         let screen = if local.and_then(|o| o.maximize).unwrap_or(global.maximize) {
-            "最大化".into()
+            tr("最大化").into()
         } else {
             format!(
                 "{} × {}",
@@ -1243,8 +1283,8 @@ impl Launcher {
         let h = panel.height() / 3.;
         for (i, (key, title, text)) in [
             ("java", "Java", runtime),
-            ("memory", "内存分配", heap.as_str()),
-            ("screen", "游戏窗口", screen.as_str()),
+            ("memory", tr("内存分配"), heap.as_str()),
+            ("screen", tr("游戏窗口"), screen.as_str()),
         ]
         .into_iter()
         .enumerate()
@@ -1256,7 +1296,7 @@ impl Launcher {
                 h,
             );
             let tip = if i == 0 {
-                path.as_deref().unwrap_or("选择 Java")
+                path.as_deref().unwrap_or(tr("选择 Java"))
             } else {
                 title
             };
@@ -1322,7 +1362,7 @@ impl Launcher {
         line(
             ui,
             rect(area.left(), area.top(), area.width(), 30.),
-            "快捷目录",
+            tr("快捷目录"),
             16.,
             true,
             TEXT,
@@ -1331,10 +1371,10 @@ impl Launcher {
         let panel = Rect::from_min_max(area.min + vec2(0., 38.), area.max);
         let size = (panel.size() - Vec2::splat(8.)) * 0.5;
         for (n, (key, title, dir)) in [
-            ("world", "存档", "saves"),
-            ("chest", "资源包", "resourcepacks"),
-            ("camera", "截图", "screenshots"),
-            ("book", "日志", "logs"),
+            ("world", tr("存档"), "saves"),
+            ("chest", tr("资源包"), "resourcepacks"),
+            ("camera", tr("截图"), "screenshots"),
+            ("book", tr("日志"), "logs"),
         ]
         .into_iter()
         .enumerate()

@@ -1,8 +1,20 @@
 cmake_minimum_required(VERSION 3.22)
-project(KoLauncher VERSION 0.1.0 LANGUAGES NONE)
-
-# CMake 负责调度和安装。应用与实例格式支持由 Cargo 一起编译，不探测额外的编译器。
+# 版本只维护在 Cargo.toml。直接读取当前包的元数据，避免误取依赖的版本号。
 find_program(KO_CARGO cargo REQUIRED)
+execute_process(
+    COMMAND "${KO_CARGO}" metadata --format-version 1 --no-deps --locked
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    OUTPUT_VARIABLE KO_METADATA
+    # Cargo 输出始终使用 UTF-8，中文 Windows 的默认代码页会破坏 JSON 字符串。
+    ENCODING UTF-8
+    COMMAND_ERROR_IS_FATAL ANY)
+string(JSON KO_VERSION GET "${KO_METADATA}" packages 0 version)
+# CMake、Windows 版本资源和 macOS 应用清单使用相同的三段数字版本。
+if(NOT KO_VERSION MATCHES "^[0-9]+[.][0-9]+[.][0-9]+$")
+    message(FATAL_ERROR "KoLauncher 的版本号应使用 主版本.次版本.修订号")
+endif()
+project(KoLauncher VERSION "${KO_VERSION}" LANGUAGES NONE)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Cargo.toml")
 
 # 登录使用公开的应用标识。CurseForge 来源由桌面端在运行时选择，无需传递构建参数。
 set(KO_CLIENT_ID "" CACHE STRING "Microsoft Entra public application ID")

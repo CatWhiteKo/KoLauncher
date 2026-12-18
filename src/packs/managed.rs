@@ -11,7 +11,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs::{self, File},
     path::{Path, PathBuf},
     sync::Arc,
@@ -31,6 +31,11 @@ pub struct Item {
     pub project: String,
     pub release: String,
     pub sha1: String,
+    // 版本锁仅限制启动器替换，仍然允许玩家启停。每一次扫描都重算关系，避免沿用旧的依赖状态。
+    pub locked: bool,
+    pub issues: usize,
+    pub relations: Arc<Vec<(bool, String)>>,
+    pub(super) declarations: Arc<jarinfo::Declarations>,
     // 界面只复制轻量快照，不持有文件锁。任何写入都从这份私有快照重新构造并复核目标。
     snapshot: Arc<Snapshot>,
 }
@@ -114,6 +119,83 @@ fn jar_name(name: &str) -> Option<(&str, bool)> {
         return None;
     };
     (base.len() > 4).then_some((base, base == name))
+}
+
+const LOCKS: &str = "mod-locks.json";
+type Locks = BTreeMap<String, String>;
+
+/// 按实际 JAR 基名保存摘要，后缀改变无需重写。损坏的文件不能被误认为「没有锁」。
+fn locks(instance: &Path) -> Result<Locks> {
+    let path = instance.join(LOCKS);
+    if !files::exists(&path, false)? {
+        return Ok(Locks::new());
+    }
+    let values: Locks = serde_json::from_slice(&io::read_limited(&path, io::MAX_CONFIG)?)
+        .context("模组版本锁格式错误，请检查 mod-locks.json。")?;
+    for (key, digest) in &values {
+        ensure!(
+            jar_name(key).is_some_and(|(_, enabled)| enabled)
+                && files::hash(digest, 40)? == *digest,
+            "模组版本锁记录无效，请检查 mod-locks.json。"
+        );
+    }
+    Ok(values)
+}
+
+/// 仅从实例当前真实目录返回文件名，外部写入的 JSON 不能指定要保护或操作的路径。
+pub(crate) fn locked_files(instance: &Path) -> Result<Vec<String>> {
+    files::check_dir(instance)?;
+    let pins = locks(instance)?;
+    let mods = instance
+        .join(crate::mmc::pack::game_folder(instance)?)
+        .join("mods");
+    if pins.is_empty() || !files::exists(&mods, true)? {
+        return Ok(Vec::new());
+    }
+    let mut protected = Vec::new();
+    for entry in fs::read_dir(mods)? {
+        let entry = entry?;
+        if let Some(file) = entry.file_name().to_str()
+            && let Some((base, _)) = jar_name(file)
+            && pins.contains_key(base)
+        {
+            protected.push(file.to_owned());
+        }
+    }
+    Ok(protected)
+}
+
+/// 先复核磁盘、来源及本次选择，再一次性发布锁表。不会改写 JAR 或安装来源。
+pub(crate) fn toggle_lock(root: &Path, target: &Target, item: &Item, job: &Job) -> Result<()> {
+    let _guard = checked(root, target, item, job)?;
+    let (base, _) = jar_name(&item.file).context("模组名称无效。")?;
+    let original = locks(&target.path)?;
+    ensure!(
+        original.contains_key(base) == item.locked,
+        "版本锁已变化，请刷新后重试。"
+    );
+    let mut next = original.clone();
+    if item.locked {
+        next.remove(base);
+    } else {
+        next.insert(base.to_owned(), item.sha1.clone());
+    }
+    let document = serde_json::to_value(&next)?;
+    check_location(root, target, &item.snapshot.instance)?;
+    ensure!(locks(&target.path)? == original, "版本锁已由其他程序修改。");
+    job.commit()?;
+    io::write_json(&target.path.join(LOCKS), &document)
+}
+
+/// 更新、回收前再查一遍版本锁。迟到的更新任务不能绕过扫描完成后才设置的锁。
+fn unlocked(target: &Target, item: &Item) -> Result<()> {
+    let (base, _) = jar_name(&item.file).context("模组名称无效。")?;
+    ensure!(
+        !item.locked && !locks(&target.path)?.contains_key(base),
+        "{} 已锁定，请先解锁。",
+        item.file
+    );
+    Ok(())
 }
 
 /// 每个来源的文件名只来自启动器内置常量，清单中的字符串没有路径权限。
@@ -369,7 +451,7 @@ pub fn rescan(root: &Path, target: &Target, previous: &[Item], job: &Job) -> Res
             .with_context(|| format!("无法校验模组 {file}。"))?;
         let (base, enabled) = jar_name(&file).context("模组文件名已变化。")?;
         // 缺少标准模组清单、旧格式或损坏的 JAR 也可由玩家禁用或回收，不猜测版本号。
-        let (info, icon) = jarinfo::read(&path).unwrap_or_default();
+        let (info, icon) = jarinfo::read(&path, &target.loader).unwrap_or_default();
         let mut name = info.name;
         if name.trim().is_empty() {
             name = base[..base.len() - 4].to_owned();
@@ -382,6 +464,10 @@ pub fn rescan(root: &Path, target: &Target, previous: &[Item], job: &Job) -> Res
         result.push(Item {
             name,
             version: info.version,
+            declarations: Arc::new(info.declarations),
+            locked: false,
+            issues: 0,
+            relations: Arc::default(),
             // 后台完成颜色格式转换，转换后立即释放未预乘的原始缩略图。
             icon: icon.map(|image| {
                 let size = [image.width() as usize, image.height() as usize];
@@ -409,6 +495,23 @@ pub fn rescan(root: &Path, target: &Target, previous: &[Item], job: &Job) -> Res
     // 防止安装任务或外部程序在耗时扫描中换入另一个实例、组件索引或来源记录。
     check_location(root, target, &location.key)?;
     records.check(job)?;
+    // 关系和版本锁会受其他文件影响，复用 JAR 描述时也要更新这两项。
+    let pins = locks(&target.path)?;
+    jarinfo::analyse(&mut result, target, job)?;
+    for item in &mut result {
+        let (base, _) = jar_name(&item.file).context("模组名称无效。")?;
+        item.locked = pins.contains_key(base);
+        if pins.get(base).is_some_and(|hash| hash != &item.sha1) {
+            item.issues += 1;
+            Arc::make_mut(&mut item.relations).insert(
+                0,
+                (
+                    true,
+                    "文件内容与锁定版本不一致，请检查是否被外部替换。".into(),
+                ),
+            );
+        }
+    }
     result.sort_by_cached_key(|item| {
         (
             files::key(&item.name),
@@ -479,6 +582,7 @@ fn checked(root: &Path, target: &Target, item: &Item, job: &Job) -> Result<Check
 /// 更新查询和发布都可以使用此入口。它只做校验，不提交任务，也不更改平台记录。
 pub(super) fn verify(root: &Path, target: &Target, item: &Item, job: &Job) -> Result<PathBuf> {
     let checked = checked(root, target, item, job)?;
+    unlocked(target, item)?;
     ensure!(
         item.snapshot.owners.len() <= 1,
         "多个安装记录指向同一份模组，无法确定应更新的项目。"
@@ -624,6 +728,9 @@ fn change(
     operation: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<()> {
     let mut checked = checked(root, target, item, job)?;
+    if new_file.is_none() {
+        unlocked(target, item)?;
+    }
     // 提交前先识别占用和大小写、Unicode 别名冲突，发生冲突时连安装记录也不改动。
     if let Some(name) = new_file {
         let key = files::key(name);
@@ -816,6 +923,16 @@ mod tests {
         let check = job();
         verify(root, &target, other, &check)?;
         assert!(check.can_cancel());
+        // 锁定本地禁用项后，即使调用方仍持有旧的未锁定列表也不能发起替换。
+        toggle_lock(root, &target, other, &job())?;
+        assert!(verify(root, &target, other, &job()).is_err());
+        let locked = list()?
+            .into_iter()
+            .find(|item| item.file == other.file)
+            .unwrap();
+        assert!(locked.locked);
+        toggle_lock(root, &target, &locked, &job())?;
+        verify(root, &target, other, &job())?;
         toggle(root, &target, original, &job())?;
         assert!(!active.exists() && fs::read(&disabled)? == b"abc");
         let before_mr = io::read_json(&mr)?;

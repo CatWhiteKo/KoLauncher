@@ -19,7 +19,21 @@ mkdir -p "$stage/DEBIAN" dist
 # 按系统标准布局安装主程序、图标和启动菜单，直接取用 CMake 配置中的版本号。
 cmake --install "$build" --prefix "$stage/usr" --strip
 version=$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' "$build/CMakeCache.txt")
-test -n "$version"
+[[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
+
+# Debian 系统包的说明和许可统一放在文档目录，不在程序目录留下额外文件。
+docs="$stage/usr/share/doc/kolauncher"
+install -d "$docs"
+install -m 0644 PRIVACY.md THIRD_PARTY.md "$docs/"
+notices="$docs/THIRD_PARTY_NOTICES.txt"
+if [[ -n "${KO_NOTICES:-}" ]]; then
+    install -m 0644 "$KO_NOTICES" "$notices"
+else
+    # 直接运行维护脚本时，按当前构建平台解析所需依赖。
+    python3 packaging/notices.py "$notices"
+fi
+test -s "$notices"
+
 cat > "$stage/DEBIAN/control" <<CONTROL
 Package: kolauncher
 Version: $version
@@ -34,4 +48,4 @@ Description: Native Minecraft Java Edition instance manager
 CONTROL
 
 # root 属主仅写入归档，不需要管理员权限。游戏与 JRE 不在安装包内。
-dpkg-deb --root-owner-group --build "$stage" "dist/KoLauncher-Ubuntu-26.04-amd64.deb"
+dpkg-deb --root-owner-group --build "$stage" "dist/KoLauncher-$version-Ubuntu-26.04-amd64.deb"

@@ -1,4 +1,5 @@
 //! 左栏只管身份，中央试穿，右栏只管外观。以明确的操作值延后提交，避免同一帧混用两个角色。
+use crate::locale::tr;
 use super::*;
 use dialog::Prompt;
 
@@ -64,7 +65,7 @@ impl Launcher {
             let tip = rect(preview.left() + 14., preview.top() + 14., 82., 26.);
             ui.painter()
                 .rect_filled(tip, 7, Color32::from_black_alpha(115));
-            line(ui, tip, "示例皮肤", 13., false, TEXT, Align::Center);
+            line(ui, tip, tr("示例皮肤"), 13., false, TEXT, Align::Center);
         }
         if let Some(task) = &p.request {
             liquid::progress(
@@ -97,8 +98,8 @@ impl Launcher {
             Some(Command::Explain(detail)) => self.warn(detail),
             Some(Command::Import) => {
                 if let Some(path) = rfd::FileDialog::new()
-                    .set_title("试穿皮肤")
-                    .add_filter("PNG 皮肤", &["png"])
+                    .set_title(tr("试穿皮肤"))
+                    .add_filter(tr("PNG 皮肤"), &["png"])
                     .pick_file()
                 {
                     self.wardrobe_drop(&[path]);
@@ -187,7 +188,7 @@ impl Wardrobe {
         line(
             ui,
             rect(x + 6., y, width - 44., 32.),
-            "我的账号",
+            tr("我的账号"),
             17.,
             true,
             TEXT,
@@ -198,7 +199,7 @@ impl Wardrobe {
             rect(x + width - 32., y, 32., 32.),
             "add",
             "",
-            "添加账号",
+            tr("添加账号"),
             Tone::Tab,
         )
         .clicked()
@@ -244,9 +245,9 @@ impl Wardrobe {
                     );
                     let sub = name.translate(vec2(0., 21.));
                     let (key, kind) = if account.offline() {
-                        ("user", "离线角色")
+                        ("user", tr("离线角色"))
                     } else {
-                        ("microsoft", "微软账号")
+                        ("microsoft", tr("微软账号"))
                     };
                     glyph(
                         ui,
@@ -281,14 +282,14 @@ impl Wardrobe {
         line(
             ui,
             rect(x + 5., head.top(), width - 68., 32.),
-            "角色资料",
+            tr("角色资料"),
             15.,
             true,
             TEXT,
             Align::Min,
         );
         let remove = centered(head.right_center() - vec2(15., 0.), 30.);
-        if btn(ui, remove, "signout", "", "从本机移除此账号", Tone::Tab).clicked() {
+        if btn(ui, remove, "signout", "", tr("从本机移除此账号"), Tone::Tab).clicked() {
             out = Some(Command::Confirm(Prompt::Forget));
         }
         if !offline
@@ -298,7 +299,7 @@ impl Wardrobe {
                 remove.translate(vec2(-32., 0.)),
                 "refresh",
                 "",
-                "刷新资料  F5",
+                tr("刷新资料  F5"),
                 Tone::Tab,
             )
             .clicked()
@@ -340,7 +341,7 @@ impl Wardrobe {
                 ui,
                 row.translate(vec2(0., 41.)),
                 "microsoft",
-                "重新登录",
+                tr("重新登录"),
                 "",
                 Tone::Plain,
             )
@@ -370,7 +371,7 @@ impl Wardrobe {
             line(
                 ui,
                 rect(x + 29., row.top(), width - 34., 32.),
-                "Java 版许可已验证",
+                tr("Java 版许可已验证"),
                 14.,
                 false,
                 MINT,
@@ -379,7 +380,7 @@ impl Wardrobe {
             row = row.translate(vec2(0., 34.));
             match p.change {
                 Some(change) if change.allowed => {
-                    if btn(ui, row, "edit", "更改玩家名", "", Tone::Plain).clicked() {
+                    if btn(ui, row, "edit", tr("更改玩家名"), "", Tone::Plain).clicked() {
                         out = Some(Command::Confirm(Prompt::Rename(Default::default())));
                     }
                 }
@@ -389,14 +390,14 @@ impl Wardrobe {
                         .map(|next| {
                             let seconds = next.as_second() - jiff::Timestamp::now().as_second();
                             if seconds <= 0 {
-                                "请刷新改名资格".into()
+                                tr("请刷新改名资格").into()
                             } else if seconds < 86400 {
                                 format!("约 {} 小时后可改名", (seconds + 3599) / 3600)
                             } else {
                                 format!("约 {} 天后可改名", (seconds + 86399) / 86400)
                             }
                         })
-                        .unwrap_or_else(|| "暂不可改名".into());
+                        .unwrap_or_else(|| tr("暂不可改名").into());
                     glyph(
                         ui,
                         "clock",
@@ -480,7 +481,7 @@ impl Wardrobe {
         line(
             ui,
             rect(x, y, width - 60., 32.),
-            "角色衣柜",
+            tr("角色衣柜"),
             21.,
             true,
             TEXT,
@@ -495,7 +496,7 @@ impl Wardrobe {
                 rect(x + width - 32., y, 32., 32.),
                 "reset",
                 "",
-                "恢复正版默认皮肤",
+                tr("恢复正版默认皮肤"),
                 Tone::Tab,
             )
             .clicked()
@@ -507,7 +508,7 @@ impl Wardrobe {
             ui,
             tabs,
             "outfit-type",
-            [("shirt", "皮肤", ""), ("cape", "披风", "")],
+            [("shirt", tr("皮肤"), ""), ("cape", tr("披风"), "")],
             p.cape_tab,
         ) {
             p.set_cape_tab(&mut self.stage, cape);
@@ -535,13 +536,13 @@ impl Wardrobe {
         let items = if p.cape_tab {
             if p.capes.is_empty() {
                 let msg = if offline {
-                    "登录微软账号后可查看披风"
+                    tr("登录微软账号后可查看披风")
                 } else if p.request.is_some() {
-                    "正在读取披风…"
+                    tr("正在读取披风…")
                 } else if p.error.is_some() {
-                    "请刷新角色资料"
+                    tr("请刷新角色资料")
                 } else {
-                    "此角色还没有披风"
+                    tr("此角色还没有披风")
                 };
                 glyph(
                     &grid,
@@ -634,9 +635,9 @@ impl Wardrobe {
                     apply,
                     "cape",
                     if p.cloak.is_some() {
-                        "穿戴披风"
+                        tr("穿戴披风")
                     } else {
-                        "隐藏披风"
+                        tr("隐藏披风")
                     },
                     "",
                     Tone::Primary,
@@ -656,7 +657,7 @@ impl Wardrobe {
             ui,
             settings,
             "model-width",
-            [("", "经典", "四像素手臂"), ("", "纤细", "三像素手臂")],
+            [("", tr("经典"), tr("四像素手臂")), ("", tr("纤细"), tr("三像素手臂"))],
             selection.slim,
         ) {
             let mut next = selection.clone();
@@ -667,9 +668,9 @@ impl Wardrobe {
         let favorite = self.shelf.looks.iter().find(|v| v.id == look.id);
         if !builtin {
             let (key, tip) = match favorite {
-                Some(entry) if entry.slim != look.slim => ("favorite", "用当前手臂模型更新收藏"),
-                Some(_) => ("favorited", "取消收藏"),
-                None => ("favorite", "收藏到本机"),
+                Some(entry) if entry.slim != look.slim => ("favorite", tr("用当前手臂模型更新收藏")),
+                Some(_) => ("favorited", tr("取消收藏")),
+                None => ("favorite", tr("收藏到本机")),
             };
             let star = centered(pos2(x + width - 18., settings.center().y), 36.);
             if btn(
@@ -699,7 +700,7 @@ impl Wardrobe {
             line(
                 ui,
                 warning,
-                "本机衣柜读取失败，原文件已保留",
+                tr("本机衣柜读取失败，原文件已保留"),
                 13.,
                 false,
                 ERROR,
@@ -711,7 +712,7 @@ impl Wardrobe {
             line(
                 ui,
                 apply,
-                "离线角色仅可试穿和收藏",
+                tr("离线角色仅可试穿和收藏"),
                 14.,
                 false,
                 MUTED,
@@ -724,8 +725,8 @@ impl Wardrobe {
                 ui,
                 apply,
                 "upload",
-                "穿戴皮肤",
-                "将当前皮肤和模型上传到所选正版账号",
+                tr("穿戴皮肤"),
+                tr("将当前皮肤和模型上传到所选正版账号"),
                 Tone::Primary,
             )
             .clicked()
@@ -771,17 +772,17 @@ impl Tile<'_> {
                 p.cloak.as_ref() == Some(&cape.id),
                 p.active_cape.as_ref() == Some(&cape.id),
             ),
-            Self::Hidden => ("hide", "无披风", p.cloak.is_none(), p.active_cape.is_none()),
-            Self::Import => ("import", "导入皮肤", false, false),
+            Self::Hidden => ("hide", tr("无披风"), p.cloak.is_none(), p.active_cape.is_none()),
+            Self::Import => ("import", tr("导入皮肤"), false, false),
         };
         let tip = match self {
-            Self::Import => "选择或拖入 PNG 皮肤试穿",
-            Self::Cape(c) if c.pixels.is_none() => "披风图片加载失败，请刷新角色资料",
+            Self::Import => tr("选择或拖入 PNG 皮肤试穿"),
+            Self::Cape(c) if c.pixels.is_none() => tr("披风图片加载失败，请刷新角色资料"),
             _ => name,
         };
         let r = hit(ui, area, ("tile", id), tip);
         let r = if worn {
-            r.on_hover_text("当前穿戴")
+            r.on_hover_text(tr("当前穿戴"))
         } else {
             r
         };

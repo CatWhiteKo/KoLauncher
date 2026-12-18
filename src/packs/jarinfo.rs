@@ -9,6 +9,9 @@ use std::{
 };
 use zip::ZipArchive;
 
+mod relations;
+pub(super) use relations::{Declarations, analyse};
+
 // 描述文件通常很小。签名 JAR 的主清单还包含各个类的摘要，给它单独的读取上限。
 const DESCRIPTION_LIMIT: u64 = 256 * 1024;
 const MANIFEST_LIMIT: u64 = 2 * files::MIB;
@@ -20,6 +23,7 @@ const ICON_LIMIT: u64 = 2 * files::MIB;
 pub(super) struct Descriptor {
     pub name: String,
     pub version: String,
+    pub declarations: Declarations,
     // 仅在同一个归档中按名称查找，绝不拼接到磁盘目录或作为网址访问。
     icon: Option<String>,
 }
@@ -185,6 +189,7 @@ fn json_mod(source: &str, quilt: bool) -> Option<Descriptor> {
         .unwrap_or_default();
     Some(Descriptor {
         name,
+        declarations: Declarations::json(component, quilt, &version),
         version,
         icon: icon_path(&metadata["icon"]),
     })
@@ -216,6 +221,7 @@ fn forge_mod<R: Read + Seek>(jar: &mut ZipArchive<R>, source: &str) -> Option<De
             .map(str::to_owned);
         Some(Descriptor {
             name,
+            declarations: Declarations::forge(&table, version.as_deref()),
             version: version.unwrap_or_default(),
             icon,
         })
@@ -223,13 +229,21 @@ fn forge_mod<R: Read + Seek>(jar: &mut ZipArchive<R>, source: &str) -> Option<De
 }
 
 /// 多加载器 JAR 可同时提供几种描述，逐个尝试固定主清单。损坏的辅助描述不能盖过另一个有效描述。
-fn metadata<R: Read + Seek>(jar: &mut ZipArchive<R>) -> Option<Descriptor> {
-    for path in [
-        "quilt.mod.json",
+fn metadata<R: Read + Seek>(jar: &mut ZipArchive<R>, loader: &str) -> Option<Descriptor> {
+    // 同一个归档可提供不同的加载器清单，优先采用当前实例实际会读取的那一个。
+    let mut candidates = [
         "fabric.mod.json",
+        "quilt.mod.json",
         "META-INF/neoforge.mods.toml",
         "META-INF/mods.toml",
-    ] {
+    ];
+    match loader {
+        "quilt" => candidates.swap(0, 1),
+        "neoforge" => candidates.rotate_left(2),
+        "forge" => candidates.rotate_right(1),
+        _ => (),
+    }
+    for path in candidates {
         let Some(bytes) = member(jar, path, DESCRIPTION_LIMIT) else {
             continue;
         };
@@ -283,10 +297,10 @@ pub(super) fn valid(path: &Path) -> bool {
     open_jar(path).is_some_and(|jar| !jar.is_empty())
 }
 
-pub(super) fn read(path: &Path) -> Option<(Descriptor, Option<image::RgbaImage>)> {
+pub(super) fn read(path: &Path, loader: &str) -> Option<(Descriptor, Option<image::RgbaImage>)> {
     // 名称和图标共用同一份中央目录，滚动列表时无需重新打开 JAR。
     let mut jar = open_jar(path)?;
-    let info = metadata(&mut jar)?;
+    let info = metadata(&mut jar, loader)?;
     let icon = info
         .icon
         .as_deref()
@@ -366,7 +380,7 @@ versionRange = "[1.21,)"
             position: 0,
         })?;
         assert!(member(&mut jar, "fabric.mod.json", 5).is_none());
-        let info = metadata(&mut jar).unwrap();
+        let info = metadata(&mut jar, "neoforge").unwrap();
         assert_eq!(
             (info.name.as_str(), info.version.as_str()),
             ("示例 #1", "1.2.3")

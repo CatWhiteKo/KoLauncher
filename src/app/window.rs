@@ -1,5 +1,6 @@
 //! 无边框主窗口、两级导航、账号入口与后台下载栏。
 use super::*;
+use crate::locale::tr;
 
 const SOURCES: [(Page, &str, &str, Color32); 4] = [
     (
@@ -63,8 +64,8 @@ impl Launcher {
                 // 写请求可能已在服务端生效，等待结果期间不让用户误以为返回可以撤销操作。
                 glyph(ui, "back", centered(back.center(), 17.), OUTLINE);
                 ui.interact(back, ui.id().with("profile-writing"), Sense::hover())
-                    .on_hover_text("正在同步，请稍候");
-            } else if btn(ui, back, "back", "", "返回上一页  Esc", Tone::Tab).clicked() {
+                    .on_hover_text(tr("正在同步，请稍候"));
+            } else if btn(ui, back, "back", "", tr("返回上一页  Esc"), Tone::Tab).clicked() {
                 self.close_wardrobe();
             }
         } else {
@@ -73,20 +74,24 @@ impl Launcher {
         line(
             ui,
             rect(x + 56., y, 125., 52.),
-            if center { "账号中心" } else { "KoLauncher" },
+            if center {
+                tr("账号中心")
+            } else {
+                "KoLauncher"
+            },
             18.,
             true,
             TEXT,
             Align::Min,
         );
         for (index, (key, tip, command)) in [
-            ("minimize", "最小化", ViewportCommand::Minimized(true)),
+            ("minimize", tr("最小化"), ViewportCommand::Minimized(true)),
             (
                 if large { "restore" } else { "maximize" },
-                if large { "还原" } else { "最大化" },
+                if large { tr("还原") } else { tr("最大化") },
                 ViewportCommand::Maximized(!large),
             ),
-            ("exit", "关闭", ViewportCommand::Close),
+            ("exit", tr("关闭"), ViewportCommand::Close),
         ]
         .into_iter()
         .enumerate()
@@ -111,6 +116,26 @@ impl Launcher {
         }
         if self.login.is_some() || center {
             return;
+        }
+        // 标题右侧与居中导航之间单独保留运行入口，不挤占昵称与窗口控制区。
+        if self.runs.is_empty() {
+            self.running_open = false;
+        } else {
+            let space = body.center().x - 116. - (x + 184.);
+            let count = self.runs.len().to_string();
+            if btn(
+                ui,
+                rect(x + 184., y + 9., space.clamp(34., 76.), 34.),
+                "screen",
+                if space >= 64. { &count } else { "" },
+                tr("运行中的实例"),
+                Tone::Active,
+            )
+            .clicked()
+            {
+                self.running_open = true;
+                ui.ctx().request_repaint();
+            }
         }
         let account = self.lib.accounts.first().cloned();
         if let Some(account) = account {
@@ -166,8 +191,8 @@ impl Launcher {
                 MINT,
             );
             for (index, (page, key, title)) in [
-                (Page::Library, "grid", "实例库"),
-                (Page::Vanilla, "add", "添加实例"),
+                (Page::Library, "grid", tr("实例库")),
+                (Page::Vanilla, "add", tr("添加实例")),
             ]
             .into_iter()
             .enumerate()
@@ -197,7 +222,7 @@ impl Launcher {
             // 次级来源只出现一次，按实际文字宽度布局并整体居中。
             let widths = SOURCES.map(|(_, text, _, _)| {
                 ui.painter()
-                    .layout_no_wrap(text.into(), face(14., false), TEXT)
+                    .layout_no_wrap(tr(text).into(), face(14., false), TEXT)
                     .size()
                     .x
                     + 52.
@@ -229,6 +254,8 @@ impl Launcher {
             }
             let mut x = bar.left() + 5.;
             for ((page, text, key, color), w) in SOURCES.into_iter().zip(widths) {
+                // 从同一词条测量和绘制，切换语言时整个导航条重新居中。
+                let text = tr(text);
                 let area = rect(x, bar.top() + 6., w, 32.);
                 let active = page == current;
                 let r = hit(ui, area, ("source", text), text);
@@ -268,7 +295,7 @@ impl Launcher {
             ui,
             area,
             "account",
-            &format!("{} · 账号中心与角色衣柜", account.name),
+            &format!("{} · {}", account.name, tr("账号中心与角色衣柜")),
         );
         liquid::hover(
             ui,
@@ -376,7 +403,7 @@ impl Launcher {
         {
             let progress = job.snapshot();
             let phase = if job.cancelled() {
-                "正在取消"
+                tr("正在取消")
             } else {
                 &progress.phase
             };
@@ -421,7 +448,7 @@ impl Launcher {
                     centered(pos2(right - 18., point.y), 36.),
                     "close",
                     "",
-                    "取消当前任务",
+                    tr("取消当前任务"),
                     Tone::Tab,
                 )
                 .clicked()

@@ -1,4 +1,5 @@
 //! 在实例上下文内浏览单个模组。切换来源只切换目录，不改变安装目标。
+use crate::locale::tr;
 use super::home::loader_title;
 use super::*;
 
@@ -101,7 +102,7 @@ impl Launcher {
             rect(x, y + 7., 34., 34.),
             "back",
             "",
-            "返回实例库",
+            tr("返回实例库"),
             Tone::Tab,
         )
         .clicked()
@@ -146,7 +147,7 @@ impl Launcher {
         );
         if can_change {
             // 仅让箭头随悬浮或焦点轻轻下沉，整个版本区仍可点击。
-            let menu = hit(ui, details, "mod-filter", "更换加载器");
+            let menu = hit(ui, details, "mod-filter", tr("更换加载器"));
             let reveal = liquid::ease(
                 ui.ctx(),
                 menu.id.with("arrow"),
@@ -169,7 +170,7 @@ impl Launcher {
         }
         // 来源切换只移动一枚底色胶囊，三项的文字和图标统一绘制在上层。
         let sources = [
-            (None, "mods", "已安装"),
+            (None, "mods", tr("已安装")),
             (Some(Source::Modrinth), "mountain", "Modrinth"),
             (Some(Source::CurseForge), "package", "CurseForge"),
         ];

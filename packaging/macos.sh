@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 仅供维护者手动生成分发包。日常 CMake 构建只同步可直接运行的主程序。
+# 供维护者手动打包或发布流程调用。日常 CMake 构建只同步可直接运行的主程序。
 set -euo pipefail
 build="${1:-build-macos}"
 
@@ -8,7 +8,7 @@ cmake -S . -B "$build" -G Ninja -DCMAKE_BUILD_TYPE=Release \
     -DKO_CLIENT_ID="${KO_CLIENT_ID:-}"
 cmake --build "$build" --parallel
 version=$(sed -n 's/^CMAKE_PROJECT_VERSION:STATIC=//p' "$build/CMakeCache.txt")
-test -n "$version"
+[[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
 
 # 每次只装入新生成的文件，避免复用构建目录时把旧框架和旧签名带入应用包。
 # 退出时仅清理本次 mktemp 创建的暂存副本，构建缓存和上次分发包不受影响。
@@ -21,6 +21,18 @@ mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources" dist
 cmake --install "$build" --prefix "$stage"
 cp "$stage/bin/kolauncher" "$bundle/Contents/MacOS/KoLauncher"
 cp assets/ko.icns "$bundle/Contents/Resources/"
+
+# 将文档放在应用包内，避免移动 .app 后丢失。先写完所有资源，再生成临时签名。
+resources="$bundle/Contents/Resources"
+cp PRIVACY.md THIRD_PARTY.md "$resources/"
+notices="$resources/THIRD_PARTY_NOTICES.txt"
+if [[ -n "${KO_NOTICES:-}" ]]; then
+    cp "$KO_NOTICES" "$notices"
+else
+    # 独立打包时从本机锁定的依赖生成许可全文，生成失败则停止归档。
+    python3 packaging/notices.py "$notices"
+fi
+test -s "$notices"
 
 # Finder 通过这份清单定位主程序和图标，显示与 CMake 一致的版本。
 cat > "$bundle/Contents/Info.plist" <<PLIST
@@ -44,4 +56,4 @@ PLIST
 plutil -lint "$bundle/Contents/Info.plist"
 codesign --force --deep --sign - "$bundle"
 codesign --verify --deep --strict "$bundle"
-ditto -c -k --keepParent "$bundle" "dist/KoLauncher-macOS-$(uname -m).zip"
+ditto -c -k --keepParent "$bundle" "dist/KoLauncher-$version-macOS-$(uname -m).zip"

@@ -1,4 +1,5 @@
 //! 两个整合包目录共用的筛选栏。控件只修改当前来源的查询，主列表统一负责刷新与分页。
+use crate::locale::tr;
 use super::*;
 use packs::filters::{self as tags, PackFilters};
 
@@ -175,7 +176,7 @@ fn choices(
                 // 到达上限时仍允许取消选中的分类。
                 let enabled = on || selected.len() < limit;
                 if slot
-                    .add_enabled(enabled, Checkbox::new(&mut on, label))
+                    .add_enabled(enabled, Checkbox::new(&mut on, tr(label)))
                     .on_disabled_hover_text(format!("最多选择 {limit} 项"))
                     .changed()
                 {
@@ -213,7 +214,7 @@ impl Panel {
                 ui.spacing_mut().item_spacing.y = 4.;
                 let edit = ui.add(
                     TextEdit::singleline(&mut self.version)
-                        .hint_text("搜索游戏版本")
+                        .hint_text(tr("搜索游戏版本"))
                         .char_limit(64),
                 );
                 if pick.clicked() {
@@ -224,10 +225,10 @@ impl Panel {
                     && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
                 let mut reset = edit.changed();
                 reset |= ui
-                    .add(Checkbox::new(&mut self.snapshots, "显示全部版本"))
+                    .add(Checkbox::new(&mut self.snapshots, tr("显示全部版本")))
                     .changed();
                 if ui
-                    .add(Button::selectable(mc.is_empty(), "全部版本"))
+                    .add(Button::selectable(mc.is_empty(), tr("全部版本")))
                     .clicked()
                 {
                     changed = !mc.is_empty();
@@ -259,7 +260,7 @@ impl Panel {
                     } else if !app.catalog.error.is_empty() {
                         ui.colored_label(ERROR, &app.catalog.error);
                     } else {
-                        ui.colored_label(MUTED, "没有匹配的版本");
+                        ui.colored_label(MUTED, tr("没有匹配的版本"));
                     }
                 }
                 // 精确输入 1.21 时不能误选排在前面的 1.21.11。
@@ -298,7 +299,7 @@ impl Panel {
         let mut changed = false;
         let edit = ui.add(
             TextEdit::singleline(&mut self.content)
-                .hint_text("搜索要包含的模组、资源包或光影")
+                .hint_text(tr("搜索要包含的模组、资源包或光影"))
                 .char_limit(128)
                 .desired_width(f32::INFINITY),
         );
@@ -335,7 +336,7 @@ impl Panel {
             && !self.content.trim().is_empty()
             && self.candidates.is_empty()
         {
-            ui.colored_label(MUTED, "没有匹配的内容");
+            ui.colored_label(MUTED, tr("没有匹配的内容"));
         }
         // 已选择的项目固定在候选上方，清空搜索词后仍可直接取消。
         filters.included.retain(|(_, name)| {
@@ -371,20 +372,20 @@ impl Panel {
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 7.;
-                ui.colored_label(MUTED, "运行环境与许可");
+                ui.colored_label(MUTED, tr("运行环境与许可"));
                 ui.horizontal(|ui| {
                     changed |= ui
-                        .add(Checkbox::new(&mut filters.client, "客户端"))
+                        .add(Checkbox::new(&mut filters.client, tr("客户端")))
                         .changed();
                     changed |= ui
-                        .add(Checkbox::new(&mut filters.server, "服务端"))
+                        .add(Checkbox::new(&mut filters.server, tr("服务端")))
                         .changed();
                     changed |= ui
-                        .add(Checkbox::new(&mut filters.open_source, "仅开源"))
+                        .add(Checkbox::new(&mut filters.open_source, tr("仅开源")))
                         .changed();
                 });
                 ui.separator();
-                ui.colored_label(MUTED, "排除以下内容");
+                ui.colored_label(MUTED, tr("排除以下内容"));
                 changed |= ui
                     .scope(|ui| {
                         choices(
@@ -396,7 +397,7 @@ impl Panel {
                     })
                     .inner;
                 ui.separator();
-                ui.colored_label(MUTED, "包含内容");
+                ui.colored_label(MUTED, tr("包含内容"));
                 changed |= self.content_picker(ui, filters);
             });
         changed
@@ -429,11 +430,11 @@ impl Panel {
             [key] => options
                 .iter()
                 .find(|(slug, _)| slug == key)
-                .map_or("分类", |(_, label)| *label)
+                .map_or(tr("分类"), |(_, label)| tr(label))
                 .to_owned(),
-            many => format!("分类 · {}", many.len()),
+            many => format!("{} · {}", tr("分类"), many.len()),
         };
-        let pick = picker(ui, cell(0.), "全部分类", &caption, !selected.is_empty());
+        let pick = picker(ui, cell(0.), tr("全部分类"), &caption, !selected.is_empty());
         Popup::menu(&pick)
             .width(328.)
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
@@ -441,7 +442,7 @@ impl Panel {
                 ui.set_width(316.);
                 ui.spacing_mut().item_spacing.y = 3.;
                 if ui
-                    .add(Button::selectable(selected.is_empty(), "全部分类"))
+                    .add(Button::selectable(selected.is_empty(), tr("全部分类")))
                     .clicked()
                 {
                     changed |= !selected.is_empty();
@@ -458,7 +459,7 @@ impl Panel {
                     changed |= choices(ui, options, selected, limit);
                 });
             });
-        let pick = picker(ui, cell(1.), "游戏版本", &query.mc, !query.mc.is_empty());
+        let pick = picker(ui, cell(1.), tr("游戏版本"), &query.mc, !query.mc.is_empty());
         changed |= self.versions(app, &pick, &mut query.mc);
         let caption = if query.loader.is_empty() {
             ""
@@ -468,7 +469,7 @@ impl Panel {
         let pick = picker(
             ui,
             cell(2.),
-            "全部加载器",
+            tr("全部加载器"),
             caption,
             !query.loader.is_empty(),
         );
@@ -476,7 +477,7 @@ impl Panel {
             ui.set_min_width(130.);
             for loader in ["", "fabric", "forge", "neoforge", "quilt"] {
                 let name = if loader.is_empty() {
-                    "全部加载器"
+                    tr("全部加载器")
                 } else {
                     loader_title(loader)
                 };
@@ -495,9 +496,9 @@ impl Panel {
             let caption = if extras == 0 {
                 String::new()
             } else {
-                format!("更多 · {extras}")
+                format!("{} · {extras}", tr("更多"))
             };
-            let pick = picker(ui, cell(3.), "更多筛选", &caption, extras > 0);
+            let pick = picker(ui, cell(3.), tr("更多筛选"), &caption, extras > 0);
             let popup = Popup::menu(&pick)
                 .width(348.)
                 .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
@@ -517,13 +518,13 @@ impl Panel {
         let title = sorts
             .iter()
             .find(|(key, _)| *key == query.sort)
-            .map_or("排序", |(_, label)| *label);
-        let pick = picker(ui, cell(count - 1.), "排序", title, query.sort != 0);
+            .map_or(tr("排序"), |(_, label)| tr(label));
+        let pick = picker(ui, cell(count - 1.), tr("排序"), title, query.sort != 0);
         Popup::menu(&pick).show(|ui| {
             ui.set_min_width(125.);
             for &(key, title) in sorts {
                 if ui
-                    .add(Button::selectable(query.sort == key, title))
+                    .add(Button::selectable(query.sort == key, tr(title)))
                     .clicked()
                 {
                     changed |= query.sort != key;
@@ -542,7 +543,7 @@ impl Panel {
         if !active {
             child.disable();
         }
-        if btn(&child, reset, "reset", "", "重置筛选和排序", Tone::Plain).clicked() {
+        if btn(&child, reset, "reset", "", tr("重置筛选和排序"), Tone::Plain).clicked() {
             query.filters = PackFilters::default();
             query.mc.clear();
             query.loader.clear();

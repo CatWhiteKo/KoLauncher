@@ -11,19 +11,27 @@ jobs:
   build:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # 便携包内的第三方声明由本机 Python 从锁定依赖生成。
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
       - name: 准备 Rust、CMake 和 Ninja
         run: |
           rustup toolchain install stable --profile minimal
           rustup default stable
-          brew install cmake ninja
+          command -v cmake || brew install cmake
+          command -v ninja || brew install ninja
       - name: 生成应用包并校验临时签名
         env:
           KO_CLIENT_ID: ${{ vars.KO_CLIENT_ID }}
+          KO_UPDATE_PUBLIC_KEY: ${{ vars.KO_UPDATE_PUBLIC_KEY }}
         run: bash packaging/macos.sh
       - name: 保留可下载的应用包
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: KoLauncher-macOS
-          path: dist/KoLauncher-macOS-*.zip
+          path: dist/KoLauncher-*-macOS-*.zip
           if-no-files-found: error
