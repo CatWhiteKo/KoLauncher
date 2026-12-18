@@ -104,6 +104,7 @@ impl Launcher {
             || self.loader_picker.is_some()
             || self.mod_dialog_active()
             || self.remove.is_some()
+            || self.export.is_some()
             || self.rename.is_some()
             || self.transfer.is_some()
         {
@@ -140,12 +141,39 @@ impl Launcher {
             {
                 self.warnings.pop_front();
             }
+        } else if let Some(play) = self.runs.values_mut().find(|p| p.confirming_stop()) {
+            // 确认只对仍在等待的这一次运行生效。游戏自行退出后，本弹窗也会自动消失。
+            let mut force = false;
+            let mut cancel = false;
+            let result = modal("force-stop-game").show(ctx, |ui| {
+                ui.set_width(380.);
+                heading(ui, "stop", "强制结束游戏？", ERROR);
+                ui.add(Label::new(RichText::new(play.item.label()).strong()).truncate())
+                    .on_hover_text(play.item.label());
+                ui.add(
+                    Label::new(
+                        "游戏可能还在保存世界。强制结束会丢失未保存的进度，也可能损坏存档。",
+                    )
+                    .wrap(),
+                );
+                ui.add_space(6.);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let (_, area) = ui.allocate_space(vec2(116., 34.));
+                    force = btn(ui, area, "stop", "强制结束", "", Tone::Stop).clicked();
+                    cancel = button(ui, "", "继续等待", false).clicked();
+                });
+            });
+            if force || cancel || result.should_close() {
+                play.confirm_stop(force);
+            }
         } else if let Some(request) = self.manual.front().cloned() {
             self.missing_files(ctx, &request);
         } else if self.mod_dialog_active() {
             self.mod_dialog(ctx);
         } else if self.remove.is_some() {
             self.confirm_removal(ctx);
+        } else if self.export.is_some() {
+            self.export_dialog(ctx);
         } else if self.rename.is_some() {
             self.rename_dialog(ctx);
         } else if self.before_download.is_some() {
@@ -240,14 +268,13 @@ impl Launcher {
             }
             let result = self.lib.rename_instance(&item, &title);
             if let Some(id) = self.report(result) {
-                // 已结束游戏的日志也随目录迁移，清除仍持有旧目录的资源查询。
+                // 已结束游戏的日志也随目录迁移。
                 if let Some(console) = self.consoles.remove(&item.id) {
                     self.consoles.insert(id.clone(), console);
                 }
                 if let Some(view) = self.log_view.as_mut().filter(|v| v.id == item.id) {
                     view.id.clone_from(&id);
                 }
-                self.sources.retain(|_, source| !source.targets(&item.id));
                 // 清除针对旧名称的检索，改名排序后仍滚动到同一个实例。
                 self.filter.clear();
                 self.sidebar.reveal = true;
@@ -285,7 +312,7 @@ impl Launcher {
         if cancel || dialog.should_close() {
             self.before_download = None;
         } else if accept && let Some((project, release)) = self.before_download.take() {
-            self.prepare_pack(project, release, None, None, String::new());
+            self.prepare_pack(project, release, None, String::new());
         }
     }
 
@@ -383,8 +410,6 @@ impl Launcher {
                     )
                 } else if pack.source.is_none() {
                     format!("MultiMC / Prism   ·   {} 个游戏文件", pack.required)
-                } else if pack.source == Some(Source::AtLauncher) {
-                    format!("复制 {} 个文件，不含存档", pack.required)
                 } else {
                     let mut parts = vec![];
                     if pack.required > 0 {
@@ -401,6 +426,13 @@ impl Launcher {
                 if !summary.is_empty() {
                     ui.add(Label::new(summary).wrap());
                 }
+                // 提前说明启动时仍需联网，让纯本地导入和在线安装的预期保持一致。
+                let preparation = if pack.loader.is_empty() {
+                    "首次启动时下载所需的原版游戏文件。"
+                } else {
+                    "首次启动时下载原版游戏文件并安装加载器。"
+                };
+                ui.add(Label::new(RichText::new(preparation).size(13.).color(MUTED)).wrap());
             }
             // 在线整合包和本地 ZIP 使用同一份清单，是否可选由各文件的核验结果决定。
             if pack.source == Some(Source::CurseForge) && pack.optional > 0 {
@@ -419,7 +451,7 @@ impl Launcher {
             }
             ui.add_space(5.);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let local = matches!(current.pack.source, None | Some(Source::AtLauncher));
+                let local = current.pack.source.is_none();
                 let action = if local {
                     "导入为新实例"
                 } else if package {

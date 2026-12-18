@@ -19,6 +19,9 @@ mod tests {
             (Source::CurseForge, "原版增强", "vanilla"),
         ] {
             let mut browser = Browser::new(source);
+            // 添加实例的两站目录仅查询整合包，不绑定已有实例。
+            assert_eq!(browser.query.kind, Kind::Pack);
+            assert!(browser.target.is_empty());
             let width = if source == Source::Modrinth {
                 726.
             } else {
@@ -91,6 +94,7 @@ mod tests {
             }
             frame(&mut browser, Some(pos2(32. + width - 19., 198.)));
             assert!(browser.query.filters == PackFilters::default() && browser.query.mc.is_empty());
+            assert_eq!(browser.query.kind, Kind::Pack);
         }
         Ok(())
     }
@@ -250,7 +254,7 @@ impl Panel {
                     matches.insert(0, typed);
                 }
                 if matches.is_empty() {
-                    if app.catalog.request.is_some() {
+                    if app.catalog.items.is_empty() && app.catalog.request.is_some() {
                         liquid::waiting(ui);
                     } else if !app.catalog.error.is_empty() {
                         ui.colored_label(ERROR, &app.catalog.error);

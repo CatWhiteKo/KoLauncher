@@ -80,27 +80,18 @@ pub fn references(location: &Path, entry: &Path) -> bool {
         || (cfg!(windows) && key == path_key(&bin.join("javaw.exe")))
 }
 
-/// MiB 是唯一存储单位。0 表示交给虚拟机决定，不能据此推断另一端边界。
+/// 整个启动流程只维护一个堆大小。沿用配置中的容量键，0 表示由 JVM 自动分配。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Memory {
-    #[serde(rename = "initialMiB")]
-    pub initial_mib: u32,
     #[serde(rename = "maximumMiB")]
-    pub maximum_mib: u32,
+    pub mib: u32,
 }
 
 impl Memory {
     pub fn validate(&self) -> Result<()> {
         // 编辑器和磁盘配置都以非负的有符号 32 位整数为边界，防止手改配置绕过输入检查。
-        ensure!(
-            self.initial_mib.max(self.maximum_mib) <= i32::MAX as u32,
-            "内存数值超出支持范围。"
-        );
-        ensure!(
-            self.maximum_mib == 0 || self.initial_mib <= self.maximum_mib,
-            "初始内存不能超过最大内存。"
-        );
+        ensure!(self.mib <= i32::MAX as u32, "内存数值超出支持范围。");
         Ok(())
     }
 }
@@ -149,11 +140,10 @@ impl Jvm {
         let memory = self.memory.unwrap_or_default();
         memory.validate()?;
         let mut args = Vec::new();
-        if memory.initial_mib > 0 {
-            args.push(format!("-Xms{}M", memory.initial_mib));
-        }
-        if memory.maximum_mib > 0 {
-            args.push(format!("-Xmx{}M", memory.maximum_mib));
+        // 固定分配时两项 JVM 参数使用同一个值，自动分配时两项都省略。
+        if memory.mib > 0 {
+            args.push(format!("-Xms{}M", memory.mib));
+            args.push(format!("-Xmx{}M", memory.mib));
         }
         args.extend(parse_arguments(
             self.arguments.as_deref().unwrap_or_default(),
@@ -167,9 +157,8 @@ impl Jvm {
 #[test]
 fn jvm_inherits_memory_and_preserves_explicit_arguments() -> Result<()> {
     // 内存继承全局，实例参数独立。路径引号用于分词，反斜线和空格仍应原样交给 JVM。
-    let global: Jvm = serde_json::from_str(
-        r#"{"memory":{"initialMiB":512,"maximumMiB":4096},"arguments":"-XX:+UseG1GC"}"#,
-    )?;
+    let global: Jvm =
+        serde_json::from_str(r#"{"memory":{"maximumMiB":4096},"arguments":"-XX:+UseG1GC"}"#)?;
     let custom = Jvm {
         arguments: Some(
             r#"-Dpack.path="D:\My Pack\mods" --add-opens java.base/java.util=ALL-UNNAMED"#.into(),
@@ -179,7 +168,7 @@ fn jvm_inherits_memory_and_preserves_explicit_arguments() -> Result<()> {
     assert_eq!(
         custom.effective(&global).build()?,
         [
-            "-Xms512M",
+            "-Xms4096M",
             "-Xmx4096M",
             r"-Dpack.path=D:\My Pack\mods",
             "--add-opens",
@@ -188,7 +177,13 @@ fn jvm_inherits_memory_and_preserves_explicit_arguments() -> Result<()> {
     );
     // 空串表示明确禁用全局参数，缺省才是继承，null 则属于损坏的配置。
     let empty: Jvm = serde_json::from_str(r#"{"arguments":""}"#)?;
-    assert_eq!(empty.effective(&global).build()?, ["-Xms512M", "-Xmx4096M"]);
+    assert_eq!(
+        empty.effective(&global).build()?,
+        ["-Xms4096M", "-Xmx4096M"]
+    );
+    // 实例显式选择自动时，不应继续套用全局的固定内存。
+    let automatic: Jvm = serde_json::from_str(r#"{"memory":{"maximumMiB":0}}"#)?;
+    assert_eq!(automatic.effective(&global).build()?, ["-XX:+UseG1GC"]);
     assert!(serde_json::from_str::<Jvm>(r#"{"arguments":null}"#).is_err());
     // 不能借自定义选项覆盖内存、装入外部参数文件或消耗下一项的程序入口。
     for invalid in [

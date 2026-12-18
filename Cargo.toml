@@ -41,7 +41,7 @@ sha2 = "0.10"
 # Minecraft 的存档与服务器列表使用 Java 修改版 UTF-8，复用已有的字符串编解码库。
 simd_cesu8 = "1.2"
 tar = "0.4"
-tokio = { version = "1", features = ["rt-multi-thread", "time", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync"] }
 futures-util = "0.3"
 quick-xml = "0.38"
 tempfile = "3"
@@ -69,7 +69,8 @@ x11rb = "0.13"
 [target.'cfg(windows)'.dependencies]
 # 直接调用系统 WebView2 的异步接口，与现有 winit 消息循环共用 UI 线程。
 webview2-com = "0.39.1"
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com_StructuredStorage"] }
+# 回收受阻时用 Shell 的目录标识核对资源管理器窗口，只允许目标实例内的视图退回上级。
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Variant", "Win32_UI_Shell_Common"] }
 winreg = "0.56"
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 egui-winit = { version = "0.33.3", default-features = false, features = ["clipboard", "links"] }

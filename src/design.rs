@@ -221,8 +221,8 @@ pub fn line(
 }
 
 fn texture(ctx: &Context, name: &str, make: impl FnOnce() -> ColorImage) -> TextureHandle {
-    // 三幅互斥的全景图共用一个缓存位置，切页后释放上一幅的像素。小图标继续按名称复用。
-    let scene = matches!(name, "sky" | "forge" | "valley");
+    // 飞艇与山谷全景图共用一个缓存位置，切页后释放上一幅的像素。小图标继续按名称复用。
+    let scene = matches!(name, "sky" | "valley");
     let id = Id::new(("ko-artwork", if scene { "current-scene" } else { name }));
     if let Some(texture) = ctx.data(|d| d.get_temp::<TextureHandle>(id))
         && (!scene || texture.name() == name)
@@ -251,7 +251,7 @@ fn svg(key: &str) -> ColorImage {
         "microsoft"=>r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill='#f35325' d='M2 2h9v9H2z'/><path fill='#81bc06' d='M13 2h9v9h-9z'/><path fill='#05a6f0' d='M2 13h9v9H2z'/><path fill='#ffba08' d='M13 13h9v9h-9z'/></svg>"#.into(),
         "release"|"snapshot"=>block_svg(key=="snapshot"),
         _=>format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='{}' stroke='white' stroke-width='1.85' stroke-linecap='round' stroke-linejoin='round' fill='{}'/></svg>",
-            icons::path(key).expect("缺少已注册的图标"),if matches!(key,"play"|"favorited"){"white"}else{"none"}),
+            icons::path(key).expect("缺少已注册的图标"),if matches!(key,"play"|"stop"|"favorited"){"white"}else{"none"}),
     };
     let tree = resvg::usvg::Tree::from_str(&source, &Default::default()).expect("内置 SVG 无效");
     // 常规 SVG 以三至四倍控件尺寸栅格化，避免为每个 16 像素的按钮常驻一张大图。
@@ -437,6 +437,8 @@ pub fn panorama_shade(ui: &Ui, area: Rect) {
 pub enum Tone {
     Plain,
     Primary,
+    // 游戏停止操作在封面和深色日志栏上都要与启动、暂停日志有明显区别。
+    Stop,
     Glass,
     Login,
     Link,
@@ -503,6 +505,14 @@ fn render_button(ui: &Ui, r: &Response, key: &str, text: &str, tone: Tone) {
     let soft = Color32::from_rgba_unmultiplied(240, 250, 255, 22).gamma_multiply(heat);
     let tint = |a, b| liquid::mix(a, b, heat);
     let (bg, fg, outline) = match tone {
+        Tone::Stop => (
+            tint(
+                Color32::from_rgb(148, 48, 50),
+                Color32::from_rgb(178, 62, 61),
+            ),
+            Color32::WHITE,
+            false,
+        ),
         Tone::Primary => (
             if !ui.is_enabled() {
                 Color32::from_rgb(148, 166, 169)
@@ -571,12 +581,15 @@ fn render_button(ui: &Ui, r: &Response, key: &str, text: &str, tone: Tone) {
     let large = area.height() >= 45. && !nav;
     let size = if large {
         16.
-    } else if nav || tone == Tone::Primary {
+    } else if nav || matches!(tone, Tone::Primary | Tone::Stop) {
         15.
     } else {
         14.
     };
-    let font = face(size, matches!(tone, Tone::Primary | Tone::Login));
+    let font = face(
+        size,
+        matches!(tone, Tone::Primary | Tone::Stop | Tone::Login),
+    );
     let icon_size = if key.is_empty() {
         0.
     } else if key == "microsoft" {

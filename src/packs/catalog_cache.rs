@@ -1,6 +1,6 @@
 //! 只缓存经过平台适配器核验的整页结果，不保存搜索历史到磁盘。
 //! 项目列表与版本页分开存放。下载凭据、文件分发授权的批量查询不经过这里。
-use super::{Kind, Page, Project, Query, Release, Source};
+use super::{Page, Project, Query, Release};
 use serde_json::Value;
 use std::{
     collections::VecDeque,
@@ -85,7 +85,7 @@ fn keep<T: Clone>(
         saved: Instant::now(),
         weight: cost,
     };
-    let mut entries = store.lock().expect("整合包页面缓存锁异常");
+    let mut entries = store.lock().expect("目录页面缓存锁异常");
     // 如果此时用户已刷新，就不能让先发出的慢请求把旧列表重新写入。
     if revision != super::network::revision() {
         return;
@@ -98,48 +98,39 @@ fn keep<T: Clone>(
     entries.push_back(entry);
 }
 
-/// ATLauncher 目录带有独立的本地实例信息，沿用其自身的读取及校验流程。
-fn online_pack(query: &Query) -> bool {
-    query.kind == Kind::Pack && query.source != Source::AtLauncher
-}
-
+/// 按完整查询条件缓存目录，实例版本、加载器、来源和分类均参与匹配。
 pub(crate) fn cached_search(query: &Query) -> Option<Page<Project>> {
-    if !online_pack(query) {
-        return None;
-    }
     get(&PROJECTS, query, "")
 }
 
 pub(super) fn remember(query: &Query, page: &Page<Project>, revision: u64) {
-    if online_pack(query) {
-        keep(&PROJECTS, query, "", page, revision, |p| {
-            p.name.len()
-                + p.id.len()
-                + p.icon.len()
-                + p.website.len()
-                + p.description.len()
-                + p.author.len()
-                + weight(&p.data)
-        });
-    }
+    keep(&PROJECTS, query, "", page, revision, |p| {
+        p.name.len()
+            + p.id.len()
+            + p.icon.len()
+            + p.website.len()
+            + p.description.len()
+            + p.author.len()
+            + weight(&p.data)
+    });
 }
 
 /// 版本查找还必须匹配所属项目，绝不跨项目或跨筛选条件复用下载记录。
-pub(super) fn versions(
+pub(crate) fn cached_versions(query: &Query, project: &Project) -> Option<Page<Release>> {
+    get(&RELEASES, query, &project.id)
+}
+
+/// 此处只保留平台实时响应，展示副本缺少文件与授权信息，不能用于安装。
+pub(super) fn remember_versions(
     query: &Query,
     project: &Project,
-    job: &crate::job::Job,
-) -> anyhow::Result<Page<Release>> {
-    if query.kind != Kind::Pack {
-        return super::curse::versions(query, project, job);
+    page: &Page<Release>,
+    revision: u64,
+) {
+    if page.items.iter().any(Release::display_only) {
+        return;
     }
-    let revision = super::network::revision();
-    if let Some(page) = get(&RELEASES, query, &project.id) {
-        return Ok(page);
-    }
-    let page = super::curse::versions(query, project, job)?;
-    job.check()?;
-    keep(&RELEASES, query, &project.id, &page, revision, |r| {
+    keep(&RELEASES, query, &project.id, page, revision, |r| {
         r.name.len()
             + r.id.len()
             + r.website.len()
@@ -148,5 +139,4 @@ pub(super) fn versions(
             + r.project.len()
             + weight(&r.data)
     });
-    Ok(page)
 }

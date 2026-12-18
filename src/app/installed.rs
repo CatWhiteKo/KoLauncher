@@ -54,7 +54,7 @@ struct Selection {
 }
 
 // 未选、部分选中和全部选中使用统一尺寸。点击区域由外层行提供，方便点选文字。
-fn checkbox(ui: &Ui, center: Pos2, checked: bool, partial: bool, hover: bool) {
+pub(crate) fn checkbox(ui: &Ui, center: Pos2, checked: bool, partial: bool, hover: bool) {
     let area = centered(center, 18.);
     if checked {
         ui.painter().rect_filled(area, 5, MINT);

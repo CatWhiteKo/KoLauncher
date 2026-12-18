@@ -1,6 +1,6 @@
 //! Fabric、Quilt 和 LaunchWrapper 直接验证客户端 JAR，需要补丁安装器的 Forge 系列交给 forge 模块。
 
-mod legacy_forge;
+pub(super) mod legacy_forge;
 pub(crate) mod liteloader;
 pub use legacy_forge::launchwrapper;
 
@@ -10,7 +10,7 @@ use super::{
 };
 use crate::{
     io::{async_client, read_json, run, write_atomic, write_json},
-    job::Job,
+    job::{FileAction, Job},
     mmc,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -124,7 +124,15 @@ impl Knot {
     }
 }
 
-/// 四个来源独立查询。关闭选择框时 Task 取消这一轮连接，后到的响应不会混入其他游戏版本。
+/// 浏览索引只保留当前客户端可以处理的构建，复用线上校验和推荐规则。
+pub(super) fn browse_knot(key: &str, bytes: &[u8]) -> Result<Vec<LoaderVersion>> {
+    let rows: Vec<Value> = serde_json::from_slice(bytes)?;
+    let builds = Knot::from_loader(key)?.builds(&rows)?;
+    ensure!(!builds.is_empty(), "加载器索引没有可用的客户端构建。");
+    Ok(builds)
+}
+
+/// 安装时精确查询目标游戏的加载器，不信任仅用于界面浏览的本地索引。
 pub fn loader_versions(mc: &str, kind: ModLoader, job: &Job) -> Result<Vec<LoaderVersion>> {
     ensure!(valid_id(mc), "游戏版本号无效。");
     run(job, async {
@@ -210,21 +218,54 @@ fn dependency(root: &Path, name: &str, seen: &mut HashSet<String>) -> Result<(Pa
     Ok((path, relative))
 }
 
-/// 先尝试带摘要复用本机文件。缺少散列的映射表和加载器本体向同一官方 Maven 仓库查询。
-async fn install_library(
-    client: &Client,
-    lib: &Value,
-    path: &Path,
-    relative: &str,
-    job: &Job,
-) -> Result<Value> {
-    let name = field(lib, "name")?;
+/// Fabric 和 Quilt 直接在依赖条目中声明摘要，下载地址只能由官方仓库和坐标拼成。
+fn knot_source<'a>(lib: &'a Value, name: &str, relative: &str) -> Result<(&'a Value, String)> {
     let source = field(lib, "url")?;
     ensure!(
         matches!(source, FABRIC_MAVEN | QUILT_MAVEN),
-        "加载器依赖仓库无效。"
+        "加载器依赖仓库无效，{name}。"
     );
-    install_jar(client, name, lib, path, &format!("{source}{relative}"), job).await
+    Ok((lib, format!("{source}{relative}")))
+}
+
+/// 各加载器独立审核来源，共用同一批次的路径去重、并发下载和锁定顺序。
+async fn install_libraries<'a>(
+    client: &Client,
+    root: &Path,
+    libs: &'a [Value],
+    source: fn(&'a Value, &str, &str) -> Result<(&'a Value, String)>,
+    phase: &str,
+    job: &Job,
+) -> Result<Vec<Value>> {
+    // 先检查整份清单。此时仅构造任务，确保两个坐标不会同时写入同一个目标文件。
+    let mut seen = HashSet::new();
+    let mut pending = Vec::with_capacity(libs.len());
+    for (index, lib) in libs.iter().enumerate() {
+        job.check()?;
+        let name = field(lib, "name")?;
+        let (path, relative) = dependency(root, name, &mut seen)?;
+        let (artifact, url) = source(lib, name, &relative)?;
+        pending.push(async move {
+            job.check()?;
+            install_jar(client, name, artifact, &path, &url, job)
+                .await
+                .map(|record| (index, record))
+                .with_context(|| format!("无法安装加载器依赖 {name}。"))
+        });
+    }
+
+    // 每个 JAR 在内存中最多接收 32 MiB 正文，在用户设定的并发数内最多开六路。
+    job.progress(phase, 0, libs.len());
+    let mut locked = vec![Value::Null; libs.len()];
+    let mut finished = 0;
+    download::queue(job, pending, [], 6, |(index, record)| {
+        // 出错即丢弃其余请求。进度只统计已核验并落盘或复用的文件，类路径仍按清单顺序排列。
+        locked[index] = record;
+        finished += 1;
+        job.progress(phase, finished, libs.len());
+    })
+    .await?;
+    Ok(locked)
 }
 
 /// 调用方已用对应加载器的仓库白名单和 Maven 坐标构造地址，下载和本地复用共用相同的校验。
@@ -248,13 +289,27 @@ async fn install_jar(
         valid_sha1(&hash) && expected.is_none_or(|n| (1..=LIBRARY_LIMIT).contains(&n)),
         "加载器文件大小或摘要无效。"
     );
+    // 只显示由坐标生成的 JAR 名称，避免把仓库地址或用户本机目录带进明细。
+    let filename = path
+        .file_name()
+        .and_then(|part| part.to_str())
+        .unwrap_or(name);
     let existing = expected.or_else(|| fs::metadata(path).ok().map(|meta| meta.len()));
     let size = if let Some(size) = existing.filter(|n| (1..=LIBRARY_LIMIT).contains(n))
         && matches_file(path, size, &hash, job)?
     {
+        job.track_file(filename, size, FileAction::Reuse).finish();
         size
     } else {
-        let bytes = download::loader(client, url, expected.unwrap_or(LIBRARY_LIMIT)).await?;
+        // 未声明大小时只显示已接收的字节，安全上限不能作为传输总量。
+        let progress = job.track_file(filename, expected.unwrap_or(0), FileAction::Download);
+        let bytes = download::loader_file(
+            client,
+            url,
+            expected.unwrap_or(LIBRARY_LIMIT),
+            job.tracks_install().then_some(&progress),
+        )
+        .await?;
         let size = bytes.len() as u64;
         ensure!(
             bytes.starts_with(b"PK") && expected.is_none_or(|n| size == n) && sha1(&bytes)? == hash,
@@ -262,6 +317,11 @@ async fn install_jar(
         );
         job.check()?;
         write_atomic(path, &bytes)?;
+        // 没有预期大小时，用最终核验的实际长度补齐最后一次采样后的字节。
+        if expected.is_none() {
+            progress.received(size);
+        }
+        progress.finish();
         size
     };
     Ok(json!({"name":name, "sha1":hash, "size":size}))
@@ -347,16 +407,9 @@ pub fn prepare_loader(
             "加载器清单缺少指定版本的客户端。"
         );
 
-        // 依赖顺序和官方清单完全一致。最终锁定坐标、散列与实测大小，绝不保存远端可变地址。
-        let mut locked = Vec::with_capacity(libs.len());
-        let mut seen = HashSet::new();
+        // 依赖全部安装后仅锁定坐标、散列与实测大小，绝不保存远端可变地址。
         let phase = format!("安装 {} {resolved}", knot.title);
-        for lib in libs {
-            job.check()?;
-            job.progress(&phase, locked.len(), libs.len());
-            let (path, relative) = dependency(root, field(lib, "name")?, &mut seen)?;
-            locked.push(install_library(&client, lib, &path, &relative, job).await?);
-        }
+        let locked = install_libraries(&client, root, libs, knot_source, &phase, job).await?;
         job.check()?;
         write_json(
             &config,
@@ -364,7 +417,6 @@ pub fn prepare_loader(
                 "loader":loader, "version":resolved, "minecraft":mc, "libraries":locked, "jvm":jvm
             }),
         )?;
-        job.progress(&phase, locked.len(), libs.len());
         Ok(None)
     })
 }

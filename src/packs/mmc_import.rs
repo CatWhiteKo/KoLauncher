@@ -3,7 +3,11 @@ use super::{
     Artifact, Kind, Origin, Payload, Plan, Preview, Profile, archive::Archive, files, mmc_export,
     valid_text,
 };
-use crate::{io, job::Job, mmc};
+use crate::{
+    io,
+    job::{FileAction, Job},
+    mmc,
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -79,15 +83,20 @@ impl Manifest {
                     Ok(())
                 };
                 check()?;
+                // 仅统计通过预览筛选的游戏文件，纯组件实例不创建空复制步骤。
+                if !files.is_empty() {
+                    job.progress("复制 MMC 实例", 0, files.len());
+                }
                 for (i, entry) in files.iter().enumerate() {
                     job.check()?;
-                    job.progress("复制 MMC 实例", i, files.len());
                     ensure!(
                         matches!(&entry.origin, Origin::Local(root) if root == game),
                         "来源目录与预览不一致。"
                     );
                     let source = files::target(game, &entry.path, false)?;
                     let target = files::target(destination, &entry.path, true)?;
+                    // 只显示游戏内路径，复制时若源文件与预览摘要不符则不增加完成数。
+                    let activity = job.track_file(&entry.path, entry.size, FileAction::Write);
                     files::copy_checked(
                         &source,
                         &target,
@@ -97,6 +106,8 @@ impl Manifest {
                         false,
                         job,
                     )?;
+                    activity.finish();
+                    job.progress("复制 MMC 实例", i + 1, files.len());
                 }
                 check()?;
             }
@@ -207,7 +218,7 @@ pub(super) fn directory(path: &Path, job: &Job) -> Result<Preview> {
     let identity = identity(&index, &config)?;
     mmc::pack::check_patches(path, &identity.document)?;
     let game = path.join(mmc::pack::game_folder(path)?);
-    let files = mmc_export::collect(&game, mmc_export::Scope::Local, job)?;
+    let files = mmc_export::collect(&game, job)?;
     let input = Input::Folder {
         path: path.to_owned(),
         game,
@@ -288,9 +299,9 @@ fn mmc_prism_directory_and_zip_roundtrip() -> Result<()> {
     let source = root.join("instances/原始目录");
     let game = source.join("minecraft");
     fs::create_dir_all(game.join("mods"))?;
-    fs::create_dir(game.join("saves"))?;
+    fs::create_dir_all(game.join("saves/旅行世界"))?;
     fs::write(game.join("mods/示例.jar.disabled"), b"test")?;
-    fs::write(game.join("saves/private"), b"private")?;
+    fs::write(game.join("saves/旅行世界/level.dat"), b"world")?;
     fs::write(game.join("options.txt"), b"renderDistance:8")?;
     let cfg = "[General]\nConfigVersion=1.3\nInstanceType=OneSix\nname=旅行 #1\nPreLaunchCommand=untrusted\n";
     fs::write(source.join("instance.cfg"), cfg)?;
@@ -318,7 +329,7 @@ fn mmc_prism_directory_and_zip_roundtrip() -> Result<()> {
         ),
         ("旅行 #1", "fabric", "0.16.14")
     );
-    // 目录迁移复制本机游戏选项，分享用 ZIP 则剔除该文件。
+    // 本机目录迁移保留游戏选项，分享用 ZIP 的默认勾选范围单独核对。
     assert_eq!(directory.required, 2);
     // 两个有效加载器绝不回退到原版。再模拟手动切到原版，验证其他组件和扩展可往返。
     pack["components"]
@@ -334,7 +345,25 @@ fn mmc_prism_directory_and_zip_roundtrip() -> Result<()> {
     lib.scan()?;
     let item = lib.instance("原始目录").context("未找到已切换实例")?;
     let zip = root.join("旅行.zip");
-    mmc_export::export(root, item, &zip, &job())?;
+    // 模拟用户沿用默认选择。存档和设置都应在列表中可见，但不能自动进入分享包。
+    let files = mmc_export::export_files(root, item, &job())?;
+    for name in ["saves/旅行世界/level.dat", "options.txt"] {
+        assert!(
+            files.iter().any(|f| f.path == name && !f.default_selected),
+            "{name}"
+        );
+    }
+    let selected: Vec<_> = files.into_iter().filter(|f| f.default_selected).collect();
+    mmc_export::export_pack(
+        root,
+        item,
+        &zip,
+        super::ExportFormat::Mmc,
+        "",
+        "",
+        &selected,
+        &job(),
+    )?;
     let preview = local_pack(&zip, &job())?;
     assert_eq!(preview.name, "旅行 #1");
     assert_eq!(preview.required, 1);
@@ -342,7 +371,7 @@ fn mmc_prism_directory_and_zip_roundtrip() -> Result<()> {
         root,
         &preview,
         &[],
-        &json!({"id":"1.21.1"}),
+        None,
         None,
         &Options::default(),
         &|_| panic!("不应请求网络补齐"),
@@ -350,8 +379,9 @@ fn mmc_prism_directory_and_zip_roundtrip() -> Result<()> {
     )?;
     lib.scan()?;
     let copy = lib.instance("旅行 #1").context("未找到导入实例")?;
-    assert!(!copy.needs_preparation()?);
-    copy.metadata()?;
+    assert!(copy.needs_preparation()?);
+    assert_eq!(copy.version, "1.21.1");
+    assert!(copy.content_metadata(root)?.is_none());
     assert_eq!(
         fs::read(copy.game_dir().join("mods/示例.jar.disabled"))?,
         b"test"

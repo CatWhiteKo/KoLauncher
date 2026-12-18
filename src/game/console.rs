@@ -10,7 +10,7 @@ use std::{
     collections::VecDeque,
     io::{self, ErrorKind, PipeReader, PipeWriter, Read},
     process::{Child, Command, ExitStatus},
-    sync::{Arc, LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex, mpsc::Receiver},
     thread,
     time::{Duration, Instant},
 };
@@ -314,9 +314,16 @@ impl Stream {
     }
 }
 
+/// 每次启动使用独立通道。只有持有 Child 的工作线程能操作进程，界面无需保存 PID。
+pub enum Stop {
+    Close,
+    Force,
+}
+
 /// 过滤器只借用当前启动任务中的凭据，不能被界面快照或其他实例持有。
 pub struct GameProcess<'a> {
     child: Child,
+    wrapped: bool,
     window: Option<GameWindow>,
     streams: [Stream; 2],
     console: Console,
@@ -391,6 +398,7 @@ impl<'a> GameProcess<'a> {
             });
         Ok(Self {
             child,
+            wrapped: !options.wrapper.trim().is_empty(),
             window,
             streams: [stdout, stderr],
             console: console.clone(),
@@ -398,13 +406,74 @@ impl<'a> GameProcess<'a> {
         })
     }
 
-    /// 进程状态与管道 EOF 相互独立。游戏关闭后若其他程序仍持有写端，最多再读一小段已到达的尾部。
-    pub fn wait(&mut self, mut on_window: impl FnMut()) -> io::Result<ExitStatus> {
+    /// 进程状态与管道 EOF 相互独立。返回值同时记录退出前是否确实向游戏发出了停止请求。
+    pub fn wait(
+        &mut self,
+        requests: Receiver<Stop>,
+        mut on_window: impl FnMut(),
+        mut on_stop_delay: impl FnMut(Option<String>),
+    ) -> io::Result<(ExitStatus, bool)> {
         let mut buffer = [0u8; 8192];
         let mut exited: Option<(ExitStatus, Instant)> = None;
+        // 在游戏窗口创建前点击停止时短暂重试。窗口收到消息后只等进程退出，不重复打断存档。
+        let mut deadline = None;
+        let mut retry = None;
+        let mut stopped = false;
         loop {
+            // 先确认子进程还在运行。即使两条日志管道已关闭，也不能阻塞在 Child::wait 上漏掉停止请求。
+            if exited.is_none() {
+                match self.child.try_wait() {
+                    Ok(Some(status)) => exited = Some((status, Instant::now())),
+                    Ok(None) => {}
+                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            if exited.is_none() {
+                let now = Instant::now();
+                match requests.try_recv() {
+                    Ok(Stop::Close) => {
+                        deadline = Some(now + Duration::from_secs(10));
+                        retry = Some(now);
+                    }
+                    // 包装器可能另起 Java，结束包装器会让游戏脱离管理。只允许确认后结束直属进程。
+                    Ok(Stop::Force) if !self.wrapped => match self.child.kill() {
+                        Ok(()) => {
+                            stopped = true;
+                            self.console.push("已请求强制结束游戏进程", false);
+                        }
+                        Err(error) => on_stop_delay(Some(format!("强制结束游戏失败，{error}"))),
+                    },
+                    _ => {}
+                }
+                if retry.is_some_and(|at| now >= at) {
+                    match super::window::request_close(self.child.id(), self.wrapped) {
+                        Ok(true) => {
+                            stopped = true;
+                            retry = None;
+                            self.console.push("已请求游戏退出，正在等待进程结束", false);
+                        }
+                        Ok(false) => retry = Some(now + Duration::from_millis(250)),
+                        Err(error) => {
+                            retry = None;
+                            deadline = None;
+                            on_stop_delay(Some(format!("无法发送游戏关闭请求，{error}")));
+                        }
+                    }
+                }
+                // 超时只通知界面开放下一步操作，绝不自动强杀正在保存世界的游戏。
+                if deadline.is_some_and(|at| now >= at) {
+                    deadline = None;
+                    retry = None;
+                    on_stop_delay(None);
+                }
+            }
             // 以窗口实际出现为准，只通知一次。即使游戏关闭了两条日志管道，也继续观察其窗口。
-            if exited.is_none() && self.window.as_mut().is_some_and(GameWindow::poll) {
+            if exited.is_none()
+                && deadline.is_none()
+                && !stopped
+                && self.window.as_mut().is_some_and(GameWindow::poll)
+            {
                 self.window = None;
                 on_window();
             }
@@ -417,22 +486,7 @@ impl<'a> GameProcess<'a> {
                     for stream in &mut self.streams {
                         stream.close(&self.console, &self.secrets);
                     }
-                    return Ok(status);
-                }
-            } else if self.window.is_none()
-                && self.streams.iter().all(|stream| stream.pipe.is_none())
-            {
-                // 两个管道可能先于游戏关闭。无输出可读时直接等待进程，不能把管道关闭误认为游戏退出。
-                return self.child.wait();
-            } else {
-                match self.child.try_wait() {
-                    Ok(Some(status)) => {
-                        exited = Some((status, Instant::now()));
-                        continue;
-                    }
-                    Ok(None) => {}
-                    Err(error) if error.kind() == ErrorKind::Interrupted => continue,
-                    Err(error) => return Err(error),
+                    return Ok((status, stopped));
                 }
             }
             if !active {

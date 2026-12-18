@@ -1,21 +1,50 @@
 //! 本机文件读写、网络和子进程的公共约束。
+mod recycle;
 use anyhow::{Context, Result, ensure};
+pub(crate) use recycle::{RecycleIssue, recycle};
 use reqwest::{Client, blocking, redirect::Policy};
 use serde_json::Value;
 use std::{
     fs,
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     time::Duration,
 };
 
 pub const MAX_CONFIG: u64 = 8 * 1024 * 1024;
+// 每路下载都会占用线程和文件句柄，限制同时传输的请求数量。
+pub const MAX_DOWNLOAD_PARALLELISM: usize = 32;
+// 首次使用、配置缺少并发数及恢复默认时均使用 32 路，已保存的用户选择保持不变。
+pub const DEFAULT_DOWNLOAD_PARALLELISM: usize = MAX_DOWNLOAD_PARALLELISM;
 const USER_AGENT: &str = concat!(
     "KoLauncher/",
     env!("CARGO_PKG_VERSION"),
     " (https://github.com/CatWhiteKo/KoLauncher)"
 );
+
+/// 所有持久化目录都以程序位置为基准，快捷方式的起始目录不会改变数据位置。
+pub(crate) fn launcher_dir() -> Result<PathBuf> {
+    let executable = std::env::current_exe().context("无法获取启动器程序路径。")?;
+    let directory = executable
+        .parent()
+        .filter(|path| path.is_absolute())
+        .context("无法确定启动器所在目录。")?;
+    // macOS 的可执行文件位于应用包内部，用户数据与 .app 平级，避免写入签名包。
+    #[cfg(target_os = "macos")]
+    if directory.ends_with("Contents/MacOS")
+        && let Some(bundle) = directory.ancestors().nth(2)
+        && bundle
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+    {
+        return Ok(bundle
+            .parent()
+            .context("无法确定应用包所在目录。")?
+            .to_owned());
+    }
+    Ok(directory.to_owned())
+}
 
 pub fn regular(meta: &fs::Metadata) -> bool {
     // Windows 的目录联接同样可能跨出用户指定的位置，不能只检查符号链接类型。
@@ -165,13 +194,25 @@ pub fn client() -> Result<blocking::Client> {
 }
 
 pub fn async_client() -> Result<Client> {
+    Ok(network_builder().http2_adaptive_window(true).build()?)
+}
+
+/// 大附件使用独立的 HTTP/1.1 传输连接。小文件和目录继续通过 HTTP/2 复用会话，
+/// 避免几十个大文件一起排在少数几条遇到拥塞的长连接上。
+pub fn large_file_client() -> Result<Client> {
+    Ok(network_builder()
+        .http1_only()
+        .pool_max_idle_per_host(4)
+        .build()?)
+}
+
+fn network_builder() -> reqwest::ClientBuilder {
     // 大文件仅限制连接和连续等待时间，传输持续有进度时不受固定总时长限制。
-    Ok(Client::builder()
+    Client::builder()
         .user_agent(USER_AGENT)
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(60))
-        .build()?)
 }
 
 pub fn java_command(path: &Path) -> Command {

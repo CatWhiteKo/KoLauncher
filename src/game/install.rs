@@ -2,42 +2,36 @@
 
 use super::{
     MAX_JSON, checked_path, download, field, matches_file,
-    plan::{Artifact, Plan, manifest_source},
+    plan::{Artifact, Plan, RESOURCES, manifest_source},
     read_limited, sha1, valid_version_id,
 };
 use crate::{
-    io::{async_client, run, write_atomic},
-    job::Job,
+    io::{MAX_DOWNLOAD_PARALLELISM, async_client, run, write_atomic},
+    job::{FileAction, Job},
 };
 use anyhow::{Context, Result, ensure};
-use futures_util::{StreamExt, stream};
 use reqwest::Client;
 use serde_json::Value;
 use std::{
     cell::Cell,
+    cmp::Reverse,
     collections::HashSet,
     fs,
     io::{BufWriter, Write},
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tempfile::NamedTempFile;
 use tokio::time::{sleep, timeout};
 use url::Url;
 
 const MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
-const PARALLEL: usize = 6;
+// 镜像失效时仍按原有次数切回官方，增加并发不应延长不可用镜像的等待。
+const MIRROR_FAILURE_LIMIT: usize = 6;
 
-/// 沿用系统应用缓存位置。Windows 在本机数据目录下使用 cache，其他桌面平台有独立的缓存根目录。
+/// 版本清单跟随实例库，搬动启动器后仍可使用已校验的离线缓存。
 fn list_cache(root: &Path) -> Result<PathBuf> {
-    let base = if cfg!(windows) {
-        checked_path(root, "cache", true)?
-    } else {
-        dirs::cache_dir()
-            .context("无法获取系统缓存目录。")?
-            .join("KoLauncher")
-    };
-    checked_path(&base, "mojang/version_manifest_v2.json", false)
+    checked_path(root, "cache/mojang/version_manifest_v2.json", false)
 }
 
 /// 每条记录都要校验官方来源。修复或导入时按确切版本号查找，保留 Mojang 的原始顺序。
@@ -69,7 +63,7 @@ async fn remote_list(root: &Path, client: &Client, mirror: bool, job: &Job) -> R
     let url = Url::parse(MANIFEST)?;
     timeout(
         Duration::from_millis(6500),
-        download::mojang(client, &url, mirror, MAX_JSON, None, &mut bytes),
+        download::mojang(client, &url, mirror, MAX_JSON, None, &mut bytes, None),
     )
     .await
     .context("连接版本目录超时。")??;
@@ -85,9 +79,32 @@ async fn remote_list(root: &Path, client: &Client, mirror: bool, job: &Job) -> R
     Ok(list)
 }
 
-/// 目录请求并发进行，官方先成功时立即结束镜像请求；无法联网时优先浏览可信的本机清单。
+/// 首次安装也能离线浏览。内置快照只交给界面，不能写入安装校验所用的官方缓存。
+pub fn local_versions(root: &Path) -> Result<Vec<Value>> {
+    let bundled = || -> Result<Vec<Value>> {
+        let bytes = super::catalog::unpack(include_bytes!("../../assets/catalog/mojang.gz"))?;
+        visible_versions(parse_list(&bytes)?)
+    };
+    let Ok(cached) = cached_list(root).and_then(visible_versions) else {
+        return bundled();
+    };
+    // 安装新版启动器后磁盘上可能留着更早的目录，按首项的真实发布时间挑选较新的完整快照。
+    let seed = bundled()?;
+    let latest = |rows: &[Value]| {
+        rows[0]["releaseTime"]
+            .as_str()
+            .and_then(|v| v.parse::<jiff::Timestamp>().ok())
+    };
+    Ok(if latest(&cached) >= latest(&seed) {
+        cached
+    } else {
+        seed
+    })
+}
+
+/// 此请求只在后台运行。优先保留官方安装依据，缓存和内置目录不受网络等待影响。
 pub fn versions(root: &Path, mirror: bool, job: &Job) -> Result<Vec<Value>> {
-    let mut list = run(job, async {
+    let list = run(job, async {
         let client = async_client()?;
         job.progress(
             if mirror {
@@ -114,10 +131,6 @@ pub fn versions(root: &Path, mirror: bool, job: &Job) -> Result<Vec<Value>> {
             Err(reason) => reason,
         };
         job.check()?;
-        if let Ok(list) = cached_list(root) {
-            eprintln!("Mojang 目录暂不可用，使用本机版本清单，{reason:#}");
-            return Ok(list);
-        }
         if mirror {
             let result = match early {
                 Some(result) => result,
@@ -130,7 +143,11 @@ pub fn versions(root: &Path, mirror: bool, job: &Job) -> Result<Vec<Value>> {
         }
         Err(reason).context("无法加载游戏版本列表。")
     })?;
-    // 发布日期仅用于界面展示。沿用 Mojang 的四种分类，包含正式版、快照、Beta 和 Alpha。
+    visible_versions(list)
+}
+
+/// 本地快照与在线目录采用同一套可显示版本规则，分类切换无需等待刷新任务。
+fn visible_versions(mut list: Vec<Value>) -> Result<Vec<Value>> {
     list.retain(|entry| {
         matches!(
             entry["type"].as_str(),
@@ -192,6 +209,7 @@ async fn json(
             limit,
             Some(&artifact.sha1),
             &mut bytes,
+            None,
         )
         .await;
         match result {
@@ -214,22 +232,34 @@ async fn resource(
     client: &Client,
     root: &Path,
     file: &Artifact,
+    name: &str,
     mirror: bool,
     failures: &Cell<usize>,
+    route: &download::AssetRoute,
     job: &Job,
 ) -> Result<()> {
     job.check()?;
     let size = file.size.context("游戏文件缺少预期大小。")?;
     let path = checked_path(root, &file.path, false)?;
+    // 先核对真实缓存。索引里可能有多个资源名指向同一对象，复用只按去重后的文件记一次。
     if matches_file(&path, size, &file.sha1, job)? {
+        job.track_file(name, size, FileAction::Reuse).finish();
         return Ok(());
     }
     let parent = path.parent().context("无法定位游戏文件的父目录。")?;
     fs::create_dir_all(parent)?;
 
     // 镜像连续失效后，本次安装剩余文件直接走官方。官方连接短暂失败时错开重试。
-    let via_mirror = || mirror && failures.get() < PARALLEL;
-    let first = if via_mirror() { 0 } else { 1 };
+    let via_mirror = || mirror && failures.get() < MIRROR_FAILURE_LIMIT;
+    // 音乐、贴图等哈希资源可以沿用同批次的测速结果，不影响客户端 JAR 和 Maven 依赖的选择。
+    let asset = file.url.host_str() == Some(RESOURCES);
+    let first = if via_mirror() && !(asset && route.prefer_official()) {
+        0
+    } else {
+        1
+    };
+    // 每个并发资源独占一个明细项，换源时沿用该项并从零开始接收。
+    let progress = job.track_file(name, size, FileAction::Download);
     for attempt in first..=3 {
         if attempt > 1 {
             sleep(Duration::from_millis(400 * (attempt - 1))).await;
@@ -246,6 +276,7 @@ async fn resource(
             size,
             Some(&file.sha1),
             &mut writer,
+            Some((&progress, (attempt == 0 && asset).then_some(route))),
         )
         .await;
         match result {
@@ -255,7 +286,9 @@ async fn resource(
                 drop(writer);
                 job.check()?;
                 temp.persist(&path)?;
-                if from_mirror && failures.get() < PARALLEL {
+                // 摘要、长度和最终写入都成功后，才允许界面将这份文件计为完成。
+                progress.finish();
+                if from_mirror && failures.get() < MIRROR_FAILURE_LIMIT {
                     failures.set(0);
                 }
                 return Ok(());
@@ -263,8 +296,12 @@ async fn resource(
             // 本地磁盘写入失败不能通过换源解决，立即上报并保留原文件。
             Err(error) if error.is::<std::io::Error>() || attempt == 3 => return Err(error),
             Err(error) => {
+                progress.received(0);
                 if from_mirror {
                     failures.set(failures.get() + 1);
+                } else if asset && route.prefer_official() {
+                    // 换到官方后若节点出现故障，下一次重试仍可回镜像并重新验证完整内容。
+                    route.unavailable();
                 }
                 eprintln!("下载 {} 失败，将重试，{error:#}", file.path);
             }
@@ -286,17 +323,26 @@ pub fn install(root: &Path, entry: &Value, mirror: bool, job: &Job) -> Result<Va
         let descriptor = Artifact::metadata(&entry)?;
         let version = json(&client, root, &descriptor, mirror, "获取版本信息", job).await?;
         ensure!(version["id"] == id, "实际游戏版本与所选版本不一致。");
-        let mut plan = Plan::parse(&version)?;
+        let plan = Plan::parse(&version)?;
         let index = json(&client, root, &plan.index, mirror, "获取资源索引", job).await?;
-        plan.add_assets(&index)?;
+        // 只对下载队列排序。优先启动客户端和大资源，让小文件填满其余名额，不改变类路径顺序。
+        let assets = Plan::assets(&index)?;
+        let mut files: Vec<_> = plan
+            .files
+            .iter()
+            .map(|file| (file, file.path.as_str()))
+            .chain(assets.iter().map(|(file, name)| (file, *name)))
+            .collect();
+        files.sort_unstable_by_key(|(file, _)| Reverse(file.size));
 
         // 限制同时打开的连接和临时文件数量，首个失败会终止其他未完成请求。已核验的资源可以复用。
-        let total = plan.files.len();
+        let total = files.len();
         let failures = Cell::new(0);
+        let route = download::AssetRoute::default();
         let report = |done| {
-            let source = if !mirror || failures.get() >= PARALLEL {
+            let source = if !mirror || failures.get() >= MIRROR_FAILURE_LIMIT {
                 "官方"
-            } else if failures.get() != 0 {
+            } else if failures.get() != 0 || route.prefer_official() {
                 "BMCLAPI / 官方"
             } else {
                 "BMCLAPI"
@@ -304,28 +350,29 @@ pub fn install(root: &Path, entry: &Value, mirror: bool, job: &Job) -> Result<Va
             job.progress(&format!("{source} · 校验与下载"), done, total);
         };
         report(0);
-        let mut tasks = stream::iter(&plan.files)
-            .map(|file| {
-                let (client, failures) = (&client, &failures);
-                async move {
-                    resource(client, root, file, mirror, failures, job)
-                        .await
-                        .with_context(|| format!("无法安装 {}。", file.path))
-                }
-            })
-            .buffer_unordered(PARALLEL);
-        let mut done = 0;
-        let mut slice = Instant::now();
-        while let Some(result) = tasks.next().await {
-            result?;
-            done += 1;
-            report(done);
-            // 修复时大量缓存命中会连续同步返回，定期交还事件循环以服务尚在传输的连接。
-            if slice.elapsed() >= Duration::from_millis(24) {
-                tokio::task::yield_now().await;
-                slice = Instant::now();
+        // 文件按大小降序排列，直接在 1 MiB 边界切分，复用原有清单和去重结果。
+        let cut = files.partition_point(|(file, _)| file.size.is_some_and(|n| n >= 1024 * 1024));
+        let (large, small) = files.split_at(cut);
+        let task = |(file, name)| {
+            let (client, failures, route) = (&client, &failures, &route);
+            async move {
+                resource(client, root, file, name, mirror, failures, route, job)
+                    .await
+                    .with_context(|| format!("无法安装 {}。", file.path))
             }
-        }
+        };
+        let mut done = 0;
+        download::queue(
+            job,
+            large.iter().copied().map(task),
+            small.iter().copied().map(task),
+            MAX_DOWNLOAD_PARALLELISM,
+            |()| {
+                done += 1;
+                report(done);
+            },
+        )
+        .await?;
         job.check()?;
         Ok(version)
     })

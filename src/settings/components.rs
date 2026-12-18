@@ -71,11 +71,14 @@ struct Report {
 
 impl Report {
     /// 文件检查放在工作线程。这里只标识存在性，实际摘要校验使用“校验并修复”流程。
-    fn scan(item: &Instance, job: &Job) -> Result<Self> {
+    fn scan(item: &Instance, job: &Job) -> Result<Option<Self>> {
         let root = root(item)?;
         let _guard = item.cover_guard()?;
         item.check_repair_target(root)?;
-        let metadata = item.metadata()?;
+        // 整合包先发布 MMC 组件，首次准备后才有原版清单与加载器锁。只缺其中一份仍按损坏上报。
+        let Some(metadata) = item.content_metadata(root)? else {
+            return Ok(None);
+        };
         let mut dependencies = Vec::new();
         let mut push = |owner, path: String| -> Result<()> {
             job.check()?;
@@ -140,13 +143,13 @@ impl Report {
             .and_then(|s| s.get(..10))
             .unwrap_or_default()
             .to_string();
-        Ok(Self {
+        Ok(Some(Self {
             major: game::required_java(&metadata)?,
             release,
             dependencies,
             missing,
             backup: library::identify_directory(&item.path.join("component-backups")).is_ok(),
-        })
+        }))
     }
 }
 
@@ -154,8 +157,8 @@ impl Report {
 pub(super) struct Components {
     item: Option<Instance>,
     busy: bool,
-    scan: Option<Task<Report>>,
-    report: Option<Result<Report, String>>,
+    scan: Option<Task<Option<Report>>>,
+    report: Option<Result<Option<Report>, String>>,
     filter: String,
     picker: Option<picker::Picker>,
 }
@@ -201,19 +204,40 @@ impl Components {
             }
             return Ok(action);
         }
-        let ready = self.report.as_ref().and_then(|r| r.as_ref().ok());
+        let ready = self
+            .report
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .and_then(Option::as_ref);
+        let deferred = matches!(self.report, Some(Ok(None)));
         let mut body = widgets::pane(ui, area, "components");
         body.spacing_mut().item_spacing.y = 0.;
         let toolbar = widgets::slot(&mut body, 48.);
-        line(ui, toolbar, "已安装组件", 17., true, TEXT, Align::Min);
+        line(
+            ui,
+            toolbar,
+            if deferred {
+                "实例组件"
+            } else {
+                "已安装组件"
+            },
+            17.,
+            true,
+            TEXT,
+            Align::Min,
+        );
         // 组件损坏时保留修复入口和实例文件夹，禁止用损坏的锁作为新安装的起点。
         let end = toolbar.right();
         let tool = |x: f32| centered(pos2(end - x, toolbar.center().y), 33.);
         if widgets::tool(
             &mut body,
             tool(17.),
-            "repair",
-            "校验并修复游戏文件与加载器",
+            if deferred { "download" } else { "repair" },
+            if deferred {
+                "立即准备游戏文件与加载器"
+            } else {
+                "校验并修复游戏文件与加载器"
+            },
             Tone::Tab,
             !busy,
         ) {
@@ -252,7 +276,11 @@ impl Components {
             ui.ctx().request_repaint();
             return Ok(None);
         }
-        let report = self.report.as_ref().and_then(|r| r.as_ref().ok());
+        let report = self
+            .report
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .and_then(Option::as_ref);
         let change = report.is_some() && !busy;
         let (loader, logo) = loader_label(&item.loader);
         let load_title = if item.extra_lite.is_some() {
@@ -269,7 +297,13 @@ impl Components {
         };
         let major = report
             .map(|r| format!("Java {}", r.major))
-            .unwrap_or_default();
+            .unwrap_or_else(|| {
+                if deferred {
+                    "首次启动时确认".into()
+                } else {
+                    String::new()
+                }
+            });
         let release = report.map(|r| r.release.as_str()).unwrap_or_default();
         for (index, (icon, title, detail, tag, tip)) in [
             (
@@ -356,7 +390,20 @@ impl Components {
         }
         body.add_space(12.);
         match &self.report {
-            Some(Ok(report)) => dependencies(&mut body, item, report, &mut self.filter)?,
+            Some(Ok(Some(report))) => dependencies(&mut body, item, report, &mut self.filter)?,
+            Some(Ok(None)) => {
+                // 待准备时不展示空的依赖列表，也不允许用不存在的锁文件发起版本切换。
+                let info = widgets::slot(&mut body, 42.);
+                line(
+                    &body,
+                    info,
+                    "首次启动时自动下载游戏文件并准备加载器",
+                    14.,
+                    false,
+                    MUTED,
+                    Align::Center,
+                );
+            }
             Some(Err(error)) => {
                 let field = widgets::slot(&mut body, 38.);
                 line(&body, field, error, 14., false, ERROR, Align::Min);

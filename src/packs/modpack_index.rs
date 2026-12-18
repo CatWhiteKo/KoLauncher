@@ -5,7 +5,7 @@ use super::{
     supported_loader, text, valid_text,
 };
 use crate::job::Job;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::LazyLock};
@@ -81,7 +81,6 @@ fn icon(source: Source, id: &str, raw: &str) -> String {
                     host == "cdn.modrinth.com" && url.path().starts_with(&format!("/data/{id}/"))
                 }
                 Source::Ftb => host == "cdn.feed-the-beast.com" || host.ends_with(".forgecdn.net"),
-                Source::AtLauncher => false,
             }
         })
         .map(String::from)
@@ -161,7 +160,6 @@ fn project(query: &Query, launcher: &str, row: &Value) -> Result<Project> {
             let number = captures[1].parse::<i32>().context("FTB 整合包编号越界。")?;
             (number.to_string(), title, thumbnail, Value::Null)
         }
-        Source::AtLauncher => bail!("索引不支持该整合包来源。"),
     };
     ensure!(valid_text(name, 256), "索引中的整合包名称无效。");
     let author = text(&row["authors"][0]["name"]).trim();
@@ -211,6 +209,13 @@ pub(super) fn search(query: &Query, job: &Job) -> Result<Page<Project>> {
         }
     }
     let response = network::listing(query, url, job)?;
+    parse_page(query, &response, job)
+}
+
+/// 内置推荐页、本地副本和联网结果共用同一套项目归属及分页校验。
+pub(super) fn parse_page(query: &Query, response: &Value, job: &Job) -> Result<Page<Project>> {
+    let (launcher, _) = options(query).context("该查询不能使用整合包索引。")?;
+    let page = query.offset / query.limit + 1;
     let entries = response["data"]
         .as_array()
         .context("整合包索引未返回项目列表。")?;

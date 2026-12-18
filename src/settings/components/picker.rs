@@ -23,6 +23,7 @@ pub(super) struct Picker {
     loader: usize,
     rows: Vec<Build>,
     request: Option<Task<Vec<Build>>>,
+    revision: u64,
     error: String,
     query: String,
     reset: bool,
@@ -49,6 +50,7 @@ impl Picker {
                 .unwrap_or(0),
             rows: Vec::new(),
             request: None,
+            revision: 0,
             error: String::new(),
             query: String::new(),
             reset: true,
@@ -59,7 +61,42 @@ impl Picker {
         Ok(picker)
     }
 
-    /// 原版目录一次获取，切换年份分类只重排本地列表。加载器按当前选项卡向各自的官方源查询。
+    // 组件页与新建实例使用同一份清单，日期和分类只在目录变化时转换一次。
+    fn game_rows(entries: Vec<serde_json::Value>) -> Vec<Build> {
+        entries
+            .into_iter()
+            .filter_map(|v| {
+                let id = v["id"].as_str()?.to_owned();
+                let channel = CHANNELS.iter().position(|(key, _)| v["type"] == *key)?;
+                let tag = v["releaseTime"]
+                    .as_str()
+                    .and_then(|s| s.get(..10))
+                    .unwrap_or_default()
+                    .to_owned();
+                Some(Build { id, channel, tag })
+            })
+            .collect()
+    }
+
+    fn loader_rows(builds: Vec<game::LoaderVersion>) -> Vec<Build> {
+        builds
+            .into_iter()
+            .map(|build| Build {
+                id: build.version,
+                tag: if build.recommended {
+                    "推荐"
+                } else if build.preview {
+                    "预览版"
+                } else {
+                    ""
+                }
+                .into(),
+                channel: 0,
+            })
+            .collect()
+    }
+
+    /// 进入新列表时清理上个游戏的查询和结果。手动刷新保留当前列表，等待网络时仍能点选。
     fn fetch(&mut self, ctx: &Context, item: &Instance, mirror: bool) -> Result<()> {
         self.request = None;
         self.query.clear();
@@ -67,44 +104,33 @@ impl Picker {
         self.error.clear();
         self.reset = true;
         if self.select_game {
+            match game::local_versions(root(item)?) {
+                Ok(entries) => self.rows = Self::game_rows(entries),
+                Err(error) => eprintln!("读取本地游戏清单失败，{error:#}"),
+            }
+        } else {
+            self.revision = game::catalog::revision();
+            if let Some(builds) = game::catalog::loader_builds(&self.mc, LOADERS[self.loader]) {
+                self.rows = Self::loader_rows(builds);
+                return Ok(());
+            }
+        }
+        self.refresh(ctx, item, mirror)
+    }
+
+    /// 用户主动刷新时仍可直接核对所选游戏的官方接口。失败时保留本地可浏览的版本。
+    fn refresh(&mut self, ctx: &Context, item: &Instance, mirror: bool) -> Result<()> {
+        self.error.clear();
+        if self.select_game {
             let root = root(item)?.to_path_buf();
             self.request = Some(Task::start(ctx, "查询 Minecraft 版本", move |job| {
-                let entries = game::versions(&root, mirror, job)?;
-                Ok(entries
-                    .into_iter()
-                    .filter_map(|v| {
-                        let id = v["id"].as_str()?.to_owned();
-                        let channel = CHANNELS.iter().position(|(key, _)| v["type"] == *key)?;
-                        let tag = v["releaseTime"]
-                            .as_str()
-                            .and_then(|s| s.get(..10))
-                            .unwrap_or_default()
-                            .to_string();
-                        Some(Build { id, channel, tag })
-                    })
-                    .collect())
+                game::versions(&root, mirror, job).map(Self::game_rows)
             }));
         } else if !self.mc.contains(' ') {
-            // 含空格的特殊客户端不拼入 Maven 标识，用户仍能明确选择安装纯原版。
             let mc = self.mc.clone();
             let kind = LOADERS[self.loader];
             self.request = Some(Task::start(ctx, "查询加载器构建", move |job| {
-                let builds = game::loader_versions(&mc, kind, job)?;
-                Ok(builds
-                    .into_iter()
-                    .map(|build| Build {
-                        id: build.version,
-                        tag: if build.recommended {
-                            "推荐"
-                        } else if build.preview {
-                            "预览版"
-                        } else {
-                            ""
-                        }
-                        .to_string(),
-                        channel: 0,
-                    })
-                    .collect())
+                game::loader_versions(&mc, kind, job).map(Self::loader_rows)
             }));
         }
         Ok(())
@@ -131,12 +157,20 @@ impl Picker {
         busy: bool,
         mirror: bool,
     ) -> Result<Option<Action>> {
+        // 后台索引更新只替换正在浏览的列表，不打断手动刷新、搜索和确认操作。
+        if !self.select_game && self.request.is_none() && self.revision != game::catalog::revision()
+        {
+            self.revision = game::catalog::revision();
+            if let Some(builds) = game::catalog::loader_builds(&self.mc, LOADERS[self.loader]) {
+                self.rows = Self::loader_rows(builds);
+            }
+        }
         if let Some(result) = Task::take(&mut self.request) {
             match result {
                 Ok(rows) => self.rows = rows,
                 Err(err) => {
                     eprintln!("查询组件版本失败，{err:#}");
-                    self.error = format!("{err:#}");
+                    self.error = "无法更新版本，请检查网络后重试。".into();
                 }
             }
         }
@@ -194,7 +228,7 @@ impl Picker {
         )
         .clicked()
         {
-            self.fetch(ui.ctx(), item, mirror)?;
+            self.refresh(ui.ctx(), item, mirror)?;
         }
         let tabs = widgets::slot(ui, 38.);
         let width = tabs.width() / if self.select_game { 4. } else { 5. };
@@ -267,7 +301,7 @@ impl Picker {
                     && (query.is_empty() || row.id.to_ascii_lowercase().contains(&query))
             })
             .collect();
-        if self.request.is_some() {
+        if self.request.is_some() && self.rows.is_empty() {
             let bar = widgets::slot(ui, 3.);
             widgets::progress(ui, "component-releases", bar, None);
         } else if rows.is_empty() {

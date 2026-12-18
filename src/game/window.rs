@@ -3,6 +3,50 @@
 
 use std::time::{Duration, Instant};
 
+/// 由持有游戏子进程的等待线程在收到停止请求后调用。返回 true 只表示请求已送达，
+/// 实例仍由原任务占用，直到游戏保存完成并真正退出。
+pub(super) fn request_close(pid: u32, wrapped: bool) -> std::io::Result<bool> {
+    #[cfg(windows)]
+    {
+        // 每次停止都重新核对窗口归属，避免沿用游戏切换全屏前的旧窗口句柄。
+        windows::find(&GameWindow::new(pid, false, wrapped, None), true)
+    }
+    #[cfg(unix)]
+    {
+        // 直接启动的 Java 一直由当前线程持有。包装器则只能操作经父链验证的游戏窗口或 Java。
+        let target = if !wrapped {
+            pid
+        } else {
+            #[cfg(target_os = "linux")]
+            {
+                let game = GameWindow::new(pid, false, true, None);
+                let Some(desktop) = &game.desktop else {
+                    return Ok(false);
+                };
+                return desktop.find(&game, true).map_err(std::io::Error::other);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let game = GameWindow::new(pid, false, true, None);
+                let Some(owner) = macos::owner(&game, false) else {
+                    return Ok(false);
+                };
+                owner
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            return Ok(false);
+        };
+        // SAFETY: 只向单个正 PID 发送可由 JVM 处理的退出信号，排除进程组及特殊 PID。
+        if target <= 1 || target > libc::pid_t::MAX as u32 {
+            return Ok(false);
+        }
+        if unsafe { libc::kill(target as libc::pid_t, libc::SIGTERM) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(true)
+    }
+}
+
 pub(super) struct GameWindow {
     pid: u32,
     #[cfg(any(windows, target_os = "linux"))]
@@ -52,14 +96,14 @@ impl GameWindow {
         self.next = now + Duration::from_millis(250);
         #[cfg(windows)]
         {
-            windows::visible(self)
+            windows::find(self, false).unwrap_or(false)
         }
         #[cfg(target_os = "linux")]
         {
             let Some(desktop) = &self.desktop else {
                 return false;
             };
-            match desktop.visible(self) {
+            match desktop.find(self, false) {
                 Ok(visible) => visible,
                 Err(error) => {
                     // 显示服务器断开时停止查询，进程、日志与时长统计仍由原任务负责。
@@ -71,7 +115,7 @@ impl GameWindow {
         }
         #[cfg(target_os = "macos")]
         {
-            macos::visible(self)
+            macos::owner(self, true).is_some()
         }
         #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
         {
@@ -144,9 +188,9 @@ mod windows {
         UI::WindowsAndMessaging::{
             EnumChildWindows, EnumWindows, GW_OWNER, GWL_STYLE, GetClassNameW, GetClientRect,
             GetSystemMetrics, GetWindow, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId,
-            IsIconic, IsWindowVisible, IsZoomed, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_MAXIMIZE,
-            SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, ShowWindowAsync,
-            WS_CAPTION, WS_MAXIMIZEBOX, WS_POPUP,
+            IsIconic, IsWindowVisible, IsZoomed, PostMessageW, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN, SW_MAXIMIZE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOZORDER,
+            SetWindowPos, ShowWindowAsync, WM_CLOSE, WS_CAPTION, WS_MAXIMIZEBOX, WS_POPUP,
         },
     };
 
@@ -200,7 +244,8 @@ mod windows {
     struct Search<'a> {
         game: &'a GameWindow,
         tree: Option<HashMap<u32, (u32, bool)>>,
-        found: bool,
+        close: bool,
+        result: Option<std::io::Result<bool>>,
     }
 
     impl Search<'_> {
@@ -277,7 +322,7 @@ mod windows {
     }
 
     unsafe extern "system" fn visit(window: HWND, data: LPARAM) -> i32 {
-        // SAFETY: EnumWindows 在调用线程同步枚举，data 是 visible 中独占借用的 Search，
+        // SAFETY: EnumWindows 在调用线程同步枚举，data 是 find 中独占借用的 Search，
         // 只在该次枚举内使用。所有 Win32 查询只写入各自的栈缓冲，窗口消失时跳过本项。
         let search = unsafe { &mut *(data as *mut Search<'_>) };
         let mut pid = 0;
@@ -287,11 +332,12 @@ mod windows {
             if GetWindowThreadProcessId(window, &mut pid) == 0
                 || (!search.game.wrapped && pid != search.game.pid)
                 || IsWindowVisible(window) == 0
-                || IsIconic(window) != 0
                 || !GetWindow(window, GW_OWNER).is_null()
-                || GetClientRect(window, &mut bounds) == 0
-                || bounds.right <= 0
-                || bounds.bottom <= 0
+                // 最小化后客户区可能变成零大小，仍可接收关闭消息。启动时仍要求窗口可见且有尺寸。
+                || (!search.close && (IsIconic(window) != 0
+                    || GetClientRect(window, &mut bounds) == 0
+                    || bounds.right <= 0
+                    || bounds.bottom <= 0))
             {
                 return 1;
             }
@@ -313,11 +359,19 @@ mod windows {
                     return 1;
                 }
             }
-            // 进程查询期间窗口可能已经销毁重建。重新核对 PID，仅对允许最大化的窗口发
-            // 异步消息，避免强改独占全屏模式，或等待游戏线程处理消息而阻塞日志读取。
+            // 进程查询期间窗口可能已经销毁重建。在执行任何窗口操作前再次核对 PID。
             let mut current = 0;
             if GetWindowThreadProcessId(window, &mut current) == 0 || current != pid {
                 return 1;
+            }
+            if search.close {
+                // 等同点击窗口关闭按钮。只投递一次，游戏卡顿或保存世界时仍能继续读取日志。
+                search.result = Some(if PostMessageW(window, WM_CLOSE, 0, 0) != 0 {
+                    Ok(true)
+                } else {
+                    Err(std::io::Error::last_os_error())
+                });
+                return 0;
             }
             let style = GetWindowLongW(window, GWL_STYLE) as u32;
             // 不触碰无边框或独占全屏窗口，也不还原已经最大化的游戏。
@@ -333,19 +387,25 @@ mod windows {
                 }
             }
         }
-        search.found = true;
+        search.result = Some(Ok(true));
         0
     }
 
-    pub(super) fn visible(game: &GameWindow) -> bool {
+    pub(super) fn find(game: &GameWindow, close: bool) -> std::io::Result<bool> {
         let mut search = Search {
             game,
             tree: None,
-            found: false,
+            close,
+            result: None,
         };
         // SAFETY: 调用返回前 search 不移动也不被外部访问。回调找到本次窗口后主动结束枚举。
-        unsafe { EnumWindows(Some(visit), (&raw mut search) as LPARAM) };
-        search.found
+        let complete = unsafe { EnumWindows(Some(visit), (&raw mut search) as LPARAM) };
+        // 回调主动停止时系统同样返回零，优先保留回调中记录的投递结果。
+        match search.result {
+            Some(result) => result,
+            None if complete == 0 => Err(std::io::Error::last_os_error()),
+            None => Ok(false),
+        }
     }
 }
 
@@ -366,6 +426,7 @@ mod x11 {
     x11rb::atom_manager! {
         Atoms: AtomsCookie {
             _NET_CLIENT_LIST,
+            _NET_CLOSE_WINDOW,
             _NET_WM_PID,
             _NET_WM_STATE,
             _NET_WM_STATE_FULLSCREEN,
@@ -389,7 +450,7 @@ mod x11 {
             Ok(Self { conn, root, atoms })
         }
 
-        pub(super) fn visible(&self, game: &GameWindow) -> Result<bool> {
+        pub(super) fn find(&self, game: &GameWindow, close: bool) -> Result<bool> {
             let a = &self.atoms;
             let conn = &self.conn;
             let list = conn
@@ -416,11 +477,21 @@ mod x11 {
                 let Some(pid) = query.reply().ok().and_then(|reply| reply.value32()?.next()) else {
                     continue;
                 };
-                if !game.owns(pid)
-                    || !conn
-                        .get_window_attributes(window)?
-                        .reply()
-                        .is_ok_and(|attrs| attrs.map_state == MapState::VIEWABLE)
+                if !game.owns(pid) {
+                    continue;
+                }
+                if close {
+                    // 只请求窗口管理器关闭已验证的客户端，避免向包装器或整个进程组发信号。
+                    let message =
+                        ClientMessageEvent::new(32, window, a._NET_CLOSE_WINDOW, [0, 1, 0, 0, 0]);
+                    let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+                    conn.send_event(false, self.root, mask, message)?.check()?;
+                    return Ok(true);
+                }
+                if !conn
+                    .get_window_attributes(window)?
+                    .reply()
+                    .is_ok_and(|attrs| attrs.map_state == MapState::VIEWABLE)
                 {
                     continue;
                 }
@@ -507,15 +578,15 @@ mod macos {
         })
     }
 
-    pub(super) fn visible(game: &GameWindow) -> bool {
-        // SAFETY: 只枚举屏幕上的窗口，窗口字典及其值均由持有的数组保持有效。
+    pub(super) fn owner(game: &GameWindow, visible_only: bool) -> Option<u32> {
+        // SAFETY: 启动只查屏幕上的窗口，停止时允许最小化窗口。字典及其值均由持有的数组保持有效。
         // 两个必需字段是 CFNumber，按 kCFNumberSInt32Type 读取，最终释放唯一的 Copy 引用。
         unsafe {
-            let windows = CGWindowListCopyWindowInfo(1, 0);
+            let windows = CGWindowListCopyWindowInfo(u32::from(visible_only), 0);
             if windows.is_null() {
-                return false;
+                return None;
             }
-            let found = (0..CFArrayGetCount(windows)).any(|index| {
+            let found = (0..CFArrayGetCount(windows)).find_map(|index| {
                 let window = CFArrayGetValueAtIndex(windows, index);
                 let number = |key| {
                     let field = CFDictionaryGetValue(window, key);
@@ -524,8 +595,11 @@ mod macos {
                         .then_some(value)
                 };
                 // 仅匹配普通桌面层，菜单、悬浮层和系统提示不会改变启动器可见性。
-                number(kCGWindowLayer) == Some(0)
-                    && number(kCGWindowOwnerPID).is_some_and(|pid| pid > 0 && game.owns(pid as u32))
+                if number(kCGWindowLayer) != Some(0) {
+                    return None;
+                }
+                let pid = u32::try_from(number(kCGWindowOwnerPID)?).ok()?;
+                (pid > 0 && game.owns(pid)).then_some(pid)
             });
             CFRelease(windows);
             found

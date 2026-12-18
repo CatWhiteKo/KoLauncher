@@ -29,6 +29,26 @@ impl Settings {
         dialog: &mut Dialog,
         busy: bool,
     ) -> Result<()> {
+        if dialog.deferred_java {
+            // 未准备的整合包在第一次启动时才取得官方 Java 要求，此前不允许按猜测版本下载运行时。
+            let info = rect(area.left(), area.center().y - 16., area.width(), 32.);
+            glyph(
+                ui,
+                "java",
+                centered(info.center() - vec2(0., 36.), 28.),
+                Color32::WHITE,
+            );
+            line(
+                ui,
+                info,
+                "首次启动时会自动检测所需的 Java 版本",
+                16.,
+                true,
+                TEXT,
+                Align::Center,
+            );
+            return Ok(());
+        }
         if !dialog.metadata_error.is_empty() {
             // 清单缺失时禁止按猜测的主版本安装、选择或执行 Java。修复实例后原窗口可直接重试。
             let mut panel = widgets::pane(ui, area, "java-repair");

@@ -1,9 +1,8 @@
-//! 把全局原生库偏好转换为 LWJGL 独立的加载路径。启动器本身只检查文件，不加载用户的动态库。
+//! 按当前实例生效的原生库偏好设置 LWJGL。启动器只检查文件，不加载用户的动态库。
 
-use super::launch::native;
-use crate::{global::Global, mmc};
-use anyhow::{Context, Result, ensure};
-use serde_json::Value;
+use super::{Console, launch::native, plan::Artifact};
+use crate::global::Global;
+use anyhow::{Result, ensure};
 use std::{env, path::PathBuf};
 
 /// 优先查找有明确 ABI 版本的系统文件，允许 Unix 包管理器提供的无版本号软链接。
@@ -88,8 +87,24 @@ fn system_library(names: &[&str]) -> Option<PathBuf> {
         })
 }
 
-/// 在 JVM 参数组装完毕、添加主类之前调用。未启用的库仍走游戏内置的提取和校验流程。
-pub(super) fn apply(options: &Global, metadata: &Value, args: &mut Vec<String>) -> Result<()> {
+/// 只依据已按平台、架构筛选并完成哈希校验的文件判断游戏是否附带对应的原生库。
+pub(super) fn apply(
+    options: &Global,
+    files: &[Artifact],
+    args: &mut Vec<String>,
+    console: &Console,
+) -> Result<()> {
+    apply_with_lookup(options, files, args, console, system_library)
+}
+
+/// 单独传入系统库查找方法，便于在不改动系统环境的情况下复现缺库场景。
+fn apply_with_lookup(
+    options: &Global,
+    files: &[Artifact],
+    args: &mut Vec<String>,
+    console: &Console,
+    lookup: impl Fn(&[&str]) -> Option<PathBuf>,
+) -> Result<()> {
     for (title, module, setting, names) in [
         ("GLFW", "glfw", &options.glfw, NAMES.glfw),
         ("OpenAL", "openal", &options.openal, NAMES.openal),
@@ -98,31 +113,39 @@ pub(super) fn apply(options: &Global, metadata: &Value, args: &mut Vec<String>) 
         if !setting.enabled {
             continue;
         }
-        // 不同版本使用的窗口库不同。只按实际生效的 Maven 依赖判断，
-        // 避免只用 SDL 的版本因为找不到 GLFW 而无法启动，反之亦然。
-        let prefix = format!("org.lwjgl:lwjgl-{module}:");
-        let libraries = metadata["libraries"]
-            .as_array()
-            .context("缺少游戏依赖列表。")?;
-        if !libraries.iter().any(|lib| {
-            lib["name"]
-                .as_str()
-                .is_some_and(|name| name.starts_with(&prefix))
-                && mmc::rules_allow(lib)
-        }) {
+        // 只使用 SDL 的版本无需查找 GLFW，反之亦然。普通 Java 绑定包不能当作原生库。
+        let prefix = format!("libraries/org/lwjgl/lwjgl-{module}/");
+        let mut jars = files
+            .iter()
+            .filter_map(|file| file.path.strip_prefix(&prefix))
+            .peekable();
+        if jars.peek().is_none() {
             continue;
         }
 
         // 手动指定路径的优先级最高。选择的文件已移动时直接告知用户，不能静默换成别的库。
         let path = if setting.path.trim().is_empty() {
-            system_library(names).with_context(|| {
-                format!("找不到系统 {title} 库，请在全局设置的「微调」中指定库文件或关闭该选项。")
-            })?
+            let Some(path) = lookup(names) else {
+                // 自动查找失败时保留 LWJGL 自带的加载流程，不写入空路径，也不改变用户偏好。
+                ensure!(
+                    jars.any(|jar| jar.split_once('/').is_some_and(|(version, name)| {
+                        name.starts_with(&format!("lwjgl-{module}-{version}-natives-"))
+                            && name.ends_with(".jar")
+                    })),
+                    "找不到系统 {title} 库，游戏也未提供对应的原生库。请在「实例设置 → 设置 → 微调」中指定 {title} 库文件。"
+                );
+                console.push(
+                    &format!("未找到系统 {title} 库，本次使用游戏附带的 {title} 库。"),
+                    false,
+                );
+                continue;
+            };
+            path
         } else {
             let file = PathBuf::from(setting.path.trim());
             ensure!(
                 file.is_absolute() && file.is_file(),
-                "请在全局设置的「微调」中填写有效的 {title} 库文件绝对路径。"
+                "指定的 {title} 库文件无效，请在「实例设置 → 设置 → 微调」中重新选择文件，或关闭「使用系统 {title}」。"
             );
             file
         };
@@ -133,9 +156,33 @@ pub(super) fn apply(options: &Global, metadata: &Value, args: &mut Vec<String>) 
             !args
                 .iter()
                 .any(|arg| arg.split('=').next() == Some(property.as_str())),
-            "{title} 库路径已由全局设置管理，请移除重复的 JVM 参数。"
+            "{title} 库路径已由「微调」管理，请移除重复的 JVM 参数。"
         );
         args.push(format!("{property}={}", native(&path)?));
     }
+    Ok(())
+}
+
+#[test]
+fn missing_system_glfw_uses_bundled_native() -> Result<()> {
+    // 模拟 1.21.1 的依赖计划，不依赖测试机已安装的库，也不启动游戏。
+    let mut options = Global::default();
+    options.glfw.enabled = true;
+    let jar = |suffix: &str| Artifact {
+        path: format!("libraries/org/lwjgl/lwjgl-glfw/3.3.3/lwjgl-glfw-3.3.3{suffix}.jar"),
+        url: url::Url::parse("https://libraries.minecraft.net/").unwrap(),
+        sha1: String::new(),
+        size: None,
+    };
+    let files = [jar(""), jar("-natives-windows")];
+    let console = Console::default();
+    let mut args = Vec::new();
+    // 缺少系统库时允许 LWJGL 自行加载，不能注入无效的路径属性。
+    apply_with_lookup(&options, &files, &mut args, &console, |_| None)?;
+    assert!(args.is_empty() && console.lines()[0].2.contains("游戏附带的 GLFW"));
+    // 只有 Java 绑定包时继续报告缺库，明确填写的无效路径也必须提示用户。
+    assert!(apply_with_lookup(&options, &files[..1], &mut args, &console, |_| None).is_err());
+    options.glfw.path = "invalid-relative-path.dll".into();
+    assert!(apply_with_lookup(&options, &files, &mut args, &console, |_| unreachable!()).is_err());
     Ok(())
 }

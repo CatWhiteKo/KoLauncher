@@ -1,0 +1,327 @@
+//! 只给允许按字节读取的大文件借用空闲请求名额。所有分段共用一个临时文件、摘要和进度。
+use super::{AVAILABLE, DOWNLOADS, curseforge, files, receive, status};
+use crate::job::Job;
+use anyhow::{Context, Result};
+use futures_util::future::try_join_all;
+use reqwest::{Client, Response, StatusCode, header};
+use std::{
+    cell::RefCell,
+    io::{Seek, SeekFrom},
+    time::Duration,
+};
+use tempfile::NamedTempFile;
+
+// 小文件的额外握手和整文件回读成本较高。即使只有一个大包，也最多发出四路请求。
+const MIN_SIZE: u64 = 16 * files::MIB;
+const MAX_PARTS: usize = 4;
+
+struct ExtraSlots(usize);
+
+impl ExtraSlots {
+    fn borrow(job: &Job, wanted: usize) -> Option<Self> {
+        // 主请求已拥有当前缓存路径，不能拿着名额等待其他请求退出。已有任务排队时让它们先走。
+        let mut state = DOWNLOADS.lock().expect("下载队列锁异常");
+        // 申请额外连接时再读实时余量。调低后已有分段仍按原边界写完，余量恢复前不新增分段。
+        let free = job
+            .download_parallelism()
+            .saturating_sub(state.active.len() + state.extra);
+        if free == 0 || !state.waiting.is_empty() {
+            return None;
+        }
+        let count = free.min(wanted);
+        state.extra += count;
+        Some(Self(count))
+    }
+}
+
+impl Drop for ExtraSlots {
+    fn drop(&mut self) {
+        // 取消、超时、回退和正常传输结束走同一路径，及时唤醒尚未发出请求的文件。
+        let mut state = DOWNLOADS.lock().expect("下载队列锁异常");
+        state.extra -= self.0;
+        if !state.waiting.is_empty() {
+            AVAILABLE.notify_all();
+        }
+    }
+}
+
+pub(super) struct Parts {
+    responses: Vec<Response>,
+    slots: ExtraSlots,
+}
+
+/// 计算左闭右开的字节区间，处理不能整除的文件大小。请求和写盘使用完全相同的边界。
+fn bounds(index: u64, count: u64, size: u64) -> (u64, u64) {
+    (size * index / count, size * (index + 1) / count)
+}
+
+fn identity(response: &Response) -> bool {
+    response
+        .headers()
+        .get(header::CONTENT_ENCODING)
+        .is_none_or(|value| value.as_bytes().eq_ignore_ascii_case(b"identity"))
+}
+
+pub(super) async fn prepare(
+    client: &Client,
+    first: &Response,
+    size: u64,
+    job: &Job,
+) -> Result<Option<Parts>> {
+    // 首个响应已通过来源和重定向检查。官方密钥只允许用于原始首跳，不在该域名上追加请求。
+    if size < MIN_SIZE
+        || first.url().host_str() == Some(curseforge::EDGE)
+        || !identity(first)
+        || !first
+            .headers()
+            .get(header::ACCEPT_RANGES)
+            .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"bytes"))
+    {
+        return Ok(None);
+    }
+    job.check()?;
+    let Some(slots) = ExtraSlots::borrow(job, MAX_PARTS - 1) else {
+        return Ok(None);
+    };
+    let count = slots.0 as u64 + 1;
+    let probes = (1..count).map(|index| async move {
+        let (start, end) = bounds(index, count, size);
+        let range = format!("{start}-{}", end - 1);
+        // 只复用同一最终地址，客户端禁止自动跳转。不复制原请求的任何认证头。
+        let mut request = client
+            .get(first.url().clone())
+            .header(header::ACCEPT_ENCODING, "identity")
+            .header(header::CACHE_CONTROL, "no-store")
+            .header(header::RANGE, format!("bytes={range}"));
+        if let Some(tag) = first.headers().get(header::ETAG)
+            && tag.as_bytes().starts_with(b"\"")
+        {
+            // 强 ETag 变化时服务端会返回整文件，此时直接继续使用最初的完整响应。
+            request = request.header(header::IF_RANGE, tag.clone());
+        }
+        let Ok(part) = request.send().await else {
+            return Ok::<_, anyhow::Error>(None);
+        };
+        if part.status() == StatusCode::TOO_MANY_REQUESTS {
+            // 交给现有的来源限流处理，保留 Retry-After，不能把 429 当作普通分段不支持。
+            status(&part)?;
+        }
+        // 只采纳精确的单区间。忽略 Range、返回 416、跳转或区间不符都不消费这些响应的正文。
+        let valid = part.status() == StatusCode::PARTIAL_CONTENT
+            && identity(&part)
+            && part
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .is_some_and(|value| value == format!("bytes {range}/{size}").as_str())
+            && part
+                .content_length()
+                .is_none_or(|length| length == end - start);
+        Ok(valid.then_some(part))
+    });
+    // 在所有区间得到确认之前保留首个响应，慢节点不会让原本可用的单路下载长时间等待。
+    let Ok(result) = tokio::time::timeout(Duration::from_secs(2), try_join_all(probes)).await
+    else {
+        return Ok(None);
+    };
+    Ok(result?
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .map(|responses| Parts { responses, slots }))
+}
+
+/// 慢连接仍在传输时，只借用一个空闲名额尝试续传。新请求的范围确认后才替换原响应。
+/// 无空位、服务忽略 Range 或节点不可用均继续读原来的连接，不丢弃已写好的前缀。
+pub(super) async fn resume(
+    current: &mut Response,
+    size: u64,
+    offset: u64,
+    attempts: &mut usize,
+    job: &Job,
+) -> Result<bool> {
+    if current.url().host_str() == Some(curseforge::EDGE) || !identity(current) || offset >= size {
+        return Ok(false);
+    }
+    let Some(_slot) = ExtraSlots::borrow(job, 1) else {
+        return Ok(false);
+    };
+    job.check()?;
+    // 使用独立连接重取剩余字节，禁止跟随跳转或复制认证头。仍须校验最终完整文件的摘要。
+    let mut request = super::file_client(size)?
+        .get(current.url().clone())
+        .header(header::ACCEPT_ENCODING, "identity")
+        .header(header::RANGE, format!("bytes={offset}-"));
+    if let Some(tag) = current.headers().get(header::ETAG)
+        && tag.as_bytes().starts_with(b"\"")
+    {
+        request = request.header(header::IF_RANGE, tag.clone());
+    }
+    // 只在真正发起续传时扣减预算。未借到名额可以下次再试，超时或返回完整文件也算一次。
+    *attempts += 1;
+    let Ok(Ok(reply)) = tokio::time::timeout(Duration::from_secs(5), request.send()).await else {
+        return Ok(false);
+    };
+    if reply.status() == StatusCode::TOO_MANY_REQUESTS {
+        status(&reply)?;
+    }
+    let range = format!("bytes {offset}-{}/{size}", size - 1);
+    if reply.status() != StatusCode::PARTIAL_CONTENT
+        || !identity(&reply)
+        || !reply
+            .headers()
+            .get(header::CONTENT_RANGE)
+            .is_some_and(|value| value == range.as_str())
+        || reply.content_length().is_some_and(|n| n != size - offset)
+    {
+        return Ok(false);
+    }
+    *current = reply;
+    Ok(true)
+}
+
+impl Parts {
+    pub(super) async fn write(
+        self,
+        first: Response,
+        temp: &NamedTempFile,
+        size: u64,
+        job: &Job,
+        advance: impl FnMut(usize),
+    ) -> Result<()> {
+        job.check()?;
+        temp.as_file()
+            .set_len(size)
+            .context("无法分配整合包下载缓存。")?;
+        let count = self.slots.0 as u64 + 1;
+        // 同一工作线程轮询所有网络流。仅在写入一个块后短暂借用进度回调，不跨等待点持有它。
+        let progress = RefCell::new(advance);
+        let responses = std::iter::once(first).chain(self.responses);
+        try_join_all(responses.enumerate().map(|(index, response)| {
+            let progress = &progress;
+            async move {
+                // reopen 保持临时文件身份并提供独立游标，避免复制句柄共享偏移量而导致交错覆盖。
+                let (start, end) = bounds(index as u64, count, size);
+                let mut file = temp.reopen().context("无法打开分段下载缓存。")?;
+                file.seek(SeekFrom::Start(start))?;
+                receive(
+                    response,
+                    file,
+                    end - start,
+                    index == 0,
+                    false,
+                    job,
+                    |block| {
+                        progress.borrow_mut()(block.len());
+                    },
+                )
+                .await
+            }
+        }))
+        .await?;
+        Ok(())
+    }
+}
+
+#[test]
+fn parallel_ranges_and_fallback() -> Result<()> {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        thread,
+        time::Instant,
+    };
+
+    // 只访问回环地址，故意让文件长度不能整除分段数。不同位置使用不同内容，错位写入会破坏摘要。
+    let body: Vec<_> = (0..MIN_SIZE + 3).map(|i| (i % 251) as u8).collect();
+    let size = body.len() as u64;
+    let mut hash = super::Digest::new(160)?;
+    hash.update(&body);
+    let expected = hash.finish();
+    let dir = tempfile::tempdir()?;
+    let context = egui::Context::default();
+    let client = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .build()?;
+    // 即使服务端支持 Range，单路配置也只允许发出原始请求。两路配置只能额外借用一个名额。
+    for (mode, advertised, accept, limit) in [
+        ("单路", "bytes", true, 1),
+        ("两路", "bytes", true, 2),
+        ("四路", "bytes", true, 16),
+        ("回退", "bytes", false, 32),
+    ] {
+        let job = Job::with_download_limit(&context, "分段下载", limit);
+        let path = dir.path().canonicalize()?.join(mode);
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        listener.set_nonblocking(true)?;
+        let url = format!("http://{}/pack", listener.local_addr()?);
+        let mut ranges = 0;
+        thread::scope(|scope| -> Result<()> {
+            // 直接调用实际下载写盘流程，检查各段合并后进度严格递增、仅在成功发布时到达终点。
+            let task = scope.spawn(|| {
+                crate::io::run(&job, async {
+                    let _slot = super::reserve_download(&path, &job)?;
+                    let start = Instant::now();
+                    let response = client.get(&url).send().await?;
+                    let mut last = 0;
+                    super::save(Some(&client), response, &path, &expected, size, &job, |n| {
+                        assert!(n > last && n <= size);
+                        assert_eq!(path.exists(), n == size);
+                        last = n;
+                    })
+                    .await?;
+                    assert_eq!(last, size);
+                    eprintln!("{mode}耗时 {:.3} 秒", start.elapsed().as_secs_f64());
+                    Ok(())
+                })
+            });
+            while !task.is_finished() {
+                let (mut socket, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(1));
+                        continue;
+                    }
+                    Err(err) => return Err(err.into()),
+                };
+                // Windows 的新连接会继承监听套接字的非阻塞设置，读取请求头前切回阻塞模式。
+                socket.set_nonblocking(false)?;
+                socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+                let mut data = body.as_slice();
+                let mut status = "200 OK";
+                let mut content_range = String::new();
+                for line in BufReader::new(&socket).lines() {
+                    let line = line?.to_ascii_lowercase();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some(range) = line.strip_prefix("range: bytes=") {
+                        ranges += 1;
+                        if accept {
+                            let (start, end) = range.split_once('-').unwrap();
+                            data = &body[start.parse::<usize>()?..=end.parse::<usize>()?];
+                            status = "206 Partial Content";
+                            content_range = format!("Content-Range: bytes {range}/{size}\r\n");
+                        } else {
+                            status = "416 Range Not Satisfiable";
+                            data = &[];
+                        }
+                    }
+                }
+                // 每路按相同节奏发送。分段成功时客户端会提前关闭完整响应，服务端正常停止发送。
+                scope.spawn(move || {
+                    let headers = format!("HTTP/1.1 {status}\r\nConnection: close\r\nAccept-Ranges: {advertised}\r\n{content_range}Content-Length: {}\r\n\r\n", data.len());
+                    if socket.write_all(headers.as_bytes()).is_err() { return; }
+                    for block in data.chunks(files::BLOCK) {
+                        thread::sleep(Duration::from_millis(4));
+                        if socket.write_all(block).is_err() { break; }
+                    }
+                });
+            }
+            task.join().unwrap()
+        })?;
+        assert_eq!(ranges, limit.min(MAX_PARTS) - 1);
+        assert_eq!(std::fs::read(path)?, body);
+    }
+    Ok(())
+}

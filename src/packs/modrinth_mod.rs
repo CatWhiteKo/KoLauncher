@@ -152,7 +152,9 @@ fn entries<'a>(data: &'a Value, project: &str) -> Result<&'a [Value]> {
 }
 
 pub(super) fn versions(query: &Query, project: &Project, job: &Job) -> Result<Vec<Release>> {
-    let data = modrinth::project_data(project, true, job)?;
+    // 让平台先筛选目标游戏版本，减小大型模组的返回体。本地仍逐个核对加载器和文件。
+    let mc = (!query.mc.is_empty()).then_some(query.mc.as_str());
+    let data = modrinth::fetch_project(project, true, mc, job)?;
     releases(query, project, &data, job)
 }
 
@@ -739,7 +741,7 @@ mod tests {
                 &root,
                 &plan,
                 &[],
-                &vanilla,
+                Some(&vanilla),
                 None,
                 &Options::default(),
                 &|_| panic!("Modrinth 不应请求 CurseForge 手动补齐"),
@@ -805,7 +807,7 @@ mod tests {
                 &root,
                 item,
                 plan,
-                &vanilla,
+                Some(&vanilla),
                 &Options::default(),
                 &|_| panic!("更新缓存文件无需补齐"),
                 &job(),

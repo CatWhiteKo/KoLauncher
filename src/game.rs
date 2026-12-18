@@ -1,6 +1,7 @@
 //! 游戏子系统。目录浏览只提供选择，安装会按版本号回到 Mojang 清单核验摘要。
 //! 原版安装、修复与进程启动共用依赖计划。只有加载器的锁定文件可补充启动参数。
 
+pub(crate) mod catalog;
 mod commands;
 mod console;
 mod download;
@@ -16,21 +17,31 @@ mod tweaks;
 mod window;
 
 pub(crate) use commands::Commands;
-pub use console::{Console, GameProcess};
-pub use install::{install, versions};
+pub use console::{Console, GameProcess, Stop};
+pub use install::{install, local_versions, versions};
 pub use launch::launch;
 pub(crate) use loader::liteloader;
 pub use loader::{loader_versions, prepare_loader};
 pub use plan::required_java;
-pub use repair::repair_loader;
+pub use repair::{LoaderRepair, repair_loader};
 
-/// 资源包管理与在线安装共用目录规则，防止旧客户端的材质包被写入无法识别的 resourcepacks。
-/// 正式版按次版本判断，Alpha、Beta 和跨代快照由 Mojang 清单中的发行日期识别。
-pub(crate) fn legacy_textures(version: &str, metadata: &serde_json::Value) -> bool {
+/// 首次准备前只按 MMC 中的精确版本号判断目录。1.6 之前的正式版和早期客户端使用材质包。
+pub(crate) fn legacy_texture_version(version: &str) -> bool {
     version
         .strip_prefix("1.")
         .and_then(|s| s.split(['.', '-', ' ']).next()?.parse::<u32>().ok())
         .is_some_and(|minor| minor < 6)
+        || ["a1.", "b1.", "c0.", "inf-", "rd-"].iter().any(|prefix| version.starts_with(prefix))
+        // 周快照从 13w24a 开始使用 resourcepacks，直接比较年份和周数，无需联网取版本清单。
+        || version.split_once('w').is_some_and(|(year, week)| {
+            year.len() == 2 && week.len() == 3 && year.bytes().all(|b| b.is_ascii_digit())
+                && week.get(..2).is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()) && (year, n) < ("13", "24"))
+        })
+}
+
+/// 资源包管理与在线安装共用目录规则，准备完毕后还可按官方的实际发行日期识别早期版本。
+pub(crate) fn legacy_textures(version: &str, metadata: &serde_json::Value) -> bool {
+    legacy_texture_version(version)
         || metadata["releaseTime"]
             .as_str()
             .and_then(|s| s.get(..10))
@@ -74,6 +85,7 @@ pub(crate) fn installer_needs_java(mc: &str, name: &str) -> bool {
 }
 
 /// 界面只保存来源提供的精确构建号及展示状态，真正安装时仍由对应的安装器验证清单。
+#[derive(Clone, PartialEq, Eq)]
 pub struct LoaderVersion {
     pub version: String,
     pub recommended: bool,

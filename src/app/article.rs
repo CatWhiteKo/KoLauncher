@@ -5,11 +5,23 @@ mod video;
 use super::*;
 use crate::packs::description::{self, Article, Block, Paragraph, Picture};
 use egui::text::LayoutJob;
+use std::sync::Arc;
 
 #[derive(Default)]
 pub(super) struct Reader {
-    article: Option<Article>,
-    request: Option<Task<Article>>,
+    // 页面只持有解析后的不可变正文。缓存命中不复制整篇文章，译文仍按需独立生成。
+    article: Option<Arc<Article>>,
+    request: Option<Task<Arc<Article>>>,
+    // 磁盘只提供占位正文。线上结果先到时随即取消磁盘读取，旧快照不能反向覆盖。
+    local: Option<Task<Option<Arc<Article>>>>,
+    // 单独记录是否需要核对正文，允许刷新或离开页面时保留旧稿与滚动位置。
+    settled: bool,
+    // FTB 等待清单时也只检查一次本地副本，未命中不随重绘循环读盘。
+    checked: bool,
+    failed: bool,
+    // 原站确认后再补来的图库单独存放，不因多出几张截图而深拷贝已共享的长文。
+    confirmed_gallery: Option<Vec<Picture>>,
+    gallery_checked: bool,
     // 翻译仅属于当前详情。更换项目时与原文一起释放，旧任务的分批结果也无法进入新页面。
     translation: translation::Translation,
     // 同一篇介绍至多有一个活动视频，翻译只改变文字，不会重新打开播放器。
@@ -424,6 +436,23 @@ fn paragraph(ui: &mut Ui, p: &Paragraph, app: &mut Launcher, height: &mut f32) {
     }
 }
 
+/// 已核对的图库允许先于正文展示。译文只有在图片完全对应时才接管图注。
+fn visible_gallery<'a>(
+    doc: Option<&'a Article>,
+    confirmed: Option<&'a [Picture]>,
+) -> &'a [Picture] {
+    let gallery = doc.map_or(&[][..], |article| article.gallery.as_slice());
+    if let Some(pictures) = confirmed
+        && !gallery
+            .iter()
+            .map(|p| &p.url)
+            .eq(pictures.iter().map(|p| &p.url))
+    {
+        return pictures;
+    }
+    gallery
+}
+
 impl Reader {
     pub(super) fn clear(&mut self) {
         *self = Self {
@@ -435,6 +464,9 @@ impl Reader {
     pub(super) fn leave(&mut self) {
         // 保留作者文本与原滚动位置，离开来源后不再下载或持有大图。
         self.request = None;
+        if self.local.take().is_some() {
+            self.checked = false;
+        }
         self.translation.cancel();
         self.player = video::Player::default();
         self.zoom = None;
@@ -448,32 +480,102 @@ impl Reader {
         self.translation.button(ui, right, top)
     }
 
-    fn poll(&mut self, ctx: &Context, project: &packs::Project, querying: bool) {
-        if let Some(result) = Task::take(&mut self.request) {
-            // 正文失败时依然可能有独立的图库。保留本次结果，只有用户主动重试才再次请求。
-            let doc = result.unwrap_or_else(|error| Article {
-                error: Some(format!("{error:#}")),
-                ..Article::default()
-            });
-            if let Some(error) = &doc.error {
-                eprintln!("读取项目介绍失败，{error}");
-            }
-            // 正文到达前可能已经滚动过摘要。仅在首次换入正文时回到开头，翻版本页不触及这里。
+    /// 主动刷新会先递增网络缓存轮次。这里只撤回上轮请求，直到新正文可用才替换旧稿。
+    pub(super) fn refresh(&mut self) {
+        self.request = None;
+        self.local = None;
+        self.settled = false;
+        self.checked = false;
+        self.failed = false;
+        // 重新确认失败也保留已有截图。收到新的确认结果后再替换。
+        self.gallery_checked = false;
+    }
+
+    fn publish(&mut self, doc: Arc<Article>) {
+        // 更新同一篇介绍时保持当前位置。换稿后不能沿用旧图的下标或旧译文的段落高度。
+        if self.article.is_some() {
+            self.translation.replace_source();
+            self.zoom = None;
+            self.enlarged = Media::default();
+            self.player = video::Player::default();
+            self.selected = 0;
+        } else {
             self.reset = true;
-            self.heights = vec![0.; doc.blocks.len()];
-            self.article = Some(doc);
         }
-        // FTB 和 ATLauncher 的版本与正文来自同一清单，等待版本请求填充缓存，避免同时重复下载。
-        let shared = project.needs_confirmation()
-            || matches!(project.source, Source::Ftb | Source::AtLauncher);
-        if self.article.is_none() && self.request.is_none() && !(querying && shared) {
+        self.heights = vec![0.; doc.blocks.len()];
+        self.article = Some(doc);
+    }
+
+    fn poll(&mut self, ctx: &Context, root: &Path, project: &packs::Project, querying: bool) {
+        // 索引项目与已核对的项目共享编号。确认通知可能早于或晚于正文，独立接收一次即可。
+        if !self.gallery_checked
+            && let Some(pictures) = description::confirmed_gallery(project)
+        {
+            self.gallery_checked = true;
+            self.confirmed_gallery = Some(pictures);
+            self.selected = 0;
+            self.zoom = None;
+        }
+        if !self.settled && !self.checked {
+            self.checked = true;
+            if let Some(article) = description::cached(root, project) {
+                self.publish(article);
+                self.settled = true;
+            } else if self.article.is_none() {
+                // 本机缓存与联网并行，避免机械硬盘或慢网互相阻塞。所有文件校验留在工作线程。
+                let selected = project.clone();
+                let root = root.to_owned();
+                self.local = Some(Task::start(ctx, "读取本地项目介绍", move |job| {
+                    description::restore(&root, &selected, job)
+                }));
+            }
+        }
+        // 仅 FTB 需等版本共用的清单。其他平台立即请求，不依赖项目确认、版本筛选或翻页。
+        if !self.settled && self.request.is_none() && !(querying && project.source == Source::Ftb) {
             let selected = project.clone();
+            let root = root.to_owned();
             self.request = Some(Task::start(ctx, "读取项目介绍", move |job| {
-                description::load(&selected, job)
+                description::load(&root, &selected, job)
             }));
+        }
+        if let Some(result) = Task::take(&mut self.request) {
+            self.settled = true;
+            match result {
+                Ok(doc) if doc.error.is_none() => {
+                    self.local = None;
+                    self.publish(doc);
+                }
+                Ok(doc) => {
+                    // 排版失败也可能拿到可用的图库。优先保留已有完整正文。
+                    self.failed = true;
+                    if let Some(error) = &doc.error {
+                        eprintln!("项目介绍排版失败，{error}");
+                    }
+                    if self.article.is_none() {
+                        self.publish(doc);
+                    }
+                }
+                Err(error) => {
+                    self.failed = true;
+                    eprintln!("读取项目介绍失败，{error:#}");
+                }
+            }
+        }
+        if let Some(result) = Task::take(&mut self.local) {
+            match result {
+                Ok(Some(doc)) => self.publish(doc),
+                Ok(None) => (),
+                Err(error) => eprintln!("忽略不可用的项目介绍缓存，{error:#}"),
+            }
+        }
+        // 失败时也保留原先的摘要与翻译入口，避免自动重复发送请求。
+        if self.settled && self.local.is_none() && self.article.is_none() {
+            self.publish(Arc::new(Article::default()));
         }
         // 目录摘要不是最终正文，等正文成功或明确失败后再处理排队的翻译请求。
         if project.kind == Kind::Pack
+            && self.settled
+            && self.local.is_none()
             && let Some(original) = self.article.as_ref()
         {
             // 直接复用阅读器保存的视口位置。点击时先翻当前段落和后文，再补齐前面的段落。
@@ -481,6 +583,7 @@ impl Reader {
             self.translation.poll(
                 ctx,
                 original,
+                self.confirmed_gallery.as_deref(),
                 &self.heights,
                 &project.description,
                 first_text,
@@ -498,7 +601,7 @@ impl Reader {
         project: &packs::Project,
         querying: bool,
     ) {
-        self.poll(ui.ctx(), project, querying);
+        self.poll(ui.ctx(), &app.lib.root, project, querying);
         let mut column = ui.new_child(
             UiBuilder::new()
                 .max_rect(area)
@@ -538,20 +641,20 @@ impl Reader {
             // 首批译文到达前保持原文可读。图库始终沿用原始索引与图片缓存，切换语言不重载。
             let (doc, heights) = match self.translation.visible() {
                 Some((translated, heights)) => (Some(translated), heights),
-                None => (self.article.as_ref(), self.heights.as_mut_slice()),
+                None => (self.article.as_deref(), self.heights.as_mut_slice()),
             };
-            if let Some(article) = doc
-                && !article.gallery.is_empty()
-            {
+            let gallery = visible_gallery(doc, self.confirmed_gallery.as_deref());
+            if !gallery.is_empty() {
+                self.selected = self.selected.min(gallery.len() - 1);
                 // 图库高度与可视区一起变化，初次打开即可读到介绍，不让大图独占小窗口。
-                let height = if self.media.failed(&article.gallery[self.selected]) {
+                let height = if self.media.failed(&gallery[self.selected]) {
                     64.
                 } else {
                     (width * 0.44).min(area.height() * 0.44).max(108.)
                 };
                 let (_, frame) = ui.allocate_space(vec2(width, height));
                 if ui.is_rect_visible(frame) {
-                    let picture = &article.gallery[self.selected];
+                    let picture = &gallery[self.selected];
                     // 画廊使用居中裁切，给窄长截图留出额外的垂直像素，避免先压扁再放大。
                     let img = self.media.texture(
                         ui.ctx(),
@@ -563,7 +666,7 @@ impl Reader {
                     ui.painter().rect_filled(frame, 10, PANEL);
                     if let Some(image) = img {
                         paint_picture(ui, &image, frame, true);
-                        let hotspot = if article.gallery.len() > 1 {
+                        let hotspot = if gallery.len() > 1 {
                             frame.shrink2(vec2(47., 0.))
                         } else {
                             frame
@@ -585,7 +688,7 @@ impl Reader {
                     } else {
                         waiting(ui, "gallery", frame.center());
                     }
-                    let count = article.gallery.len();
+                    let count = gallery.len();
                     if count > 1 && !self.media.failed(picture) {
                         let badge = rect(frame.right() - 66., frame.bottom() - 34., 56., 24.);
                         ui.painter()
@@ -620,14 +723,16 @@ impl Reader {
                 ui.add_space(14.);
             }
             // 当译文只有摘要时，仍可独立重试原始详情接口，不再重复输出列表中的原文摘要。
-            if let Some(error) = self
-                .article
-                .as_ref()
-                .and_then(|article| article.error.as_deref())
-            {
+            if self.failed {
                 ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(MUTED, "完整介绍暂时无法加载")
-                        .on_hover_text(error);
+                    ui.colored_label(
+                        MUTED,
+                        if empty {
+                            "完整介绍暂时无法加载"
+                        } else {
+                            "更新介绍失败"
+                        },
+                    );
                     retry = icon(ui, "refresh", "重试介绍").clicked();
                 });
                 if !empty {
@@ -771,7 +876,8 @@ impl Reader {
             ui.painter().add(Shape::mesh(mesh));
         }
         if retry {
-            self.clear();
+            self.refresh();
+            ui.ctx().request_repaint();
         }
         self.viewer(ui.ctx(), project.source);
         #[cfg(windows)]
@@ -784,12 +890,19 @@ impl Reader {
             .translation
             .visible()
             .map(|(article, _)| article)
-            .or(self.article.as_ref());
-        let (Some(zoom), Some(article)) = (&self.zoom, doc) else {
+            .or(self.article.as_deref());
+        let Some(zoom) = &self.zoom else {
             return;
         };
+        let gallery = visible_gallery(doc, self.confirmed_gallery.as_deref());
         let pic = match zoom {
-            Zoom::Gallery => &article.gallery[self.selected],
+            Zoom::Gallery => {
+                let Some(picture) = gallery.get(self.selected) else {
+                    self.zoom = None;
+                    return;
+                };
+                picture
+            }
             Zoom::Inline(picture) => picture,
         };
         let size = ctx.content_rect().size() - vec2(64., 94.);
@@ -841,7 +954,7 @@ impl Reader {
                     Align::Center,
                 );
                 if matches!(zoom, Zoom::Gallery) {
-                    turn(ui, frame, &mut self.selected, article.gallery.len(), true);
+                    turn(ui, frame, &mut self.selected, gallery.len(), true);
                 }
             });
         if close || dialog.should_close() {

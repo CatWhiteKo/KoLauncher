@@ -1,4 +1,4 @@
-//! 设置窗口、全局 CurseForge 偏好和回收确认。
+//! 设置窗口、全局下载偏好和回收确认。
 //! 独立窗口的标题、作用域与操作区固定，正文滚动时也能识别当前正在修改的实例。
 
 use super::{Dialog, Page, Settings, widgets};
@@ -112,13 +112,13 @@ impl Settings {
                 let result = match dialog.page {
                     Page::Game => super::game_ui::show(ui, body, &mut app.lib, dialog),
                     Page::Java => {
-                        if !request && dialog.metadata_error.is_empty() {
+                        if !request && !dialog.deferred_java && dialog.metadata_error.is_empty() {
                             self.start_search(ctx, &app.lib, true);
                         }
                         self.java_page(ui, body, &mut app.lib, dialog, busy)
                     }
                     Page::Jvm => super::jvm::show(ui, body, &mut app.lib, dialog),
-                    Page::Curse => curse_page(ui, body, &mut app.lib, dialog),
+                    Page::Downloads => download_page(ui, body, &mut app.lib, dialog),
                     _ => super::instance::show(ui, body, app, dialog, &mut self.command),
                 };
                 if let Err(error) = result
@@ -256,7 +256,7 @@ fn header(ui: &Ui, area: Rect, title: &str, lib: &Library, dialog: &mut Dialog) 
         (Page::Game, "screen", "游戏", 80.),
         (Page::Java, "java", "Java", 80.),
         (Page::Jvm, "memory", "内存与 JVM", 118.),
-        (Page::Curse, "flame", "CurseForge", 122.),
+        (Page::Downloads, "download", "下载", 80.),
     ];
     let tabs = if global {
         &entries[..]
@@ -458,19 +458,91 @@ fn directory_action(ui: &Ui, area: Rect, lib: &Library, dialog: &Dialog) -> Resu
     Ok(())
 }
 
-/// 此页只出现在全局设置。开关立即写回，目录变更与临时补齐窗口内的目录互不影响。
-fn curse_page(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog) -> Result<()> {
-    let mut pane = widgets::pane(ui, area, "curse-settings");
+/// 并发数是整个下载任务的上限。滑块自带可以点击输入的数值区，键盘与拖动共用同一份值。
+fn parallelism_row(ui: &mut Ui, value: &mut usize) -> bool {
+    // 窄窗口将控件移到说明下方，数字和恢复图标始终预留固定宽度。
+    let stacked = ui.available_width() < 560.;
+    let row = widgets::slot(ui, if stacked { 96. } else { 62. });
+    let mid = row.top() + 30.;
+    let width = if stacked {
+        row.width()
+    } else {
+        row.width() * 0.46
+    };
+    line(
+        ui,
+        rect(row.left(), mid - 26., width, 26.),
+        "下载并发数",
+        18.,
+        true,
+        TEXT,
+        Align::Min,
+    );
+    line(
+        ui,
+        rect(row.left(), mid + 2., width, 22.),
+        "立即生效，设为 1 路可关闭并行下载。",
+        13.,
+        false,
+        MUTED,
+        Align::Min,
+    );
+
+    let center = if stacked { row.bottom() - 20. } else { mid };
+    let reset = centered(pos2(row.right() - 19., center), 36.);
+    let left = if stacked {
+        row.left()
+    } else {
+        row.left() + width + 12.
+    };
+    let area = rect(left, center - 16., (reset.left() - left - 6.).max(1.), 32.);
+    let mut field = widgets::pane(ui, area, "download-parallelism");
+    field.spacing_mut().slider_width = (area.width() - 78.).max(32.);
+    field.spacing_mut().interact_size = vec2(62., 30.);
+    let response = field
+        .put(
+            area,
+            Slider::new(value, 1..=io::MAX_DOWNLOAD_PARALLELISM)
+                .suffix(" 路")
+                .trailing_fill(true)
+                .update_while_editing(false),
+        )
+        .on_hover_text("拖动或点击数字输入，分段下载也计入并发上限");
+    // 始终保留重置位置，恢复默认值时滑轨不会跳动。
+    if widgets::tool(
+        ui,
+        reset,
+        "reset",
+        &format!("恢复默认并发数（{} 路）", io::DEFAULT_DOWNLOAD_PARALLELISM),
+        Tone::Tab,
+        *value != io::DEFAULT_DOWNLOAD_PARALLELISM,
+    ) {
+        *value = io::DEFAULT_DOWNLOAD_PARALLELISM;
+    }
+    response.dragged()
+}
+
+/// 下载上限作用于所有来源。CurseForge 的补齐规则和下载目录仍按原有范围独立保存。
+fn download_page(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog) -> Result<()> {
+    let mut pane = widgets::pane(ui, area, "download-settings");
+    let saved = lib.download_parallelism();
+    let mut parallelism = dialog.pending_parallelism.take().unwrap_or(saved);
     let mut options = lib.options();
     let original = options.clone();
     ScrollArea::vertical()
-        .id_salt("curse-options")
+        .id_salt("download-options")
         .auto_shrink([false, false])
         .show(&mut pane, |ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
-            ui.add_space(14.0);
+            ui.add_space(8.0);
+            if parallelism_row(ui, &mut parallelism) {
+                dialog.pending_parallelism = Some(parallelism);
+            }
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(10.0);
             ui.label(
-                RichText::new("补齐缺失文件")
+                RichText::new("CurseForge · 文件下载与补齐")
                     .font(face(18.0, true))
                     .color(TEXT),
             );
@@ -486,7 +558,7 @@ fn curse_page(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog) -
                 first,
                 "globe",
                 "在 Modrinth 查找同一文件",
-                "仅查询 SHA-1，下载后核对文件大小与摘要。",
+                "分流大文件并补齐缺件，仅发送 SHA-1。",
                 Some(options.match_modrinth),
                 true,
             ) {
@@ -557,12 +629,72 @@ fn curse_page(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog) -
                 options.directory = PathBuf::new();
             }
         });
+    // 释放滑块、确认键盘输入或点击恢复图标后自动保存，仅失败时走设置窗口的错误提示。
+    if dialog.pending_parallelism.is_none() && parallelism != saved {
+        lib.set_download_parallelism(parallelism)?;
+        dialog.error.clear();
+        ui.ctx().request_repaint();
+    }
     if original != options {
         lib.set_options(&options)?;
         dialog.error.clear();
         // 开关读取的是行绘制前的值，保存后立即送出新目标，避免等待下次鼠标移动。
         ui.ctx().request_repaint();
     }
+    Ok(())
+}
+
+#[test]
+fn parallel_setting_roundtrip() -> Result<()> {
+    // 在临时数据目录绘制真实下载页，模拟操作滑轨，核对自动保存及重新打开后的值。
+    let root = tempfile::tempdir()?;
+    let mut lib = Library::open(root.path().to_owned())?;
+    assert_eq!(lib.download_parallelism(), io::DEFAULT_DOWNLOAD_PARALLELISM);
+    let ctx = Context::default();
+    design::configure(&ctx);
+    let mut dialog = Dialog::default();
+    let mut frame = |lib: &mut Library, events| {
+        let _ = ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    download_page(ui, rect(12., 12., 760., 480.), lib, &mut dialog).unwrap();
+                });
+            },
+        );
+    };
+    // 首帧建立交互区域，再点击滑轨左侧以降低并发数。
+    frame(&mut lib, vec![]);
+    let pos = pos2(410., 52.);
+    for pressed in [true, false] {
+        frame(
+            &mut lib,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    let saved = lib.download_parallelism();
+    assert!(saved > 0 && saved < io::DEFAULT_DOWNLOAD_PARALLELISM);
+    drop(lib);
+    let mut lib = Library::open(root.path().to_owned())?;
+    assert_eq!(lib.download_parallelism(), saved);
+    // 越界设置不能覆盖已保存的有效值。
+    assert!(lib.set_download_parallelism(0).is_err());
+    assert!(
+        lib.set_download_parallelism(io::MAX_DOWNLOAD_PARALLELISM + 1)
+            .is_err()
+    );
+    assert_eq!(lib.download_parallelism(), saved);
     Ok(())
 }
 

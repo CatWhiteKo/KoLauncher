@@ -6,6 +6,7 @@ use home::loader_title;
 /// 加载器各有独立的请求和失败状态。任何来源出错都不影响纯原版和已查到的其他来源。
 struct Channel {
     kind: ModLoader,
+    revision: u64,
     request: Option<Task<Vec<LoaderVersion>>>,
     builds: Vec<LoaderVersion>,
     error: Option<String>,
@@ -13,12 +14,14 @@ struct Channel {
 
 impl Channel {
     fn fetch(ctx: &Context, mc: &str, kind: ModLoader) -> Self {
-        // 早期预发布版及愚人节版本号可含空格。保留纯原版安装，避免将这些名称拼到加载器 URL。
-        if mc.contains(' ') {
+        // 先查共享索引。已知不兼容也是有效结果，不为每个游戏版本再发四次网络请求。
+        let revision = game::catalog::revision();
+        if let Some(builds) = game::catalog::loader_builds(mc, kind) {
             return Self {
                 kind,
+                revision,
                 request: None,
-                builds: Vec::new(),
+                builds,
                 error: None,
             };
         }
@@ -28,19 +31,30 @@ impl Channel {
         });
         Self {
             kind,
+            revision,
             request: Some(request),
             builds: Vec::new(),
             error: None,
         }
     }
 
-    fn poll(&mut self) {
+    fn poll(&mut self, mc: &str) {
+        // 只有目录真正换代才重查。用户已选的精确构建由 Picker 独立保存。
+        let revision = game::catalog::revision();
+        if revision != self.revision {
+            self.revision = revision;
+            if let Some(builds) = game::catalog::loader_builds(mc, self.kind) {
+                self.builds = builds;
+                self.error = None;
+                self.request = None;
+            }
+        }
         if let Some(result) = Task::take(&mut self.request) {
             match result {
                 Ok(builds) => self.builds = builds,
                 Err(error) => {
                     eprintln!("获取 {} 版本失败，{error:#}", loader_title(self.kind.id()));
-                    self.error = Some(format!("{error:#}"));
+                    self.error = Some("无法获取加载器版本，请检查网络。".into());
                 }
             }
         }
@@ -544,7 +558,7 @@ impl Launcher {
             return;
         };
         for channel in &mut picker.channels {
-            channel.poll();
+            channel.poll(&picker.mc);
         }
         let dialog = dialogs::modal("choose-mod-loader")
             .show(ctx, |ui| picker.contents(ui, self.settings.removing()));
@@ -605,7 +619,7 @@ impl Picker {
             Align::Center,
         );
         for (i, channel) in self.channels.iter_mut().enumerate() {
-            channel.poll();
+            channel.poll(&self.mc);
             let row = rect(x, y + 44. + i as f32 * 51., 432., 50.);
             let kind = channel.kind;
             let ready = !channel.builds.is_empty();

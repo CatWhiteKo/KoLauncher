@@ -85,10 +85,10 @@ fn media(source: &str) -> Option<(Url, bool)> {
 
 pub(super) fn start(session: &Rc<Session>) -> std::result::Result<(), String> {
     let (url, embed) = media(&session.source).ok_or("此视频地址不支持内嵌播放")?;
-    let directory = dirs::data_local_dir()
-        .ok_or("无法找到播放器数据目录")?
-        .join("KoLauncher")
-        .join("Video");
+    // WebView2 也使用这份启动器的数据目录，创建环境前检查路径中的目录链接。
+    let root = crate::io::launcher_dir().map_err(|error| error.to_string())?;
+    let directory = crate::game::checked_path(&root, "data/Video", true)
+        .map_err(|error| format!("无法访问播放器数据目录，{error:#}"))?;
     let weak = Rc::downgrade(session);
     // winit 已为窗口拖放调用 OleInitialize，当前线程属于 STA。继续沿用同一个消息循环，
     // 不同步等待浏览器启动，避免启动器被嵌套消息泵阻塞或重新进入 egui。

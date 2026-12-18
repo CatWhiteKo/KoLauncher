@@ -1,7 +1,7 @@
 //! 作者维护的项目详情。联网和 HTML 解析都在工作线程完成，前台只接收静态排版数据。
 //! 这里的任何地址都不能作为安装来源、游戏参数或本地路径使用。
 
-use super::{Kind, Project, Source, atlauncher, curse, ftb, modrinth, network, rows, text};
+use super::{Kind, Project, Source, curse, ftb, modrinth, network, rows, text};
 use crate::job::Job;
 use anyhow::{Context, Result, ensure};
 use ego_tree::NodeRef;
@@ -12,7 +12,9 @@ use serde_json::Value;
 use std::sync::{Arc, LazyLock};
 use url::Url;
 
+mod cache;
 mod video;
+pub(crate) use cache::{cached, load, prefetch_article, restore};
 pub use video::Video;
 
 /// 图片只带显示所需的内容，地址在下载前还要经过独立的静态媒体白名单。
@@ -101,7 +103,6 @@ fn metadata(project: &Project, job: &Job) -> Result<Arc<Value>> {
     let data = match project.source {
         Source::Modrinth => Arc::new(modrinth::details(project, job)?),
         Source::Ftb => Arc::new(ftb::details(project, job)?),
-        Source::AtLauncher => atlauncher::details(project, job)?,
         Source::CurseForge => curse::details(project, job)?,
     };
     job.check()?;
@@ -132,7 +133,6 @@ fn gallery(source: Source, data: &Value, cover: bool) -> Vec<Picture> {
             images
         }
         Source::CurseForge => rows(&data["screenshots"]).iter().take(24).collect(),
-        Source::AtLauncher => vec![],
     };
     let mut gallery: Vec<Picture> = Vec::new();
     for row in pictures {
@@ -176,7 +176,7 @@ pub fn pack_cover<T>(
                 curse::pack_icon(id),
             )
         }
-        // ATLauncher 的公开项目目录没有可核验的封面字段，本地 ZIP 也没有可信项目编号。
+        // 未识别的来源没有可信项目编号，不向平台请求封面。
         _ => return Ok(None),
     };
     let mut pack = Project {
@@ -227,7 +227,6 @@ pub fn pack_cover<T>(
                 .map(|row| text(&row["url"]))
                 .unwrap_or_default(),
             Source::CurseForge => text(&data["logo"]["thumbnailUrl"]),
-            Source::AtLauncher => "",
         }
         .to_owned();
     }
@@ -241,54 +240,53 @@ pub fn pack_cover<T>(
     Ok(None)
 }
 
-pub fn load(project: &Project, job: &Job) -> Result<Article> {
+/// 索引条目只有编号，不能在这里调用 details 再发起一份项目核验。原站确认后，
+/// 阅读器直接从已经核对过的截图字段补上图库，正文的下载与排版都无需重做。
+pub(crate) fn confirmed_gallery(project: &Project) -> Option<Vec<Picture>> {
+    (project.source == Source::CurseForge && !project.needs_confirmation())
+        .then(|| gallery(project.source, &project.data, false))
+}
+
+/// 磁盘快照和在线内容共用静态排版入口。正文只按当前平台的格式解释，
+/// 相对地址始终根据本次选中的项目官网解析，缓存不能指定新的基地址。
+fn render(
+    project: &Project,
+    body: &str,
+    pictures: Vec<Picture>,
+    data: &Value,
+    job: &Job,
+) -> Result<Article> {
+    job.check()?;
     let source = project.source;
-    let data = metadata(project, job)?;
     let mut article = Article {
-        gallery: gallery(source, &data, false),
+        gallery: pictures,
         ..Article::default()
     };
-
-    // 只在打开阅读器时加载正文。来自 CFWidget 和官方的 HTML 共用同一套静态解析与媒体校验。
-    let render = |body: &str| {
-        if body.trim().is_empty() {
-            Ok(Vec::new())
-        } else {
-            parse(source, &project.website, body.trim(), job)
-        }
-    };
-    let blocks = match source {
-        Source::CurseForge => curse::description(project, job).and_then(|body| render(&body)),
-        Source::Modrinth => render(text(&data["body"])),
-        Source::AtLauncher | Source::Ftb => render(text(&data["description"])),
-    };
-    match blocks {
-        Ok(blocks) => article.blocks = blocks,
-        Err(error) => {
-            // 取消必须结束任务。普通网络或排版错误只影响正文，已有的简介、图库和版本照常显示。
-            job.check()?;
-            article.error = Some(format!("{error:#}"));
-            return Ok(article);
+    if !body.trim().is_empty() {
+        match parse(source, &project.website, body.trim(), job) {
+            Ok(blocks) => article.blocks = blocks,
+            Err(error) => {
+                // 排版失败时仍可保留已核验的图库。取消必须中止整个任务。
+                job.check()?;
+                article.error = Some(format!("{error:#}"));
+                return Ok(article);
+            }
         }
     }
-    // 公开接口中单独列出的支持地址只在正文没有同一链接时补入页尾。
-    let links: &[(&str, &str)] = match source {
-        Source::Modrinth => &[
-            ("wiki_url", "百科"),
-            ("source_url", "源码"),
-            ("issues_url", "问题反馈"),
-            ("discord_url", "Discord"),
-        ],
-        Source::AtLauncher => &[
-            ("websiteURL", "作者网站"),
-            ("supportURL", "获取帮助"),
-            ("discordInviteURL", "Discord"),
-        ],
-        _ => &[],
-    };
+    // 仅 Modrinth 单独提供支持地址，其他平台的正文与图库到这里已处理完成。
+    if source != Source::Modrinth {
+        job.check()?;
+        return Ok(article);
+    }
+    // 只将正文尚未出现的支持地址补入页尾。
     let mut footer = Paragraph::default();
-    for (key, label) in links {
-        let Some(link) = web_link(text(&data[*key]), None) else {
+    for (key, label) in [
+        ("wiki_url", "百科"),
+        ("source_url", "源码"),
+        ("issues_url", "问题反馈"),
+        ("discord_url", "Discord"),
+    ] {
+        let Some(link) = web_link(text(&data[key]), None) else {
             continue;
         };
         if article.blocks.iter().any(|block| match block {
@@ -310,7 +308,7 @@ pub fn load(project: &Project, job: &Job) -> Result<Article> {
             });
         }
         footer.spans.push(Span {
-            text: (*label).to_owned(),
+            text: label.to_owned(),
             style: Style {
                 link: Some(link),
                 ..Style::default()
@@ -421,20 +419,6 @@ fn parse(source: Source, website: &str, body: &str, job: &Job) -> Result<Vec<Blo
             let flags =
                 Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
             html::push_html(&mut markup, Parser::new_ext(body, flags));
-        }
-        Source::AtLauncher => {
-            // ATLauncher 的公开目录返回纯文本，保留换行，尖括号不应开启 HTML 标签。
-            for line in body.lines() {
-                if !markup.is_empty() {
-                    markup.push_str("<br>");
-                }
-                markup.push_str(
-                    &line
-                        .replace('&', "&amp;")
-                        .replace('<', "&lt;")
-                        .replace('>', "&gt;"),
-                );
-            }
         }
     }
     ensure!(
@@ -557,7 +541,7 @@ impl Flow<'_> {
     }
 
     fn inline(&mut self, raw: &str, style: &Style) {
-        // 部分 ATLauncher 介绍和 FTB 段落直接写入网址，无需作者额外使用 Markdown 链接。
+        // 识别正文里直接写出的 HTTPS 网址，已有链接和代码内容保持原样。
         static LINK: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r#"https://[^\s<>"']+"#).expect("内置 HTTPS 网址模式应当有效")
         });
@@ -876,14 +860,6 @@ mod tests {
         assert_eq!(html.len(), 3);
         assert!(matches!(&html[1],Block::Image(pic) if pic.url.ends_with("example.webp")));
         assert!(matches!(&html[2],Block::Text(p) if p.spans[0].style.link.is_none()));
-        let at = parse(
-            Source::AtLauncher,
-            "https://atlauncher.com/pack/UserPack",
-            "第一行\nhttps://example.com/go",
-            &job,
-        )?;
-        assert_eq!(at.len(), 2);
-        assert!(matches!(&at[1],Block::Text(p) if p.spans[0].style.link.is_some()));
         Ok(())
     }
 }

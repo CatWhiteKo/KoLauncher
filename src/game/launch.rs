@@ -409,7 +409,7 @@ pub fn launch<'a>(
     append_loader_jvm(&mut args, parts.jvm);
     args.extend_from_slice(jvm);
     // LWJGL 在主类加载前读取系统属性。仅替换所选的单个库，保留原版的其他提取路径。
-    tweaks::apply(options, metadata, &mut args)?;
+    tweaks::apply(options, &plan.files, &mut args, console)?;
     if options.legacy_online {
         online::apply(root, metadata, &mut args, job)?;
     }

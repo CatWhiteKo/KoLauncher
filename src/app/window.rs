@@ -1,7 +1,7 @@
 //! 无边框主窗口、两级导航、账号入口与后台下载栏。
 use super::*;
 
-const SOURCES: [(Page, &str, &str, Color32); 5] = [
+const SOURCES: [(Page, &str, &str, Color32); 4] = [
     (
         Page::Vanilla,
         "游戏下载",
@@ -25,12 +25,6 @@ const SOURCES: [(Page, &str, &str, Color32); 5] = [
         "FTB 官方",
         "flame",
         Color32::from_rgb(255, 192, 105),
-    ),
-    (
-        Page::Packs(Source::AtLauncher),
-        "ATLauncher",
-        "server",
-        Color32::from_rgb(151, 197, 255),
     ),
 ];
 
@@ -208,7 +202,8 @@ impl Launcher {
                     .x
                     + 52.
             });
-            let width = widths.iter().sum::<f32>() + 22.;
+            // 两端各留 5 点空白，相邻来源之间保留 3 点间距。
+            let width = widths.iter().sum::<f32>() + 10. + (SOURCES.len() - 1) as f32 * 3.;
             let strip = rect(workspace.left(), y + 52., workspace.width(), 48.);
             ui.painter().rect_filled(strip, 0, SURFACE);
             ui.painter().hline(
@@ -372,22 +367,54 @@ impl Launcher {
         ui.painter()
             .hline(area.x_range(), area.top(), Stroke::new(1.0_f32, OUTLINE));
         let point = area.left_center();
-        if let Some(t) = &self.transfer {
-            let job = t.job();
+        // 首次启动补齐游戏文件时也允许查看文件速度与进度，沿用同一个并发输入和取消入口。
+        if let Some((job, task_title)) = self
+            .transfer
+            .as_ref()
+            .map(|t| (t.job(), t.title.as_str()))
+            .or_else(|| self.preparing_game())
+        {
             let progress = job.snapshot();
             let phase = if job.cancelled() {
                 "正在取消"
             } else {
                 &progress.phase
             };
-            let text = format!("{}   ·   {phase}", t.title);
-            glyph(ui, "download", centered(point + vec2(40., 0.), 21.), AMBER);
+            let text = format!("{task_title}   ·   {phase}");
+            let right = area.right() - 26.;
+            // 整合包直接点底栏展开。右边单独给取消按钮留出间距，收起时也不移动它。
+            let expandable = job.tracks_install();
+            let (expanded, parallelism) = if expandable {
+                progress::show(
+                    ui,
+                    area,
+                    right - 44.,
+                    job,
+                    &text,
+                    self.lib.download_parallelism(),
+                )
+            } else {
+                (false, None)
+            };
+            let key = match (expandable, expanded) {
+                (false, _) => "download",
+                (true, false) => "up",
+                (true, true) => "down",
+            };
+            glyph(ui, key, centered(point + vec2(40., 0.), 21.), AMBER);
             let span = area.width() * 0.51;
             let label = rect(point.x + 64., area.top(), span - 76., area.height());
-            line(ui, label, &text, 14., true, TEXT, Align::Min);
-            ui.interact(label, ui.id().with("transfer"), Sense::hover())
-                .on_hover_text(text);
-            let right = area.right() - 26.;
+            // 展开后当前阶段已在步骤列表置顶，底栏让出空间显示完整的实例名。
+            let title = if expanded && !job.cancelled() {
+                task_title
+            } else {
+                &text
+            };
+            line(ui, label, title, 14., true, TEXT, Align::Min);
+            if !expandable {
+                ui.interact(label, ui.id().with("transfer"), Sense::hover())
+                    .on_hover_text(text);
+            }
             if job.can_cancel()
                 && btn(
                     ui,
@@ -401,35 +428,49 @@ impl Launcher {
             {
                 job.cancel();
             }
-            let value = if progress.total == 0 {
-                None
-            } else {
-                Some((progress.done as f32 / progress.total as f32).clamp(0., 1.))
+            // 按字节传输的阶段单独显示大小，避免把 KiB 当作件数。分母未知时沿用等待动效。
+            let (value, count, width) = match progress.bytes {
+                Some((done, total)) if total > 0 && expandable => (
+                    Some(done as f32 / total as f32),
+                    format!("{} / {}", progress::size(done), progress::size(total)),
+                    158.,
+                ),
+                _ if progress.total > 0 => {
+                    let ratio = (progress.done as f32 / progress.total as f32).clamp(0., 1.);
+                    let count = if progress.total > 100_000 {
+                        format!("{:.0}%", 100. * ratio)
+                    } else {
+                        format!("{} / {}", progress.done, progress.total)
+                    };
+                    (Some(ratio), count, 92.)
+                }
+                _ => (None, String::new(), 92.),
             };
             let bar = rect(
                 point.x + span,
                 point.y - 3.,
-                right - point.x - span - 140.,
+                right - point.x - span - width - 48.,
                 6.,
             );
             ui.painter()
                 .rect_filled(bar, 3, Color32::from_white_alpha(55));
             liquid::progress(ui, ui.id().with("transfer-progress"), bar, value, AMBER);
-            if let Some(f) = value {
-                let count = if progress.total > 100_000 {
-                    format!("{:.0}%", 100. * f)
-                } else {
-                    format!("{} / {}", progress.done, progress.total)
-                };
+            if value.is_some() {
                 line(
                     ui,
-                    rect(bar.right() + 5., area.top(), 92., area.height()),
+                    rect(bar.right() + 5., area.top(), width, area.height()),
                     &count,
                     13.,
                     false,
                     MUTED,
                     Align::Center,
                 );
+            }
+            // 等底栏读完本帧的任务状态再保存。失败时统一提示，下一帧重新显示已生效的数值。
+            if let Some(value) = parallelism {
+                let result = self.lib.set_download_parallelism(value);
+                self.report(result);
+                ui.ctx().request_repaint();
             }
         } else if let Some((notice, _)) = &self.notice {
             glyph(ui, "check", centered(point + vec2(40., 0.), 21.), MINT);

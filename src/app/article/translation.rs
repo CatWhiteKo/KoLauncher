@@ -17,8 +17,8 @@ enum State {
         latest: Arc<Mutex<Option<Article>>>,
     },
     Chinese,
-    // 保留真实失败原因供悬浮查看，避免弹窗遮挡仍可浏览的原文。
-    Failed(String),
+    // 只在日志中保留底层错误，悬浮提示聚焦重试操作与发送范围。
+    Failed,
 }
 
 #[derive(Default)]
@@ -32,6 +32,13 @@ pub(super) struct Translation {
 }
 
 impl Translation {
+    /// 换入网络新稿时废弃旧稿对应的译文。仅排队、尚未发送的用户请求可继续等待新稿。
+    pub(super) fn replace_source(&mut self) {
+        if !matches!(self.state, State::Queued) {
+            *self = Self::default();
+        }
+    }
+
     pub(super) fn take_reflow(&mut self) -> bool {
         std::mem::take(&mut self.reflow)
     }
@@ -76,8 +83,8 @@ impl Translation {
             ),
             State::Running { .. } => ("close", "翻译中", "取消翻译", Tone::Active, 86.),
             State::Chinese => ("translate", "", "查看原文", Tone::Active, 38.),
-            State::Failed(reason) => {
-                retry_hint = format!("{reason}\n点击重试翻译\n{SEND_HINT}");
+            State::Failed => {
+                retry_hint = format!("点击重试翻译\n{SEND_HINT}");
                 ("refresh", "翻译失败", retry_hint.as_str(), Tone::Plain, 98.)
             }
         };
@@ -105,7 +112,7 @@ impl Translation {
                 State::Queued | State::Running { .. } => self.cancel(),
                 State::Chinese => self.state = State::Original,
                 State::Original if self.article.is_some() => self.state = State::Chinese,
-                State::Original | State::Failed(_) => self.state = State::Queued,
+                State::Original | State::Failed => self.state = State::Queued,
             }
             ui.ctx().request_repaint();
         }
@@ -116,12 +123,17 @@ impl Translation {
         &mut self,
         ctx: &Context,
         original: &Article,
+        gallery: Option<&[Picture]>,
         measured: &[f32],
         summary: &str,
         first_text: usize,
     ) {
         if matches!(self.state, State::Queued) {
-            let article = original.clone();
+            let mut article = original.clone();
+            // 正文可以早于原站截图抵达。只在用户确实启动翻译时合并图注。
+            if let Some(pictures) = gallery {
+                article.gallery = pictures.to_vec();
+            }
             let summary = summary.to_owned();
             let latest = Arc::new(Mutex::new(None));
             let output = latest.clone();
@@ -151,7 +163,7 @@ impl Translation {
             Some(Err(error)) => {
                 eprintln!("整合包介绍翻译失败，{error:#}");
                 self.cancel();
-                self.state = State::Failed(error.root_cause().to_string());
+                self.state = State::Failed;
                 ctx.request_repaint();
             }
             None => {

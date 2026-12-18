@@ -17,18 +17,15 @@ mod native;
 mod packs;
 mod settings;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use egui::IconData;
 use std::time::Instant;
 
 fn desktop() -> Result<()> {
     let start = Instant::now();
     let profile = std::env::args_os().any(|arg| arg == "--profile");
-    // 只使用本地应用数据目录。根目录不可写或被占用时直接停止，避免覆盖现有数据。
-    let root = dirs::data_local_dir()
-        .context("无法获取系统应用数据目录。")?
-        .join("KoLauncher");
-    let library = library::Library::open(root)?;
+    // 从当前启动器旁打开数据与配置。目录不可写时报告实际路径，避免生成另一套空库。
+    let library = library::Library::open_portable(&io::launcher_dir()?)?;
     let icon = image::load_from_memory(include_bytes!("../assets/ko.ico"))?.into_rgba8();
     let (width, height) = icon.dimensions();
     let icon = IconData {

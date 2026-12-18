@@ -41,7 +41,7 @@ impl Artifact {
         let url = Url::parse(field(item, "url")?)?;
         let sha1 = field(item, "sha1")?.to_ascii_lowercase();
         let size = item["size"].as_u64().context("游戏文件缺少大小。")?;
-        // 资源对象的地址只能由 add_assets 根据已验证的散列拼出，不能由客户端或日志记录指定。
+        // 资源对象的地址只能由 Plan::assets 根据已验证的散列拼出，不能由客户端或日志记录指定。
         ensure!(
             official(&url) && url.host_str() != Some(RESOURCES) && valid_sha1(&sha1) && size > 0,
             "游戏文件的来源、大小或摘要无效，{path}。"
@@ -315,15 +315,15 @@ impl Plan {
         })
     }
 
-    /// 资源名可以不同，但同一 SHA-1 只能对应一个长度和一个文件。
-    pub fn add_assets(&mut self, index: &Value) -> Result<()> {
+    /// 每个 SHA-1 只下载一份。借用索引里的首个资源名用于展示，磁盘位置与请求仍只由摘要决定。
+    pub fn assets(index: &Value) -> Result<Vec<(Artifact, &str)>> {
         let objects = index["objects"]
             .as_object()
             .filter(|m| !m.is_empty())
             .context("资源索引缺少对象列表。")?;
         let mut seen = HashMap::new();
-        self.files.reserve(objects.len());
-        for object in objects.values() {
+        let mut assets = Vec::with_capacity(objects.len());
+        for (name, object) in objects {
             let hash = field(object, "hash")?;
             let size = object["size"].as_u64().context("资源对象大小无效。")?;
             ensure!(valid_sha1(hash), "资源索引含有无效的散列。");
@@ -333,14 +333,15 @@ impl Plan {
             }
             // 散列已经严格校验为 40 位 ASCII 小写十六进制，可安全取前两位作分片目录。
             let key = format!("{}/{hash}", &hash[..2]);
-            self.files.push(Artifact {
+            let file = Artifact {
                 url: Url::parse(&format!("https://{RESOURCES}/{key}"))?,
                 path: format!("assets/objects/{key}"),
                 sha1: hash.to_owned(),
                 size: Some(size),
-            });
+            };
+            assets.push((file, name.as_str()));
         }
-        Ok(())
+        Ok(assets)
     }
 }
 

@@ -768,7 +768,7 @@ fn tweaks(
     line(
         ui,
         rect(field.left() + 10., header.top(), field.width() - 10., 33.),
-        "路径留空时自动查找系统库",
+        "路径留空时优先查找系统库，找不到时使用游戏附带的库",
         13.,
         false,
         MUTED,

@@ -374,7 +374,7 @@ pub fn trash_installation(id: &str, receipt: &str, job: &Job) -> Result<()> {
     );
     // 完整核验可取消。直到实际移动前才与取消竞争提交状态，绝不退回永久删除。
     job.commit()?;
-    trash::delete(&home).context("无法移到回收站，请检查目录占用、写入权限和系统回收站。")
+    crate::io::recycle(&home)
 }
 
 #[cfg(test)]

@@ -186,7 +186,7 @@ impl Launcher {
             rect(right - 138., banner.center().y - 17., 120., 34.),
             "folderAdd",
             "导入实例",
-            "选择整合包 ZIP 或 MMC 实例配置，也可直接拖入实例目录",
+            "选择 .zip、.mrpack 或 MMC 实例配置，也可直接拖入实例目录",
             Tone::Glass,
         )
         .clicked()
@@ -273,7 +273,8 @@ impl Launcher {
         let panel = Rect::from_min_max(pos2(x, y + 50.), pos2(right, area.bottom() - 16.));
         ui.painter().rect_filled(panel, 10, SURFACE);
         if rows.is_empty() {
-            let text = if self.catalog.request.is_some() {
+            let waiting = self.catalog.items.is_empty() && self.catalog.request.is_some();
+            let text = if waiting {
                 "正在获取版本列表…"
             } else if !self.catalog.error.is_empty() {
                 &self.catalog.error
@@ -291,7 +292,7 @@ impl Launcher {
                 MUTED,
                 Align::Center,
             );
-            if self.catalog.request.is_some() {
+            if waiting {
                 liquid::progress(
                     ui,
                     ui.id().with("loading-versions"),
@@ -425,6 +426,7 @@ pub(super) struct Sidebar {
 enum Action {
     Select,
     Launch,
+    Stop,
     Mods,
     Settings,
     Folder,
@@ -442,6 +444,7 @@ impl Launcher {
             && !ui.ctx().wants_keyboard_input()
             && ui.is_enabled()
             && self.rename.is_none()
+            && self.export.is_none()
             && self.remove.is_none()
             && self.loader_picker.is_none()
             && self.preview.is_none()
@@ -453,11 +456,10 @@ impl Launcher {
     fn allowed(&self, item: &Instance, action: Action) -> bool {
         match action {
             Action::Launch => self.can_launch(item) || self.runs.contains_key(&item.id),
+            Action::Stop => self.runs.get(&item.id).and_then(Play::stop_label).is_some(),
             Action::Mods => !self.in_use(&item.id),
             Action::Repair => self.can_repair(item),
-            Action::Export => {
-                self.transfer.is_none() && !self.in_use(&item.id) && !self.instance_busy(item)
-            }
+            Action::Export => self.can_export(item),
             Action::Remove | Action::Rename => self.can_move_instance(item),
             _ => true,
         }
@@ -485,6 +487,12 @@ impl Launcher {
                 self.open_mods(item)
             }
             Action::Select => self.switch(Page::Library),
+            // 只有明确点击停止才会关闭游戏。双击行或按 Enter 仍然打开当前运行的日志。
+            Action::Stop => {
+                if let Some(play) = self.runs.get_mut(&item.id) {
+                    play.request_stop();
+                }
+            }
             Action::Launch if self.runs.contains_key(&item.id) => self.open_console(&item.id),
             Action::Launch => {
                 self.switch(Page::Library);
@@ -503,10 +511,12 @@ impl Launcher {
                 self.rename = Some((item.clone(), item.name.clone(), true));
             }
             Action::Repair => self.download(GameRequest::Repair(item.clone())),
-            Action::Export => self.export_mmc(item),
+            Action::Export => {
+                self.export = Some(export::Draft::new(item, &self.ctx, &self.lib.root))
+            }
             Action::Remove => {
                 self.switch(Page::Library);
-                self.remove = Some(item.clone());
+                self.remove = Some(instances::Removal::new(item.clone()));
             }
         }
         self.ctx.request_repaint();
@@ -525,7 +535,7 @@ impl Launcher {
             (Action::Folder, "folder", "打开游戏目录"),
             (Action::Rename, "edit", "重命名"),
             (Action::Repair, "repair", "校验并修复"),
-            (Action::Export, "upload", "导出 MMC 整合包"),
+            (Action::Export, "upload", "导出整合包"),
             (Action::Remove, "trash", "删除实例"),
         ] {
             if !full
@@ -539,14 +549,17 @@ impl Launcher {
             if op == Action::Remove || (full && op == Action::Rename) {
                 ui.separator();
             }
-            let (key, name) = if op == Action::Launch && self.runs.contains_key(&item.id) {
-                ("terminal", "查看运行日志")
+            // 用停止替换运行实例的启动项，仍保留下方独立的日志入口。
+            let (op, key, name) = if op == Action::Launch
+                && let Some(play) = self.runs.get(&item.id)
+            {
+                let Some(label) = play.stop_label() else {
+                    continue;
+                };
+                (Action::Stop, "stop", label)
             } else {
-                (key, name)
+                (op, key, name)
             };
-            if op == Action::Logs && self.runs.contains_key(&item.id) {
-                continue;
-            }
             let allowed = self.allowed(item, op);
             let (area, r) = ui.allocate_exact_size(
                 vec2(ui.available_width(), 31.),
@@ -557,7 +570,7 @@ impl Launcher {
                 },
             );
             let focus = allowed && (r.hovered() || r.has_focus());
-            let danger = op == Action::Remove;
+            let danger = matches!(op, Action::Remove | Action::Stop);
             row_highlight(
                 ui,
                 area,
@@ -593,9 +606,9 @@ impl Launcher {
             if op == Action::Rename {
                 line(ui, area.shrink(9.), "F2", 12., false, MUTED, Align::Max);
             }
-            // 导出包含作者的模组配置，给分享前的隐私核对留出明确提示。
+            // 右键菜单只介绍导出范围，格式和分享注意事项集中到下一步。
             let r = if allowed && op == Action::Export {
-                r.on_hover_text("导出模组、资源和配置，不含存档。分享前请检查配置中的个人信息。")
+                r.on_hover_text("自选文件和文件夹，存档与设置默认不勾选。")
             } else {
                 r
             };
@@ -990,7 +1003,7 @@ impl Launcher {
                 rect(x + 140., y + 56., 116., 39.),
                 "folderAdd",
                 "导入实例",
-                "选择整合包 ZIP 或 MMC 实例配置，也可直接拖入实例目录",
+                "选择 .zip、.mrpack 或 MMC 实例配置，也可直接拖入实例目录",
                 Tone::Glass,
             )
             .clicked()
@@ -1148,7 +1161,19 @@ impl Launcher {
                 TEXT,
             );
         }
-        // 启动中或运行中，主入口转向这个实例的实时日志，避免误启动第二个进程。
+        // 复用原启动按钮的尺寸，切换实例或启动状态时不挤压标题。按实例区分点击区域。
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .max_rect(launch)
+                .id_salt(("launch-instance", &item.id)),
+        );
+        if let Some(label) = self.runs.get(&item.id).and_then(Play::stop_label) {
+            if btn(&child, launch, "stop", label, "", Tone::Stop).clicked() {
+                self.perform(item, Action::Stop);
+            }
+            return;
+        }
+        // 启动准备、等待退出和退出后命令期间，主入口显示进度并允许查看实时日志。
         let (key, text, tip) = if let Some(play) = self.runs.get(&item.id) {
             ("terminal", play.label(), "查看实时日志")
         } else if self.lib.accounts.first().is_some_and(Account::offline) {
@@ -1156,7 +1181,6 @@ impl Launcher {
         } else {
             ("play", "启动游戏", "启动游戏  Enter")
         };
-        let mut child = ui.new_child(UiBuilder::new().max_rect(launch).id_salt("launch-instance"));
         if !self.allowed(item, Action::Launch) {
             child.disable();
         }
@@ -1196,7 +1220,7 @@ impl Launcher {
             .jvm(&item.id)
             .and_then(|j| self.lib.jvm("").map(|global| j.effective(&global)))
         {
-            Ok(options) => match options.memory.unwrap_or_default().maximum_mib {
+            Ok(options) => match options.memory.unwrap_or_default().mib {
                 0 => "自动分配".to_owned(),
                 n if n % 1024 == 0 => format!("{} GiB", n / 1024),
                 n => format!("{n} MiB"),
@@ -1219,7 +1243,7 @@ impl Launcher {
         let h = panel.height() / 3.;
         for (i, (key, title, text)) in [
             ("java", "Java", runtime),
-            ("memory", "内存上限", heap.as_str()),
+            ("memory", "内存分配", heap.as_str()),
             ("screen", "游戏窗口", screen.as_str()),
         ]
         .into_iter()

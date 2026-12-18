@@ -3,12 +3,15 @@ mod article;
 mod browser;
 mod cover;
 mod dialogs;
+mod export;
 mod home;
+mod install_cart;
 mod installed;
 mod instances;
 mod loaders;
 mod login;
 mod mods;
+mod progress;
 mod tasks;
 mod wardrobe;
 mod window;
@@ -37,6 +40,7 @@ use login::Login;
 use tasks::{Confirmation, GameRequest, Hooks, Play, Prompt, Transfer};
 // 实例侧栏和独立窗口共用相同的日志与模组管理组件，各自保留筛选和滚动位置。
 pub(crate) use installed::List as ModList;
+pub(crate) use installed::checkbox;
 pub(crate) use instances::LogView;
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug, Hash)]
@@ -82,8 +86,12 @@ pub struct Launcher {
     runs: HashMap<String, Play>,
     consoles: HashMap<String, game::Console>,
     log_view: Option<instances::LogView>,
-    remove: Option<Instance>,
+    remove: Option<instances::Removal>,
+    // 导出对话框只持有本次实例和表单草稿，确认保存位置后才会启动后台任务。
+    export: Option<export::Draft>,
     mods: Option<mods::Workspace>,
+    // 按实例和内容类型保留选择，不同下载来源共用列表。
+    carts: HashMap<(String, Kind), install_cart::Cart>,
     minimized_for_games: bool,
     // 与玩家手动最小化分开跟踪，只有启动器自己隐藏的窗口才需要在进程结束后重新显示。
     hidden_for_games: bool,
@@ -112,6 +120,12 @@ impl Launcher {
             send,
             ctx: ctx.clone(),
         };
+        // 资源加载和网络预热放在后台，测试构造窗口时不触发联网。
+        if !cfg!(test) {
+            game::catalog::warm(&lib.root, &ctx);
+            // 解压内置推荐列表并读取上次浏览时保存的公开页面，启动过程不等待磁盘或网络。
+            packs::warm_packs(&lib.root, &ctx);
+        }
         Self {
             ctx,
             lib,
@@ -134,7 +148,9 @@ impl Launcher {
             consoles: HashMap::new(),
             log_view: None,
             remove: None,
+            export: None,
             mods: None,
+            carts: HashMap::new(),
             minimized_for_games: false,
             hidden_for_games: false,
             transfer: None,
@@ -153,12 +169,12 @@ impl Launcher {
     }
 
     fn warn(&mut self, err: impl std::fmt::Display) {
-        // 取消属于正常操作，不弹出错误。每次仅展示一个可复制的诊断。
-        let detail = format!("{err:#}");
+        // 弹窗只取最外层的操作说明。完整错误链仅输出到日志，避免显示系统路径和底层诊断。
+        let detail = err.to_string();
         if detail == "任务已取消。" || self.closing {
             return;
         }
-        eprintln!("KoLauncher，{detail}");
+        eprintln!("KoLauncher，{err:#}");
         if self.warnings.back() != Some(&detail) {
             self.warnings.push_back(detail);
         }
@@ -204,7 +220,6 @@ impl Launcher {
             Page::Library => {
                 // 从模组或下载页回来时保留实例索引和筛选位置。
                 self.sidebar.reveal = true;
-                self.catalog.request = None;
             }
             Page::Vanilla => {
                 // 重新进入版本页时保留分组和缓存，搜索条件只在当前页面内生效。
@@ -217,7 +232,6 @@ impl Launcher {
             }
             Page::Mods(source) => self.load_mod_source(source),
             Page::Packs(source) => {
-                self.catalog.request = None;
                 // 每个来源首次进入时由自己的目录适配器加载。返回已浏览的页面时复用原有位置。
                 let browser = self
                     .sources
@@ -234,6 +248,16 @@ impl Launcher {
     fn fetch(&mut self) {
         let (root, mirror) = (self.lib.root.clone(), self.lib.mirror());
         self.catalog.error.clear();
+        // 第一次打开即展示已验证的本地清单。切页不再取消共享目录，刷新也不清空正在浏览的内容。
+        if self.catalog.items.is_empty() {
+            match game::local_versions(&root) {
+                Ok(items) => {
+                    self.catalog.items = items;
+                    self.catalog.cached = None;
+                }
+                Err(error) => eprintln!("无法读取本地游戏目录，{error:#}"),
+            }
+        }
         self.catalog.request = Some(Task::start(&self.ctx, "获取版本列表", move |job| {
             game::versions(&root, mirror, job)
         }));
@@ -257,11 +281,19 @@ impl Launcher {
         }
         // 弹窗持有打开时的实例副本。同名目录被重新放入时也必须重新确认操作。
         let stale = |item: &Instance| self.lib.instance(&item.id) != Some(item);
-        if self.remove.as_ref().is_some_and(stale) {
+        if self
+            .remove
+            .as_ref()
+            .is_some_and(|request| stale(&request.item))
+        {
             self.remove = None;
         }
         if self.rename.as_ref().is_some_and(|(item, ..)| stale(item)) {
             self.rename = None;
+        }
+        // 实例已被移走或替换时，不允许用之前填写的信息导出同名的新实例。
+        if self.export.as_ref().is_some_and(|draft| stale(&draft.item)) {
+            self.export = None;
         }
         if self
             .preview
@@ -271,6 +303,9 @@ impl Launcher {
         {
             self.preview = None;
         }
+        // 被移除的实例释放选择和版本快照。同名目录的身份在下一次绘制前由列表复核。
+        self.carts
+            .retain(|(id, _), _| self.lib.instance(id).is_some());
         // 实例消失后，日志窗口也不能继续显示它的名称或旧输出。游戏进程仍由原任务管理。
         self.consoles
             .retain(|id, _| self.lib.instance(id).is_some());
@@ -291,9 +326,21 @@ impl Launcher {
         self.report(result);
     }
 
+    /// 普通安装优先使用底栏。多个实例同时首启时优先显示当前实例，其余实例按标识保持稳定顺序。
+    fn preparing_game(&self) -> Option<(&Job, &str)> {
+        self.runs
+            .iter()
+            .filter_map(|(id, play)| {
+                play.preparing()
+                    .map(|job| (id, job, play.item.name.as_str()))
+            })
+            .min_by_key(|(id, _, _)| (*id != &self.current, *id))
+            .map(|(_, job, name)| (job, name))
+    }
+
     /// 侧栏保持打开时仍须看得到主窗口的单一任务进度和取消入口。
     pub(crate) fn has_status_bar(&self) -> bool {
-        self.transfer.is_some() || self.notice.is_some()
+        self.transfer.is_some() || self.notice.is_some() || self.preparing_game().is_some()
     }
 
     /// 侧栏导入本地 JAR 后，同步更新已打开的独立模组管理页，保留原有搜索和筛选。
@@ -352,6 +399,11 @@ impl Launcher {
                     &item.id,
                     crate::settings::Page::Java,
                 );
+                self.report(result);
+            }
+            Command::Media(batch) => {
+                // 窗口提交选择后交给主任务队列，关闭设置不会打断正在进行的文件替换。
+                let result = self.change_media(item, batch);
                 self.report(result);
             }
             Command::DownloadMods => {

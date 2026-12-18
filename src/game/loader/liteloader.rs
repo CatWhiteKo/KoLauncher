@@ -2,7 +2,10 @@
 //! 不根据实例提供的仓库、启动参数或可变的最新构建地址下载代码。
 
 use super::{checked_path, dependency, download};
-use crate::{io, job::Job};
+use crate::{
+    io,
+    job::{FileAction, Job},
+};
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
@@ -164,6 +167,10 @@ pub(crate) fn libraries(
                 jar.coordinate
             );
             missing.push((jar, relative));
+        } else if prepare {
+            // 只有准备实例时需要记录复用，启动前的普通校验无需登记。
+            job.track_file(&relative, jar.size, FileAction::Reuse)
+                .finish();
         }
         paths.push(path);
     }
@@ -178,7 +185,15 @@ pub(crate) fn libraries(
         job.progress("下载 LiteLoader 依赖", 0, total);
         for (index, (jar, relative)) in missing.into_iter().enumerate() {
             job.check()?;
-            let bytes = download::loader(&client, jar.url, jar.size).await?;
+            // 使用固定清单中的长度显示进度，校验并写入成功后才从活动列表移走。
+            let progress = job.track_file(&relative, jar.size, FileAction::Download);
+            let bytes = download::loader_file(
+                &client,
+                jar.url,
+                jar.size,
+                job.tracks_install().then_some(&progress),
+            )
+            .await?;
             ensure!(
                 jar.verified(&bytes),
                 "LiteLoader 依赖 {} 校验失败。",
@@ -188,6 +203,7 @@ pub(crate) fn libraries(
             job.check()?;
             let path = checked_path(root, &format!("loader-libraries/{relative}"), false)?;
             io::write_atomic(&path, &bytes)?;
+            progress.finish();
             job.progress("下载 LiteLoader 依赖", index + 1, total);
         }
         Ok(())

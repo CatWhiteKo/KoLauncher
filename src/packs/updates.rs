@@ -529,14 +529,15 @@ pub fn update_all(
     root: &Path,
     target: &Target,
     items: &[Item],
-    vanilla: &Value,
+    vanilla: Option<&Value>,
     options: &super::Options,
     prompt: &dyn Fn(super::Manual),
     job: &Job,
 ) -> Result<Summary> {
     job.check()?;
     ensure!(
-        supported_loader(&target.loader) && vanilla["id"] == target.mc,
+        supported_loader(&target.loader)
+            && vanilla.is_none_or(|metadata| metadata["id"] == target.mc),
         "请为目标实例安装匹配的模组加载器后再更新。"
     );
     // 先验证整个实例的组件。各文件仍由原有单项事务在下载前、提交前分别复查身份和摘要。
@@ -555,7 +556,6 @@ pub fn update_all(
                 root,
                 &candidate.project,
                 &candidate.release,
-                None,
                 Some(target),
                 &target.loader,
                 options,

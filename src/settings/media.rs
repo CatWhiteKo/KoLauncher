@@ -1,6 +1,7 @@
 //! 实例媒体管理。资源包、光影包和截图分别保留筛选状态，不共享文件选择器或图片任务。
 mod config;
 mod files;
+mod selection;
 use self::{
     config::{Config, Format},
     files::{Entry, Inventory, dir, ensure_dir},
@@ -58,6 +59,65 @@ impl Kind {
     }
 }
 
+/// 从已安装页交给主窗口的只读快照。提交后切换页面、排序或刷新都不会改变操作范围。
+pub(crate) struct MediaBatch {
+    kind: Kind,
+    updating: bool,
+    rows: Vec<Entry>,
+}
+
+impl MediaBatch {
+    pub(crate) fn kind(&self) -> crate::packs::Kind {
+        match self.kind {
+            Kind::Pack(_) => crate::packs::Kind::Resource,
+            Kind::Shaders => crate::packs::Kind::Shader,
+            Kind::Photo => unreachable!("截图不参与包管理任务"),
+        }
+    }
+
+    pub(crate) fn updating(&self) -> bool {
+        self.updating
+    }
+
+    pub(crate) fn folder(&self) -> &'static str {
+        self.kind.folder()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(crate) fn name(&self, index: usize) -> &str {
+        &self.rows[index].name
+    }
+
+    /// 后台逐项重新校验。窗口里的启用状态仅供预览，实际回收必须重新读取所有引擎。
+    pub(crate) fn check(&self, index: usize, item: &Instance) -> Result<PathBuf> {
+        let entry = self.rows.get(index).context("未找到所选的包。")?;
+        let _guard = item.cover_guard()?;
+        if self.updating {
+            ensure!(entry.can_update(), "只能更新有效的 ZIP 压缩包。");
+        } else {
+            // 先检查游戏目录，避免沿外部替换的链接读取配置；读取后再次比对文件快照。
+            ensure!(dir(&item.game_dir())?, "游戏目录已变化，请重新扫描。");
+            let configs = config::configs(&item.game_dir(), self.kind)
+                .context("无法确认启用状态，请检查游戏配置。")?;
+            ensure!(!entry.in_use(&configs), "此包仍在使用，请先停用。");
+        }
+        entry.check(item, self.kind)
+    }
+}
+
+impl Entry {
+    fn can_update(&self) -> bool {
+        !self.stamp.folder && !self.error && self.name.to_ascii_lowercase().ends_with(".zip")
+    }
+
+    fn in_use(&self, configs: &[Config]) -> bool {
+        configs.iter().any(|cfg| cfg.rank(&self.name).is_some())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Media {
     formats: Option<Format>,
@@ -77,6 +137,7 @@ impl Media {
         };
         panel.decode = None;
         panel.preview = None;
+        panel.selection = Default::default();
         panel.thumbnails.clear();
     }
 
@@ -103,7 +164,7 @@ impl Media {
         area: Rect,
         item: &Instance,
         busy: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<MediaBatch>> {
         let format = *self.formats.get_or_insert_with(|| Format::resources(item));
         self.packs.show(ui, area, item, busy, Kind::Pack(format))
     }
@@ -113,7 +174,7 @@ impl Media {
         area: Rect,
         item: &Instance,
         busy: bool,
-    ) -> Result<()> {
+    ) -> Result<Option<MediaBatch>> {
         self.shaders.show(ui, area, item, busy, Kind::Shaders)
     }
     pub(super) fn screenshots(
@@ -123,7 +184,8 @@ impl Media {
         item: &Instance,
         busy: bool,
     ) -> Result<()> {
-        self.photos.show(ui, area, item, busy, Kind::Photo)
+        self.photos.show(ui, area, item, busy, Kind::Photo)?;
+        Ok(())
     }
 }
 
@@ -149,6 +211,8 @@ struct Panel {
     decode: Option<Task<(usize, Option<ColorImage>)>>,
     preview: Option<Preview>,
     confirm: Option<Entry>,
+    // 选择索引仅对应当前扫描快照，更新列表时连同待确认的删除清单一起失效。
+    selection: selection::Selection,
     engine: usize,
     error: Option<String>,
     was_busy: bool,
@@ -161,6 +225,7 @@ impl Panel {
         self.decode = None;
         self.preview = None;
         self.confirm = None;
+        self.selection = Default::default();
         self.thumbnails.clear();
         self.inventory = None;
         let item = item.clone();
@@ -183,12 +248,18 @@ impl Panel {
             self.inventory = Some(data);
         }
         if let Some(result) = Task::take(&mut self.picker)
-            && let Some(staged) = result?
+            && let Some(staged) = result.context("无法准备导入，请检查实例目录后重试。")?
         {
             ensure!(!busy, "实例使用中，已取消导入。");
-            staged.publish(item, kind)?;
-            self.query.clear();
-            self.reload(ui, item, kind);
+            let (added, problem) = staged
+                .publish(item, kind)
+                .context("无法导入，请检查实例目录和写入权限。")?;
+            // 成功的文件一次刷新即可。刷新会清空提示，因此在刷新后再显示本批失败摘要。
+            if added > 0 {
+                self.query.clear();
+                self.reload(ui, item, kind);
+            }
+            self.error = problem;
         }
         if let Some(result) = Task::take(&mut self.export) {
             result?;
@@ -216,11 +287,11 @@ impl Panel {
         item: &Instance,
         busy: bool,
         kind: Kind,
-    ) -> Result<()> {
+    ) -> Result<Option<MediaBatch>> {
         let ui = &mut widgets::pane(ui, area, ("instance-media", kind.folder()));
         if let Err(error) = self.poll(ui, item, busy, kind) {
             eprintln!("处理实例媒体文件失败，{error:#}");
-            self.error = Some(format!("{error:#}"));
+            self.error = Some(error.to_string());
         }
         // 临时移出清单，绘制中不锁定任务状态。刷新的结果下一帧才替换现有索引。
         let inventory = self.inventory.take();
@@ -239,7 +310,7 @@ impl Panel {
         busy: bool,
         kind: Kind,
         data: Option<&Inventory>,
-    ) -> Result<()> {
+    ) -> Result<Option<MediaBatch>> {
         let top = rect(area.left(), area.top() + 7., area.width(), 35.);
         let mut body =
             Rect::from_min_max(pos2(area.left(), top.bottom() + 9.), area.right_bottom());
@@ -269,6 +340,10 @@ impl Panel {
             body.min.y += 32.;
         }
         if let Some(data) = data {
+            // 先接收本帧搜索输入，批量操作不能误用刚被筛选隐藏的行。
+            if self.preview.is_none() {
+                self.toolbar(ui, top, item, busy, kind, Some(data))?;
+            }
             let needle = self.query.trim().to_lowercase();
             let mut indices: Vec<usize> = data
                 .rows
@@ -286,8 +361,10 @@ impl Panel {
             {
                 self.viewer(ui, top, body, item, data, &indices, pos, busy)?;
             } else {
-                self.toolbar(ui, top, item, busy, kind, Some(data))?;
                 if self.scan.is_none() {
+                    if kind != Kind::Photo && !data.rows.is_empty() {
+                        return self.packs(ui, body, item, kind, busy, data, &mut indices);
+                    }
                     if indices.is_empty() {
                         let message = if data.rows.is_empty() {
                             format!("还没有{}", kind.title())
@@ -295,10 +372,8 @@ impl Panel {
                             "没有匹配的文件".to_owned()
                         };
                         placeholder(ui, body, kind.icon(), &message);
-                    } else if kind == Kind::Photo {
-                        self.gallery(ui, body, item, data, &indices)?;
                     } else {
-                        self.packs(ui, body, item, kind, busy, data, &mut indices)?;
+                        self.gallery(ui, body, item, data, &indices)?;
                     }
                 }
             }
@@ -308,7 +383,8 @@ impl Panel {
                 ui.put(centered(body.center(), 28.), Spinner::new().color(MINT));
             }
         }
-        self.confirmation(ui, item, busy, kind)
+        self.confirmation(ui, item, busy, kind)?;
+        Ok(None)
     }
 
     fn toolbar(
@@ -361,7 +437,7 @@ impl Panel {
                 ui,
                 centered(pos2(x, y), 34.),
                 "add",
-                &format!("从 ZIP 导入{title}"),
+                &format!("从 ZIP 导入{title}，可多选"),
                 Tone::Plain,
                 !busy,
             ) {
@@ -484,16 +560,27 @@ impl Panel {
     fn packs(
         &mut self,
         ui: &mut Ui,
-        body: Rect,
+        mut body: Rect,
         item: &Instance,
         kind: Kind,
         busy: bool,
         data: &Inventory,
         ids: &mut [usize],
-    ) -> Result<()> {
+    ) -> Result<Option<MediaBatch>> {
         let config = data.config.get(self.engine);
         if let Some(c) = config {
             ids.sort_by_key(|&i| c.rank(&data.rows[i].name).unwrap_or(usize::MAX));
+        }
+        // 表头和列表共用排序后的可见索引，未选时「全部更新」始终覆盖整个实例。
+        let bar = rect(body.left(), body.top(), body.width(), 36.);
+        let busy = busy || self.picker.is_some();
+        if let Some(batch) = self.selection.toolbar(ui, bar, ids, kind, data, busy) {
+            return Ok(Some(batch));
+        }
+        body.min.y += 40.;
+        if ids.is_empty() {
+            placeholder(ui, body, kind.icon(), "没有匹配的文件");
+            return Ok(self.selection.confirmation(ui, busy));
         }
         let enabled = ids
             .iter()
@@ -515,8 +602,10 @@ impl Panel {
                     let row = widgets::slot(ui, 61.).shrink2(vec2(0., 2.));
                     let y = row.center().y;
                     let writable = !busy && config.is_some() && (!entry.error || active);
-                    // 开关及名称共享一个区域，排序、导出和回收按钮不会触发启停。
-                    let label = rect(row.left(), row.top(), row.width() - 167., row.height());
+                    // 复选框、图标和名称用于选择。开关单独响应启停，批量勾选不会改动配置。
+                    let label = rect(row.left(), row.top(), row.width() - 215., row.height());
+                    self.selection.row(ui, label, ids, p, entry);
+                    let switch = rect(label.right(), row.top(), 48., row.height());
                     let tip = if busy {
                         "请先退出游戏"
                     } else if entry.error {
@@ -528,32 +617,22 @@ impl Panel {
                     } else {
                         "启用"
                     };
-                    // 提示区同时显示完整名称和点击行为，长文件名无需撑开列宽。
                     let detail = format!("{}   ·   {}", entry.size(), entry.note);
-                    let hint = if entry.error {
-                        format!("{}\n{detail}", entry.name)
-                    } else {
-                        format!("{}\n{detail}\n{tip}", entry.name)
-                    };
                     let response = if writable {
-                        hit(ui, label, ("pack", i), &hint)
+                        hit(ui, switch, ("pack", i), tip)
                     } else {
-                        ui.interact(label, ui.id().with(("pack", i)), Sense::hover())
-                            .on_hover_text(hint)
+                        ui.interact(switch, ui.id().with(("pack", i)), Sense::hover())
+                            .on_hover_text(tip)
                     };
-                    if active {
-                        ui.painter().rect_filled(row, 8, design::SELECTED);
-                    }
-                    design::row_highlight(ui, row, response.hovered(), HOVER);
                     self.thumbnail(
                         ui,
                         item,
                         kind,
                         i,
                         entry,
-                        centered(pos2(row.left() + 29., y), 40.),
+                        centered(pos2(row.left() + 61., y), 40.),
                     );
-                    let info = rect(row.left() + 60., y - 21., label.width() - 116., 22.);
+                    let info = rect(row.left() + 92., y - 21., label.width() - 101., 22.);
                     line(
                         ui,
                         info,
@@ -574,7 +653,7 @@ impl Panel {
                     );
                     design::paint_switch(
                         ui,
-                        Rect::from_center_size(pos2(label.right() - 24., y), vec2(33., 18.)),
+                        Rect::from_center_size(switch.center(), vec2(33., 18.)),
                         active,
                         writable,
                     );
@@ -610,17 +689,19 @@ impl Panel {
                     } else if tool(78., "download", "另存压缩包", self.export.is_none()) {
                         self.save_as(ui, item, kind, entry);
                     }
+                    // 其他光影加载器也可能引用这一项，不能仅凭当前开关判断是否可删除。
+                    let in_use = entry.in_use(&data.config);
                     if tool(
                         32.,
                         "trash",
-                        if active {
-                            "请先停用"
+                        if in_use {
+                            "请先在对应配置中停用"
                         } else {
                             "移到回收站"
                         },
-                        !busy && !active && data.problem.is_none(),
+                        !busy && !in_use && data.problem.is_none(),
                     ) {
-                        self.confirm = Some(entry.clone());
+                        self.selection.remove(kind, vec![entry.clone()], 1);
                     }
                 }
             });
@@ -634,7 +715,7 @@ impl Panel {
                 self.reload(ui, item, kind);
             }
         }
-        Ok(())
+        Ok(self.selection.confirmation(ui, busy))
     }
 
     fn gallery(
@@ -944,7 +1025,7 @@ impl Panel {
                 !configs.iter().any(|c| c.rank(&row.name).is_some()),
                 "请先在对应配置中停用该包。"
             );
-            trash::delete(path).context("无法将该项目移到系统回收站。")?;
+            io::recycle(&path)?;
             self.reload(ui, item, kind);
         } else if cancel || modal.should_close() {
             self.confirm = None;
@@ -960,4 +1041,51 @@ fn placeholder(ui: &Ui, body: Rect, icon: &str, text: &str) {
     line(ui, caption, text, 14., false, MUTED, Align::Center);
     ui.interact(caption, ui.id().with("empty"), Sense::hover())
         .on_hover_text(text);
+}
+
+#[cfg(test)]
+#[test]
+fn media_batch_rechecks_activation_before_recycle() -> Result<()> {
+    // 只验证回收前的检查，不调用系统回收站。模拟确认窗打开期间外部切换正在使用的包。
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("instances/media");
+    let game = path.join(".minecraft");
+    fs::create_dir_all(&game)?;
+    io::write_json(
+        &path.join("version.json"),
+        &serde_json::json!({"id":"1.21.1"}),
+    )?;
+    crate::library::stage_instance(&path, "media", "1.21.1")?;
+    let lib = crate::library::Library::open(temp.path().to_owned())?;
+    let item = &lib.instances[0];
+    for (kind, format) in [
+        (Kind::Pack(Format::Prefix), Format::Prefix),
+        (Kind::Shaders, Format::Iris),
+    ] {
+        let dir = game.join(kind.folder());
+        fs::create_dir_all(&dir)?;
+        let file = dir.join("chosen.zip");
+        fs::write(&file, b"test")?;
+        let job = Job::new(&Context::default(), "测试回收检查");
+        let rows = files::scan(item, kind, &job)?.rows;
+        let batch = MediaBatch {
+            kind,
+            updating: false,
+            rows,
+        };
+        assert!(batch.check(0, item).is_ok());
+        if kind == Kind::Shaders {
+            fs::create_dir_all(game.join("config"))?;
+            fs::write(game.join("config/iris.properties"), "enableShaders=true")?;
+        }
+        let configs = config::configs(&game, kind)?;
+        configs
+            .iter()
+            .find(|c| c.format == format)
+            .unwrap()
+            .change(item, "chosen.zip", None)?;
+        assert!(batch.check(0, item).is_err());
+        assert!(file.exists());
+    }
+    Ok(())
 }

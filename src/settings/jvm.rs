@@ -3,8 +3,8 @@
 use super::{Dialog, widgets};
 use crate::{
     design::{
-        AMBER, BG, DIVIDER, ERROR, MINT, MUTED, OUTLINE, PANEL, SURFACE, TEXT, Tone, btn, centered,
-        face, glyph, line, liquid, rect,
+        AMBER, BG, DIVIDER, ERROR, MINT, MUTED, OUTLINE, PANEL, TEXT, Tone, btn, centered, face,
+        glyph, line, liquid, rect,
     },
     java::{self, Jvm, Memory},
     library::Library,
@@ -14,8 +14,8 @@ use egui::*;
 use std::time::{Duration, Instant};
 
 pub(super) struct Draft {
-    initial: String,
-    maximum: String,
+    // 滑块和精确输入共用这一个草稿，留空即为自动分配。
+    allocation: String,
     arguments: String,
     argument_error: String,
     physical: u32,
@@ -35,8 +35,7 @@ impl Draft {
         let arguments = effective.arguments.clone().unwrap_or_default();
         let argument_error = argument_error(&arguments);
         Self {
-            initial: amount(memory.initial_mib),
-            maximum: amount(memory.maximum_mib),
+            allocation: amount(memory.mib),
             arguments,
             argument_error,
             physical: java::physical_mib(),
@@ -46,8 +45,7 @@ impl Draft {
     }
 
     fn set_memory(&mut self, memory: Memory) {
-        self.initial = amount(memory.initial_mib);
-        self.maximum = amount(memory.maximum_mib);
+        self.allocation = amount(memory.mib);
     }
 
     fn set_arguments(&mut self, text: &str) {
@@ -58,21 +56,19 @@ impl Draft {
     }
 
     fn memory(&self) -> Result<Memory> {
-        let read = |text: &str| -> Result<u32> {
-            if text.is_empty() {
-                return Ok(0);
-            }
-            ensure!(
-                text.bytes().all(|b| b.is_ascii_digit()),
-                "内存必须是非负整数，留空即可自动分配。"
-            );
-            text.parse::<u32>()
-                .map_err(|_| anyhow::anyhow!("内存数值超出支持范围。"))
-        };
-        let memory = Memory {
-            initial_mib: read(&self.initial)?,
-            maximum_mib: read(&self.maximum)?,
-        };
+        // 允许输入过程中出现临时无效文本，只有合法的 MiB 数值才能进入保存快照。
+        if self.allocation.is_empty() {
+            return Ok(Memory::default());
+        }
+        ensure!(
+            self.allocation.bytes().all(|b| b.is_ascii_digit()),
+            "内存必须是非负整数，留空即可自动分配。"
+        );
+        let mib = self
+            .allocation
+            .parse::<u32>()
+            .context("内存数值超出支持范围。")?;
+        let memory = Memory { mib };
         memory.validate()?;
         Ok(memory)
     }
@@ -115,14 +111,7 @@ fn amount(value: u32) -> String {
 }
 
 /// 先为继承状态预留宽度。按钮显示当前状态，悬浮说明提供点击后的行为。
-fn heading(
-    ui: &mut Ui,
-    symbol: &str,
-    title: &str,
-    detail: &str,
-    global: bool,
-    follows: bool,
-) -> bool {
+fn heading(ui: &mut Ui, symbol: &str, title: &str, global: bool, follows: bool) -> bool {
     let row = widgets::slot(ui, 34.0);
     glyph(
         ui,
@@ -139,7 +128,7 @@ fn heading(
         118.0
     };
     let x = row.left() + 33.0;
-    let title_width = line(
+    line(
         ui,
         rect(x, row.top(), row.right() - x - mode_width - 9.0, 34.0),
         title,
@@ -148,23 +137,6 @@ fn heading(
         TEXT,
         Align::Min,
     );
-    let detail_x = x + title_width + 13.0;
-    if row.right() - detail_x - mode_width >= 128.0 {
-        line(
-            ui,
-            rect(
-                detail_x,
-                row.top(),
-                row.right() - detail_x - mode_width - 8.0,
-                34.0,
-            ),
-            detail,
-            13.0,
-            false,
-            MUTED,
-            Align::Min,
-        );
-    }
     if global {
         return false;
     }
@@ -195,31 +167,15 @@ fn heading(
     .clicked()
 }
 
-/// 数值编辑与单位分开。右侧始终为单位保留空间，超长数值只能在输入框内滚动。
+/// 只在编辑或显示具体容量时为单位留出空间，超长数值在输入框内滚动。
 fn amount_field(
     ui: &mut Ui,
-    area: Rect,
+    field: Rect,
     value: &mut String,
-    name: &str,
-    flag: &str,
-    color: Color32,
     follows: bool,
+    has_track: bool,
 ) -> Response {
-    let x = area.left();
-    let top = area.top();
-    ui.painter()
-        .rect_filled(rect(x, top + 7.0, 9.0, 9.0), 2, color);
-    line(
-        ui,
-        rect(x + 16.0, top, area.width() - 16.0, 23.0),
-        name,
-        14.0,
-        true,
-        TEXT,
-        Align::Min,
-    );
-    let field = rect(x, area.bottom() - 38.0, area.width(), 38.0);
-    let id = ui.id().with(flag);
+    let id = ui.id().with("heap-amount");
     let focused = ui.memory(|memory| memory.has_focus(id));
     // 输入焦点只改变描边颜色，避免文字输入时布局移动。
     let focus = liquid::ease(ui.ctx(), id.with("focus"), focused && !follows);
@@ -231,12 +187,16 @@ fn amount_field(
         Stroke::new(1.0_f32, edge),
         StrokeKind::Inside,
     );
-    let unit = rect(field.right() - 48.0, field.top(), 35.0, field.height());
-    line(ui, unit, "MiB", 13.0, false, MUTED, Align::Max);
+    // 自动档下没有固定的数值，单位只在填写容量时出现，避免显示成“自动 MiB”。
+    let show_unit = !value.is_empty() || focused;
+    if show_unit {
+        let unit = rect(field.right() - 48.0, field.top(), 35.0, field.height());
+        line(ui, unit, "MiB", 13.0, false, MUTED, Align::Max);
+    }
     let edit = rect(
-        x + 13.0,
+        field.left() + 13.0,
         field.top() + 3.0,
-        field.width() - 64.0,
+        field.width() - if show_unit { 64.0 } else { 26.0 },
         field.height() - 6.0,
     );
     let response = ui.place(
@@ -250,10 +210,16 @@ fn amount_field(
             .margin(Margin::ZERO)
             .vertical_align(Align::Center)
             .desired_width(edit.width())
-            .hint_text("自动"),
+            .hint_text(if focused {
+                ""
+            } else if has_track && !follows {
+                "输入 MiB"
+            } else {
+                "自动"
+            }),
     );
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, !follows, name));
-    let response = response.on_hover_text(format!("{flag}，留空由 JVM 自动分配"));
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, !follows, "内存分配"));
+    let response = response.on_hover_text("留空由 JVM 自动分配");
     if !follows
         && response.lost_focus()
         && value.bytes().all(|b| b.is_ascii_digit())
@@ -264,29 +230,271 @@ fn amount_field(
     response
 }
 
-/// 刻度显示用户指定的边界占物理内存的比例，初始和最大值共享同一横轴，超量时封顶并另行告警。
-fn scale(ui: &mut Ui, capacity: u32, memory: Memory) {
-    if capacity == 0 {
-        return;
+const STEP_MIB: u32 = 256;
+
+/// 前两段等宽等量，后续每段容量翻倍。让常用的几个 GiB 在大内存机器上也有足够拖动空间。
+struct HeapScale {
+    stops: Vec<u32>,
+    left: f32,
+    span: f32,
+}
+
+impl HeapScale {
+    fn new(area: Rect, capacity: u32) -> Self {
+        // 自动档只表示交由 JVM 决定。末端取本机实际容量，不把硬件保留的内存算进去。
+        let mut stops = vec![0];
+        let mut mark = if capacity <= 8192 { 1024_u32 } else { 2048_u32 };
+        // 容量仅略高于某个整档时，合并最后两格，避免把极短区间放大成整段。
+        while mark + mark / 4 < capacity {
+            stops.push(mark);
+            mark *= 2;
+        }
+        stops.push(capacity);
+        // 端点各留半个标签的空间。每个区间内部仍然按 MiB 等比例细分。
+        let left = area.left() + 20.0;
+        let span = (area.right() - 36.0 - left) / (stops.len() - 1) as f32;
+        Self { stops, left, span }
     }
-    let row = widgets::slot(ui, 10.0);
-    ui.painter().rect_filled(row, 1, OUTLINE);
-    // 两个堆边界各自记录进度，清空输入也传入零值，让指示条回到起点。
-    for (key, amount, color) in [
-        ("maximum", memory.maximum_mib, AMBER),
-        ("initial", memory.initial_mib, MINT),
-    ] {
-        let ratio = (amount as f32 / capacity as f32).min(1.0);
-        liquid::progress(ui, ui.id().with(("heap", key)), row, Some(ratio), color);
+
+    /// 手填值可以不是整档，只限制手柄的显示位置，不改变输入框内容。
+    fn x(&self, mib: u32) -> f32 {
+        let i = self
+            .stops
+            .partition_point(|&stop| stop < mib)
+            .clamp(1, self.stops.len() - 1);
+        let (a, b) = (self.stops[i - 1], self.stops[i]);
+        let fraction = (mib.min(b) - a) as f32 / (b - a) as f32;
+        self.left + (i as f32 - 1.0 + fraction) * self.span
     }
-    let count = (row.width() / 19.0).floor().max(1.0) as usize;
-    for i in 1..count {
-        let x = row.left() + row.width() * i as f32 / count as f32;
-        ui.painter()
-            .rect_filled(rect(x - 1.0, row.top(), 2.0, row.height()), 0, SURFACE);
+
+    /// 指针、刻度和手柄共用同一套坐标。端点保留吸附区，不要求精确点中一个像素。
+    fn value(&self, x: f32) -> u32 {
+        let last = self.stops.len() - 1;
+        let position = ((x - self.left) / self.span).clamp(0.0, last as f32);
+        let nearest = position.round() as usize;
+        if (position - nearest as f32).abs() * self.span <= 4.0_f32.min(self.span * 0.15) {
+            return self.stops[nearest];
+        }
+        let i = position.floor() as usize;
+        let (a, b) = (self.stops[i], self.stops[i + 1]);
+        let mib = a as f32 + position.fract() * (b - a) as f32;
+        ((mib / STEP_MIB as f32).round() as u32 * STEP_MIB).min(b)
     }
-    ui.interact(row, ui.id().with("jvm-scale"), Sense::hover())
-        .on_hover_text("指定堆大小占本机物理内存的比例");
+}
+
+/// 把容量刻度直接画在轨道下方。窄窗口按间距隐藏部分文字，始终保留自动档和物理容量。
+fn memory_slider(ui: &mut Ui, area: Rect, draft: &mut Draft, follows: bool) -> Response {
+    let capacity = draft.physical.min(i32::MAX as u32);
+    let scale = HeapScale::new(area, capacity);
+    let mid = area.top() + 16.0;
+    let mut rail = widgets::pane(ui, area, "heap-rail");
+    if follows {
+        rail.disable();
+    }
+    let id = rail.id().with("allocation");
+    let mut response = rail.interact(area, id, Sense::drag());
+    let mut value = draft.allocation.parse::<u32>().unwrap_or(0);
+    let mut next = None;
+    let last = scale.stops.len() - 1;
+    let stride = (64.0 / scale.span).ceil().max(1.0) as usize;
+    let labeled =
+        |i: usize| i == 0 || i == last || (i.is_multiple_of(stride) && last - i >= stride);
+    // 标签和轨道都支持点选。点文字直接选中标示值，不会因点在文字边缘偏出几档。
+    let label_at = |p: Pos2| {
+        if p.y < mid + 11.0 || p.y > area.bottom() {
+            return None;
+        }
+        // 只命中实际可见的标签，窄屏中隐藏的刻度不会截走两侧文字的点击。
+        (0..=last).find(|&i| labeled(i) && (p.x - scale.x(scale.stops[i])).abs() <= 30.0)
+    };
+    if response.enabled()
+        && let Some(pointer) = response.interact_pointer_pos()
+    {
+        // 记录按下时手柄与指针的偏移。轻点手柄不会舍入手填值，拖动到原位可恢复原值。
+        if response.drag_started() {
+            response.request_focus();
+            let offset = pointer.x - scale.x(value);
+            let grab = (offset.abs() <= 10.0 && (pointer.y - mid).abs() <= 11.0)
+                .then_some((offset, value));
+            rail.data_mut(|data| data.insert_temp(id, grab));
+        }
+        let grab = rail
+            .data(|data| data.get_temp::<Option<(f32, u32)>>(id))
+            .flatten();
+        if let Some((offset, original)) = grab {
+            if let Some(delta) = response.total_drag_delta() {
+                next = Some(if delta.x.abs() < 0.5 {
+                    original
+                } else {
+                    scale.value(pointer.x - offset)
+                });
+            }
+        } else {
+            next =
+                Some(label_at(pointer).map_or_else(|| scale.value(pointer.x), |i| scale.stops[i]));
+        }
+    }
+    // 键盘保持按 256 MiB 微调，高容量段也能逐档选择。Home 回自动，End 到物理容量。
+    if response.enabled() && response.has_focus() {
+        rail.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                id,
+                EventFilter {
+                    horizontal_arrows: true,
+                    ..Default::default()
+                },
+            )
+        });
+        rail.input(|input| {
+            let delta = input.num_presses(Key::ArrowRight) as i32
+                - input.num_presses(Key::ArrowLeft) as i32;
+            if input.key_pressed(Key::Home) {
+                next = Some(0);
+            } else if input.key_pressed(Key::End) {
+                next = Some(capacity);
+            } else if delta != 0 {
+                next = Some(
+                    value
+                        .saturating_add_signed(delta * STEP_MIB as i32)
+                        .min(capacity),
+                );
+            }
+        });
+    }
+    if let Some(mib) = next
+        && (mib != value || draft.memory().is_err())
+    {
+        value = mib;
+        draft.allocation = amount(mib);
+        response.mark_changed();
+        ui.ctx().request_repaint();
+    }
+    response.widget_info(|| WidgetInfo::slider(response.enabled(), value as f64, "内存分配"));
+
+    // 一条连续的容量轴，自动档为空轨。达到物理容量时手柄与下方的预警使用同一种颜色。
+    let painter = rail.painter();
+    let x = scale.x(value);
+    let right = scale.x(capacity);
+    let accent = if value >= capacity { AMBER } else { MINT };
+    painter.rect_filled(
+        rect(scale.left, mid - 3.0, right - scale.left, 6.0),
+        3,
+        OUTLINE,
+    );
+    if x > scale.left {
+        painter.rect_filled(rect(scale.left, mid - 3.0, x - scale.left, 6.0), 3, accent);
+    }
+    // 大刻度标记容量分段，细刻度只在有足够间距时出现，避免高容量段挤成一条线。
+    let hover = response.hover_pos().and_then(label_at);
+    for (i, &mib) in scale.stops.iter().enumerate() {
+        let tick = scale.x(mib);
+        if i > 0 {
+            let start = scale.stops[i - 1];
+            let mut step = STEP_MIB;
+            while (mib - start) as f32 / step as f32 * 8.0 > scale.span {
+                step *= 2;
+            }
+            for minor in (start + step..mib).step_by(step as usize) {
+                let px = scale.x(minor);
+                if tick - px >= 6.0 {
+                    painter.rect_filled(rect(px - 0.5, mid - 2.0, 1.0, 4.0), 0, BG);
+                }
+            }
+        }
+        let color = if hover == Some(i) || mib == value {
+            accent
+        } else {
+            MUTED
+        };
+        painter.rect_filled(
+            rect(tick - 1.0, mid - 5.0, 2.0, 10.0),
+            1,
+            if mib <= value { accent } else { MUTED },
+        );
+        if labeled(i) {
+            let label = if i == 0 {
+                "自动".to_owned()
+            } else if mib.is_multiple_of(1024) {
+                format!("{} GiB", mib / 1024)
+            } else {
+                format!("{:.1} GiB", mib as f32 / 1024.0)
+            };
+            line(
+                &rail,
+                rect(tick - 36.0, mid + 10.0, 72.0, 21.0),
+                &label,
+                13.0,
+                false,
+                color,
+                Align::Center,
+            );
+        }
+    }
+    // 只有一个手柄。仅改变悬停和焦点的视觉反馈，拖动时直接跟随当前刻度。
+    let center = pos2(x, mid);
+    let active = response.has_focus() || response.dragged() || response.hovered();
+    let emphasis = liquid::ease(ui.ctx(), id.with("active"), active);
+    painter.circle(center, 8.0 + emphasis, accent, Stroke::new(2.0_f32, BG));
+    painter.circle_filled(center, 3.0, BG);
+    if response.has_focus() {
+        painter.circle_stroke(center, 12.0, Stroke::new(1.0_f32, accent));
+    }
+    let cursor = if hover.is_some() {
+        CursorIcon::PointingHand
+    } else {
+        CursorIcon::ResizeHorizontal
+    };
+    // 物理容量只在最右刻度显示，悬停时再提示它的含义和精确的 MiB 数。
+    if hover == Some(last) {
+        response = response
+            .on_hover_text_at_pointer(format!("本机物理内存 {capacity} MiB，请为系统预留空间"));
+    } else if hover == Some(0) {
+        response = response.on_hover_text_at_pointer("由 JVM 自动分配内存");
+    }
+    response
+        .on_hover_and_drag_cursor(cursor)
+        .on_disabled_hover_text("切换为独立设置后可调整内存")
+}
+
+/// 数值与手柄在同一水平线上。窄窗口将输入框移到轨道上面，给刻度保留完整宽度。
+fn memory_row(ui: &mut Ui, draft: &mut Draft, follows: bool) -> (bool, bool) {
+    let has_track = draft.physical > 0 && ui.available_width() >= 196.0;
+    let stacked = has_track && ui.available_width() < 530.0;
+    let row = widgets::slot(
+        ui,
+        if stacked {
+            99.0
+        } else if has_track {
+            54.0
+        } else {
+            38.0
+        },
+    );
+    let mut field = rect(row.left(), row.top(), row.width(), 38.0);
+    let mut changed = false;
+    let mut flush_now = false;
+    if has_track {
+        let area = if stacked {
+            rect(row.left(), row.bottom() - 51.0, row.width(), 51.0)
+        } else {
+            field.min.x = row.right() - 144.0;
+            rect(
+                row.left(),
+                row.top() + 3.0,
+                field.left() - row.left() - 16.0,
+                51.0,
+            )
+        };
+        let slider = memory_slider(ui, area, draft, follows);
+        changed = slider.changed();
+        flush_now = slider.drag_stopped();
+    }
+    // 滑轨先处理交互，右侧数值同帧更新。输入失焦和鼠标松开仍沿用原有保存流程。
+    let input = amount_field(ui, field, &mut draft.allocation, follows, has_track);
+    (
+        !follows && (changed || input.changed()),
+        !follows && (flush_now || input.lost_focus()),
+    )
 }
 
 fn message(ui: &mut Ui, text: &str, color: Color32) {
@@ -339,13 +547,8 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
         .show(&mut body, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.add_space(12.0);
-            let physical = if draft.physical == 0 {
-                String::new()
-            } else {
-                format!("物理内存 {:.1} GiB", draft.physical as f32 / 1024.0)
-            };
             let mut follow_memory = !global && local.memory.is_none();
-            if heading(ui, "memory", "内存分配", &physical, global, follow_memory) {
+            if heading(ui, "memory", "内存分配", global, follow_memory) {
                 // 解除继承时从当前生效值开始，恢复继承只移除当前这一项。
                 edited = true;
                 flush_now = true;
@@ -361,43 +564,15 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
                 draft.set_memory(global_config.memory.unwrap_or_default());
             }
             ui.add_space(11.0);
-            let fields = widgets::slot(ui, 66.0);
-            let gap = if fields.width() >= 410.0 { 18.0 } else { 10.0 };
-            let width = (fields.width() - gap) / 2.0;
-            let left = rect(fields.left(), fields.top(), width, fields.height());
-            let right = rect(fields.right() - width, fields.top(), width, fields.height());
-            let first = amount_field(
-                ui,
-                left,
-                &mut draft.initial,
-                "初始内存",
-                "-Xms",
-                MINT,
-                follow_memory,
-            );
-            let second = amount_field(
-                ui,
-                right,
-                &mut draft.maximum,
-                "最大内存",
-                "-Xmx",
-                AMBER,
-                follow_memory,
-            );
-            // 内存上下限是一个整体。新的输入一旦无效，只撤销这组尚未写入的修改，保留参数区的有效编辑。
-            let changed = !follow_memory && (first.changed() || second.changed());
+            let (changed, commit) = memory_row(ui, draft, follow_memory);
+            flush_now |= commit;
             edited |= changed;
-            flush_now |= !follow_memory && (first.lost_focus() || second.lost_focus());
-            ui.add_space(11.0);
             match draft.memory() {
                 Ok(memory) => {
-                    scale(ui, draft.physical, memory);
                     if changed {
                         local.memory = Some(memory);
                     }
-                    if draft.physical > 0
-                        && memory.initial_mib.max(memory.maximum_mib) >= draft.physical
-                    {
+                    if draft.physical > 0 && memory.mib >= draft.physical {
                         message(
                             ui,
                             "所设内存已达到或超过物理内存，请为系统和其他程序预留空间。",
@@ -409,7 +584,6 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
                     if changed {
                         local.memory = original.memory;
                     }
-                    scale(ui, draft.physical, Memory::default());
                     message(ui, &format!("{reason}内存设置未保存。"), ERROR);
                 }
             }
@@ -419,7 +593,7 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
             ui.painter().rect_filled(rule, 0, DIVIDER);
             ui.add_space(12.0);
             let mut follow_arguments = !global && local.arguments.is_none();
-            if heading(ui, "terminal", "JVM 参数", "", global, follow_arguments) {
+            if heading(ui, "terminal", "JVM 参数", global, follow_arguments) {
                 edited = true;
                 flush_now = true;
                 local.arguments = if follow_arguments {
@@ -498,4 +672,57 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
             .request_repaint_after(when.saturating_duration_since(now));
     }
     Ok(())
+}
+
+#[test]
+fn jvm_single_heap_drag() {
+    // 在内存里模拟 16 GiB 设备。直接对真实滑轨发送鼠标事件，不读写用户配置。
+    let ctx = Context::default();
+    let mut draft = Draft::new(&Jvm::default());
+    draft.physical = 16384;
+    let mut frame = |events, follows| {
+        let mut area = Rect::NOTHING;
+        let _ = ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(600.0);
+                    let row = widgets::slot(ui, 51.0);
+                    area = memory_slider(ui, row, &mut draft, follows).rect;
+                });
+            },
+        );
+        (area, draft.memory().unwrap())
+    };
+    let (area, _) = frame(vec![], false);
+    let mut drag = |from, to, follows| {
+        // 单击继承开关会先绘制切换后的界面，egui 下一帧按这份命中区域分派鼠标按下事件。
+        frame(vec![], follows);
+        let press = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        frame(vec![Event::PointerMoved(from), press(from, true)], follows);
+        frame(vec![Event::PointerMoved(to)], follows);
+        let (_, value) = frame(vec![press(to, false)], follows);
+        value.mib
+    };
+    // 在真实标签上选择 4 GiB，拖到 8 GiB，继承时只读，解除继承后可恢复自动。
+    let scale = HeapScale::new(area, 16384);
+    let label = pos2(scale.x(4096) + 12.0, area.top() + 36.0);
+    let thumb = |value| pos2(scale.x(value), area.top() + 16.0);
+    assert_eq!(drag(label, label, false), 4096);
+    assert_eq!(drag(thumb(4096), thumb(8192), false), 8192);
+    assert_eq!(drag(thumb(8192), thumb(0), true), 8192);
+    assert_eq!(drag(thumb(8192), thumb(0), false), 0);
+    // 大容量设备的常用档位必须可以往返定位，末端按真实容量截断。
+    let large = HeapScale::new(area, 65345);
+    for mib in [0, 256, 2048, 4096, 6144, 8192, 16384, 32768, 65345] {
+        assert_eq!(large.value(large.x(mib)), mib);
+    }
 }

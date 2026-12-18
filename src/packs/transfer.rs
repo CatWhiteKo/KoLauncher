@@ -1,5 +1,5 @@
 //! CurseForge 文件传输和缺件补齐。
-//! 每个摘要只获取一次，先核对本地缓存，再按授权下载，最后允许同文件匹配和手动选择。
+//! 先按摘要去重、核对本地缓存。允许同文件匹配时分流部分大附件，最后集中补齐仍然缺失的文件。
 
 use super::{
     Missing, Options,
@@ -7,9 +7,8 @@ use super::{
     files,
     network::{self, Failure},
 };
-use crate::job::Job;
+use crate::job::{FileAction, Job};
 use anyhow::{Context, Result, bail, ensure};
-use rayon::prelude::*;
 use serde_json::json;
 use std::{
     cmp::Reverse,
@@ -17,7 +16,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
@@ -358,22 +357,24 @@ fn manual(
     }
 }
 
-fn alternate(files: &[&File], job: &Job) -> Result<HashMap<String, Url>> {
+// 按大小排序后分批查询，单次只提交这批文件的 SHA-1。避免下载前串行查询整个整合包。
+const MATCH_BATCH: usize = 50;
+
+fn alternate(files: &[&File], seconds: u64, job: &Job) -> Result<HashMap<String, Url>> {
     let mut found = HashMap::new();
-    for batch in files.chunks(50) {
+    for batch in files.chunks(MATCH_BATCH) {
         job.check()?;
         // 只向 Modrinth 提交 SHA-1。文件名、来源编号、路径、用户信息和下载地址都不会发送。
         let hashes: Vec<_> = batch.iter().map(|file| &file.sha1).collect();
         let response = network::post(
             Url::parse("https://api.modrinth.com/v2/version_files")?,
             &json!({ "algorithm":"sha1", "hashes":hashes }),
-            10,
+            seconds,
             job,
         );
         let Some(data) = response.ok().filter(|data| data.is_object()) else {
             job.check()?;
-            eprintln!("Modrinth 同文件查询暂不可用，等待手动补齐。");
-            break;
+            anyhow::bail!("Modrinth 同文件查询暂不可用。");
         };
         for item in batch {
             let version = &data[&item.sha1];
@@ -399,43 +400,109 @@ fn alternate(files: &[&File], job: &Job) -> Result<HashMap<String, Url>> {
 }
 
 /// 同一批文件共享暂停截止时间。限流时停止分配新的请求，已开始的传输可以完成。
-#[derive(Default)]
 struct Quota {
-    until: Mutex<Option<Instant>>,
+    state: Mutex<Limit>,
+    available: Condvar,
     // 来源没有给出可用的等待时长或重试后仍然限流时，剩余文件一起转入补齐流程。
     exhausted: AtomicBool,
 }
 
+struct Limit {
+    until: Option<Instant>,
+    active: usize,
+    max: usize,
+}
+
+struct Permit<'a>(&'a Quota);
+
+impl Drop for Permit<'_> {
+    fn drop(&mut self) {
+        // 无论命中缓存、完成、换源还是取消，都立刻让出本批次的一个名额。
+        let mut state = self.0.state.lock().expect("文件限流锁异常");
+        state.active -= 1;
+        self.0.available.notify_one();
+    }
+}
+
 impl Quota {
-    fn pause(&self, seconds: u64) {
-        let until = Instant::now() + Duration::from_secs(seconds);
-        let mut pause = self.until.lock().expect("文件限流锁异常");
-        *pause = Some(pause.map_or(until, |old| old.max(until)));
+    fn new(max: usize) -> Self {
+        Self {
+            state: Mutex::new(Limit {
+                until: None,
+                active: 0,
+                max,
+            }),
+            available: Condvar::new(),
+            exhausted: AtomicBool::new(false),
+        }
     }
 
-    fn remaining(&self) -> Option<Duration> {
-        let limit = *self.until.lock().expect("文件限流锁异常");
-        limit.and_then(|end| end.checked_duration_since(Instant::now()))
+    fn pause(&self, seconds: u64, job: &Job) {
+        let mut state = self.state.lock().expect("文件限流锁异常");
+        let now = Instant::now();
+        let until = now + Duration::from_secs(seconds);
+        // 同一波在途请求可能一起收到 429，只减半一次，并取其中最晚的恢复时间。
+        if state.until.is_none_or(|end| end <= now) {
+            // 只在服务端实际限流时锁定更低的批次上限。随后调高用户设置也不能绕过此限制。
+            state.max = (state.max.min(job.download_parallelism()) / 2).max(1);
+        }
+        state.until = Some(state.until.map_or(until, |old| old.max(until)));
     }
 
-    fn acquire(&self, job: &Job) -> Result<bool> {
+    fn acquire(&self, job: &Job) -> Result<Option<Permit<'_>>> {
         let mut shown = 0;
+        let mut state = self.state.lock().expect("文件限流锁异常");
         loop {
             job.check()?;
             if self.exhausted.load(Ordering::Acquire) {
-                return Ok(false);
+                return Ok(None);
             }
-            let Some(remaining) = self.remaining() else {
-                return Ok(true);
-            };
-            let seconds = remaining.as_secs() + 1;
-            if shown != seconds {
-                job.progress(&format!("下载已限流，{seconds} 秒后继续"), 0, 0);
-                shown = seconds;
+            let mut delay = Duration::from_millis(150);
+            if let Some(remaining) = state
+                .until
+                .and_then(|end| end.checked_duration_since(Instant::now()))
+            {
+                let seconds = remaining.as_secs() + 1;
+                if shown != seconds {
+                    job.progress(&format!("下载已限流，{seconds} 秒后继续"), 0, 0);
+                    shown = seconds;
+                }
+                delay = delay.min(remaining);
+            } else if state.active < state.max.min(job.download_parallelism()) {
+                state.active += 1;
+                return Ok(Some(Permit(self)));
             }
-            network::wait(job, remaining.min(Duration::from_millis(150)))?;
+            // 等待期间不占用全局下载队列。正常完成时立即唤醒，超时后也能及时响应取消。
+            state = self
+                .available
+                .wait_timeout(state, delay)
+                .expect("等待下载限流时锁异常")
+                .0;
         }
     }
+}
+
+#[test]
+fn parallel_quota_after_throttle() -> Result<()> {
+    // 同一批连接接连收到限流响应时，应只缩减一次并发，同时保留更长的暂停时间。
+    let quota = Quota::new(16);
+    let job = Job::new(&egui::Context::default(), "下载限流");
+    let permit = quota.acquire(&job)?.unwrap();
+    let start = Instant::now();
+    quota.pause(5, &job);
+    quota.pause(10, &job);
+    drop(permit);
+    {
+        let mut state = quota.state.lock().unwrap();
+        assert_eq!((state.active, state.max), (0, 8));
+        assert!(state.until.unwrap() >= start + Duration::from_secs(10));
+        // 推进到恢复时刻，避免实等。新的限流周期允许再次减半。
+        state.until = Some(start);
+    }
+    let _permit = quota.acquire(&job)?.unwrap();
+    quota.pause(2, &job);
+    assert_eq!(quota.state.lock().unwrap().max, 4);
+    Ok(())
 }
 
 /// 进度由整批已完成文件加上当前活跃文件的字节数构成。重新下载时替换旧值，不重复累加。
@@ -451,12 +518,8 @@ impl Progress<'_> {
         let mut size = self.done.lock().expect("文件进度锁异常");
         *size = size.saturating_sub(*previous) + current;
         *previous = current;
-        // KiB 作为分母，避免大整合包的总字节数截断。
-        self.job.progress(
-            self.title,
-            size.div_ceil(1024) as usize,
-            self.bytes.div_ceil(1024) as usize,
-        );
+        // 保留整批传输的单位，界面可以直接区分文件数和字节量。
+        self.job.download_progress(self.title, *size, self.bytes);
     }
 }
 
@@ -469,6 +532,7 @@ fn request(
     root: &Path,
     file: &File,
     alternative: Option<&Url>,
+    has_fallback: bool,
     quota: &Quota,
     progress: &Progress<'_>,
 ) -> Result<Outcome> {
@@ -479,27 +543,61 @@ fn request(
     let mut retried = false;
     let mut waited = false;
     loop {
-        if !quota.acquire(job)? {
+        // 已有其他合法来源时直接切换，避免为可选的加速来源阻塞整个下载队列。
+        if has_fallback
+            && quota
+                .state
+                .lock()
+                .expect("文件限流锁异常")
+                .until
+                .is_some_and(|end| end > Instant::now())
+        {
             return Ok(Outcome::Missing);
         }
+        let Some(permit) = quota.acquire(job)? else {
+            return Ok(Outcome::Missing);
+        };
         // 与其他安装和普通整合包下载共享并发名额。同一摘要排队期间，前一任务可能已写完。
         // 必须先拿到该缓存路径的使用权，再按本次清单的大小和完整 SHA-1 复核。
         let slot = network::reserve_download(&path, job)?;
         if files::matches(&path, file.size, &file.sha1, job)? {
+            job.track_file(&file.name, file.size, FileAction::Reuse)
+                .finish();
             progress.update(&mut previous, file.size);
             return Ok(Outcome::Complete);
         }
         // 排队期间其他连接可能收到 429。返回循环顶部前自动释放名额，限流等待不阻塞其他来源。
-        if quota.exhausted.load(Ordering::Acquire) || quota.remaining().is_some() {
-            continue;
-        }
-        let result = network::authorized(file, alternative, &path, job, |current| {
-            progress.update(&mut previous, current)
-        });
+        let split = {
+            let state = quota.state.lock().expect("文件限流锁异常");
+            if quota.exhausted.load(Ordering::Acquire)
+                || state.active > state.max
+                || state.until.is_some_and(|end| end > Instant::now())
+            {
+                continue;
+            }
+            // 限流后的整个批次停用额外分段，避免恢复时再次挤满服务端。网络重试也直接走单路。
+            !retried && state.until.is_none()
+        };
+        // 按获得下载名额的实际文件登记，等待限流和转手动补齐期间不占用活动行。
+        let activity = job.track_file(&file.name, file.size, FileAction::Download);
+        let result = network::authorized(
+            file,
+            alternative,
+            &path,
+            split,
+            has_fallback,
+            job,
+            |current| {
+                activity.received(current);
+                progress.update(&mut previous, current)
+            },
+        );
         drop(slot);
         let Err(error) = result else {
+            activity.finish();
             return Ok(Outcome::Complete);
         };
+        drop(activity);
         job.check()?;
         progress.update(&mut previous, 0);
         // 仅来源或网络不可用时允许改用别的渠道。长度、摘要、写盘等错误直接上报。
@@ -509,13 +607,14 @@ fn request(
         if failure.status == 429 {
             if !waited && let Some(seconds) = failure.after {
                 waited = true;
-                quota.pause(seconds);
+                quota.pause(seconds, job);
                 continue;
             }
             // 避免整合包内数百个附件在同一来源持续撞上限流，已开始的传输仍正常完成。
             quota.exhausted.store(true, Ordering::Release);
-        } else if !retried && network::transient(&error) {
+        } else if !has_fallback && !retried && network::transient(&error) {
             retried = true;
+            drop(permit);
             network::wait(job, Duration::from_millis(600))?;
             continue;
         }
@@ -525,7 +624,12 @@ fn request(
         } else {
             "CurseForge"
         };
-        eprintln!("{source} 文件 {} 转入补齐流程，{failure}", file.id);
+        let next = if has_fallback {
+            "回到原下载源"
+        } else {
+            "转入补齐流程"
+        };
+        eprintln!("{source} 文件 {} {next}，{failure}", file.id);
         return Ok(Outcome::Missing);
     }
 }
@@ -533,72 +637,131 @@ fn request(
 fn download<'a>(
     root: &Path,
     files: &[&'a File],
-    alternatives: Option<&HashMap<String, Url>>,
+    match_modrinth: bool,
     job: &Job,
 ) -> Result<Vec<&'a File>> {
     if files.is_empty() {
         return Ok(Vec::new());
     }
     let mut pending = Vec::new();
-    let mut queue = Vec::new();
-    for &file in files {
-        if let Some(alternatives) = alternatives {
-            if let Some(url) = alternatives.get(&file.sha1) {
-                queue.push((file, Some(url)));
-            } else {
-                pending.push(file);
-            }
-        } else if file.download.is_none() {
-            // 受限项目或没有可用文件地址时跳过直连，不能按编号或文件名拼接下载链接。
-            pending.push(file);
-        } else {
-            queue.push((file, None));
-        }
-    }
-    if queue.is_empty() {
-        return Ok(pending);
-    }
+    // 大文件先开始，完整保留清单序号，手动补齐仍按清单显示。没有直连地址时绝不猜测链接。
+    let mut order: Vec<_> = (0..files.len()).collect();
+    order.sort_unstable_by_key(|&i| Reverse(files[i].size));
+    // 只在玩家允许匹配时为大附件提前查询。小文件直接走原源，缺件才在最后集中查询。
+    let eager = if match_modrinth {
+        order.partition_point(|&i| files[i].size >= files::MIB)
+    } else {
+        0
+    };
+    let groups: Vec<_> = (0..eager.div_ceil(MATCH_BATCH))
+        .map(|_| OnceLock::new())
+        .collect();
+    let lookup_failed = AtomicBool::new(false);
     let progress = Progress {
         job,
-        title: if alternatives.is_some() {
-            "从 Modrinth 下载匹配文件"
+        title: if eager > 0 {
+            "下载整合包文件"
         } else {
             "下载 CurseForge 文件"
         },
-        bytes: queue.iter().map(|(file, _)| file.size).sum(),
+        bytes: files.iter().map(|file| file.size).sum(),
         done: Mutex::new(0),
     };
-    let quota = Quota::default();
-    // 单个整合包 ZIP 直接沿用预览线程。批量下载优先分发大文件，减少最后只剩一个大文件的等待。
-    // 使用原队列下标还原补齐清单，网络完成顺序不影响手动选择时看到的文件顺序。
-    let count = queue.len();
-    let fetch = |index: usize| -> Result<_> {
-        let (file, url) = queue[index];
-        Ok((index, request(root, file, url, &quota, &progress)?))
-    };
-    let mut results = if count == 1 {
-        vec![fetch(0)?]
-    } else {
-        let mut order: Vec<_> = (0..count).collect();
-        order.sort_unstable_by_key(|&i| Reverse(queue[i].0.size));
-        // 每个安装最多五条传输，所有连接共享同一批的暂停和停止信号，再受全局下载上限约束。
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(count.min(5))
-            .build()?;
-        pool.install(|| {
-            order
-                .into_iter()
-                .par_bridge()
-                .map(fetch)
-                .collect::<Result<Vec<_>>>()
-        })?
-    };
-    results.sort_unstable_by_key(|(index, _)| *index);
-    for (index, outcome) in results {
+    let count = files.len();
+    // 两个来源独立处理 429，所有文件和分段仍然共用玩家选择的并发总数与同路径独占权。
+    let max = count.min(crate::io::MAX_DOWNLOAD_PARALLELISM);
+    let direct = Quota::new(max);
+    let matched = Quota::new(max);
+    // 首个请求还在等待响应时也显示正确的传输阶段，尤其是只有一个 ZIP 的预览下载。
+    job.download_progress(progress.title, 0, progress.bytes);
+    // 大附件每四个分流一个，没有直连地址的大附件也一起查询。调度和预查共用排序后的全局序号，
+    // 不在每个批次重新从零计数，避免跨批次时多发无关摘要或漏掉将要分流的文件。
+    let should_match =
+        |rank: usize| rank < eager && (rank % 4 == 0 || files[order[rank]].download.is_none());
+    let mut results = network::download_batch((0..count).collect(), job, |rank| {
+        let index = order[rank];
+        let file = files[index];
+        let candidates = if should_match(rank) {
+            let batch = rank / MATCH_BATCH;
+            // 首个分流线程只提交本组需要匹配的摘要。成功但没有匹配项也保留空表，
+            // 仅查询失败或跳过时返回 None，其他批次的失败不会让本组重复查询。
+            groups[batch]
+                .get_or_init(|| {
+                    if lookup_failed.load(Ordering::Acquire) {
+                        return None;
+                    }
+                    let range = batch * MATCH_BATCH..((batch + 1) * MATCH_BATCH).min(eager);
+                    let group: Vec<_> = range
+                        .filter(|&rank| should_match(rank))
+                        .map(|rank| files[order[rank]])
+                        .collect();
+                    match alternate(&group, 4, job) {
+                        Ok(urls) => Some(urls),
+                        Err(error) => {
+                            lookup_failed.store(true, Ordering::Release);
+                            eprintln!("同文件预查失败，继续使用原下载源，{error:#}");
+                            None
+                        }
+                    }
+                })
+                .as_ref()
+        } else {
+            None
+        };
+        job.check()?;
+        if let Some(url) = candidates.and_then(|urls| urls.get(&file.sha1)) {
+            let fallback = file.download.is_some();
+            let result = request(root, file, Some(url), fallback, &matched, &progress)?;
+            if matches!(result, Outcome::Complete) || !fallback {
+                return Ok((index, result, false));
+            }
+        }
+        let result = if file.download.is_some() {
+            request(root, file, None, false, &direct, &progress)?
+        } else {
+            Outcome::Missing
+        };
+        // 仅在仍缺件且尚无有效查询结果时，才需要在补齐阶段查一次 Modrinth。
+        Ok((index, result, candidates.is_none()))
+    })?;
+    results.sort_unstable_by_key(|(index, _, _)| *index);
+    let mut missing = Vec::new();
+    for (index, outcome, query) in results {
         if let Outcome::Missing = outcome {
-            pending.push(queue[index].0);
+            missing.push((files[index], query && match_modrinth));
         }
     }
+    // 没有匹配到的文件照常交给手动补齐，已经通过任一渠道取得的文件不再加入第二次传输。
+    let candidates: Vec<_> = missing
+        .iter()
+        .filter_map(|&(file, query)| query.then_some(file))
+        .collect();
+    if !candidates.is_empty() {
+        job.progress("在 Modrinth 匹配同一文件", 0, candidates.len());
+    }
+    let matches = alternate(&candidates, 10, job).unwrap_or_else(|error| {
+        eprintln!("同文件查询失败，等待手动补齐，{error:#}");
+        HashMap::new()
+    });
+    job.check()?;
+    let mut unresolved = network::download_batch(missing, job, |(file, _)| {
+        if let Some(url) = matches.get(&file.sha1)
+            && matches!(
+                request(root, file, Some(url), false, &matched, &progress)?,
+                Outcome::Complete
+            )
+        {
+            return Ok(None);
+        }
+        Ok(Some(file.sha1.as_str()))
+    })?;
+    let unresolved: HashSet<_> = unresolved.drain(..).flatten().collect();
+    pending.extend(
+        files
+            .iter()
+            .copied()
+            .filter(|file| unresolved.contains(file.sha1.as_str())),
+    );
     // 并发传输结束后再次确认未取消。仍有缺件时下一步直接进入补齐，避免误报已完成。
     job.check()?;
     if pending.is_empty() {
@@ -627,20 +790,20 @@ pub(super) fn obtain(
                 previous == file.size,
                 "同一 SHA-1 对应多个不一致的文件大小。"
             );
+            job.progress("核对本地文件", index + 1, files.len());
             continue;
         }
         let path = files::cached(root, &file.sha1)?;
+        // 仅复用校验通过的本地文件，缺件留给下方的下载或手动补齐。
+        let cached = job.track_file(&file.name, file.size, FileAction::Reuse);
         if !files::matches(&path, file.size, &file.sha1, job)? {
             wanted.push(file);
+        } else {
+            cached.finish();
         }
         job.progress("核对本地文件", index + 1, files.len());
     }
-    let mut pending = download(root, &wanted, None, job)?;
-    if options.match_modrinth && !pending.is_empty() {
-        job.progress("在 Modrinth 匹配同一文件", 0, pending.len());
-        let matches = alternate(&pending, job)?;
-        pending = download(root, &pending, Some(&matches), job)?;
-    }
+    let pending = download(root, &wanted, options.match_modrinth, job)?;
     if !pending.is_empty() {
         // 无直连地址时可能没有任何下载任务，弹窗前也需响应用户刚发出的取消。
         job.check()?;

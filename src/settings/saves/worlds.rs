@@ -445,7 +445,7 @@ impl Worlds {
                 let path = path.clone();
                 self.remove = None;
                 ensure!(unchanged, "世界目录已变化，请刷新后再操作。");
-                trash::delete(&path).context("无法将世界移到系统回收站。")?;
+                io::recycle(&path)?;
                 self.refresh(ui.ctx(), item);
             } else if modal.should_close() {
                 self.remove = None;

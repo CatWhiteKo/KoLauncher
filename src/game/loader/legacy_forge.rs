@@ -1,17 +1,21 @@
 //! Forge 的 LaunchWrapper 客户端只需要 universal 和普通 Java 依赖。
 //! 版本索引与组件描述从 Prism 独立获取，整合包只提供 Minecraft 和 Forge 的精确版本号。
 use super::{
-    Job, LoaderVersion, MAX_JSON, Parts, async_client, checked_path, dependencies, dependency,
-    download, field, install_jar, locked_paths, numeric_version, valid_id, valid_sha1,
-    write_atomic, write_json,
+    Job, LoaderVersion, MAX_JSON, Parts, async_client, checked_path, dependencies, download, field,
+    install_libraries, locked_paths, numeric_version, valid_id, valid_sha1, write_atomic,
+    write_json,
 };
 use crate::io::read_limited;
 use anyhow::{Context, Result, ensure};
-use futures_util::{StreamExt, stream};
 use reqwest::Client;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{cmp::Reverse, collections::HashSet, path::Path};
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::{Arc, LazyLock, RwLock},
+};
 
 const META: &str = "https://meta.prismlauncher.org/v1/net.minecraftforge/";
 const FORGE: &str = "https://maven.minecraftforge.net/";
@@ -57,9 +61,17 @@ fn tweaker(mc: &str) -> &'static str {
 
 /// 版本目录和具体组件都必须指向同一个 Minecraft 版本，不能使用模糊版本或其他依赖替代。
 fn requires_mc(entry: &Value, mc: &str) -> bool {
-    entry["requires"].as_array().is_some_and(|list| {
-        matches!(list.as_slice(), [game] if game["uid"] == "net.minecraft" && game["equals"] == mc)
-    })
+    required_mc(entry) == Some(mc)
+}
+
+fn required_mc(entry: &Value) -> Option<&str> {
+    let [game] = entry["requires"].as_array()?.as_slice() else {
+        return None;
+    };
+    if game["uid"] != "net.minecraft" {
+        return None;
+    }
+    game["equals"].as_str()
 }
 
 struct Build {
@@ -71,16 +83,29 @@ struct Build {
 async fn catalog(client: &Client, mc: &str) -> Result<Vec<Build>> {
     let bytes = download::loader(client, &format!("{META}index.json"), MAX_JSON).await?;
     let index: Value = serde_json::from_slice(&bytes)?;
+    builds(
+        index_rows(&index)?
+            .iter()
+            .filter(|entry| requires_mc(entry, mc)),
+    )
+}
+
+/// 展示和安装共用 Prism 组件校验，目录不能指向其他加载器。
+fn index_rows(index: &Value) -> Result<&[Value]> {
     ensure!(
         index["formatVersion"] == 1 && index["uid"] == "net.minecraftforge",
         "Prism 的 Forge 版本索引无效。"
     );
-    let rows = index["versions"]
+    index["versions"]
         .as_array()
-        .context("Forge 版本索引缺少构建列表。")?;
+        .map(Vec::as_slice)
+        .context("Forge 版本索引缺少构建列表。")
+}
+
+fn builds<'a>(rows: impl IntoIterator<Item = &'a Value>) -> Result<Vec<Build>> {
     let mut seen = HashSet::new();
     let mut builds = Vec::new();
-    for entry in rows.iter().filter(|entry| requires_mc(entry, mc)) {
+    for entry in rows {
         // 数字构建号既用于定位组件文档，也会进入 JAR 坐标。禁止重复编号和没有摘要的记录。
         let version = field(entry, "version")?;
         ensure!(
@@ -104,6 +129,48 @@ async fn catalog(client: &Client, mc: &str) -> Result<Vec<Build>> {
     // 按实际数字降序展示，明确指定版本时仍以完整版本号查找。
     builds.sort_by_cached_key(|item| Reverse(numeric_version(&item.row.version)));
     Ok(builds)
+}
+
+type BrowseIndex = HashMap<String, Arc<[LoaderVersion]>>;
+static BROWSE: LazyLock<RwLock<Option<BrowseIndex>>> = LazyLock::new(RwLock::default);
+
+/// 一次扫描全量索引，把支持的 LaunchWrapper 构建按精确游戏版本分组。
+pub(in crate::game) fn load_catalog(key: &str, bytes: &[u8]) -> Result<()> {
+    ensure!(key == "legacy", "未知的早期 Forge 版本来源。");
+    let index: Value = serde_json::from_slice(bytes)?;
+    let mut groups: HashMap<&str, Vec<&Value>> = HashMap::new();
+    for entry in index_rows(&index)? {
+        if let Some(mc) = required_mc(entry)
+            && launchwrapper(mc, "forge")
+        {
+            groups.entry(mc).or_default().push(entry);
+        }
+    }
+    ensure!(!groups.is_empty(), "Prism 的 Forge 版本索引没有兼容构建。");
+    let mut snapshot = HashMap::with_capacity(groups.len());
+    for (mc, entries) in groups {
+        // 校验构建号和摘要后只保存展示字段，安装仍从线上索引重新核验文档。
+        let rows: Arc<[LoaderVersion]> =
+            builds(entries)?.into_iter().map(|item| item.row).collect();
+        snapshot.insert(mc.to_owned(), rows);
+    }
+    let old = BROWSE
+        .write()
+        .expect("早期 Forge 索引写锁异常")
+        .replace(snapshot);
+    drop(old);
+    Ok(())
+}
+
+/// 从已解析快照取值。复制列表时已释放锁，后台可随时换入新索引。
+pub(in crate::game) fn browse(mc: &str) -> Option<Vec<LoaderVersion>> {
+    let rows = BROWSE
+        .read()
+        .expect("早期 Forge 索引读锁异常")
+        .as_ref()?
+        .get(mc)
+        .cloned();
+    Some(rows.as_deref().unwrap_or_default().to_vec())
 }
 
 pub(super) async fn versions(client: &Client, mc: &str) -> Result<Vec<LoaderVersion>> {
@@ -236,30 +303,10 @@ pub(super) async fn prepare(
         doc
     };
 
-    // 先完整校验清单里的路径和来源，再有限并发下载。buffered 按原始类路径顺序返回结果。
+    // 保留 Forge 专用的来源检查，交给共用队列并行下载并恢复原始类路径顺序。
     let libs = client_libraries(&doc, mc, version)?;
-    let mut seen = HashSet::new();
-    let mut pending = Vec::with_capacity(libs.len());
-    for lib in libs {
-        let name = field(lib, "name")?;
-        let (path, relative) = dependency(root, name, &mut seen)?;
-        let (artifact, url) = source(lib, name, &relative)?;
-        let client = &client;
-        pending.push(async move {
-            job.check()?;
-            install_jar(client, name, artifact, &path, &url, job)
-                .await
-                .with_context(|| format!("无法安装 Forge 依赖 {name}。"))
-        });
-    }
-    let mut downloads = stream::iter(pending).buffered(4);
-    let mut locked = Vec::with_capacity(libs.len());
     let phase = format!("安装 Forge {version}");
-    job.progress(&phase, 0, libs.len());
-    while let Some(result) = downloads.next().await {
-        locked.push(result?);
-        job.progress(&phase, locked.len(), libs.len());
-    }
+    let locked = install_libraries(&client, root, libs, source, &phase, job).await?;
     // 只有所有 JAR 都通过校验才提交锁。锁中没有仓库链接、启动参数或可运行命令。
     job.check()?;
     write_json(

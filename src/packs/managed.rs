@@ -746,9 +746,7 @@ pub fn toggle(root: &Path, target: &Target, item: &Item, job: &Job) -> Result<()
 /// 仅由确认窗口调用。系统不支持回收、权限不足或文件被占用时返回错误，绝不尝试永久删除。
 pub fn remove(root: &Path, target: &Target, item: &Item, job: &Job) -> Result<()> {
     job.progress("正在核验并回收模组", 0, 0);
-    change(root, target, item, job, None, |path| {
-        trash::delete(path).context("无法将模组移到系统回收站，请检查文件占用或回收站状态。")
-    })
+    change(root, target, item, job, None, io::recycle)
 }
 
 #[cfg(test)]

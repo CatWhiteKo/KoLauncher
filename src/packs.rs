@@ -4,9 +4,13 @@
 //! 始终保留在私有快照里，不交给配置文件、日志或网页处理。
 
 mod archive;
-mod atlauncher;
 mod catalog_cache;
-pub(crate) use catalog_cache::cached_search;
+mod catalog_home;
+mod content_home;
+mod version_display;
+pub(crate) use catalog_cache::{cached_search, cached_versions};
+pub(crate) use catalog_home::{home_page, warm as warm_packs};
+pub(crate) use version_display::display_versions;
 mod curse;
 pub mod description;
 pub use description::pack_cover;
@@ -18,11 +22,14 @@ mod ftb;
 mod install;
 mod jarinfo;
 pub mod managed;
+mod media_versions;
 pub mod updates;
-pub(crate) use install::update;
+pub(crate) use install::{publish_initial_runtime, update, update_media};
 mod mmc_export;
 mod mmc_import;
-pub(crate) use mmc_export::export as export_mmc;
+mod platform_export;
+pub(crate) use mmc_export::{ExportFile, export_files, export_pack};
+pub(crate) use platform_export::ExportFormat;
 mod modpack_index;
 mod modrinth;
 pub use curse::search_website;
@@ -81,10 +88,9 @@ pub enum Source {
     CurseForge,
     Modrinth,
     Ftb,
-    AtLauncher,
 }
 
-/// CurseForge 和 Modrinth 提供独立模组、资源包和光影包，FTB 和 ATLauncher 只提供整合包。
+/// 添加实例只使用整合包目录。模组、资源包和光影包需要明确的已有实例作为安装目标。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Hash)]
 pub enum Kind {
     #[default]
@@ -92,6 +98,17 @@ pub enum Kind {
     Mod,
     Resource,
     Shader,
+}
+
+impl Kind {
+    /// 两站实例内的默认排序与本地首页共用，避免把下载榜当作相关性结果。
+    pub(crate) fn initial_sort(self, source: Source) -> u32 {
+        if self == Self::Mod || source == Source::CurseForge {
+            2
+        } else {
+            0
+        }
+    }
 }
 
 /// 搜索与版本分页共用一份快照，异步切换来源不改变正在进行的请求。
@@ -134,6 +151,17 @@ pub struct Page<T> {
 }
 
 impl Query {
+    /// 默认首页的来源、排序及分页只定义一次，避免本地首屏与实际搜索的分页规则不一致。
+    pub(crate) fn packs(source: Source) -> Self {
+        Self {
+            source,
+            kind: Kind::Pack,
+            sort: if source == Source::Ftb { 2 } else { 0 },
+            limit: if source == Source::CurseForge { 30 } else { 20 },
+            ..Default::default()
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         self.filters.validate(self.source, self.kind)?;
         let curse = self.source == Source::CurseForge;
@@ -205,12 +233,10 @@ pub struct Project {
 }
 
 impl Project {
-    /// 聚合站只负责定位整合包，不能代表作者提供分发许可。进入详情时才向原平台核对，
+    /// 索引及本地目录只负责定位项目，不能代表作者提供分发许可。进入详情或批量安装时向原平台核对，
     /// 避免搜索一页就要为几十个未选择的项目分别请求详情。
     pub(crate) fn needs_confirmation(&self) -> bool {
-        self.source == Source::CurseForge
-            && self.kind == Kind::Pack
-            && self.data.get("gameId").is_none()
+        self.source == Source::CurseForge && self.data.get("gameId").is_none()
     }
 
     pub(crate) fn confirm_source(self, job: &Job) -> Result<Self> {
@@ -241,9 +267,17 @@ pub struct Release {
 }
 
 impl Release {
+    /// 离线快照只有展示字段。下载前要求当前平台返回相同项目的真实发布。
+    pub(crate) fn display_only(&self) -> bool {
+        self.data["display_only"] == true
+    }
     /// 在发起任何下载前校验所选模组或 CurseForge 文件。缺少直链时仍可手动补齐原件，
     /// 只有缺少可靠元数据、文件不属于当前项目或不适用于客户端才阻止继续。
     pub fn validate_file(&self, project: &Project) -> Result<()> {
+        ensure!(
+            !self.display_only() && !project.needs_confirmation(),
+            "请先联网核对项目和版本。"
+        );
         if self.source == Source::CurseForge {
             curse::File::from_release(project, self)?;
         } else if self.source == Source::Modrinth && project.kind == Kind::Mod {
@@ -357,8 +391,10 @@ pub struct Preview {
     pub required: usize,
     pub optional: usize,
     pub kind: Kind,
-    // 外部启动器的本地实例没有在线目录身份，不能错误显示成 CurseForge 或 ATLauncher 项目。
+    // 本地 MMC 实例没有在线目录身份，不能显示成平台项目。
     pub source: Option<Source>,
+    // 确认框以预览时的运行记录状态判断是否需要 Java，安装前再核对，避免界面逐帧读盘。
+    deferred: bool,
     plan: Arc<Plan>,
 }
 
@@ -393,15 +429,12 @@ impl Preview {
         }
     }
 
-    /// 只有首次部署 Forge 系加载器才执行安装器，给已有实例追加普通内容无需再次探测 Java。
+    /// 只有已准备的原版实例首次加装 Forge 系模组才需要立即执行安装器。
     pub fn needs_java(&self) -> bool {
-        crate::game::installer_needs_java(&self.plan.profile.mc, &self.plan.profile.loader)
-            && match &self.plan.payload {
-                Payload::Single { target, .. } => {
-                    self.kind == Kind::Mod && target.loader.is_empty()
-                }
-                _ => true,
-            }
+        !self.deferred
+            && self.kind == Kind::Mod
+            && matches!(&self.plan.payload, Payload::Single { target, .. } if target.loader.is_empty())
+            && crate::game::installer_needs_java(&self.plan.profile.mc, &self.plan.profile.loader)
     }
 }
 
@@ -481,7 +514,7 @@ struct Content {
     optional: usize,
 }
 
-/// 预览只保留本次安装需要的信息。ATLauncher 不保存账号、启动参数或完整实例记录。
+/// 预览只保留本次安装需要的信息。
 enum Payload {
     Bundle(Content),
     Mmc(mmc_import::Manifest),
@@ -503,7 +536,7 @@ impl Plan {
     fn preview(self, name: String) -> Result<Preview> {
         let first_mod = matches!(&self.payload, Payload::Single {target,..}
             if self.kind == Kind::Mod && target.loader.is_empty());
-        // MMC 的独立游戏组件已按精确 ID 校验，安装时还须匹配官方清单。
+        // MMC 的独立游戏组件已按精确 ID 校验，首次准备时还须匹配官方清单。
         // 其他平台的混合标签才需要 minecraft_version 区分游戏、Java 和加载器。
         if !matches!(&self.payload, Payload::Mmc(_)) {
             self.profile.validate(first_mod)?;
@@ -518,6 +551,11 @@ impl Plan {
             Payload::Mmc(manifest) => (manifest.count(), 0),
             Payload::Single { .. } => (1, 0),
         };
+        // 新建整合包只发布声明式组件。追加内容时继承目标实例的准备状态。
+        let deferred = match &self.payload {
+            Payload::Single { target, .. } => crate::library::needs_preparation_at(&target.path)?,
+            _ => true,
+        };
         Ok(Preview {
             name,
             instance_name: String::new(),
@@ -529,12 +567,13 @@ impl Plan {
             optional,
             source: self.source,
             kind: self.kind,
+            deferred,
             plan: Arc::new(self),
         })
     }
 }
 
-/// 只判断版本号格式。项目浏览和本地 ZIP 预览不依赖当前缓存，安装时仍须精确匹配 Mojang 官方清单。
+/// 只判断版本号格式。项目浏览和本地 ZIP 预览不依赖当前缓存，准备游戏时仍须精确匹配 Mojang 官方清单。
 /// CurseForge 的 gameVersions 还包含 Forge、Java、客户端类型等标签，因此不能只判断文件名是否合法。
 pub(crate) fn minecraft_version(id: &str) -> bool {
     static RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -618,7 +657,7 @@ pub fn icon(project: &Project, job: &Job) -> Result<Vec<u8>> {
 }
 
 /// 搜索公开项目，禁止将某一来源的附加条件带到别的平台。
-pub fn search(query: &Query, job: &Job) -> Result<Page<Project>> {
+pub fn search(root: &Path, query: &Query, job: &Job) -> Result<Page<Project>> {
     job.check()?;
     query.validate()?;
     let revision = network::revision();
@@ -628,6 +667,15 @@ pub fn search(query: &Query, job: &Job) -> Result<Page<Project>> {
     let page = fetch_projects(query, job)?;
     job.check()?;
     catalog_cache::remember(query, &page, revision);
+    // 只保存无搜索词、无筛选的常用推荐页，写入失败不影响本次浏览。
+    let saved = if query.kind == Kind::Pack {
+        catalog_home::save(root, query, &page, revision, job)
+    } else {
+        content_home::save(root, query, &page, revision, job)
+    };
+    if let Err(error) = saved {
+        eprintln!("保存推荐页失败，{error:#}");
+    }
     Ok(page)
 }
 
@@ -637,7 +685,6 @@ fn fetch_projects(query: &Query, job: &Job) -> Result<Page<Project>> {
         Source::CurseForge => curse::search(query, job),
         Source::Modrinth => modrinth::search(query, job),
         Source::Ftb => ftb::search(query, job),
-        Source::AtLauncher => atlauncher::search(query, job),
     };
     // 原平台独有的筛选和排序必须留在原平台，不能为了返回列表悄悄忽略用户条件。
     if !modpack_index::eligible(query) {
@@ -675,21 +722,38 @@ fn fetch_projects(query: &Query, job: &Job) -> Result<Page<Project>> {
 }
 
 /// CurseForge 自行分页，其余来源先取得该项目的完整版本数组，随后本地筛选。
-pub fn versions(query: &Query, project: &Project, job: &Job) -> Result<Page<Release>> {
+pub fn versions(root: &Path, query: &Query, project: &Project, job: &Job) -> Result<Page<Release>> {
     query.validate()?;
     job.check()?;
     ensure!(
         query.source == project.source && query.kind == project.kind,
         "项目与当前来源不匹配。"
     );
+    let revision = network::revision();
+    if let Some(page) = cached_versions(query, project) {
+        return Ok(page);
+    }
+    let page = fetch_versions(query, project, job)?;
+    job.check()?;
+    catalog_cache::remember_versions(query, project, &page, revision);
+    if project.kind == Kind::Pack
+        && revision == network::revision()
+        && let Err(error) = version_display::save(root, query, project, &page, revision, job)
+    {
+        eprintln!("保存版本展示列表失败，{error:#}");
+    }
+    Ok(page)
+}
+
+/// 仅缓存已完成筛选和分页的版本。安装时的依赖与授权查询不复用展示快照。
+fn fetch_versions(query: &Query, project: &Project, job: &Job) -> Result<Page<Release>> {
     let mut releases = match project.source {
-        Source::CurseForge => return catalog_cache::versions(query, project, job),
+        Source::CurseForge => return curse::versions(query, project, job),
         Source::Modrinth if project.kind == Kind::Mod => {
             modrinth_mod::versions(query, project, job)?
         }
         Source::Modrinth => modrinth::versions(query, project, job)?,
         Source::Ftb => ftb::versions(project, job)?,
-        Source::AtLauncher => atlauncher::versions(project, job)?,
     };
     let terms: Vec<_> = query
         .term
@@ -726,6 +790,93 @@ pub fn versions(query: &Query, project: &Project, job: &Job) -> Result<Page<Rele
     Ok(query.page(releases))
 }
 
+/// 批量勾选项目时只自动选择兼容的正式版。用户从详情页指定版本时仍沿用原有的精确发布快照。
+pub(crate) fn latest_compatible_release(
+    project: &Project,
+    mc: &str,
+    loader: &str,
+    job: &Job,
+) -> Result<Release> {
+    job.check()?;
+    ensure!(
+        matches!(project.kind, Kind::Mod | Kind::Resource | Kind::Shader)
+            && matches!(project.source, Source::Modrinth | Source::CurseForge),
+        "请选择 Modrinth 或 CurseForge 的模组、资源包或光影包。"
+    );
+    ensure!(minecraft_version(mc), "请先选择有效的游戏版本。");
+    // 模组必须绑定实例加载器。资源包与光影包只按游戏版本筛选，渲染器标签由用户自行核对。
+    let is_mod = project.kind == Kind::Mod;
+    if is_mod {
+        ensure!(supported_loader(loader), "请先选择实例的模组加载器。");
+    } else {
+        ensure!(loader.is_empty(), "资源包和光影包不支持按模组加载器筛选。");
+    }
+    // 搜索词、页码与排序属于项目列表，不得影响对应项目的版本查询。
+    let mut query = Query {
+        source: project.source,
+        kind: project.kind,
+        mc: mc.to_owned(),
+        loader: loader.to_owned(),
+        limit: 30,
+        ..Query::default()
+    };
+    let mut latest: Option<(jiff::Timestamp, Release)> = None;
+    loop {
+        job.check()?;
+        // 每次翻页都检查偏移量，避免上游返回异常总数时继续请求超出平台限制的页码。
+        query.validate()?;
+        // Modrinth 一次返回全部发布，直接使用筛选后的完整数组，避免在本地分页时重复解析。
+        // CurseForge 则按上游页长前进，服务端包和无效文件被剔除后，不能按剩余行数推算偏移。
+        let (items, total) = if project.source == Source::Modrinth {
+            // 模组保留 JAR 和依赖信息，媒体查询按游戏版本缩小范围并绑定唯一的主 ZIP。
+            let items = if is_mod {
+                modrinth_mod::versions(&query, project, job)
+            } else {
+                modrinth::versions(&query, project, job)
+            }
+            .context("无法获取 Modrinth 版本，请稍后重试。")?;
+            (items, None)
+        } else {
+            let page = curse::versions(&query, project, job)
+                .context("无法获取 CurseForge 版本，请稍后重试。")?;
+            (page.items, Some(page.total))
+        };
+        for release in items {
+            job.check()?;
+            // 两个平台的发布渠道都已归一化。排除归档、未公开、渠道未知以及标签不匹配的文件。
+            if release.data["releaseType"] != 1
+                || release.mc != mc
+                // CurseForge 的游戏版本标签可能混有加载器标记，媒体安装不应据此排除 ZIP。
+                || (is_mod && release.loader != loader)
+                || (project.source == Source::Modrinth && release.data["status"] != "listed")
+                || (project.source == Source::CurseForge
+                    && !curse::compatible(&release.data, mc, loader))
+            {
+                continue;
+            }
+            // 使用完整时间戳比较，不能仅凭首行、文件编号或日期中的年月日判断最新版本。
+            let Ok(published) = text(&release.data["fileDate"]).parse::<jiff::Timestamp>() else {
+                continue;
+            };
+            if latest.as_ref().is_some_and(|(date, _)| *date >= published) {
+                continue;
+            }
+            // 沿用手选版本的项目归属、附件、文件名及摘要校验，保留受限文件的手动补齐流程。
+            if release.validate_file(project).is_ok() {
+                latest = Some((published, release));
+            }
+        }
+        query.offset += query.limit;
+        if total.is_none_or(|count| query.offset >= count) {
+            break;
+        }
+    }
+    job.check()?;
+    latest
+        .map(|(_, release)| release)
+        .context("没有可自动安装的兼容正式版，请在项目详情中手动选择版本。")
+}
+
 /// 本地只读预览。先检查 ZIP 一次，再交给唯一匹配的清单解析器，在线来源不能借此改变安装格式。
 pub fn local_pack(path: &Path, job: &Job) -> Result<Preview> {
     job.check()?;
@@ -739,12 +890,31 @@ pub fn local_pack(path: &Path, job: &Job) -> Result<Preview> {
     {
         return mmc_import::directory(path.parent().context("无法定位来源实例。")?, job);
     }
+    let extension = path.extension().unwrap_or_default();
+    let mrpack = extension.eq_ignore_ascii_case("mrpack");
     ensure!(
-        path.extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("zip")),
-        "请选择整合包 ZIP、MMC 实例目录或其中的 instance.cfg、mmc-pack.json。"
+        mrpack || extension.eq_ignore_ascii_case("zip"),
+        "请选择 .zip 或 .mrpack 整合包、MMC 实例目录或其中的 instance.cfg、mmc-pack.json。"
     );
     let archive = archive::Archive::open(path, None, job)?;
+    // 有些浏览器把 .mrpack 保存为 ZIP。只认根目录的精确清单，拒绝包含多种入口的混合包。
+    let has_index = archive
+        .paths()
+        .any(|(name, dir)| !dir && name == "modrinth.index.json");
+    if mrpack || has_index {
+        ensure!(
+            has_index,
+            "所选 .mrpack 根目录缺少 modrinth.index.json，请检查文件是否完整。"
+        );
+        ensure!(
+            !archive.paths().any(|(name, dir)| !dir
+                && (name == "manifest.json"
+                    || name == "mmc-pack.json"
+                    || name.ends_with("/mmc-pack.json"))),
+            "整合包包含多种格式的清单，请核对来源。"
+        );
+        return modrinth::local(path, archive, job);
+    }
     if let Some(prefix) = mmc_import::prefix(&archive)? {
         return mmc_import::zip(path, archive, &prefix, job);
     }
@@ -758,7 +928,6 @@ pub fn preview(
     root: &Path,
     project: &Project,
     release: &Release,
-    local_at: Option<&Path>,
     target: Option<&Target>,
     loader: &str,
     options: &Options,
@@ -767,11 +936,18 @@ pub fn preview(
 ) -> Result<Preview> {
     job.check()?;
     ensure!(
-        project.source == release.source && project.id == release.project,
+        !release.display_only()
+            && !project.needs_confirmation()
+            && project.source == release.source
+            && project.id == release.project,
         "所选版本和整合包项目不一致。"
     );
+    // 在访问平台和下载文件前核对安装范围。无目标的添加实例流程只能接收整合包。
+    ensure!(
+        (project.kind == Kind::Pack) == target.is_none(),
+        "添加实例只能安装整合包。请在已有实例中安装模组、资源包或光影包。"
+    );
     job.progress("核对安装清单", 0, 0);
-    // 只有 ATLauncher 可从用户选择的实例读取文件；其他平台的清单不能指定本机路径。
     let (profile, content) = match project.source {
         Source::CurseForge => {
             return curse::preview(root, project, release, target, loader, options, prompt, job);
@@ -782,14 +958,8 @@ pub fn preview(
         Source::Modrinth if matches!(project.kind, Kind::Resource | Kind::Shader) => {
             return modrinth_media::preview(root, project, release, target);
         }
-        Source::Modrinth => modrinth::resolve(root, project, release, job)?,
+        Source::Modrinth => return modrinth::resolve(root, project, release, job),
         Source::Ftb => ftb::resolve(project, release, job)?,
-        Source::AtLauncher => atlauncher::resolve(
-            local_at.context("请选择包含 instance.json 的 ATLauncher 实例目录。")?,
-            project,
-            release,
-            job,
-        )?,
     };
     job.check()?;
     Plan {
@@ -813,14 +983,14 @@ pub fn choices(preview: &Preview, job: &Job) -> Result<Vec<Choice>> {
     }
 }
 
-/// 由调用方先安装与预览相同的原版并补选 Java。返回新实例或原目标的目录，
-/// 实例配置和加载器组件均在提交前完成准备。
+/// 整合包只安装内容并记录精确组件版本。向已准备实例添加单独的内容时，调用方提供其运行清单，
+/// 仅需要立即安装补丁加载器的操作才先补选 Java。成功时返回新实例或原目标的目录。
 #[allow(clippy::too_many_arguments)]
 pub fn install(
     root: &Path,
     preview: &Preview,
     selected: &[u64],
-    vanilla: &Value,
+    vanilla: Option<&Value>,
     java: Option<&Path>,
     options: &Options,
     prompt: &dyn Fn(Manual),
@@ -829,14 +999,88 @@ pub fn install(
     job.check()?;
     let plan = &preview.plan;
     ensure!(
-        vanilla["id"] == plan.profile.mc,
-        "原版清单与选定的游戏版本不匹配。"
+        preview.deferred == vanilla.is_none()
+            && vanilla.is_none_or(|metadata| metadata["id"] == plan.profile.mc),
+        "目标实例的运行记录已改变，请重新选择。"
     );
     ensure!(
         selected.is_empty() || matches!(plan.payload, Payload::Curse(_)),
         "此来源不支持选装文件。"
     );
     install::run(root, preview, selected, vanilla, java, options, prompt, job)
+}
+
+/// 只为离线批量安装测试生成精确的发布快照和内容缓存，不访问在线服务。
+#[cfg(test)]
+pub(crate) fn cached_test_project(
+    root: &Path,
+    index: usize,
+    kind: Kind,
+) -> Result<(Project, Release)> {
+    use serde_json::json;
+    use sha2::{Digest, Sha512};
+    let id = format!("Project{index}");
+    let version = format!("Version{index}");
+    // 使用真实 ZIP 结构走完整的资源校验和发布流程，文件只存在于临时实例。
+    let (file, bytes) = if kind == Kind::Mod {
+        (
+            format!("test{index}.jar"),
+            format!("test content {index}").into_bytes(),
+        )
+    } else {
+        use std::io::{Cursor, Write};
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let member = if kind == Kind::Shader {
+            "shaders/test.fsh"
+        } else {
+            "pack.mcmeta"
+        };
+        zip.start_file(member, zip::write::SimpleFileOptions::default())?;
+        zip.write_all(
+            json!({"pack":{"description":index,"pack_format":34}})
+                .to_string()
+                .as_bytes(),
+        )?;
+        (format!("test{index}.zip"), zip.finish()?.into_inner())
+    };
+    let hash = hex::encode(Sha512::digest(&bytes));
+    std::fs::write(files::cached(root, &hash)?, &bytes)?;
+    let project = Project {
+        source: Source::Modrinth,
+        kind,
+        id: id.clone(),
+        name: id.clone(),
+        author: String::new(),
+        description: String::new(),
+        website: String::new(),
+        icon: String::new(),
+        data: Arc::new(json!({})),
+    };
+    let query = Query {
+        source: project.source,
+        kind: project.kind,
+        mc: "1.21.1".into(),
+        loader: if kind == Kind::Mod {
+            "fabric".into()
+        } else {
+            String::new()
+        },
+        ..Query::default()
+    };
+    let rows = json!([{
+        "id":version,"project_id":id,"name":file,"game_versions":["1.21.1"],"loaders":["fabric"],
+        "version_type":"release","status":"listed","dependencies":[],
+        "files":[{"primary":true,"size":bytes.len(),"filename":file,"hashes":{"sha512":hash},
+        "url":format!("https://cdn.modrinth.com/data/{id}/versions/{version}/{file}")}]
+    }]);
+    let job = Job::new(&egui::Context::default(), "读取本地测试版本");
+    let release = if kind == Kind::Mod {
+        modrinth_mod::releases(&query, &project, &rows, &job)?.pop()
+    } else {
+        modrinth_media::release(&query, &project, &rows[0], file)
+    }
+    .context("测试版本缺失")?;
+    Ok((project, release))
 }
 
 #[cfg(test)]
@@ -900,7 +1144,7 @@ mod tests {
             let manifest = json!({
                 "manifestType":"minecraftModpack", "manifestVersion":1,
                 "name":"本机整合包", "version":"1", "files":[],
-                "minecraft":{"version":"1.21.1","modLoaders":[]},
+                "minecraft":{"version":"1.21.1","modLoaders":[{"id":"forge-52.0.1","primary":true}]},
             });
             zip.write_all(&serde_json::to_vec(&manifest)?)?;
             zip.finish()?;
@@ -915,16 +1159,30 @@ mod tests {
         assert_eq!(pack.install_title()?, pack.name);
         pack.instance_name = "整合包 · 单人存档".into();
         assert!(!pack.needs_java());
+        // 使用这份纯本地清单同时验证安装明细，无需请求任何在线文件。
+        job.record_install();
         let instance = install(
             &root,
             &pack,
             &[],
-            &json!({"id":"1.21.1"}),
+            None,
             None,
             &Options::default(),
             &|_| panic!("不含网络引用的本地包不能请求手动补齐"),
             &job,
         )?;
+        // 完成后只应登记实际解压的游戏文件，不能把清单或解压字节计入下载量。
+        let details = job.install_details().unwrap();
+        assert!(details.active.is_empty() && details.downloaded() == 0);
+        assert_eq!(details.recent.len(), 1);
+        assert_eq!(details.recent[0].path.as_ref(), "config/本机设置.cfg");
+        assert!(details.recent[0].action == crate::job::FileAction::Extract);
+        assert!(
+            details
+                .steps
+                .iter()
+                .any(|(name, _)| name.as_ref() == "解压整合包文件")
+        );
         // 验证目标路径、文件内容和原件，避免只验证预览而漏掉提交阶段。
         assert_eq!(instance.parent(), Some(root.join("instances").as_path()));
         assert_eq!(instance.file_name().unwrap(), "整合包 · 单人存档");
@@ -949,7 +1207,14 @@ mod tests {
         assert!(library.jvm("").is_err());
         assert_eq!(library.instances.len(), 1);
         let loaded = &library.instances[0];
-        assert_eq!(loaded.metadata()?["id"], "1.21.1");
+        // 即便包指定了需要 Java 的 Forge，离线安装也只登记精确组件，首启前可以管理内容。
+        assert_eq!(loaded.version, "1.21.1");
+        assert_eq!(loaded.loader, "forge");
+        assert_eq!(loaded.loader_version, "52.0.1");
+        assert!(loaded.needs_preparation()?);
+        assert!(loaded.content_metadata(&root)?.is_none());
+        assert!(!instance.join("version.json").exists() && !instance.join("loader.json").exists());
+        install::verify_target(&root, &loaded.target())?;
         // 安装和改名都使用实例标题，实际文件与上次选择也要跟随目录移动。
         let loaded = loaded.clone();
         assert_eq!(loaded.id, loaded.name);

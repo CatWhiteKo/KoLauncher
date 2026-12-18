@@ -321,21 +321,63 @@ fn copy(from: &Path, to: &Path, job: &Job) -> Result<NamedTempFile> {
     Ok(staged)
 }
 
+#[derive(Default)]
 pub(super) struct Import {
-    name: String,
-    staged: NamedTempFile,
+    staged: Vec<(String, NamedTempFile)>,
+    failed: usize,
+    first: Option<String>,
 }
 
 impl Import {
+    /// 所有失败都记录原始路径和错误链。界面只显示首个文件的简短原因和总数。
+    fn skip(&mut self, path: &Path, error: anyhow::Error) {
+        eprintln!("导入压缩包失败，{}，{error:#}", path.display());
+        self.failed += 1;
+        self.first.get_or_insert_with(|| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            format!("{name}：{error}")
+        });
+    }
+
     pub fn pick(item: &Instance, kind: Kind, job: &Job) -> Result<Option<Self>> {
-        let Some(path) = rfd::FileDialog::new()
-            .set_title("导入压缩包")
+        let Some(paths) = rfd::FileDialog::new()
+            .set_title(format!("导入{}（可多选）", kind.title()))
             .add_filter("ZIP", &["zip"])
-            .pick_file()
+            .pick_files()
         else {
             return Ok(None);
         };
         job.check()?;
+        if paths.is_empty() {
+            return Ok(None);
+        }
+        // 选择完成后锁定实例。逐个暂存有效文件，取消任务时整批临时副本随任务释放。
+        let _guard = item.cover_guard()?;
+        let game = item.game_dir();
+        ensure!(dir(&game)?, "未找到游戏目录。");
+        let target = game.join(kind.folder());
+        let mut batch = Self::default();
+        for path in paths {
+            job.check()?;
+            match Self::stage(&path, &game, &target, kind, job) {
+                Ok(file) => batch.staged.push(file),
+                Err(error) => {
+                    job.check()?;
+                    batch.skip(&path, error);
+                }
+            }
+        }
+        Ok(Some(batch))
+    }
+
+    /// 逐个检查文件名、目标目录、源文件快照和包内元数据，校验失败只丢弃当前副本。
+    fn stage(
+        path: &Path,
+        game: &Path,
+        target: &Path,
+        kind: Kind,
+        job: &Job,
+    ) -> Result<(String, NamedTempFile)> {
         let name = path
             .file_name()
             .and_then(|v| v.to_str())
@@ -347,32 +389,62 @@ impl Import {
                 && name.to_ascii_lowercase().ends_with(".zip"),
             "请选择有效的 ZIP 压缩包。"
         );
-        let _guard = item.cover_guard()?;
-        let game = item.game_dir();
-        let target = game.join(kind.folder());
-        ensure!(dir(&game)?, "未找到游戏目录。");
-        if dir(&target)? {
-            ensure!(!target.join(&name).try_exists()?, "此实例已有同名文件。");
+        if dir(target).context("无法访问目标目录。")? {
+            ensure!(
+                !target
+                    .join(&name)
+                    .try_exists()
+                    .context("无法检查目标文件。")?,
+                "此实例已有同名文件。"
+            );
         }
-        let staged = copy(&path, &game, job)?;
-        description(staged.path(), kind, false).context("无法识别此压缩包。")?;
-        Ok(Some(Self { name, staged }))
+        let staged = copy(path, game, job).context("复制失败，请检查文件大小、权限和可用空间。")?;
+        description(staged.path(), kind, false)
+            .with_context(|| format!("无法识别为{}，请检查 ZIP 内容。", kind.title()))?;
+        Ok((name, staged))
     }
 
     /// 临时文件仅在页面确认实例仍空闲后发布，重名时拒绝覆盖。
-    pub fn publish(self, item: &Instance, kind: Kind) -> Result<()> {
+    pub fn publish(mut self, item: &Instance, kind: Kind) -> Result<(usize, Option<String>)> {
         let _guard = item.cover_guard()?;
         let game = item.game_dir();
         ensure!(
-            dir(&game)? && self.staged.path().parent() == Some(game.as_path()),
+            dir(&game)?
+                && self
+                    .staged
+                    .iter()
+                    .all(|(_, file)| file.path().parent() == Some(game.as_path())),
             "实例已变化。"
         );
         let folder = game.join(kind.folder());
-        ensure_dir(&folder)?;
-        self.staged
-            .persist_noclobber(folder.join(self.name))
-            .context("导入失败，请检查是否已存在同名压缩包。")?;
-        Ok(())
+        let mut added = 0;
+        if !self.staged.is_empty() {
+            ensure_dir(&folder)?;
+            // 持有目标目录句柄直到整批完成，防止发布期间目录被换成链接。
+            let _folder = crate::library::identify_directory(&folder)?;
+            for (name, file) in std::mem::take(&mut self.staged) {
+                let path = folder.join(name);
+                // 同批重名或校验后出现的文件也由系统独占创建保护，无需先删除旧文件。
+                if let Err(error) = file.persist_noclobber(&path) {
+                    let reason = if error.error.kind() == std::io::ErrorKind::AlreadyExists {
+                        "已有同名文件，已跳过。"
+                    } else {
+                        "无法写入，请检查目录权限和可用空间。"
+                    };
+                    self.skip(&path, anyhow::Error::new(error.error).context(reason));
+                } else {
+                    added += 1;
+                }
+            }
+        }
+        let problem = self.first.map(|first| {
+            if added + self.failed == 1 {
+                first
+            } else {
+                format!("已导入 {added} 个，跳过 {} 个。{first}", self.failed)
+            }
+        });
+        Ok((added, problem))
     }
 }
 

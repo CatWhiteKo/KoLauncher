@@ -32,13 +32,13 @@ pub struct LoaderRepair {
 }
 
 impl LoaderRepair {
-    /// 调用者先锁定提交并恢复原版元数据。再次确认原锁没被其他程序修改后，原子替换这一份文件。
-    pub fn publish(self) -> Result<()> {
+    /// 再次确认原锁没被其他程序修改。运行目录在调用方成功提交原版和加载器两份记录后才保留。
+    pub fn publish(self, commit: impl FnOnce(&Path, &Value) -> Result<()>) -> Result<()> {
         ensure!(
             self.game.is_dir() && current_lock(&self.game)? == self.previous,
             "修复期间加载器记录或实例目录已变化，未替换现有配置。"
         );
-        write_json(&loader::config_path(&self.game)?, &self.replacement)?;
+        commit(&loader::config_path(&self.game)?, &self.replacement)?;
         if let Some(runtime) = self.runtime {
             // 旧目录可能仍被其他实例引用，不在修复过程中删除或覆盖。
             let _path = runtime.keep();

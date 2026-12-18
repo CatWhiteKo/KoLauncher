@@ -9,6 +9,7 @@ mod java_ui;
 mod jvm;
 mod logs;
 mod media;
+pub(crate) use media::MediaBatch;
 mod mod_import;
 mod notes;
 mod rows;
@@ -46,11 +47,11 @@ pub(crate) enum Page {
     #[default]
     Java,
     Jvm,
-    Curse,
+    Downloads,
 }
 
 impl Page {
-    /// 侧栏中的「设置」包含三个原有偏好页。全局专属的 CurseForge 不参与实例导航。
+    /// 侧栏中的「设置」包含三个可按实例覆盖的偏好页。下载设置只在全局窗口中出现。
     fn preference(self) -> bool {
         matches!(self, Page::Game | Page::Java | Page::Jvm)
     }
@@ -58,6 +59,7 @@ impl Page {
 
 /// 安装和打开在线目录由主窗口统一调度，避免绘制期间重入设置或改变所编辑的实例。
 pub(crate) enum Command {
+    Media(MediaBatch),
     Version(components::Action),
     DownloadMods,
 }
@@ -74,6 +76,8 @@ struct Dialog {
     scope: String,
     required: u32,
     metadata_error: String,
+    // 未准备的实例尚无可信 Java 主版本。此状态与运行清单损坏、全局任意版本选择分开处理。
+    deferred_java: bool,
     request: Option<Request>,
     page: Page,
     // 只有真实实例的普通窗口才创建侧栏和页面状态。全局窗口、Java 补选均走原有流程。
@@ -94,6 +98,8 @@ struct Dialog {
     verify_revision: u64,
     picker: Option<Task<Option<PathBuf>>>,
     directory: Option<Task<Option<PathBuf>>>,
+    // 拖动期间仅保留当前滑块刻度，松手后一次性写入，避免每一帧都重写启动器配置。
+    pending_parallelism: Option<usize>,
     error: String,
     reveal: bool,
     closed: bool,
@@ -337,10 +343,18 @@ impl Settings {
             dialog.clear_input();
             dialog.downloads = false;
             dialog.reveal = true;
-            match item.metadata().and_then(|v| game::required_java(&v)) {
-                Ok(major) => {
+            dialog.deferred_java = false;
+            match item
+                .content_metadata(&lib.root)
+                .and_then(|v| v.as_ref().map(game::required_java).transpose())
+            {
+                Ok(Some(major)) => {
                     dialog.major = major;
                     dialog.required = major;
+                    dialog.metadata_error.clear();
+                }
+                Ok(None) => {
+                    dialog.deferred_java = true;
                     dialog.metadata_error.clear();
                 }
                 Err(error) => dialog.metadata_error = format!("{error:#}"),
@@ -361,12 +375,12 @@ impl Settings {
         }
         // 组件损坏时只禁用依赖版本清单的 Java 操作。其余设置及实例目录仍可打开，以便玩家修复。
         let required = if id.is_empty() {
-            Ok(0)
+            Ok(Some(0))
         } else {
             let instance = lib.instance(id).context("原实例已不存在。")?;
             instance
-                .metadata()
-                .and_then(|value| game::required_java(&value))
+                .content_metadata(&lib.root)
+                .and_then(|value| value.as_ref().map(game::required_java).transpose())
         };
         self.push(ctx, lib, id, required, None);
         Ok(())
@@ -401,7 +415,7 @@ impl Settings {
         job: Job,
     ) {
         if !job.cancelled() {
-            self.push(ctx, lib, id, Ok(major), Some(Request { reply, job }));
+            self.push(ctx, lib, id, Ok(Some(major)), Some(Request { reply, job }));
         }
     }
 
@@ -410,13 +424,14 @@ impl Settings {
         ctx: &egui::Context,
         lib: &Library,
         id: &str,
-        required: Result<u32>,
+        required: Result<Option<u32>>,
         request: Option<Request>,
     ) {
         // 实例与全局从相同的游戏页进入。只有启动或安装时的 Java 补选需要直接展示运行时。
         let game = request.is_none();
+        let deferred_java = matches!(required, Ok(None));
         let (required, major, metadata_error) = match required {
-            Ok(required) => {
+            Ok(Some(required)) => {
                 if !game {
                     self.start_search(ctx, lib, false);
                 }
@@ -430,7 +445,8 @@ impl Settings {
                     String::new(),
                 )
             }
-            // 这里的 0 仅表示尚无版本，页面由错误态拦截，不能进入全局版的下载选择。
+            // 首次启动前和错误态都不猜测版本，也不进入全局版的下载选择。
+            Ok(None) => (0, 0, String::new()),
             Err(error) => (0, 0, format!("{error:#}")),
         };
         self.serial += 1;
@@ -448,6 +464,7 @@ impl Settings {
             required,
             major,
             metadata_error,
+            deferred_java,
             manual: request.is_some(),
             focus_path: request.is_some(),
             request,
@@ -914,7 +931,7 @@ impl Settings {
                 path
             };
             lib.set_options(&options)?;
-            if dialog.page == Page::Curse {
+            if dialog.page == Page::Downloads {
                 dialog.error.clear();
             }
         }

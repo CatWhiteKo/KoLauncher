@@ -52,11 +52,11 @@ pub(super) fn release(
         "alpha" => 3,
         _ => 0,
     };
-    // 只保留选定的主文件与展示字段。作者正文、其他附件、完整版本数组不随每一行常驻。
+    // 保留公开状态供批量安装排除归档版本。作者正文、其他附件、完整版本数组不随每一行常驻。
     let data = json!({
         "project_id":project.id, "id":version, "category":category, "game":query.mc,
         "fileName":zip["filename"], "fileLength":zip["size"], "fileDate":entry["date_published"],
-        "releaseType":channel, "file":zip, "loaders":entry["loaders"]
+        "releaseType":channel, "status":entry["status"], "file":zip, "loaders":entry["loaders"]
     });
     Some(Release {
         id: version.to_owned(),

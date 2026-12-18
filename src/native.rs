@@ -1,5 +1,6 @@
 //! Windows 使用一个原生窗口承载所有 egui 面板。窗口只处理输入、重绘和显示，
 //! 游戏进程、后台任务与关闭前的保存流程仍由 Launcher 统一管理。
+pub(crate) mod explorer;
 mod painter;
 pub(crate) mod video;
 

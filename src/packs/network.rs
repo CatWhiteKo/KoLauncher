@@ -1,9 +1,14 @@
 //! 所有目录和文件传输都经过这里。工作线程复用 HTTPS 客户端，认证头由各来源独立附加。
 mod curseforge;
+mod segments;
 pub(super) use curseforge::{authorized, curse_api, file_source, official_api};
 
 use super::{Artifact, Origin, Project, Source, files};
-use crate::{io::async_client, job::Job, mmc::Digest};
+use crate::{
+    io::{MAX_DOWNLOAD_PARALLELISM, async_client},
+    job::{FileAction, Job},
+    mmc::Digest,
+};
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Client, Response, header};
 use serde_json::Value;
@@ -13,7 +18,12 @@ use std::{
     future::Future,
     io::Write,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex},
+    sync::{
+        Arc, LazyLock, Mutex, OnceLock,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
     time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
@@ -45,6 +55,25 @@ static NETWORK: LazyLock<Result<(Runtime, Client)>> = LazyLock::new(|| {
     };
     Ok((runtime, client))
 });
+
+/// 大附件各占一条传输连接，连接空闲后允许下一个文件复用。大量小文件仍共享 HTTP/2 连接池。
+fn file_client(size: u64) -> Result<Client> {
+    static LARGE: OnceLock<Result<Client>> = OnceLock::new();
+    if size >= files::MIB {
+        return LARGE
+            .get_or_init(crate::io::large_file_client)
+            .as_ref()
+            .cloned()
+            .map_err(|error| anyhow::anyhow!("无法初始化大文件下载连接，{error:#}"));
+    }
+    static POOLS: [OnceLock<Result<Client>>; 4] = [const { OnceLock::new() }; 4];
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let pool = &POOLS[NEXT.fetch_add(1, Ordering::Relaxed) % POOLS.len()];
+    pool.get_or_init(async_client)
+        .as_ref()
+        .cloned()
+        .map_err(|error| anyhow::anyhow!("无法初始化文件下载连接，{error:#}"))
+}
 
 /// 同步工作线程仅等待自己的请求。套接字始终由公共运行时驱动，图片解码、哈希与磁盘写入
 /// 仍然在调用线程执行；取消一个任务只丢弃它的请求，不影响其他页面和正在安装的文件。
@@ -284,14 +313,9 @@ fn allowed(source: Source, purpose: Purpose, url: &Url) -> bool {
     // API、缩略图和文件各自使用完整域名白名单。ForgeCDN 图片不能充当游戏文件直链。
     match (purpose, source) {
         // 聚合服务仅能访问公开的整合包列表，不作为图片代理、安装来源或版本接口。
-        (Purpose::Catalog { .. }, Source::CurseForge | Source::Modrinth | Source::Ftb)
-            if host == INDEX_HOST =>
-        {
-            url.path() == "/api/v1/modpacks"
-        }
+        (Purpose::Catalog { .. }, _) if host == INDEX_HOST => url.path() == "/api/v1/modpacks",
         (Purpose::Catalog { .. }, Source::Modrinth) => host == "api.modrinth.com",
         (Purpose::Catalog { .. }, Source::Ftb) => host == "api.feed-the-beast.com",
-        (Purpose::Catalog { .. }, Source::AtLauncher) => host == "api.atlauncher.com",
         // CFWidget 只从公开的数字项目编号读取正文。它与带密钥的官方请求、镜像下载完全分开。
         // 每次重定向也要核对路径，不能把查询参数、作者链接或文件地址带到其他请求中。
         (Purpose::Catalog { .. }, Source::CurseForge) => {
@@ -373,7 +397,8 @@ fn allowed(source: Source, purpose: Purpose, url: &Url) -> bool {
             host == "cdn.feed-the-beast.com" || host.ends_with(".forgecdn.net")
         }
         (Purpose::Icon, Source::CurseForge) => host.ends_with(".forgecdn.net"),
-        _ => false,
+        // CurseForge 文件由独立的下载通道校验，通用请求不得直接访问。
+        (Purpose::File, Source::CurseForge) => false,
     }
 }
 
@@ -455,7 +480,6 @@ pub(super) fn listing(query: &super::Query, url: Url, job: &Job) -> Result<Value
         && match query.source {
             Source::CurseForge => index && query.offset < 10_000,
             Source::Modrinth | Source::Ftb => !index,
-            Source::AtLauncher => false,
         };
     read_catalog_with_policy(query.source, url, None, fallback, job, |data| {
         serde_json::from_slice(data).context("来源返回的整合包列表不是有效 JSON。")
@@ -699,7 +723,8 @@ pub(super) async fn translation_events(
 }
 
 async fn save(
-    mut response: Response,
+    range_client: Option<&Client>,
+    response: Response,
     destination: &Path,
     expected: &str,
     size: u64,
@@ -714,51 +739,247 @@ async fn save(
     let mut digest = Digest::new(files::bits(expected)?)?;
     let parent = destination.parent().context("下载缓存目录无效。")?;
     files::check_dir(parent)?;
-    let temp = NamedTempFile::new_in(parent).context("无法创建整合包缓存。")?;
-    // 网络分块可能只有几 KiB。合并小块写盘，单个下载的额外内存最多为一个文件读取块。
-    let mut output = std::io::BufWriter::with_capacity(files::BLOCK.min(size as usize), temp);
+    let mut temp = NamedTempFile::new_in(parent).context("无法创建整合包缓存。")?;
+    // 每段只上报本次实际写入的字节。主进度条、文件行及测速都沿用同一个累计值。
     let mut total = 0;
     let mut reported = Instant::now();
-    // 只在收到完整数据后替换缓存。任何取消、超长、截断或摘要错误均丢弃未发布的临时内容。
-    while let Some(block) = response.chunk().await.map_err(Failure::from)? {
-        job.check()?;
-        total += block.len() as u64;
-        ensure!(total <= size, "下载内容超过清单声明的大小。");
-        output
-            .write_all(&block)
-            .context("无法写入整合包下载缓存。")?;
-        digest.update(&block);
-        // 每块仍检查取消和摘要，只合并跨线程的界面通知。完整进度留到文件成功发布之后。
+    let mut advance = |count: usize| {
+        total += count as u64;
         if total < size && reported.elapsed() >= Duration::from_millis(80) {
             progress(total);
             reported = Instant::now();
         }
+    };
+    if let Some(client) = range_client
+        && let Some(parts) = segments::prepare(client, &response, size, job).await?
+    {
+        // 每段独占一段文件区间，全部写完就归还额外名额。原句柄仍在文件开头，按顺序核对完整摘要。
+        parts.write(response, &temp, size, job, advance).await?;
+        files::stream(&mut temp, size, job, |block| {
+            digest.update(block);
+            Ok(())
+        })?;
+    } else {
+        // 普通文件以及不支持分段的来源直接使用最初的响应，边写边计算摘要，无须重发或回读。
+        receive(
+            response,
+            &mut temp,
+            size,
+            false,
+            range_client.is_some(),
+            job,
+            |block| {
+                digest.update(block);
+                advance(block.len());
+            },
+        )
+        .await?;
     }
     ensure!(
         total == size && digest.finish() == expected,
         "下载文件大小或摘要校验失败。"
     );
-    // 显式收尾，缓冲区最后一次写入失败也不能发布缓存或把进度报为完成。
-    let temp = output
-        .into_inner()
-        .map_err(|error| error.into_error())
-        .context("无法写入整合包下载缓存。")?;
+    // 任一分段失败、摘要不符或任务取消都不会发布临时文件。完成通知只发一次。
     files::publish(temp, destination, true, job)?;
     progress(total);
     Ok(())
 }
 
+/// 普通下载和分段下载共用流式写入。只有原始的完整响应可以在首段边界提前结束。
+async fn receive(
+    mut response: Response,
+    writer: impl Write,
+    mut remaining: u64,
+    prefix: bool,
+    can_resume: bool,
+    job: &Job,
+    mut received: impl FnMut(&[u8]),
+) -> Result<()> {
+    // 网络分块可能只有几 KiB，合并小块写盘。每路最多分配一个文件读取块。
+    let mut output =
+        std::io::BufWriter::with_capacity(files::BLOCK.min(remaining as usize), writer);
+    // 对单流大文件按时间窗检查实际吞吐量，持续有零星数据也能识别低速。
+    // 单流最多发送两次续传请求。正在并行写入的固定区间和限流后的重试不额外申请连接。
+    const SAMPLE: Duration = Duration::from_secs(12);
+    let size = remaining;
+    let mut sample = (Instant::now(), remaining);
+    let mut attempts = 0;
+    loop {
+        job.check()?;
+        // 完全收不到数据时也要检查慢连接。到达窗口边界只结束本次等待读取，原响应依旧可用。
+        let watch = can_resume && remaining >= files::MIB && attempts < 2;
+        if watch && sample.0.elapsed() >= SAMPLE {
+            let rate = (sample.1 - remaining) as f64 / sample.0.elapsed().as_secs_f64();
+            if rate < 64. * 1024.
+                && job.download_parallelism() > 1
+                && segments::resume(&mut response, size, size - remaining, &mut attempts, job)
+                    .await?
+            {
+                eprintln!(
+                    "下载持续低速（{:.1} KiB/s），从 {} 字节继续。",
+                    rate / 1024.,
+                    size - remaining
+                );
+            }
+            sample = (Instant::now(), remaining);
+        }
+        let next = if watch {
+            let wait = SAMPLE.saturating_sub(sample.0.elapsed());
+            let Ok(next) = tokio::time::timeout(wait, response.chunk()).await else {
+                continue;
+            };
+            next
+        } else {
+            response.chunk().await
+        };
+        let Some(block) = next.map_err(Failure::from)? else {
+            break;
+        };
+        let count = block.len().min(remaining as usize);
+        ensure!(prefix || count == block.len(), "下载内容超过声明的大小。");
+        output
+            .write_all(&block[..count])
+            .context("无法写入整合包下载缓存。")?;
+        received(&block[..count]);
+        remaining -= count as u64;
+        // 首段可能恰好止于网络块中间，超出的字节由后面的请求负责，不能重复写入和计数。
+        if prefix && remaining == 0 {
+            break;
+        }
+    }
+    ensure!(remaining == 0, "下载内容已被截断。");
+    output.flush().context("无法写入整合包下载缓存。")
+}
+
+/// 普通整合包和 CurseForge 共用批量调度。结果按完成顺序返回，调用方可携带清单下标还原顺序。
+pub(super) fn download_batch<T: Send, R: Send>(
+    items: Vec<T>,
+    job: &Job,
+    fetch: impl Fn(T) -> Result<R> + Sync,
+) -> Result<Vec<R>> {
+    job.check()?;
+    // 单个 ZIP 直接在调用线程执行。文件内部是否分段，等收到首个响应时再按当前设置判断。
+    let count = items.len();
+    if count <= 1 {
+        return items.into_iter().map(fetch).collect();
+    }
+    thread::scope(|scope| {
+        // 每个线程只有一个在途文件，完成通知到达后才能复用。调低时空闲线程阻塞等候，
+        // 再调高时优先复用它们。提前退出会关闭所有工作通道，作用域等待在途任务安全收尾。
+        let (finished, results) = mpsc::channel();
+        let mut workers = Vec::new();
+        let mut idle = Vec::new();
+        let mut pending = items.into_iter();
+        let mut output = Vec::with_capacity(count);
+        while output.len() < count {
+            job.check()?;
+            while workers.len() - idle.len()
+                < job.download_parallelism().min(MAX_DOWNLOAD_PARALLELISM)
+            {
+                let Some(item) = pending.next() else { break };
+                let index = if let Some(index) = idle.pop() {
+                    index
+                } else {
+                    // 仅当有待处理文件且并发上调到新高时才新增线程，低并发启动无需预建满额线程。
+                    let index = workers.len();
+                    let (send, receive) = mpsc::channel::<T>();
+                    let notify = finished.clone();
+                    let fetch = &fetch;
+                    let handle = thread::Builder::new()
+                        .name(format!("ko-pack-file-{index}"))
+                        .spawn_scoped(scope, move || {
+                            for item in receive {
+                                if notify.send((index, fetch(item))).is_err() {
+                                    break;
+                                }
+                            }
+                        })?;
+                    workers.push((send, handle));
+                    index
+                };
+                workers[index]
+                    .0
+                    .send(item)
+                    .map_err(|_| anyhow::anyhow!("文件下载线程已退出。"))?;
+            }
+            // 即使所有在途连接都在传输大文件，最多等待一个轮询周期就能响应扩容和取消。
+            match results.recv_timeout(Duration::from_millis(60)) {
+                Ok((index, result)) => {
+                    output.push(result?);
+                    idle.push(index);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    // 工作线程只应在通道关闭后退出，异常中止不能让调度器一直等待缺失的结果。
+                    ensure!(
+                        workers.iter().all(|(_, handle)| !handle.is_finished()),
+                        "文件下载线程异常退出。"
+                    );
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => bail!("文件下载队列已关闭。"),
+            }
+        }
+        Ok(output)
+    })
+}
+
+#[test]
+fn parallel_batch_changes_during_download() -> Result<()> {
+    // 用通道模拟首个大文件长时间未完成，验证扩容不必等待它结束，缩容也不会强制中断它。
+    let (limit, settings) = tokio::sync::watch::channel(1);
+    let job = Job::with_downloads(&egui::Context::default(), "调整并发", settings);
+    let (started, events) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let resume = Mutex::new(resume);
+    let timeout = Duration::from_secs(3);
+    let quiet = Duration::from_millis(150);
+    thread::scope(|scope| {
+        let batch = scope.spawn(|| {
+            download_batch(vec![0, 1, 2], &job, |index| {
+                if index == 1 {
+                    // 第二个文件结束前降回单路，第三个必须等第一个完成后才能启动。
+                    limit.send_replace(1);
+                }
+                started.send(index)?;
+                if index == 0 {
+                    resume.lock().unwrap().recv_timeout(timeout)?;
+                }
+                Ok(index)
+            })
+        });
+        assert_eq!(events.recv_timeout(timeout)?, 0);
+        assert_eq!(
+            events.recv_timeout(quiet),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        limit.send_replace(2);
+        assert_eq!(events.recv_timeout(timeout)?, 1);
+        assert_eq!(
+            events.recv_timeout(quiet),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        release.send(())?;
+        assert_eq!(events.recv_timeout(timeout)?, 2);
+        // 每个文件恰好调度一次，不依赖工作线程完成先后。
+        let mut completed = batch.join().unwrap()?;
+        completed.sort_unstable();
+        assert_eq!(completed, [0, 1, 2]);
+        Ok(())
+    })
+}
+
 // 普通附件与 CurseForge 受授权限制的附件共享进程上限，各平台自己的并发上限仍然生效。
 // 缓存路径由根目录及完整摘要组成。不能把另一目录的缓存当成本目录已验证的文件。
-const MAX_DOWNLOADS: usize = 8;
 struct Downloads {
     active: Vec<Arc<Path>>,
     waiting: Vec<Arc<Path>>,
+    // 分段共享主文件的缓存独占权，只额外占连接配额，不再排队申请同一个路径。
+    extra: usize,
 }
 
 static DOWNLOADS: Mutex<Downloads> = Mutex::new(Downloads {
     active: Vec::new(),
     waiting: Vec::new(),
+    extra: 0,
 });
 static AVAILABLE: std::sync::Condvar = std::sync::Condvar::new();
 
@@ -785,18 +1006,19 @@ pub(super) fn reserve_download(destination: &Path, job: &Job) -> Result<Download
     loop {
         job.check()?;
         // 先到先取，正在写入同一缓存的任务不占用并发名额，也不挡住后面的独立文件。
-        if state.active.len() < MAX_DOWNLOADS
+        if state.active.len() + state.extra < job.download_parallelism()
             && let Some(index) = state.waiting.iter().position(|p| !state.active.contains(p))
             && Arc::ptr_eq(&state.waiting[index], &slot.0)
         {
             let entry = state.waiting.remove(index);
             state.active.push(entry);
-            if state.active.len() < MAX_DOWNLOADS && !state.waiting.is_empty() {
+            // 一次扩容可能放行多个文件，立即唤醒后续等待者逐个重新判断实时余量。
+            if !state.waiting.is_empty() {
                 AVAILABLE.notify_all();
             }
             return Ok(slot);
         }
-        // 即使所有正在下载的文件都很大，也定期响应排队任务的取消信号。
+        // 调整设置不会中断正在写入的文件，等待者定期重新检查并发额度和取消信号。
         state = AVAILABLE
             .wait_timeout(state, Duration::from_millis(60))
             .expect("等待下载队列时锁异常")
@@ -819,6 +1041,10 @@ pub(super) fn download(root: &Path, source: Source, file: &Artifact, job: &Job) 
     let (destination, _slot) = cache_slot(root, file, job)?;
     if !files::matches(&destination, file.size, &file.hash, job)? {
         fetch_file(source, file, &destination, job)?;
+    } else {
+        // 缓存命中不计入网络流量，只有摘要一致时才标记复用。
+        job.track_file(&file.path, file.size, FileAction::Reuse)
+            .finish();
     }
     Ok(destination)
 }
@@ -836,11 +1062,17 @@ pub(super) fn download_verified<T>(
     if files::exists(&destination, false)?
         && std::fs::symlink_metadata(&destination)?.len() == file.size
     {
+        // 复制或打开 ZIP 时才会读完整个缓存。未通过验证的本地副本不会进入完成记录。
+        let cached = job.track_file(&file.path, file.size, FileAction::Reuse);
         let result = verify(&destination);
         job.check()?;
+        if result.is_ok() {
+            cached.finish();
+            return result;
+        }
         // 只有校验失败才单独复查缓存。摘要正确时保留原始的解压、写盘或第二摘要错误，
         // 不将本地错误当作下载失败重试。损坏的缓存照常从已许可的地址重新取得。
-        if result.is_ok() || files::matches(&destination, file.size, &file.hash, job)? {
+        if files::matches(&destination, file.size, &file.hash, job)? {
             return result;
         }
     }
@@ -860,34 +1092,54 @@ fn fetch_file(source: Source, file: &Artifact, destination: &Path, job: &Job) ->
     let mut last = None;
     let mut retry = Vec::new();
     // 每个地址独立验证。优先使用作者给出的下一镜像，仅对暂时失败的原始地址重试一次。
-    let fetch = |url: &Url| {
-        run(job, |client| async {
-            let response = get(client, source, Purpose::File, url.clone()).await?;
-            save(response, destination, &file.hash, file.size, job, |_| {}).await
+    let fetch = |url: &Url, split: bool| {
+        run(job, |_| async move {
+            // 每个镜像从零报告本次传输，沿用 save 的分块节流和最终校验时机。
+            let client = file_client(file.size)?;
+            let activity = job.track_file(&file.path, file.size, FileAction::Download);
+            let response = get(client.clone(), source, Purpose::File, url.clone()).await?;
+            save(
+                split.then_some(&client),
+                response,
+                destination,
+                &file.hash,
+                file.size,
+                job,
+                |bytes| activity.received(bytes),
+            )
+            .await?;
+            activity.finish();
+            Ok(())
         })
     };
     for url in urls {
-        match fetch(url) {
+        match fetch(url, true) {
             Ok(()) => return Ok(()),
             Err(error) => {
                 job.check()?;
-                if transient(&error) {
-                    retry.push(url);
-                } else if error.downcast_ref::<Failure>().is_none() {
+                let Some(failure) = error.downcast_ref::<Failure>() else {
                     return Err(error);
+                };
+                if failure.temporary {
+                    retry.push((Instant::now() + Duration::from_millis(600), url));
+                } else if failure.status == 429
+                    && let Some(seconds) = failure.after
+                {
+                    // 只按来源明确给出的等待时间重试。先试清单的其他镜像，避免把等待叠加到换源耗时上。
+                    retry.push((Instant::now() + Duration::from_secs(seconds), url));
                 }
                 last = Some(error);
             }
         }
     }
-    if !retry.is_empty() {
-        wait(job, Duration::from_millis(600))?;
-        for url in retry {
-            match fetch(url) {
-                Ok(()) => return Ok(()),
-                Err(error) if error.downcast_ref::<Failure>().is_some() => last = Some(error),
-                Err(error) => return Err(error),
-            }
+    retry.sort_by_key(|(ready, _)| *ready);
+    for (ready, url) in retry {
+        wait(job, ready.saturating_duration_since(Instant::now()))?;
+        // 若额外连接发生故障，重试时只保留原始请求，不重复尝试同一组分段。
+        match fetch(url, false) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.downcast_ref::<Failure>().is_some() => last = Some(error),
+            Err(error) => return Err(error),
         }
     }
     Err(last.context("没有可用的整合包镜像。")?)

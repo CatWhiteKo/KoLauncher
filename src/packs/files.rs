@@ -114,7 +114,7 @@ pub(super) fn bits(value: &str) -> Result<u16> {
 }
 
 /// 不跟随符号链接。Windows 联接、离线占位、需从云端召回的条目也不作为普通文件读取。
-fn ordinary(meta: &Metadata, directory: bool) -> bool {
+pub(super) fn ordinary(meta: &Metadata, directory: bool) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

@@ -1,9 +1,9 @@
 //! Modrinth v2 项目、版本与客户端整合包清单。
 
 use super::{
-    Artifact, Content, Kind, Origin, Overlay, Page, Profile, Project, Query, Release, Source,
-    archive::Archive, files, fixed_version, minecraft_version, network, rows, supported_loader,
-    text, valid_text,
+    Artifact, Content, Kind, Origin, Overlay, Page, Payload, Plan, Preview, Profile, Project,
+    Query, Release, Source, archive::Archive, files, fixed_version, minecraft_version, network,
+    rows, supported_loader, text, valid_text,
 };
 use crate::job::Job;
 use anyhow::{Context, Result, bail, ensure};
@@ -262,6 +262,12 @@ pub fn content(term: &str, job: &Job) -> Result<Vec<(String, String)>> {
 pub(super) fn search(query: &Query, job: &Job) -> Result<Page<Project>> {
     let category = category(query.kind);
     let value = network::listing(query, search_url(query, category)?, job)?;
+    parse_page(query, &value, job)
+}
+
+/// 本地目录也必须通过项目编号、客户端类别、短名称及静态图源检查。
+pub(super) fn parse_page(query: &Query, value: &Value, job: &Job) -> Result<Page<Project>> {
+    let category = category(query.kind);
     let hits = value["hits"]
         .as_array()
         .context("Modrinth 项目列表无效。")?;
@@ -277,6 +283,10 @@ pub(super) fn search(query: &Query, job: &Job) -> Result<Page<Project>> {
     let mut items = Vec::new();
     for item in hits {
         job.check()?;
+        // 个别跨分类项目同时出现在光影与资源包结果里。跳过不属于目标分类的行，保留平台分页位置。
+        if query.kind != Kind::Pack && item["project_type"] != category {
+            continue;
+        }
         let project = text(&item["project_id"]);
         let name = text(&item["title"]).trim();
         let author = text(&item["author"]).trim();
@@ -328,7 +338,12 @@ pub(super) fn project_data(project: &Project, versions: bool, job: &Job) -> Resu
 
 /// 安装到指定实例时由服务端先筛选适用版本，避免把项目所有历史附件拉入内存。
 /// 两种寻址方式都携带相同的筛选参数，客户端仍须逐个核对版本和项目身份。
-fn fetch_project(project: &Project, versions: bool, mc: Option<&str>, job: &Job) -> Result<Value> {
+pub(super) fn fetch_project(
+    project: &Project,
+    versions: bool,
+    mc: Option<&str>,
+    job: &Job,
+) -> Result<Value> {
     ensure!(id(&project.id), "Modrinth 项目编号无效。");
     let endpoint = |key: &str| -> Result<Url> {
         let mut url = Url::parse("https://api.modrinth.com/v2/project")?;
@@ -462,7 +477,7 @@ fn releases(query: &Query, project: &Project, value: &Value, job: &Job) -> Resul
     Ok(releases)
 }
 
-fn dependencies(index: &Value, release: &Release) -> Result<Profile> {
+fn dependencies(index: &Value, release: Option<&Release>) -> Result<Profile> {
     let dependencies = index["dependencies"]
         .as_object()
         .context("整合包缺少依赖配置。")?;
@@ -485,7 +500,11 @@ fn dependencies(index: &Value, release: &Release) -> Result<Profile> {
         profile.loader = loader.to_owned();
         profile.loader_version = text(value).to_owned();
     }
-    // 以包内唯一组合分别匹配发布页标记，不把未识别的加载器解释为原版。
+    // 本地清单也必须通过精确游戏和加载器版本校验。仅在线来源额外核对所选发布页的标签。
+    profile.validate(false)?;
+    let Some(release) = release else {
+        return Ok(profile);
+    };
     let loader = if profile.loader.is_empty() {
         "vanilla"
     } else {
@@ -499,7 +518,6 @@ fn dependencies(index: &Value, release: &Release) -> Result<Profile> {
             && (loaders.is_empty() || loaders.iter().any(|entry| entry == loader)),
         "整合包清单和所选发行版标注的游戏或加载器不一致。"
     );
-    profile.validate(false)?;
     Ok(profile)
 }
 
@@ -538,7 +556,7 @@ pub(super) fn resolve(
     project: &Project,
     release: &Release,
     job: &Job,
-) -> Result<(Profile, Content)> {
+) -> Result<Preview> {
     ensure!(
         release.data["project_id"] == project.id && release.data["id"] == release.id,
         "Modrinth 项目和所选版本不匹配。"
@@ -548,9 +566,35 @@ pub(super) fn resolve(
     job.progress("核验 Modrinth 整合包", 0, 0);
     // ZIP 打开时核对发布者声明的完整大小和摘要。已缓存的大包直接在这一步复核，
     // 下载器无需先做一遍相同的全量读取，损坏时仍从原来的受信任地址重新下载。
-    let mut zip = network::download_verified(root, Source::Modrinth, &package, job, |path| {
+    let zip = network::download_verified(root, Source::Modrinth, &package, job, |path| {
         Archive::open(path, Some((&package.hash, package.size)), job)
     })?;
+    read_pack(zip, package, Some((project, release)), job)
+}
+
+/// 本地包只认用户选中的原文件。把预览时计算的 SHA-256 和长度交给覆盖层，安装时重新核验。
+pub(super) fn local(path: &Path, zip: Archive, job: &Job) -> Result<Preview> {
+    let parent = path.parent().context("无法定位本地整合包目录。")?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("本地整合包文件名无效。")?;
+    let package = Artifact {
+        path: name.to_owned(),
+        hash: zip.hash.clone(),
+        size: zip.size,
+        origin: Origin::Local(parent.to_owned()),
+    };
+    read_pack(zip, package, None, job)
+}
+
+/// 在线与本地入口共用清单、客户端依赖、下载地址和覆盖目录检查。清单不能声明本机附件路径。
+fn read_pack(
+    mut zip: Archive,
+    package: Artifact,
+    origin: Option<(&Project, &Release)>,
+    job: &Job,
+) -> Result<Preview> {
     let prefixes = vec!["overrides".to_owned(), "client-overrides".to_owned()];
     zip.audit(&prefixes, job)?;
     let data = zip.member("modrinth.index.json", 8 * files::MIB, job)?;
@@ -566,7 +610,7 @@ pub(super) fn resolve(
             && valid_text(text(&index["versionId"]), 256),
         "需要有效的 Minecraft .mrpack v1 清单。"
     );
-    let profile = dependencies(&index, release)?;
+    let profile = dependencies(&index, origin.map(|(_, release)| release))?;
     let mut content = Content::default();
     for (i, item) in entries.iter().enumerate() {
         job.check()?;
@@ -586,6 +630,10 @@ pub(super) fn resolve(
             .files
             .push(required(item).with_context(|| format!("Modrinth 清单第 {} 项无效。", i + 1))?);
     }
+    // 本地清单没有对应的在线发布页，不能根据包名或版本号查找额外附件。
+    let attachments = origin
+        .map(|(_, release)| rows(&release.data["files"]))
+        .unwrap_or_default();
     for item in attachments {
         // 附加资源包只在发布者明确声明它是必需项时安装，资源包类型单独检查。
         match text(&item["file_type"]) {
@@ -610,7 +658,32 @@ pub(super) fn resolve(
         archive: package,
         prefixes,
     });
-    Ok((profile, content))
+    job.check()?;
+    // 本地的 versionId 仅用作展示，只有已核对的在线发布才能写入实例的平台项目记录。
+    let (name, version, project, release) = match origin {
+        Some((project, release)) => (
+            project.name.as_str(),
+            release.name.as_str(),
+            project.id.as_str(),
+            release.id.as_str(),
+        ),
+        None => (
+            text(&index["name"]).trim(),
+            text(&index["versionId"]).trim(),
+            "",
+            "",
+        ),
+    };
+    Plan {
+        source: Some(Source::Modrinth),
+        profile,
+        kind: Kind::Pack,
+        project: project.to_owned(),
+        release: release.to_owned(),
+        version: version.to_owned(),
+        payload: Payload::Bundle(content),
+    }
+    .preview(name.to_owned())
 }
 
 /// 在独立实例中验证从版本筛选到 ZIP 提交的完整流程。缓存预置本地生成的内容，绝不联网或操作真实存档。
@@ -712,11 +785,24 @@ fn modrinth_media_installs_verified_zips() -> Result<()> {
         assert_eq!(available[0].file_name(), "local.zip");
         let options = Options::default();
         let prompt = |_| panic!("Modrinth 不应请求手动补齐");
+        // 添加实例没有目标目录，必须在访问平台之前拒绝单个资源。绑定实例后同一附件可正常安装。
+        assert!(
+            packs::preview(
+                &root,
+                &project,
+                &available[0],
+                None,
+                "",
+                &options,
+                &prompt,
+                &job()
+            )
+            .is_err()
+        );
         let plan = packs::preview(
             &root,
             &project,
             &available[0],
-            None,
             Some(&target),
             "",
             &options,
@@ -724,8 +810,18 @@ fn modrinth_media_installs_verified_zips() -> Result<()> {
             &job(),
         )?;
         assert!(!plan.needs_java());
-        let install =
-            || packs::install(&root, &plan, &[], &vanilla, None, &options, &prompt, &job());
+        let install = || {
+            packs::install(
+                &root,
+                &plan,
+                &[],
+                Some(&vanilla),
+                None,
+                &options,
+                &prompt,
+                &job(),
+            )
+        };
         assert_eq!(install()?, dir);
         let path = game.join(folder).join("local.zip");
         assert_eq!(fs::read(&path)?, bytes);

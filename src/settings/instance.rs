@@ -344,8 +344,17 @@ pub(super) fn show(
                 ui.ctx().request_repaint();
             }
         }
-        Page::Resources => tools.media.resources(ui, area, &item, busy)?,
-        Page::Shaders => tools.media.shaders(ui, area, &item, busy)?,
+        Page::Resources | Page::Shaders => {
+            // 文件选择和确认留在当前页面，后台只接收这一刻核对过的清单。
+            let request = if page == Page::Resources {
+                tools.media.resources(ui, area, &item, busy)?
+            } else {
+                tools.media.shaders(ui, area, &item, busy)?
+            };
+            if let Some(batch) = request {
+                *next = Some((item, Command::Media(batch)));
+            }
+        }
         Page::Screenshots => tools.media.screenshots(ui, area, &item, busy)?,
         Page::Notes => notes::show(ui, area, dialog, &app.lib)?,
         Page::Worlds => tools.saves.worlds(ui, area, &item, busy)?,

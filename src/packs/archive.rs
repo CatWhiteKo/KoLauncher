@@ -4,7 +4,10 @@
 //! 暂存实例中展开获准的内容。原始名称、大小、权限和输出路径分别检查。
 
 use super::files::{self, MAX_FILE, MIB};
-use crate::{job::Job, mmc::Digest};
+use crate::{
+    job::{FileAction, Job},
+    mmc::Digest,
+};
 use anyhow::{Context, Result, bail, ensure};
 use flate2::{Decompress, FlushDecompress, Status};
 use std::{
@@ -668,7 +671,12 @@ impl Archive {
             files::check_dir(&dir)?;
         }
         targets.sort_unstable_by_key(|(index, _, _)| *index);
-        for (index, path, replace) in targets {
+        // 只统计最终生效的文件，目录、被上层覆盖的条目和已有的无关文件都不占进度。
+        let count = targets.len();
+        if count > 0 {
+            job.progress("解压整合包文件", 0, count);
+        }
+        for (done, (index, path, replace)) in targets.into_iter().enumerate() {
             job.check()?;
             let dest = files::target(game, &path, false)?;
             ensure!(
@@ -676,8 +684,13 @@ impl Archive {
                 "整合包目标文件发生变化。"
             );
             let mut temp = NamedTempFile::new_in(dest.parent().context("暂存目录无效。")?)?;
-            self.entries[index].copy(&mut self.file, &mut temp, job)?;
+            // 展示安装后的相对路径。条目通过 CRC 校验并写入暂存实例后才计为完成。
+            let entry = &self.entries[index];
+            let activity = job.track_file(&path, entry.size, FileAction::Extract);
+            entry.copy(&mut self.file, &mut temp, job)?;
             files::publish(temp, &dest, replace, job)?;
+            activity.finish();
+            job.progress("解压整合包文件", done + 1, count);
         }
         self.unchanged()
     }

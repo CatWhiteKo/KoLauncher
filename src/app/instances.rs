@@ -1,6 +1,30 @@
 //! 运行状态、控制台和回收操作以实例目录标识关联，重命名或切换账号不会串到其他进程。
 use super::*;
+use crate::io::RecycleIssue;
 use std::sync::Arc;
+
+/// 重试始终沿用确认时的快照。取消、目标变化或回收完成都会一起清除等待状态。
+pub(super) struct Removal {
+    pub(super) item: Instance,
+    stage: RemovalStage,
+}
+
+#[derive(Clone, Copy)]
+enum RemovalStage {
+    Confirm,
+    // 给后台读取、系统扫描和资源管理器留出释放句柄的时间，不阻塞界面线程。
+    Waiting(Instant),
+    Blocked(RecycleIssue),
+}
+
+impl Removal {
+    pub(super) fn new(item: Instance) -> Self {
+        Self {
+            item,
+            stage: RemovalStage::Confirm,
+        }
+    }
+}
 
 type LogLine = (u64, bool, Arc<str>);
 
@@ -44,9 +68,13 @@ impl Launcher {
     }
 
     pub(super) fn confirm_removal(&mut self, ctx: &Context) {
-        let Some(item) = self.remove.as_ref() else {
+        let Some(request) = self.remove.as_ref() else {
             return;
         };
+        let item = &request.item;
+        let stage = request.stage;
+        let retry = matches!(stage, RemovalStage::Blocked(_));
+        let label = if retry { "重试" } else { "移到回收站" };
         let mut accept = false;
         let mut cancel = false;
         let dialog = dialogs::modal("remove-instance").show(ctx, |ui| {
@@ -81,18 +109,43 @@ impl Launcher {
             );
             ui.interact(row, ui.id().with("delete-target"), Sense::hover())
                 .on_hover_text(item.path.display().to_string());
-            ui.add(
-                Label::new(
-                    "存档、模组和配置将随整个实例移到系统回收站。其他实例和共享游戏文件不受影响。",
-                )
-                .wrap(),
-            );
+            // 失败后在原位置给出下一步，保留目标名称和取消入口，不再叠加第二个提示框。
+            match stage {
+                RemovalStage::Confirm => {
+                    ui.add(Label::new("存档、模组和配置将随整个实例移到系统回收站。其他实例和共享游戏文件不受影响。").wrap());
+                }
+                RemovalStage::Waiting(until) => {
+                    let remaining = until.saturating_duration_since(Instant::now());
+                    accept = remaining.is_zero();
+                    ctx.request_repaint_after(remaining);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("正在重试…");
+                    });
+                }
+                RemovalStage::Blocked(issue) => {
+                    let advice = if issue == RecycleIssue::Access {
+                        "无法访问实例。请关闭占用它的程序，并检查文件夹权限。"
+                    } else {
+                        "实例正在使用中。请关闭游戏和正在使用实例文件的程序。"
+                    };
+                    ui.add(Label::new(RichText::new(advice).color(AMBER)).wrap());
+                    #[cfg(windows)]
+                    ui.add(Label::new("重试时，浏览此实例的资源管理器窗口会尝试返回实例库。").wrap());
+                }
+            }
             ui.add_space(6.);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // 等待期间允许取消，但不接受第二次提交。
+                if matches!(stage, RemovalStage::Waiting(_)) {
+                    cancel = button(ui, "", "取消", false).clicked();
+                    return;
+                }
                 // 危险操作使用独立的红色按钮，保留显式点击和关闭取消语义。
-                let (area, r) = ui.allocate_exact_size(vec2(128., 36.), Sense::click());
+                let width = if retry { 88. } else { 128. };
+                let (area, r) = ui.allocate_exact_size(vec2(width, 36.), Sense::click());
                 let r = r.on_hover_cursor(CursorIcon::PointingHand);
-                r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, "移到回收站"));
+                r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
                 ui.painter().rect_filled(
                     area,
                     8,
@@ -110,8 +163,8 @@ impl Launcher {
                 );
                 line(
                     ui,
-                    rect(area.left() + 34., area.top(), 86., area.height()),
-                    "移到回收站",
+                    rect(area.left() + 34., area.top(), width - 42., area.height()),
+                    label,
                     14.,
                     true,
                     TEXT,
@@ -123,16 +176,41 @@ impl Launcher {
         });
         if cancel || dialog.should_close() {
             self.remove = None;
-        } else if accept && let Some(item) = self.remove.take() {
-            if !self.can_move_instance(&item) {
+        } else if accept && let Some(mut request) = self.remove.take() {
+            let item = &request.item;
+            if !self.can_move_instance(item) || self.lib.instance(&item.id) != Some(item) {
                 self.warn("实例正在使用，请先关闭游戏、相关设置或等待安装任务完成。");
                 return;
             }
-            let result = self.lib.remove_instance(&item);
+            // 只有用户看到提示并主动重试，才请求资源管理器离开目标目录。
+            // 先锁定原目录核对身份，导航完成后释放句柄，再由实例库执行完整的回收校验。
+            #[cfg(windows)]
+            if retry {
+                let navigation = item
+                    .cover_guard()
+                    .and_then(|_guard| crate::native::explorer::leave_instance(&item.path));
+                if let Err(error) = navigation {
+                    eprintln!("无法让资源管理器返回实例库，{error:#}");
+                }
+            }
+            let result = self.lib.remove_instance(item);
             // 系统回收成功后，即使偏好文件回写失败也不能继续显示已经不存在的目录。
             if self.lib.instance(&item.id).is_none() {
-                self.sources.retain(|_, b| !b.targets(&item.id));
                 self.instances_changed();
+            } else if let Err(error) = &result
+                && let Some(&issue) = error.downcast_ref::<RecycleIssue>()
+                && issue.retryable()
+            {
+                // 每次明确提交只自动补试一次。持续占用时停在确认框，不会无限循环。
+                request.stage = if matches!(stage, RemovalStage::Waiting(_)) {
+                    RemovalStage::Blocked(issue)
+                } else {
+                    let delay = Duration::from_millis(350);
+                    ctx.request_repaint_after(delay);
+                    RemovalStage::Waiting(Instant::now() + delay)
+                };
+                self.remove = Some(request);
+                return;
             }
             self.report(result);
         }
@@ -166,7 +244,7 @@ impl Launcher {
         }
     }
 
-    pub(crate) fn console_body(&self, ui: &mut Ui, view: &mut LogView, pinned: bool) {
+    pub(crate) fn console_body(&mut self, ui: &mut Ui, view: &mut LogView, pinned: bool) {
         let (bar, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::hover());
         let x = bar.left();
         let y = bar.top();
@@ -215,9 +293,10 @@ impl Launcher {
                 });
             });
         }
-        let run = self.runs.get(&view.id);
+        // 按日志窗口当前显示的实例取运行任务，切换首页选择不影响本窗口的停止目标。
+        let run = self.runs.get_mut(&view.id);
         let console = self.consoles.get(&view.id);
-        let state = run.map_or(
+        let state = run.as_deref().map_or(
             if console.is_some() {
                 "已结束"
             } else {
@@ -236,19 +315,41 @@ impl Launcher {
         );
         let right = bar.right();
         let mut tools = right - 112.;
-        if let Some(play) = run.filter(|p| p.can_cancel()) {
-            tools -= 38.;
-            if btn(
-                ui,
-                rect(tools, y, 34., 34.),
-                "close",
-                "",
-                "取消启动",
-                Tone::Plain,
-            )
-            .clicked()
-            {
-                play.cancel();
+        if let Some(play) = run {
+            if let Some(tip) = play.stop_label() {
+                // 停止游戏和暂停日志分用方块与双竖线，复用准备阶段的取消位置，搜索框宽度保持不变。
+                tools -= 38.;
+                let control = ui.new_child(UiBuilder::new().id_salt(("log-stop", &view.id)));
+                if btn(
+                    &control,
+                    rect(tools, y, 34., 34.),
+                    "stop",
+                    "",
+                    tip,
+                    Tone::Stop,
+                )
+                .clicked()
+                {
+                    play.request_stop();
+                }
+            } else if play.can_cancel() {
+                tools -= 38.;
+                if btn(
+                    ui,
+                    rect(tools, y, 34., 34.),
+                    "close",
+                    "",
+                    if play.finishing {
+                        "取消退出后命令"
+                    } else {
+                        "取消启动"
+                    },
+                    Tone::Plain,
+                )
+                .clicked()
+                {
+                    play.cancel();
+                }
             }
         }
         let field = search(
@@ -486,7 +587,7 @@ mod tests {
 
         // 删除当前项要同步撤掉旧弹窗和搜索条件，移走最后一项则恢复空库入口。
         app.filter = "首个".into();
-        app.remove = app.lib.instance("b").cloned();
+        app.remove = app.lib.instance("b").cloned().map(Removal::new);
         fs::rename(folder.join("b"), root.join("moved"))?;
         let single = render(&mut app, 1)?;
         assert_eq!(app.current, "a");

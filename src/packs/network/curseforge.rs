@@ -13,7 +13,7 @@ use std::{path::Path, sync::LazyLock, time::Duration};
 use url::Url;
 
 const API: &str = "api.curseforge.com";
-const EDGE: &str = "edge.forgecdn.net";
+pub(super) const EDGE: &str = "edge.forgecdn.net";
 const MIRROR: &str = "mod.mcimirror.top";
 
 /// 仅在运行时读取，禁止将密钥拼在地址里或编入启动器。敏感请求头在调试输出中也会脱敏。
@@ -242,15 +242,18 @@ async fn attachment(
     Err(invalid_location().into())
 }
 
-/// 有官方授权时先直接请求官方文件；没有密钥的普通桌面端只向镜像发出下载请求。
+/// 同摘要附件只访问已核验的 Modrinth CDN。原站仍按官方授权或 MCIM 流程下载。
 pub(in crate::packs) fn authorized(
     file: &File,
     alternate: Option<&Url>,
     destination: &Path,
+    split: bool,
+    has_fallback: bool,
     job: &Job,
     progress: impl FnMut(u64),
 ) -> Result<()> {
-    run(job, |client| async move {
+    run(job, |_| async move {
+        let client = super::file_client(file.size)?;
         let response = if let Some(url) = alternate {
             // Modrinth 备用附件只允许来自其公开 CDN，同样按原始 CurseForge 长度与 SHA-1 校验。
             ensure!(
@@ -260,12 +263,11 @@ pub(in crate::packs) fn authorized(
                     && !url.path().ends_with('/'),
                 "同文件下载地址无效。"
             );
-            client
+            let request = client
                 .get(url.clone())
-                .header(header::ACCEPT_ENCODING, "identity")
-                .send()
-                .await
-                .map_err(Failure::from)?
+                .header(header::ACCEPT_ENCODING, "identity");
+            // 有可用原源时缩短等待首个响应的时间，持续传输的大文件不受总时长限制。
+            send(request, has_fallback).await?
         } else {
             let source = file.download.as_ref().context("当前文件未获准自动下载。")?;
             match attachment(&client, file, source, KEY.as_ref()).await {
@@ -276,6 +278,15 @@ pub(in crate::packs) fn authorized(
                 result => result?,
             }
         };
-        save(response, destination, &file.sha1, file.size, job, progress).await
+        save(
+            split.then_some(&client),
+            response,
+            destination,
+            &file.sha1,
+            file.size,
+            job,
+            progress,
+        )
+        .await
     })
 }

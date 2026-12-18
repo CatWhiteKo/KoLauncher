@@ -4,7 +4,7 @@ use anyhow::{Result, bail, ensure};
 use regex::Regex;
 use std::sync::LazyLock;
 
-/// 仅用于绘制内存刻度。取不到物理内存时隐藏刻度，不擅自修改用户填写的上下限。
+/// 物理容量用于确定滑轨范围。探测失败时仍允许用户直接输入内存大小。
 pub fn physical_mib() -> u32 {
     #[cfg(windows)]
     let bytes = {
@@ -205,7 +205,7 @@ fn check_option(arg: &str) -> Result<bool> {
                 | "defaultmaxramfraction"
         )
     {
-        bail!("请在「内存分配」中设置初始和最大堆内存。");
+        bail!("请在「内存分配」中设置堆大小。");
     }
 
     // 禁止代理、替换虚拟机、外部选项文件以及异常回调。堆以外的 GC 和虚拟机调优仍可使用。

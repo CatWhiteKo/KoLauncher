@@ -1,4 +1,4 @@
-//! 本机实例库与偏好。数据目录只有主线程写 launcher.json，安装线程只发布实例文件。
+//! 本机实例库与偏好。主线程在配置目录写 launcher.json，安装线程只在数据目录发布实例文件。
 mod index;
 mod names;
 pub(crate) use names::publish_directory;
@@ -183,7 +183,7 @@ impl Instance {
     }
 
     /// 只接受当前实例库的直接子目录。修复及回收都不跟随实例根、实例目录或游戏目录中的联接。
-    fn read_target(&self, root: &Path) -> Result<Self> {
+    pub(crate) fn read_target(&self, root: &Path) -> Result<Self> {
         let folder = root.join("instances");
         ensure!(
             directory(&folder) && directory(&self.path) && self.path.parent() == Some(&folder),
@@ -213,13 +213,22 @@ impl Instance {
         Ok(())
     }
 
-    /// 直接放入实例库的 MultiMC / Prism 实例没有本机运行记录。两份均不存在才允许自动准备，
-    /// 只缺其一、文件损坏或路径含链接时交给显式修复，不能悄悄覆盖已有配置。
+    /// 新装整合包与直接放入实例库的 MultiMC / Prism 实例共用首次启动入口。
     pub(crate) fn needs_preparation(&self) -> Result<bool> {
-        Ok(
-            !game::checked_path(&self.path, "version.json", false)?.try_exists()?
-                && !game::checked_path(&self.path, "loader.json", false)?.try_exists()?,
-        )
+        needs_preparation_at(&self.path)
+    }
+
+    /// 首次启动前即可管理整合包内容。此时仍须重新核对目录身份、实例配置及精确组件，
+    /// 只有确实没有运行记录的实例才返回空值，已有记录仍按启动时的完整规则校验。
+    pub(crate) fn content_metadata(&self, root: &Path) -> Result<Option<Value>> {
+        if !self.needs_preparation()? {
+            return self.metadata().map(Some);
+        }
+        ensure!(
+            self.read_target(root)? == *self && directory(&self.game_dir()),
+            "实例配置或目录已改变，请刷新实例库。"
+        );
+        Ok(None)
     }
 
     pub fn metadata(&self) -> Result<Value> {
@@ -290,25 +299,49 @@ impl Instance {
     }
 }
 
-/// 只从本次准备完毕的加载器文件推导组件，索引格式与上游 MMC 一致。
-pub fn stage_components(path: &Path, id: &str) -> Result<()> {
+/// 两份运行记录均不存在才允许自动准备。只缺其一、路径异常或已有记录损坏时不能覆盖。
+pub(crate) fn needs_preparation_at(path: &Path) -> Result<bool> {
+    Ok(
+        !game::checked_path(path, "version.json", false)?.try_exists()?
+            && !game::checked_path(path, "loader.json", false)?.try_exists()?,
+    )
+}
+
+/// 整合包按作者锁定的版本登记组件。清单不携带安装命令、仓库地址或本机路径。
+pub(crate) fn component_index(id: &str, loader: &str, version: &str) -> Result<Value> {
     let mut parts = vec![json!({"uid":"net.minecraft","version":id,"important":true})];
+    ensure!(
+        loader.is_empty() == version.is_empty(),
+        "加载器缺少精确版本。"
+    );
+    if !loader.is_empty() {
+        parts
+            .push(json!({"uid":mmc::pack::loader_uid(loader)?,"version":version,"important":true}));
+    }
+    let index = json!({"formatVersion":1,"components":parts});
+    mmc::pack::parse(&index)?;
+    Ok(index)
+}
+
+/// 手动安装或更换组件时仍从已经准备好的加载器文件推导实际版本。
+pub fn stage_components(path: &Path, id: &str) -> Result<()> {
     let loader = path.join("loader.json");
-    if loader.try_exists()? {
+    let index = if loader.try_exists()? {
         let meta = io::read_json(&loader)?;
         let key = meta["loader"].as_str().context("加载器标识缺失。")?;
         ensure!(
-            meta["minecraft"] == id && meta["version"].as_str().is_some_and(|v| !v.is_empty()),
+            meta["minecraft"] == id && !key.is_empty(),
             "加载器与游戏版本不符。"
         );
-        parts.push(
-            json!({"uid":mmc::pack::loader_uid(key)?,"version":meta["version"],"important":true}),
-        );
-    }
-    io::write_json(
-        &path.join("mmc-pack.json"),
-        &json!({"formatVersion":1,"components":parts}),
-    )
+        component_index(
+            id,
+            key,
+            meta["version"].as_str().context("加载器版本缺失。")?,
+        )?
+    } else {
+        component_index(id, "", "")?
+    };
+    io::write_json(&path.join("mmc-pack.json"), &index)
 }
 
 /// 在暂存区先写入并回读 MMC 索引。只要有一步失败，就不会把半成品留在用户的实例列表中。
@@ -323,20 +356,28 @@ pub fn stage_instance(path: &Path, title: &str, id: &str) -> Result<()> {
     Ok(())
 }
 
-/// 跨启动器导入只复用已核验的声明式组件。重建实例配置，避免引入外部账号、启动命令和绝对路径。
-pub(crate) fn stage_mmc(path: &Path, title: &str, document: &Value) -> Result<()> {
+/// 整合包只登记声明式组件。重建实例配置，避免引入外部账号、启动命令和绝对路径。
+pub(crate) fn stage_mmc(path: &Path, title: &str, document: &Value) -> Result<Instance> {
     ensure!(
         directory(path) && directory(&path.join(".minecraft")),
         "实例暂存目录异常。"
     );
     io::write_json(&path.join("mmc-pack.json"), document)?;
     mmc::save_instance(&path.join("instance.cfg"), None, title)?;
-    Instance::load(path.to_owned())?.metadata()?;
-    Ok(())
+    // 验证落盘索引与目录可由实例库读取。原版和加载器锁只能由首次启动或主动修复生成。
+    let staged = Instance::load(path.to_owned())?;
+    ensure!(staged.needs_preparation()?, "整合包不能预置本机运行记录。");
+    Ok(staged)
 }
 
 /// 修复沿用原实例的 MMC 组件，不能把安装窗口的选择带过来或移除已经存在的加载器。
-pub fn publish_repair(root: &Path, version: &Value, inst: &Instance) -> Result<String> {
+pub fn publish_repair(
+    root: &Path,
+    version: &Value,
+    inst: &Instance,
+    initial: bool,
+    pending: Option<game::LoaderRepair>,
+) -> Result<String> {
     inst.check_repair_target(root)?;
     ensure!(version["id"] == inst.version, "修复目标已变化。");
     let game = inst.game_dir();
@@ -344,7 +385,26 @@ pub fn publish_repair(root: &Path, version: &Value, inst: &Instance) -> Result<S
         fs::create_dir(&game)?;
     }
     ensure!(directory(&game), "游戏目录无效。");
-    io::write_json(&inst.path.join("version.json"), version)?;
+    if initial {
+        // 首次启动和对未准备实例的显式修复共用同一事务，不能覆盖外部程序刚写入的记录。
+        ensure!(
+            inst.needs_preparation()? && pending.is_some() != inst.loader.is_empty(),
+            "首次准备的运行记录与实例组件不符。"
+        );
+        if let Some(loader) = pending {
+            loader.publish(|_, lock| {
+                packs::publish_initial_runtime(&inst.path, version, Some(lock))
+            })?;
+        } else {
+            packs::publish_initial_runtime(&inst.path, version, None)?;
+        }
+    } else {
+        // 已准备实例的手动修复沿用原子替换，验证通过的既有加载器无需改写。
+        io::write_json(&inst.path.join("version.json"), version)?;
+        if let Some(loader) = pending {
+            loader.publish(io::write_json)?;
+        }
+    }
     Ok(inst.id.clone())
 }
 
@@ -455,6 +515,8 @@ fn instance_id(id: &str) -> bool {
 struct Config {
     accounts: Vec<Value>,
     mirror: bool,
+    // 并发数仅由启动器的全局下载设置指定，实例与导入的整合包不能影响请求数量。
+    download_parallelism: usize,
     last_instance: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pending_instance_removal: Option<PendingInstance>,
@@ -477,6 +539,7 @@ impl Default for Config {
         Self {
             accounts: vec![],
             mirror: true,
+            download_parallelism: io::DEFAULT_DOWNLOAD_PARALLELISM,
             last_instance: String::new(),
             pending_instance_removal: None,
             java: JavaConfig::default(),
@@ -532,29 +595,49 @@ pub struct Removal {
 
 pub struct Library {
     pub root: PathBuf,
+    // 保存配置目录的绝对路径，读取、冲突检查、原子写入都从这里定位同一份文件。
+    config_dir: PathBuf,
     pub instances: Vec<Instance>,
     // 目录快照和正在等待变化的任务始终对应当前这份实例列表。
     index: index::Index,
     pub accounts: Vec<Account>,
     config: Config,
+    // 配置成功写盘后发布最新上限，正在等待网络的任务也会立即被唤醒。
+    downloads: tokio::sync::watch::Sender<usize>,
     saved: Option<Value>,
     root_id: Option<DirectoryId>,
     _lock: File,
 }
 
 impl Library {
+    /// 数据和配置并列放在当前启动器旁，使用同一把锁保护这套实例与偏好。
+    pub fn open_portable(base: &Path) -> Result<Self> {
+        Self::open_dirs(base.join("data"), base.join("config"))
+    }
+
+    /// 部分单元测试预先在临时根目录构造实例和配置，仅在测试中允许共用该目录。
+    #[cfg(test)]
     pub fn open(root: PathBuf) -> Result<Self> {
-        fs::create_dir_all(&root).context("无法创建启动器数据目录。")?;
-        ensure!(directory(&root), "启动器数据目录无效。");
+        Self::open_dirs(root.clone(), root)
+    }
+
+    fn open_dirs(root: PathBuf, config_dir: PathBuf) -> Result<Self> {
+        // 目录不存在时创建，已有文件、链接或不可写位置直接报错，避免静默切换到其他库。
+        for dir in [&root, &config_dir] {
+            fs::create_dir_all(dir)
+                .with_context(|| format!("无法创建启动器目录 {}。", dir.display()))?;
+            ensure!(directory(dir), "启动器目录无效或为链接 {}。", dir.display());
+        }
         let lock = File::options()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(root.join("launcher.lock"))?;
+            .open(game::checked_path(&root, "launcher.lock", false)?)
+            .with_context(|| format!("无法锁定数据目录 {}，请检查写入权限。", root.display()))?;
         lock.try_lock()
             .map_err(|_| anyhow::anyhow!("数据目录已占用，请检查是否已启动 KoLauncher。"))?;
-        let path = root.join("launcher.json");
+        let path = game::checked_path(&config_dir, "launcher.json", false)?;
         let saved = read_config(&path)?;
         ensure!(
             saved
@@ -575,9 +658,16 @@ impl Library {
         let mut lib = Self {
             root_id: identify_directory(&root).ok().map(|(_, key)| key),
             root,
+            config_dir,
             instances: vec![],
             index: index::Index::default(),
             accounts,
+            // 即使手工修改配置，也不能让任务队列宽度为零或无限创建工作线程。
+            downloads: tokio::sync::watch::Sender::new(
+                config
+                    .download_parallelism
+                    .clamp(1, io::MAX_DOWNLOAD_PARALLELISM),
+            ),
             config,
             saved,
             _lock: lock,
@@ -622,10 +712,7 @@ impl Library {
     /// 主界面已确认操作并核对任务占用，这里只向系统回收站提交一个经过复核的实例目录。
     /// 不遍历存档、模组或链接，不会清理共享的版本、资源、依赖或加载器运行目录。
     pub fn remove_instance(&mut self, item: &Instance) -> Result<()> {
-        self.recycle_instance(item, |path| {
-            trash::delete(path)
-                .context("无法将实例移到系统回收站，请检查目录占用、权限和回收站状态。")
-        })
+        self.recycle_instance(item, io::recycle)
     }
 
     /// 系统调用独立于状态提交，方便用独占临时目录模拟成功和失败，不触碰真实回收站。
@@ -652,9 +739,13 @@ impl Library {
                 && directory(&folder),
             "实例所在的目录已变化，请刷新。"
         );
-        let (_root_guard, root_id) = identify_directory(&self.root)?;
-        let (_folder_guard, folder_id) = identify_directory(&folder)?;
-        let (target_guard, target_id) = identify_directory(&path)?;
+        // 目录校验和配置读取也可能遇到系统错误。保留错误链供日志使用，界面只展示操作建议。
+        let (_root_guard, root_id) =
+            identify_directory(&self.root).context("无法访问启动器数据目录，请检查权限。")?;
+        let (_folder_guard, folder_id) =
+            identify_directory(&folder).context("无法访问实例库，请检查目录权限。")?;
+        let (target_guard, target_id) =
+            identify_directory(&path).context("无法访问实例目录，请关闭占用它的程序后刷新。")?;
         ensure!(
             self.root_id == Some(root_id)
                 && root_id.volume == folder_id.volume
@@ -664,35 +755,44 @@ impl Library {
         );
         // 组件和名称必须与用户确认的快照一致，不能用同名目录替代被移走的实例。
         ensure!(
-            item.read_target(&self.root)? == *item,
+            item.read_target(&self.root)
+                .context("无法读取实例信息，请刷新后重试。")?
+                == *item,
             "实例目录或 MMC 配置已变化，请刷新后重新确认。"
         );
-        let config_path = self.root.join("launcher.json");
+        let config_path = game::checked_path(&self.config_dir, "launcher.json", false)?;
         ensure!(
-            read_config(&config_path)? == self.saved,
+            read_config(&config_path).context("无法读取启动器设置，请检查文件权限。")?
+                == self.saved,
             "launcher.json 已被其他程序修改，请检查后重启。"
         );
 
         // 旧偏好保持不动，先持久化这次需要收尾的标识。配置不可写时在移动存档前就停止。
-        if let Some(fingerprint) = self.config.instance_fingerprint(&item.id)? {
+        if let Some(fingerprint) = self
+            .config
+            .instance_fingerprint(&item.id)
+            .context("无法核对实例设置，请重启后重试。")?
+        {
             self.mark_instance_removal(Some(PendingInstance {
                 id: item.id.clone(),
                 fingerprint,
-            }))?;
+            }))
+            .context("无法保存回收记录，请检查启动器配置目录的写入权限。")?;
         }
         // 写配置期间外部程序也可能改变磁盘内容。真正移动前再核对边界、目录编号和组件快照。
         let result: Result<()> = (|| {
-            let actual_root = fs::canonicalize(&self.root)?;
-            let actual_folder = fs::canonicalize(&folder)?;
-            let actual = fs::canonicalize(&path)?;
+            let check = "无法核对实例目录或设置，请刷新后重试。";
+            let actual_root = fs::canonicalize(&self.root).context(check)?;
+            let actual_folder = fs::canonicalize(&folder).context(check)?;
+            let actual = fs::canonicalize(&path).context(check)?;
             ensure!(
                 actual_folder.parent() == Some(actual_root.as_path())
                     && actual == actual_folder.join(&item.id)
-                    && identify_directory(&self.root)?.1 == root_id
-                    && identify_directory(&folder)?.1 == folder_id
-                    && read_config(&config_path)? == self.saved
-                    && item.read_target(&self.root)? == *item
-                    && identify_directory(&actual)?.1 == target_id,
+                    && identify_directory(&self.root).context(check)?.1 == root_id
+                    && identify_directory(&folder).context(check)?.1 == folder_id
+                    && read_config(&config_path).context(check)? == self.saved
+                    && item.read_target(&self.root).context(check)? == *item
+                    && identify_directory(&actual).context(check)?.1 == target_id,
                 "实例或配置已变化，已停止回收，请刷新后再试。"
             );
             // 至此才放开目标目录的改名限制，父目录仍受保护。系统回收站需要独占移动目标本身。
@@ -713,12 +813,13 @@ impl Library {
         let saved = self.finish_instance_removal(result.is_ok());
         if let Err(error) = result {
             if let Err(cleanup) = saved {
-                return Err(error)
-                    .context(format!("回收未完成，清理待处理记录也失败了，{cleanup:#}"));
+                // 清理失败时禁止从原错误继续推断可以重试，交由启动时的恢复逻辑收尾。
+                eprintln!("回收实例失败，{error:#}。清理回收记录失败，{cleanup:#}");
+                anyhow::bail!("回收未完成，无法更新回收记录。请重启启动器后核对实例列表。");
             }
             return Err(error);
         }
-        saved.context("实例已移到系统回收站，但偏好写回失败。请检查 launcher.json 后重启。")
+        saved.context("实例已移到回收站，但设置未能更新。请重启启动器。")
     }
 
     /// 标记与回退只改动原始 JSON 的一个键，系统拒绝回收时连未填写的默认字段也不会被额外写入。
@@ -780,6 +881,29 @@ impl Library {
     pub fn set_mirror(&mut self, value: bool) -> Result<()> {
         self.edit(|c| c.mirror = value)
     }
+
+    pub fn download_parallelism(&self) -> usize {
+        *self.downloads.borrow()
+    }
+
+    /// 为每个文件任务创建独立的接收端。不同任务读取变化时不会消耗对方的通知。
+    pub(crate) fn download_limits(&self) -> tokio::sync::watch::Receiver<usize> {
+        self.downloads.subscribe()
+    }
+
+    pub fn set_download_parallelism(&mut self, value: usize) -> Result<()> {
+        ensure!(
+            (1..=io::MAX_DOWNLOAD_PARALLELISM).contains(&value),
+            "下载并发数超出范围。"
+        );
+        // 和下载源共用原子保存流程，写入失败时新任务继续使用上一次成功保存的设置。
+        self.edit(|c| c.download_parallelism = value)
+            .context("无法保存下载并发数。")?;
+        // 无活动下载时也保留最新值。连续操作只需按最后一次选择调度，避免积压过期指令。
+        self.downloads.send_replace(value);
+        Ok(())
+    }
+
     pub fn set_last(&mut self, id: &str) -> Result<()> {
         self.edit(|c| c.last_instance = id.to_owned())
     }
@@ -874,12 +998,13 @@ impl Library {
 
     /// 普通偏好编辑和回收标记都要先确认原始文档未被外部程序修改，成功替换后才能推进快照。
     fn write_config(&mut self, value: Value) -> Result<()> {
-        let path = self.root.join("launcher.json");
+        let path = game::checked_path(&self.config_dir, "launcher.json", false)?;
         ensure!(
             read_config(&path)? == self.saved,
             "launcher.json 已被其他程序修改，请检查后重启。"
         );
-        io::write_json(&path, &value)?;
+        io::write_json(&path, &value)
+            .with_context(|| format!("无法保存配置 {}。", path.display()))?;
         self.saved = Some(value);
         Ok(())
     }
@@ -984,8 +1109,11 @@ impl Library {
                 *scope = json!({});
             }
             if let Some(m) = v.memory {
-                scope["memory"]["initialMiB"] = json!(m.initial_mib);
-                scope["memory"]["maximumMiB"] = json!(m.maximum_mib);
+                // 只保存唯一的分配值，移除已取消的独立字段，保留其他扩展配置。
+                scope["memory"]["maximumMiB"] = json!(m.mib);
+                if let Some(memory) = scope["memory"].as_object_mut() {
+                    memory.remove("initialMiB");
+                }
             } else if let Some(o) = scope.as_object_mut() {
                 o.remove("memory");
             }
@@ -1145,7 +1273,8 @@ mod tests {
     fn recycle_only_confirmed_instance_and_keep_other_preferences() -> Result<()> {
         // 只在本用例的临时目录内创建两个同名实例及共享文件。以同盘改名模拟回收，不调用系统回收站。
         let temp = tempfile::tempdir()?;
-        let root = temp.path();
+        // 复用正式的目录布局，核对配置与实例的读取、保存及重启恢复始终指向同一套文件。
+        let root = temp.path().join("data");
         let folder = root.join("instances");
         let world = Path::new(".minecraft/saves/测试世界/level.dat");
         for id in ["one", "two"] {
@@ -1157,7 +1286,7 @@ mod tests {
         }
         let shared = root.join("shared");
         fs::write(&shared, b"shared")?;
-        let config = root.join("launcher.json");
+        let config = temp.path().join("config/launcher.json");
         io::write_json(
             &config,
             &json!({
@@ -1168,7 +1297,10 @@ mod tests {
             }),
         )?;
         let original = io::read_json(&config)?;
-        let mut lib = Library::open(root.to_owned())?;
+        let mut lib = Library::open_portable(temp.path())?;
+        assert_eq!(lib.root, root);
+        assert!(root.join("launcher.lock").is_file());
+        assert!(Library::open_portable(temp.path()).is_err());
         let first = lib.instance("one").unwrap().clone();
         // 系统拒绝移动时，列表、原件及原有偏好都应保持可用，不能退回永久删除。
         let failed = lib.recycle_instance(&first, |_| anyhow::bail!("模拟系统拒绝回收"));
@@ -1230,7 +1362,8 @@ mod tests {
         assert_eq!(fs::read(folder.join("two").join(world))?, b"two");
         assert_eq!(fs::read(shared)?, b"shared");
         drop(lib);
-        let mut reopened = Library::open(root.to_owned())?;
+        assert!(!root.join("launcher.json").exists());
+        let mut reopened = Library::open_portable(temp.path())?;
         assert_eq!(reopened.last(), "two");
         assert!(reopened.instance("one").is_none());
         assert!(reopened.choice("one").is_none());
@@ -1258,7 +1391,7 @@ mod tests {
                 .is_some()
         );
         drop(reopened);
-        let recovered = Library::open(root.to_owned())?;
+        let recovered = Library::open_portable(temp.path())?;
         assert!(recovered.last().is_empty() && recovered.choice("two").is_none());
         assert_eq!(recovered.jvm("two")?, Jvm::default());
         let document = io::read_json(&config)?;

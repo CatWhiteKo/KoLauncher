@@ -1,8 +1,11 @@
 //! 后台任务的取消与提交。整批操作共享取消开关，每个子项独立进入不可打断的提交阶段。
+mod install;
+pub use install::{FileAction, FileProgress, InstallDetails, TrackedFile};
+
 use anyhow::{Result, anyhow, ensure};
 use egui::Context;
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
@@ -18,10 +21,16 @@ struct State {
 }
 
 struct Group {
+    // 下载源与任务创建时的选择一致，批次内的加载器和原版文件遵守同一偏好。
+    mirror: bool,
+    // 同一批次的子项共用实时上限。后台只读数值，不读取或改写主窗口的配置文件。
+    downloads: tokio::sync::watch::Receiver<usize>,
     // 只有取消或开始提交才需要这把短锁。网络、哈希、磁盘写入和 UI 重绘都在锁外执行。
     transition: Mutex<()>,
     cancelled: AtomicBool,
     progress: Mutex<Progress>,
+    // 只为整合包任务按需分配明细。普通搜索、登录及游戏运行不保留历史。
+    install: OnceLock<Mutex<InstallDetails>>,
     context: Context,
 }
 
@@ -36,21 +45,49 @@ pub struct Progress {
     pub phase: String,
     pub done: usize,
     pub total: usize,
+    // 字节进度保留原始精度，避免把小包的 KiB 数误作文件个数。
+    pub bytes: Option<(u64, u64)>,
     reported: Instant,
 }
 
 impl Job {
     pub(crate) fn new(context: &Context, phase: &str) -> Self {
+        Self::with_download_limit(context, phase, crate::io::DEFAULT_DOWNLOAD_PARALLELISM)
+    }
+
+    pub(crate) fn with_download_limit(context: &Context, phase: &str, limit: usize) -> Self {
+        // 非下载任务与独立测试无需订阅全局设置，保留固定值也能使用相同的工作队列。
+        Self::with_downloads(context, phase, tokio::sync::watch::channel(limit).1)
+    }
+
+    pub(crate) fn with_downloads(
+        context: &Context,
+        phase: &str,
+        downloads: tokio::sync::watch::Receiver<usize>,
+    ) -> Self {
+        Self::with_download_settings(context, phase, downloads, false)
+    }
+
+    pub(crate) fn with_download_settings(
+        context: &Context,
+        phase: &str,
+        downloads: tokio::sync::watch::Receiver<usize>,
+        mirror: bool,
+    ) -> Self {
         // 每个顶层任务独占一组进度和取消状态，工作线程只通知重绘，不直接修改前台选择。
         let group = Arc::new(Group {
+            mirror,
+            downloads,
             transition: Mutex::new(()),
             cancelled: AtomicBool::new(false),
             progress: Mutex::new(Progress {
                 phase: phase.to_owned(),
                 done: 0,
                 total: 0,
+                bytes: None,
                 reported: Instant::now(),
             }),
+            install: OnceLock::new(),
             context: context.clone(),
         });
         Self(Arc::new(State {
@@ -58,6 +95,18 @@ impl Job {
             committed: AtomicBool::new(false),
             batch: None,
         }))
+    }
+
+    pub fn download_parallelism(&self) -> usize {
+        *self.0.group.downloads.borrow()
+    }
+
+    pub fn mirror(&self) -> bool {
+        self.0.group.mirror
+    }
+
+    pub fn download_limits(&self) -> tokio::sync::watch::Receiver<usize> {
+        self.0.group.downloads.clone()
     }
 
     /// 批量操作逐个调用单项接口，序号从 1 开始。句柄本身不创建线程，当前项的提交或回退
@@ -126,9 +175,28 @@ impl Job {
     }
 
     pub fn progress(&self, phase: &str, done: usize, total: usize) {
-        // 大型资源清单可能每秒产生数千个回调，只保留最新一项，降低界面刷新开销。
+        self.report(phase, done, total, None);
+    }
+
+    /// 大包依然用 KiB 参与批次进度的乘法，独立下载则向界面提供实际传输字节数。
+    pub fn download_progress(&self, phase: &str, done: u64, total: u64) {
+        self.report(
+            phase,
+            done.div_ceil(1024) as usize,
+            total.div_ceil(1024) as usize,
+            self.0.batch.is_none().then_some((done, total)),
+        );
+    }
+
+    fn report(&self, phase: &str, done: usize, total: usize, bytes: Option<(u64, u64)>) {
+        // 大型资源清单可能每秒产生数千个回调。只在切换步骤时登记历史，同一步内复用进度。
         let group = &self.0.group;
         let mut state = group.progress.lock().expect("任务进度锁异常");
+        if state.phase != phase
+            && let Some(log) = group.install.get()
+        {
+            log.lock().expect("安装明细锁异常").advance(phase);
+        }
         let update =
             state.reported.elapsed() >= Duration::from_millis(40) || (done == total && total != 0);
         state.phase.clear();
@@ -151,6 +219,7 @@ impl Job {
         state.phase.push_str(phase);
         state.done = done;
         state.total = total;
+        state.bytes = bytes;
         if update {
             state.reported = Instant::now();
         }
@@ -186,7 +255,11 @@ impl<T: Send + 'static> Task<T> {
         phase: &str,
         work: impl FnOnce(&Job) -> Result<T> + Send + 'static,
     ) -> Self {
-        let job = Job::new(ctx, phase);
+        Self::spawn(Job::new(ctx, phase), work)
+    }
+
+    /// 文件任务在主线程取好下载配置后再交给后台，普通任务也沿用相同的通知和取消流程。
+    pub(crate) fn spawn(job: Job, work: impl FnOnce(&Job) -> Result<T> + Send + 'static) -> Self {
         let active = job.clone();
         let (send, result) = mpsc::channel();
         std::thread::spawn(move || {

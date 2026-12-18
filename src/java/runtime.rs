@@ -7,7 +7,6 @@ use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
 use std::{
     collections::HashMap,
-    env,
     fs::{self, File, Metadata, OpenOptions},
     io::{self, Read},
     path::{Component, Path, PathBuf},
@@ -35,24 +34,8 @@ pub(super) fn architecture(value: &str) -> String {
 /// 程序旁固定的 java 目录。macOS 的二进制在应用包内，安装目录应与 .app 平级。
 pub(super) fn root() -> Option<&'static Path> {
     static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
-    ROOT.get_or_init(|| {
-        let executable = env::current_exe().ok()?;
-        let directory = executable.parent().filter(|path| path.is_absolute())?;
-        #[cfg(target_os = "macos")]
-        let directory = if directory.ends_with("Contents/MacOS")
-            && directory
-                .parent()?
-                .parent()?
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
-        {
-            directory.ancestors().nth(3)?
-        } else {
-            directory
-        };
-        Some(directory.join("java"))
-    })
-    .as_deref()
+    ROOT.get_or_init(|| crate::io::launcher_dir().ok().map(|dir| dir.join("java")))
+        .as_deref()
 }
 
 /// 同一构建可以并行探测；回收时独占它的写锁。锁表的互斥量不跨文件访问或进程等待。
