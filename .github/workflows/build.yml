@@ -30,6 +30,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     env:
+      # Windows 托管运行器重定向输出时默认使用 CP1252，统一以 UTF-8 打印许可核对提示。
+      PYTHONUTF8: '1'
       # 手动发布时固定为预检过的同一公钥。所有构建任务均无法访问签名私钥。
       KO_UPDATE_PUBLIC_KEY: ${{ inputs.public_key || vars.KO_UPDATE_PUBLIC_KEY }}
       KO_CLIENT_ID: ${{ vars.KO_CLIENT_ID }}

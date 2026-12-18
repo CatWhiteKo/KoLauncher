@@ -96,6 +96,8 @@ jobs:
       - name: 归档并核对 ZIP 内的程序与签名步骤的输出相同
         shell: bash
         env:
+          # 归档脚本在独立的 Windows 运行器上执行，日志同样需要支持中文。
+          PYTHONUTF8: '1'
           KO_NOTICES: build-ci/THIRD_PARTY_NOTICES.txt
           EXE_SHA256: ${{ steps.sign.outputs.sha256 }}
           VERSION: ${{ needs.prepare.outputs.version }}
