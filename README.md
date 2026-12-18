@@ -156,7 +156,7 @@ cmake --build build-windows/native --parallel
 ### Linux（Ubuntu）
 
 ```bash
-sudo apt install g++ cmake ninja-build pkg-config libdbus-1-dev \
+sudo apt install g++ cmake ninja-build pkg-config libdbus-1-dev libwayland-dev libxkbcommon-dev \
   libxkbcommon0 libvulkan1 fonts-noto-cjk ca-certificates xdg-desktop-portal xdg-utils
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
@@ -173,6 +173,11 @@ cmake -S . -B build-macos -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build-macos --parallel
 ./build-macos/kolauncher
 ```
+
+## GitHub Actions
+
+- [三平台构建检查](.github/workflows/build.yml) 在推送、创建或更新拉取请求时自动运行，也可在 Actions 页面手动触发。Windows、Linux 和 macOS 各自使用稳定版 Rust 和锁定依赖编译 Release 程序，核对 CMake 输出与 Cargo 链接结果。macOS 还会检查 Mach-O 可执行文件和动态库引用。各平台独立报告结果，日常检查不打包、不上传发布文件。
+- [macOS 手动打包](.github/workflows/macos.yml) 仅在 Actions 页面手动运行时生成应用包，校验临时签名并上传 ZIP。只需检查编译时，请选择「三平台构建检查」。
 
 ## 维护者配置
 

@@ -1,0 +1,106 @@
+name: 三平台构建检查
+
+# 每次推送和拉取请求都验证原生编译，也允许维护者从 Actions 页面单独重跑。
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+# 编译只需读取源码，不需要发布版本或写入仓库的权限。
+permissions:
+  contents: read
+
+# 同一分支或拉取请求连续更新时，只保留最新检查。手动运行与自动检查互不取消。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: ${{ matrix.platform }} Release
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      # 一个系统编译失败时，其他系统继续执行，便于一次确认所有受影响的平台。
+      fail-fast: false
+      matrix:
+        include:
+          - platform: Windows
+            runner: windows-latest
+            executable: kolauncher.exe
+          - platform: Linux
+            runner: ubuntu-latest
+            executable: kolauncher
+          - platform: macOS
+            runner: macos-latest
+            executable: kolauncher
+    defaults:
+      run:
+        # Windows 使用运行器上的 Git Bash，三端共用相同的构建命令和错误处理。
+        shell: bash
+    steps:
+      - name: 检出本次提交
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Linux 的密钥环和桌面后端需要系统开发库，构建过程不启动图形会话。
+      - name: 准备 Linux 编译依赖
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++ cmake ninja-build pkg-config libdbus-1-dev libwayland-dev libxkbcommon-dev
+
+      # Windows 和 macOS 优先使用运行器自带工具，避免重装已提供的 CMake 和 Ninja。
+      - name: 检查原生构建工具
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            command -v ninja || choco install ninja -y --no-progress
+          elif [[ "$RUNNER_OS" == macOS ]]; then
+            command -v cmake || brew install cmake
+            command -v ninja || brew install ninja
+          fi
+          cmake --version
+          ninja --version
+
+      - name: 选择本机稳定版 Rust 并记录编译目标
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc -vV
+          cargo --version
+
+      # CMake 将 Cargo 输出重定向到构建树。按系统、架构、Rust 版本和锁文件复用依赖。
+      - name: 复用 Rust 依赖缓存
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: . -> build-ci/cargo
+          key: ${{ runner.os }}-${{ runner.arch }}
+          cache-bin: false
+          save-if: ${{ github.event_name == 'push' }}
+
+      # 复用本机的 CMake 入口，由项目执行 cargo build --release --locked，验证最终链接。
+      - name: 编译并链接启动器
+        env:
+          KO_CLIENT_ID: ${{ vars.KO_CLIENT_ID }}
+        run: |
+          cmake -S . -B build-ci -G Ninja -DCMAKE_BUILD_TYPE=Release -DKO_CLIENT_ID="$KO_CLIENT_ID"
+          cmake --build build-ci --parallel
+
+      # 检查交付目录中的文件确实来自本次链接。这里只验证原生程序，不执行打包脚本。
+      - name: 核对可执行文件
+        env:
+          EXECUTABLE: ${{ matrix.executable }}
+        run: |
+          program="build-ci/$EXECUTABLE"
+          test -s "$program"
+          cmake -E compare_files "$program" "build-ci/cargo/release/$EXECUTABLE"
+          if [[ "$RUNNER_OS" != Windows ]]; then
+            test -x "$program"
+          fi
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            # 检查 Mach-O 文件类型和动态链接信息，无需生成 .app 或签名归档。
+            otool -hv "$program" | grep -w EXECUTE
+            otool -L "$program"
+          fi
