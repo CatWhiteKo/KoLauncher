@@ -11,7 +11,7 @@
 | 系统 | 安装方式 | 便携版 |
 | --- | --- | --- |
 | Windows x64 | 运行 `Setup.exe`，安装到当前用户目录 | ZIP 内的 `KoLauncher.exe` |
-| Linux x86_64 | 在 Debian / Ubuntu 上安装 `.deb`，从应用菜单打开 | tar.gz 内的 `./kolauncher` |
+| Linux x86_64 | Debian / Ubuntu 安装 `.deb`，Arch Linux 用 `sudo pacman -U ./kolauncher-*.pkg.tar.zst` 安装 | tar.gz 内的 `./kolauncher` |
 | macOS（Apple 芯片） | 打开 DMG，把 KoLauncher 拖入「应用程序」 | ZIP 内的 `KoLauncher.app` |
 
 1. **登录**　用微软账号在浏览器中授权，或选择「离线登录」创建本地角色。微软账号每次启动游戏时需联网验证许可。

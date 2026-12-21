@@ -1,0 +1,24 @@
+# 由 archlinux.sh 代入本次 Cargo 版本与输入归档的实际校验值。
+pkgname=kolauncher
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='Minecraft Java Edition launcher and instance manager'
+arch=('x86_64')
+url='https://github.com/CatWhiteKo/KoLauncher'
+depends=('glibc' 'gcc-libs' 'dbus' 'libxkbcommon' 'vulkan-icd-loader' 'ca-certificates'
+         'libx11' 'libxkbcommon-x11' 'wayland' 'xdg-utils')
+optdepends=('noto-fonts-cjk: Chinese, Japanese and Korean text'
+            'xdg-desktop-portal: desktop file dialogs'
+            'gnome-keyring: Microsoft account storage')
+# 保留已核验的 Linux 程序原始字节，禁止 makepkg 再次剥离或拆出调试包。
+options=('!strip' '!debug')
+source=('payload.tar')
+sha256sums=('@SHA256@')
+
+package() {
+    # 只安装 CMake 的桌面入口、图标、主程序与许可，不包含任何用户数据。
+    install -Dm755 usr/bin/kolauncher "$pkgdir/usr/bin/kolauncher"
+    install -Dm644 usr/share/applications/kolauncher.desktop "$pkgdir/usr/share/applications/kolauncher.desktop"
+    install -Dm644 usr/share/icons/hicolor/scalable/apps/kolauncher.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/kolauncher.svg"
+    install -Dm644 -t "$pkgdir/usr/share/doc/kolauncher" PRIVACY.md THIRD_PARTY.md THIRD_PARTY_NOTICES.txt
+}

@@ -43,7 +43,7 @@ cmake --build build-macos --parallel
 
 - [三平台构建检查](../.github/workflows/build.yml) 在推送、创建或更新拉取请求时自动运行，也可在 Actions 页面手动触发。Windows、Linux 和 macOS 各自使用稳定版 Rust 和锁定依赖编译 Release 程序，核对 CMake 输出与 Cargo 链接结果。macOS 还会检查 Mach-O 可执行文件和动态库引用。各平台独立报告结果，日常检查不打包、不上传发布文件。
 - [macOS 手动打包](../.github/workflows/macos.yml) 仅在 Actions 页面手动运行时生成应用包，校验临时签名并上传 ZIP 与 DMG。只需检查编译时，请选择「三平台构建检查」。
-- [创建签名发布草稿](../.github/workflows/release.yml) 由维护者在默认分支手动运行。Windows x86_64 使用 Inno Setup 6.3+ 生成 EXE 安装程序并提供 ZIP，Linux x86_64 提供 DEB 和 tar.gz，macOS arm64 提供 DMG 和 ZIP。所有平台通过检查后，独立任务对六个包生成 SHA-256 清单并签名，校验后将八个文件上传至 GitHub Release 草稿。草稿需人工公开。
+- [创建签名发布草稿](../.github/workflows/release.yml) 由维护者在默认分支手动运行。Windows x86_64 使用 Inno Setup 6.3+ 生成 EXE 安装程序并提供 ZIP，Linux x86_64 提供 DEB、Arch Linux 的 pacman 包和 tar.gz，macOS arm64 提供 DMG 和 ZIP。所有平台通过检查后，独立任务对七个包生成 SHA-256 清单并签名，校验后将九个文件上传至 GitHub Release 草稿。草稿需人工公开。
 
 ### 首次配置签名与发布
 

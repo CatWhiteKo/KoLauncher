@@ -65,7 +65,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            g++ cmake ninja-build pkg-config libdbus-1-dev libwayland-dev libxkbcommon-dev
+            g++ cmake ninja-build pkg-config zstd libdbus-1-dev libwayland-dev libxkbcommon-dev
 
       # Windows 和 macOS 优先使用运行器自带工具，避免重装已提供的 CMake 和 Ninja。
       - name: 检查原生构建工具
@@ -135,6 +135,7 @@ jobs:
               # 相同的程序和许可分别归档为便携版和系统安装包。
               bash packaging/linux.sh build-ci
               bash packaging/ubuntu.sh build-ci
+              bash packaging/archlinux.sh build-ci
               ;;
             macOS)   bash packaging/macos.sh build-ci ;;
           esac
@@ -156,7 +157,7 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: packages-${{ matrix.platform }}
-          path: dist/KoLauncher-*
+          path: dist/*
           if-no-files-found: error
           compression-level: 0
           retention-days: 3

@@ -165,5 +165,5 @@ jobs:
           if [[ "$WINDOWS_SIGNED" != true ]]; then
             notes+=(--notes 'Windows 主程序未做 Authenticode 签名。请先验证 SHA256SUMS 的 Ed25519 签名及下载包的哈希值。')
           fi
-          gh release create "v$VERSION" dist/KoLauncher-* dist/SHA256SUMS dist/SHA256SUMS.sig \
+          gh release create "v$VERSION" dist/KoLauncher-* dist/kolauncher-*.pkg.tar.zst dist/SHA256SUMS dist/SHA256SUMS.sig \
             --target "$GITHUB_SHA" --title "KoLauncher $VERSION" --draft --generate-notes "${notes[@]}"

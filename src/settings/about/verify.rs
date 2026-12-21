@@ -9,6 +9,16 @@ use std::{fs, io::Read, path::Path};
 // 公钥随启动器编译，不能从发布资产、用户配置或运行时环境中替换。
 pub(super) const PUBLIC_KEY: &str = env!("KO_UPDATE_PUBLIC_KEY");
 
+// Arch 的包名遵守 pacman 约定，pkgrel 和架构均包含在签名覆盖的后缀内。
+const ARCH_PACKAGE: &str = "-1-x86_64.pkg.tar.zst";
+pub(super) fn prefix(target: &str) -> &'static str {
+    if target == ARCH_PACKAGE {
+        "kolauncher-"
+    } else {
+        "KoLauncher-"
+    }
+}
+
 /// 从受信任的清单中提取唯一匹配项，版本和目标平台均是签名覆盖的文件名的一部分。
 pub(super) fn expected(
     key: &[u8],
@@ -21,7 +31,7 @@ pub(super) fn expected(
         .verify(sums, signature)
         .map_err(|_| anyhow::anyhow!("发布签名无效，请勿安装此文件。"))?;
     let version = name
-        .strip_prefix("KoLauncher-")
+        .strip_prefix(prefix(target))
         .and_then(|s| s.strip_suffix(target))
         .context("请选择与当前系统和架构匹配的 KoLauncher 发布包。")?;
     let version = Version::parse(version).context("发布包版本格式不正确。")?;
@@ -60,6 +70,8 @@ pub(super) fn target() -> Result<&'static str> {
 pub(super) fn installer_target() -> Result<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", "x86_64") => Ok("-Windows-x86_64-Setup.exe"),
+        // Arch 及其衍生系统使用 pacman 发布包，其他 Linux 系统默认提供 DEB。
+        ("linux", "x86_64") if Path::new("/etc/arch-release").is_file() => Ok(ARCH_PACKAGE),
         ("linux", "x86_64") => Ok("-Linux-x86_64.deb"),
         ("macos", "aarch64") => Ok("-macOS-arm64.dmg"),
         _ => anyhow::bail!("当前平台没有匹配的官方安装包。"),
@@ -74,7 +86,16 @@ pub(super) fn check(path: &Path, job: &Job) -> Result<String> {
         .context("文件名不正确。")?;
     // 先限制为本机对应的两种后缀，再由签名校验完整文件名、版本与摘要。
     let installer = installer_target()?;
-    let target = if name.ends_with(installer) { installer } else { target()? };
+    // Linux 的两个安装包使用相同的架构，允许在本机离线核验任意一种。
+    let target = if cfg!(target_os = "linux") && name.ends_with(ARCH_PACKAGE) {
+        ARCH_PACKAGE
+    } else if cfg!(target_os = "linux") && name.ends_with("-Linux-x86_64.deb") {
+        "-Linux-x86_64.deb"
+    } else if name.ends_with(installer) {
+        installer
+    } else {
+        target()?
+    };
     let sums = io::read_limited(&path.with_file_name("SHA256SUMS"), 16384)
         .context("无法读取同目录的 SHA256SUMS，请下载对应版本的校验清单。")?;
     let signature = io::read_limited(&path.with_file_name("SHA256SUMS.sig"), 64)
@@ -117,9 +138,19 @@ fn signed_manifest_binds_name_hash_and_platform() -> Result<()> {
     let name = format!("KoLauncher-{}{target}", env!("CARGO_PKG_VERSION"));
     let hash = Sha256::digest(b"example");
     let mut sums = format!("{}  {name}\n", hex::encode(hash)).into_bytes();
+    // 同一份清单应能同时验证便携包和原生 pacman 包，并拒绝使用错误的包名大小写。
+    let arch = format!("kolauncher-{}{ARCH_PACKAGE}", env!("CARGO_PKG_VERSION"));
+    sums.extend_from_slice(format!("{}  {arch}\n", hex::encode(hash)).as_bytes());
     let signature = pair.sign(&sums);
     let sig = signature.as_ref();
     assert_eq!(expected(key, &sums, sig, &name, target)?[..], hash[..]);
+    assert_eq!(
+        expected(key, &sums, sig, &arch, ARCH_PACKAGE)?[..],
+        hash[..]
+    );
+    let wrong_case = arch.replace("kolauncher-", "KoLauncher-");
+    assert!(expected(key, &sums, sig, &wrong_case, ARCH_PACKAGE).is_err());
+    assert!(expected(key, &sums, sig, &arch, target).is_err());
     assert!(expected(key, &sums, sig, &name, "-macOS-arm64.zip").is_err());
     sums[0] ^= 1;
     assert!(expected(key, &sums, sig, &name, target).is_err());

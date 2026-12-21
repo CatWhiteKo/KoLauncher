@@ -26,7 +26,7 @@ const USER_AGENT: &str = concat!(
     " (https://github.com/CatWhiteKo/KoLauncher)"
 );
 
-/// DEB 由系统安装到固定路径。DMG 内的应用有随包签名的标识，移动后仍沿用用户目录。
+/// DEB 和 pacman 包由系统安装到固定路径。DMG 内的应用有随包签名的标识，移动后仍沿用用户目录。
 /// 便携版没有这个标识，依旧可以把整个实例库随应用一起移动。
 pub(crate) fn system_install(executable: &Path) -> bool {
     if cfg!(target_os = "linux") {

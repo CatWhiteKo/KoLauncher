@@ -193,7 +193,7 @@ CurseForge 原目录、版本和允许分发的文件默认通过 [MCIM](https:/
 
 ## 实例与数据
 
-Windows 安装版和各平台便携版将数据放在程序旁（macOS 与应用包同级）。DEB 使用 `$XDG_DATA_HOME/KoLauncher`，默认是 `~/.local/share/KoLauncher`。DMG 内的应用使用 `~/Library/Application Support/KoLauncher`。从便携版改用安装版时，程序不会自动搬迁已有实例。
+Windows 安装版和各平台便携版将数据放在程序旁（macOS 与应用包同级）。DEB 和 pacman 包使用 `$XDG_DATA_HOME/KoLauncher`，默认是 `~/.local/share/KoLauncher`。DMG 内的应用使用 `~/Library/Application Support/KoLauncher`。从便携版改用安装版时，程序不会自动搬迁已有实例。
 
  `data/` 存放实例、游戏资源、衣柜和缓存，`config/launcher.json` 保存账号列表与启动设置，`java/` 存放启动器管理的 Java。移动时请先退出启动器和游戏，再一起复制这些目录。微软登录凭据保存在系统密钥环中，换电脑后需要重新登录。
 
@@ -239,7 +239,7 @@ Windows 版在启动后或切换到实例库、设置页后，等界面空闲再
 
 打开「全局设置 → 关于」可以查看 [GitHub Releases](https://github.com/CatWhiteKo/KoLauncher/releases)、验证发布包，或离线阅读[隐私说明](../PRIVACY.md)和[第三方许可](../THIRD_PARTY.md)。
 
-**在线更新**　支持的平台在构建时需要内置可信的 `KO_UPDATE_PUBLIC_KEY`。可以手动检查 GitHub Releases 正式版，或开启「启动时检查更新」，默认关闭。开启后可设置运行期间的检查间隔，默认每 24 小时一次。GitHub 接口限流或暂时不可用时，启动器会自动改查官方发布页，此时只显示版本号。DEB 或 DMG 安装的版本核对签名清单后提供对应版本的发布页入口，请从该页获取新版安装包。Windows 安装版和各平台便携版选择下载后，程序验证 Ed25519 签名、平台、版本和 SHA-256。任务空闲时确认安装，启动器退出后由独立进程再次验签、备份、替换程序并重启。
+**在线更新**　支持的平台在构建时需要内置可信的 `KO_UPDATE_PUBLIC_KEY`。可以手动检查 GitHub Releases 正式版，或开启「启动时检查更新」，默认关闭。开启后可设置运行期间的检查间隔，默认每 24 小时一次。GitHub 接口限流或暂时不可用时，启动器会自动改查官方发布页，此时只显示版本号。DEB、pacman 或 DMG 安装的版本核对签名清单后提供对应版本的发布页入口，请从该页获取新版安装包。Windows 安装版和各平台便携版选择下载后，程序验证 Ed25519 签名、平台、版本和 SHA-256。任务空闲时确认安装，启动器退出后由独立进程再次验签、备份、替换程序并重启。
 
 旧版文件位于程序旁的 `.ko-update-*/previous/`。替换失败或新版在首帧确认前的 60 秒内退出时会尝试回退。若超时后新版仍运行，会保留备份供人工处理。数据、配置与 Java 目录均保留。未内置公钥时请从可信来源手动获取新版。
 

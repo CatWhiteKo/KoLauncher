@@ -8,12 +8,15 @@ import { parseArgs } from 'node:util';
 // 只签名当前版本三个平台的安装包和便携包，禁止混入其他版本、非预期附件或本机工作目录。
 export function packageNames(version) {
     if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(version)) throw new Error('需要三段数字版本号');
-    return [
+    const packages = [
         'Linux-x86_64.tar.gz', 'Linux-x86_64.deb',
         'Windows-x86_64.zip', 'Windows-x86_64-Setup.exe',
         'macOS-arm64.zip', 'macOS-arm64.dmg',
     ]
         .map(suffix => 'KoLauncher-' + version + '-' + suffix);
+    // pacman 文件名使用小写包名，保留与 PKGBUILD 一致的 pkgrel 和架构。
+    packages.push(`kolauncher-${version}-1-x86_64.pkg.tar.zst`);
+    return packages;
 }
 
 // 使用标准 sha256sum 文本格式。严格以 LF 结束每行，签名覆盖原始字节及完整文件名。

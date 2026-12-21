@@ -237,7 +237,7 @@ impl About {
                     self.checking = Some(Task::start(ui.ctx(), tr("验证更新包"), |job| {
                         let file = rfd::FileDialog::new()
                             .set_title(tr("选择 KoLauncher 发布包"))
-                            .add_filter("KoLauncher", &["zip", "gz", "exe", "deb", "dmg"])
+                            .add_filter("KoLauncher", &["zip", "gz", "exe", "deb", "zst", "dmg"])
                             .pick_file();
                         file.map(|path| verify::check(&path, job)).transpose()
                     }));

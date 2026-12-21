@@ -67,7 +67,8 @@ fn update_target() -> Result<&'static str> {
     }
 }
 fn filename(version: &Version) -> Result<String> {
-    Ok(format!("KoLauncher-{version}{}", update_target()?))
+    let target = update_target()?;
+    Ok(format!("{}{version}{target}", verify::prefix(target)))
 }
 fn newer(version: &Version) -> Result<bool> {
     ensure!(
@@ -629,7 +630,7 @@ impl Updater {
             if let Some(size) = release.size {
                 title.push_str(&format!("   ·   {:.1} MiB", size as f64 / 1048576.));
             }
-            // DEB 和 DMG 由系统安装。只打开已核验版本的固定发布页，不执行外部安装命令。
+            // Linux 和 macOS 安装包由系统安装。只打开已核验版本的固定发布页，不执行外部安装命令。
             let managed = io::system_install(&std::env::current_exe()?);
             let clicked = entry(
                 ui,

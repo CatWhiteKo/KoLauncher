@@ -4,7 +4,7 @@ KoLauncher 在本机管理 Minecraft Java 版实例。使用离线角色可以�
 
 ## 保存在这台电脑上的数据
 
-Windows 安装版和各平台便携版的以下目录与启动器程序同级（macOS 与应用包同级）。DEB 安装版使用 `$XDG_DATA_HOME/KoLauncher`（默认 `~/.local/share/KoLauncher`），DMG 安装版使用 `~/Library/Application Support/KoLauncher`。请将它们放在只有你信任的人才能访问的可写位置。
+Windows 安装版和各平台便携版的以下目录与启动器程序同级（macOS 与应用包同级）。DEB 和 pacman 安装版使用 `$XDG_DATA_HOME/KoLauncher`（默认 `~/.local/share/KoLauncher`），DMG 安装版使用 `~/Library/Application Support/KoLauncher`。请将它们放在只有你信任的人才能访问的可写位置。
 
 | 位置 | 内容 |
 | --- | --- |
