@@ -66,10 +66,9 @@ struct Location {
 }
 
 fn locate(root: &Path, target: &Target) -> Result<Option<Location>> {
-    let instances = root.join("instances");
+    let instances = crate::library::folders::parent(root, &target.path)?;
     ensure!(
-        target.path.parent() == Some(&instances)
-            && target
+        target
                 .path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -81,7 +80,7 @@ fn locate(root: &Path, target: &Target) -> Result<Option<Location>> {
     // 一级一级检查父目录，不能通过联接、符号链接或云端占位目录间接进入其他实例。
     let mut directories = Vec::new();
     let mut guards = Vec::new();
-    for path in [root, &instances, &target.path, &game, &mods] {
+    for path in [root, instances, &target.path, &game, &mods] {
         if path == mods && !files::exists(path, true)? {
             // 原版用户可能还没有安装过模组。只读扫描不为其创建任何文件夹。
             install::verify_target(root, target)?;
@@ -430,12 +429,18 @@ pub(crate) fn neighbors(item: &Item, items: &[Item]) -> (Vec<String>, Vec<String
 
 /// 扫描 mods 第一层。目录、链接、其他扩展名和不可用的设备文件不会作为模组，更不会执行 JAR。
 pub fn scan(root: &Path, target: &Target, job: &Job) -> Result<Vec<Item>> {
-    rescan(root, target, &[], job)
+    rescan(root, target, &[], true, job)
 }
 
 /// 切换单个模组后的增量扫描。每次仍重新枚举目录并读取两份安装记录，只有同一实例中完全一致的
 /// 文件和候选才可复用展示数据。手动刷新及真正的写操作始终重新计算摘要。
-pub fn rescan(root: &Path, target: &Target, previous: &[Item], job: &Job) -> Result<Vec<Item>> {
+pub fn rescan(
+    root: &Path,
+    target: &Target,
+    previous: &[Item],
+    detect_conflicts: bool,
+    job: &Job,
+) -> Result<Vec<Item>> {
     job.check()?;
     let Some(mut location) = locate(root, target)? else {
         return Ok(Vec::new());
@@ -537,7 +542,7 @@ pub fn rescan(root: &Path, target: &Target, previous: &[Item], job: &Job) -> Res
     records.check(job)?;
     // 关系和版本锁会受其他文件影响，复用 JAR 描述时也要更新这两项。
     let pins = locks(&target.path)?;
-    jarinfo::analyse(&mut result, target, job)?;
+    jarinfo::analyse(&mut result, target, detect_conflicts, job)?;
     for item in &mut result {
         let (base, _) = jar_name(&item.file).context("模组名称无效。")?;
         item.locked = pins.contains_key(base);
@@ -994,7 +999,7 @@ mod tests {
         assert_eq!(before_mr["projectA"]["disabled"], true);
         assert_eq!(before_cf["12"]["disabled"], true);
         // 增量刷新仅为同一实例中同名、同一文件且来源候选完全一致的项目复用快照。
-        let refreshed = rescan(root, &target, &items, &job())?;
+        let refreshed = rescan(root, &target, &items, true, &job())?;
         let reused = refreshed.iter().find(|i| i.file == other.file).unwrap();
         assert!(Arc::ptr_eq(&reused.snapshot, &other.snapshot));
         let off = refreshed
@@ -1035,7 +1040,7 @@ mod tests {
         let mut reindexed = io::read_json(&cf)?;
         reindexed["56"]["sha1"] = json!(other.sha1);
         io::write_json(&cf, &reindexed)?;
-        let fresh = rescan(root, &target, &items, &job())?;
+        let fresh = rescan(root, &target, &items, true, &job())?;
         assert_eq!(fresh.len(), 1);
         assert_eq!(fresh[0].source, Some(Source::CurseForge));
         assert!(!Arc::ptr_eq(&fresh[0].snapshot, &other.snapshot));

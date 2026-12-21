@@ -57,3 +57,19 @@ plutil -lint "$bundle/Contents/Info.plist"
 codesign --force --deep --sign - "$bundle"
 codesign --verify --deep --strict "$bundle"
 ditto -c -k --keepParent "$bundle" "dist/KoLauncher-$version-macOS-$(uname -m).zip"
+
+# ZIP 仍是原有的便携版。安装版加入数据目录标识，重新签署应用后再放入磁盘映像。
+# 仅使用本次暂存目录下的应用和 Applications 快捷方式，避免把 CMake 安装树一起写入。
+image="$stage/image"
+mkdir "$image"
+printf '%s\n' "$version" > "$resources/KoLauncher.installed"
+codesign --force --deep --sign - "$bundle"
+codesign --verify --deep --strict "$bundle"
+ditto "$bundle" "$image/KoLauncher.app"
+ln -s /Applications "$image/Applications"
+
+# 制作只读压缩映像，校验通过后再替换输出。临时映像随本次暂存目录一起释放。
+name="KoLauncher-$version-macOS-$(uname -m).dmg"
+hdiutil create -volname KoLauncher -srcfolder "$image" -fs HFS+ -format UDZO "$stage/$name"
+hdiutil verify "$stage/$name"
+mv "$stage/$name" "dist/$name"

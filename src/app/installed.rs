@@ -11,6 +11,9 @@ use packs::{managed::Item, updates::Available};
 #[derive(Default)]
 pub(crate) struct List {
     items: Vec<Item>,
+    // 设置可能在主模组页隐藏时改变，回来后只重新计算受影响的检查结果。
+    hide_conflicts: bool,
+    channel: packs::preferences::Channel,
     // 按内容摘要缓存可见行的纹理。启停改名时复用，同名文件被替换时自动换图。
     icons: HashMap<String, TextureHandle>,
     scan: Option<Task<Vec<Item>>>,
@@ -296,12 +299,9 @@ impl List {
         self.error.clear();
         let root = root.to_owned();
         let target = instance.target();
+        let detect_conflicts = !self.hide_conflicts;
         self.scan = Some(Task::start(ctx, "读取模组", move |job| {
-            if previous.is_empty() {
-                packs::managed::scan(&root, &target, job)
-            } else {
-                packs::managed::rescan(&root, &target, &previous, job)
-            }
+            packs::managed::rescan(&root, &target, &previous, detect_conflicts, job)
         }));
     }
 
@@ -341,8 +341,9 @@ impl List {
         let (tx, rx) = mpsc::channel();
         self.results = Some(rx);
         packs::refresh();
+        let channel = self.channel;
         self.batch = Some(Task::start(ctx, "检查模组更新", move |job| {
-            packs::updates::check_many(&items, &target, job, |item, result| {
+            packs::updates::check_many(&items, &target, channel, job, |item, result| {
                 let status = result.map_err(|err| format!("{err:#}"));
                 let _ = tx.send((item.sha1.clone(), status));
             })
@@ -357,6 +358,18 @@ impl List {
         instance: &Instance,
         embedded: bool,
     ) {
+        let prefs = app.lib.mod_preferences();
+        if self.channel != prefs.channel {
+            // 已经返回的候选也受渠道限制，切换渠道时不再展示旧版红点或继续接收原查询。
+            self.channel = prefs.channel;
+            self.batch = None;
+            self.results = None;
+            self.checks.clear();
+        }
+        if self.hide_conflicts == prefs.conflicts {
+            self.hide_conflicts = !prefs.conflicts;
+            self.after_change(ui.ctx(), &app.lib.root, instance);
+        }
         self.poll(app);
         // 独立管理页有标题与来源栏。侧栏内直接从正文第一行开始，窄窗口将搜索移到下一行。
         let pad = if embedded { 0. } else { 22. };
@@ -719,8 +732,9 @@ impl List {
                 }
                 let local = item.clone();
                 let target = instance.target();
+                let channel = self.channel;
                 Action::Checking(Some(Task::start(&app.ctx, "检查版本", move |job| {
-                    packs::updates::check(&local, &target, job)
+                    packs::updates::check(&local, &target, channel, job)
                 })))
             }
         };
@@ -1122,10 +1136,13 @@ impl Launcher {
                     } else {
                         "，更新后保持禁用"
                     };
-                    ui.colored_label(
-                        MUTED,
-                        format!("选择 {source} 版本替换当前文件并安装必需依赖{state}。"),
-                    );
+                    // 更新也遵循自动安装前置偏好，确认内容必须与实际提交范围一致。
+                    let deps = if self.lib.mod_preferences().dependencies {
+                        "并安装必需依赖"
+                    } else {
+                        "，前置模组需自行安装"
+                    };
+                    ui.colored_label(MUTED, format!("选择 {source} 版本替换当前文件{deps}{state}。"));
                     ui.add_space(4.);
                     ui.spacing_mut().item_spacing.y = 0.;
                     // 显式标注发布渠道和日期，不因预览版排在前面就自动安装。

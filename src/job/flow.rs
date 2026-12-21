@@ -46,10 +46,11 @@ impl Job {
                 .expect("任务状态锁异常"),
         );
     }
-    pub(crate) fn limit_rate(&self, kib: u32) {
+    pub(crate) fn share_rate(&self, kib: u32, count: usize) {
         let flow = &self.0.group.flow;
         let mut state = flow.timing.lock().expect("下载计量锁异常");
-        let limit = u64::from(kib) * 1024;
+        // 以字节划分，低于并发任务数的 KiB/s 限制也不会被截断成无限速。
+        let limit = u64::from(kib) * 1024 / count.max(1) as u64;
         if state.limit != limit {
             state.limit = limit;
             state.credit = 0.;

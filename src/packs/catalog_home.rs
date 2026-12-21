@@ -5,19 +5,19 @@ use anyhow::{Result, ensure};
 use flate2::read::GzDecoder;
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
     io::Read,
     path::{Path, PathBuf},
-    sync::{LazyLock, Mutex, OnceLock},
+    sync::Mutex,
 };
 
 // 仅保留前 3 页。页码、每页条数和筛选必须完全吻合，搜索历史不会落盘。
 const PAGES: usize = 3;
 const MAX_PAGE: u64 = 512 * 1024;
 type Key = (Source, usize);
-type Pages = HashMap<Key, Page<Project>>;
-static BUNDLED: OnceLock<Pages> = OnceLock::new();
-static RECENT: LazyLock<Mutex<Pages>> = LazyLock::new(Mutex::default);
+/// 翻页预读只需判断是否有内置页，无需为了探测重新解压或读取磁盘。
+pub(crate) fn has_home_page(query: &Query) -> bool {
+    key(query).is_some()
+}
 
 fn key(query: &Query) -> Option<Key> {
     if !matches!(query.source, Source::CurseForge | Source::Modrinth) || query.kind != Kind::Pack {
@@ -48,90 +48,84 @@ fn parse((source, index): Key, data: &Value, job: &Job) -> Result<Page<Project>>
     Ok(page)
 }
 
-fn bundled(job: &Job) -> &'static Pages {
-    BUNDLED.get_or_init(|| {
-        let mut pages = Pages::new();
-        // 内置内容分别来自 Modpack Index 的 CurseForge 下载榜和 Modrinth 的默认相关性搜索。
-        for (source, data) in [
-            (
-                Source::CurseForge,
-                include_bytes!("../../assets/catalog/packs-cf.gz").as_slice(),
-            ),
-            (
-                Source::Modrinth,
-                include_bytes!("../../assets/catalog/packs-mr.gz").as_slice(),
-            ),
-        ] {
-            let input = GzDecoder::new(data).take(MAX_PAGE * PAGES as u64);
-            let rows = match serde_json::from_reader::<_, Vec<Value>>(input) {
-                Ok(rows) => rows,
-                Err(error) => {
-                    eprintln!("无法展开 {source:?} 内置推荐页，{error}");
-                    continue;
-                }
-            };
-            for (index, data) in rows.iter().take(PAGES).enumerate() {
-                let id = (source, index);
-                match parse(id, data, job) {
-                    Ok(page) => {
-                        pages.insert(id, page);
-                    }
-                    Err(error) => eprintln!("{source:?} 内置推荐页校验失败，{error:#}"),
+/// 内置快照均为压缩的 JSON 数组。按条解析当前来源，内存中只保留匹配的一页。
+/// 匹配后跳过余下内容，避免创建整套模组与版本对象，并保留 JSON 结构校验。
+pub(super) fn bundled<T: serde::de::DeserializeOwned>(
+    bytes: &[u8],
+    matches: impl FnMut(&T) -> bool,
+) -> Result<Option<T>> {
+    use serde::de::{Deserializer, IgnoredAny, SeqAccess, Visitor};
+    use std::marker::PhantomData;
+
+    struct Find<T, F>(F, PhantomData<T>);
+    impl<'de, T: serde::Deserialize<'de>, F: FnMut(&T) -> bool> Visitor<'de> for Find<T, F> {
+        type Value = Option<T>;
+        fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            fmt.write_str("内置目录页面数组")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(mut self, mut rows: A) -> Result<Option<T>, A::Error> {
+            while let Some(page) = rows.next_element::<T>()? {
+                if (self.0)(&page) {
+                    while rows.next_element::<IgnoredAny>()?.is_some() {}
+                    return Ok(Some(page));
                 }
             }
+            Ok(None)
         }
-        pages
+    }
+
+    let input = std::io::BufReader::new(GzDecoder::new(bytes).take(16 * 1024 * 1024));
+    let mut decoder = serde_json::Deserializer::from_reader(input);
+    let page = decoder.deserialize_seq(Find(matches, PhantomData::<T>))?;
+    decoder.end()?;
+    Ok(page)
+}
+
+/// 每次只检查与当前查询对应的文件。文件损坏时退回内置快照，不打断后续在线更新。
+pub(super) fn snapshot<T>(
+    local: impl FnOnce() -> Result<Option<T>>,
+    fallback: impl FnOnce() -> Result<Option<T>>,
+) -> Option<T> {
+    match local() {
+        Ok(Some(page)) => return Some(page),
+        Ok(None) => {}
+        Err(error) => eprintln!("忽略无效的本地目录快照，{error:#}"),
+    }
+    fallback().unwrap_or_else(|error| {
+        eprintln!("内置目录快照读取失败，{error:#}");
+        None
     })
 }
 
-/// 启动时在工作线程预热。磁盘副本只在成功解析后加入，迟到的旧副本不能替换新的网络结果。
-pub(crate) fn warm(root: &Path, ctx: &egui::Context) {
-    let root = root.to_owned();
-    let job = Job::new(ctx, "读取本地整合包列表");
-    std::thread::spawn(move || {
-        bundled(&job);
-        // 在后台解压实例目录及版本快照，启动和打开窗口无需等待磁盘扫描。
-        super::content_home::warm(&root, &job);
-        super::version_display::warm(&root);
-        for index in 0..PAGES {
-            for source in [Source::CurseForge, Source::Modrinth] {
-                let id = (source, index);
-                let load = || -> Result<()> {
-                    let file = path(&root, id)?;
-                    if !file.try_exists()? {
-                        return Ok(());
-                    }
-                    let bytes = io::read_limited(&file, MAX_PAGE)?;
-                    let page = parse(id, &serde_json::from_slice(&bytes)?, &job)?;
-                    RECENT
-                        .lock()
-                        .expect("推荐页缓存锁异常")
-                        .entry(id)
-                        .or_insert(page);
-                    Ok(())
-                };
-                if let Err(error) = load() {
-                    eprintln!("忽略无效的 {source:?} 推荐页缓存，{error:#}");
-                }
-            }
-        }
-    });
-}
-
-/// 前台只读取内存。预热尚未进行时也可以直接打开程序内置的推荐页，整个过程不等待网络。
-pub(crate) fn home_page(query: &Query, ctx: &egui::Context) -> Option<Page<Project>> {
+/// 读取操作由当前浏览请求的工作线程执行，页面随请求或浏览器释放。
+pub(crate) fn home_page(root: &Path, query: &Query, job: &Job) -> Option<Page<Project>> {
     if query.kind != Kind::Pack {
-        return super::content_home::get(query, ctx);
+        return super::content_home::get(root, query, job);
     }
     let id = key(query)?;
-    if let Some(page) = RECENT.lock().expect("推荐页缓存锁异常").get(&id) {
-        return Some(page.clone());
-    }
-    BUNDLED
-        .get()
-        .unwrap_or_else(|| bundled(&Job::new(ctx, "读取内置整合包列表")))
-        .get(&id)
-        .cloned()
+    snapshot(
+        || {
+            let file = path(root, id)?;
+            if !file.try_exists()? {
+                return Ok(None);
+            }
+            let bytes = io::read_limited(&file, MAX_PAGE)?;
+            parse(id, &serde_json::from_slice(&bytes)?, job).map(Some)
+        },
+        || {
+            let bytes: &[u8] = match id.0 {
+                Source::CurseForge => include_bytes!("../../assets/catalog/packs-cf.gz"),
+                Source::Modrinth => include_bytes!("../../assets/catalog/packs-mr.gz"),
+                Source::Ftb => return Ok(None),
+            };
+            let mut index = 0;
+            bundled::<Value>(bytes, |_| {
+                let found = index == id.1;
+                index += 1;
+                found
+            })?.map(|data| parse(id, &data, job)).transpose()
+        },
+    )
 }
 
 /// 只提取公开字段，主动丢弃分发权限、安装记录、版本附件、下载链接和作者提供的正文。
@@ -178,19 +172,15 @@ pub(super) fn save(
         return Ok(());
     }
     let data = encode(id.0, id.1, page)?;
-    let verified = parse(id, &data, job)?;
+    parse(id, &data, job)?;
     let bytes = serde_json::to_vec(&data)?;
     ensure!(bytes.len() as u64 <= MAX_PAGE, "整合包推荐页超出缓存上限。");
-    // 写入锁与界面读取的内存锁分开。手动刷新后，迟到的旧请求不得覆盖刷新后的页面。
+    // 只串行化同一目录的写入，读取依靠原子替换。手动刷新后，迟到的旧请求不得覆盖刷新后的页面。
     static WRITER: Mutex<()> = Mutex::new(());
     let _writer = WRITER.lock().expect("推荐页写入锁异常");
     if job.cancelled() || network::revision() != revision {
         return Ok(());
     }
-    RECENT
-        .lock()
-        .expect("推荐页缓存锁异常")
-        .insert(id, verified);
     io::write_atomic(&path(root, id)?, &bytes)
 }
 
@@ -200,18 +190,15 @@ pub(super) fn save(
 fn pack_home_opens_offline() -> Result<()> {
     let ctx = egui::Context::default();
     let job = Job::new(&ctx, "检查本地目录");
-    let start = std::time::Instant::now();
-    let initial = bundled(&job);
-    eprintln!("两站共六页内置数据解压与校验耗时 {:?}", start.elapsed());
-    assert_eq!(initial.len(), 2 * PAGES);
+    let root = tempfile::tempdir()?;
     for source in [Source::CurseForge, Source::Modrinth] {
         let mut query = Query::packs(source);
         for index in 0..PAGES {
             query.offset = index * query.limit;
             let start = std::time::Instant::now();
-            let page = home_page(&query, &ctx).expect("推荐页必须立即可用");
+            let page = home_page(root.path(), &query, &job).expect("推荐页必须立即可用");
             eprintln!(
-                "{source:?} 第 {} 页内存读取耗时 {:?}",
+                "{source:?} 第 {} 页读取耗时 {:?}",
                 index + 1,
                 start.elapsed()
             );
@@ -227,16 +214,16 @@ fn pack_home_opens_offline() -> Result<()> {
             }
         }
         query.offset = PAGES * query.limit;
-        assert!(home_page(&query, &ctx).is_none());
+        assert!(home_page(root.path(), &query, &job).is_none());
         query.offset = 0;
         query.term = "test".into();
-        assert!(home_page(&query, &ctx).is_none());
+        assert!(home_page(root.path(), &query, &job).is_none());
         query.term.clear();
         query.mc = "1.21.1".into();
-        assert!(home_page(&query, &ctx).is_none());
+        assert!(home_page(root.path(), &query, &job).is_none());
         query.mc.clear();
         query.kind = Kind::Mod;
-        assert!(home_page(&query, &ctx).is_none());
+        assert!(home_page(root.path(), &query, &job).is_none());
     }
     Ok(())
 }

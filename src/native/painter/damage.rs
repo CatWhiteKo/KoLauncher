@@ -19,9 +19,18 @@ pub(super) struct Damage {
     previous: Vec<u64>,
     next: Vec<u64>,
     dimensions: (usize, usize, f32),
+    // 仅记每个网格的纵向覆盖范围，复用摘要遍历的结果，避免逐分段再次扫描无关三角形。
+    spans: Vec<std::ops::Range<usize>>,
 }
 
 impl Damage {
+    pub(super) fn intersects(&self, index: usize, band: Region) -> bool {
+        // 若遇到外部绘制回调而提前结束摘要，仍将未知网格交给绘制路径检查。
+        self.spans.get(index).is_none_or(|span| {
+            !span.is_empty() && span.start < band.y + band.height && band.y < span.end
+        })
+    }
+
     /// 系统的无效区域可能来自窗口恢复或桌面合成器，必须无条件重画。
     pub(super) fn invalidate(&mut self) {
         self.previous.clear();
@@ -45,6 +54,7 @@ impl Damage {
         };
         self.next.clear();
         self.next.resize(cols * rows, 0);
+        self.spans.clear();
         for primitive in primitives {
             // egui 每次可以合并不同数量的形状，逐个三角形标记能让光标闪烁只更新输入框附近。
             let Primitive::Mesh(mesh) = &primitive.primitive else {
@@ -58,6 +68,7 @@ impl Damage {
                 coordinates(clip.min),
                 coordinates(clip.max),
             ));
+            let (mut low, mut high) = (height, 0);
             for triangle in mesh.indices.chunks_exact(3) {
                 let a = mesh.vertices[triangle[0] as usize];
                 let b = mesh.vertices[triangle[1] as usize];
@@ -75,6 +86,9 @@ impl Damage {
                 if x0 >= x1 || y0 >= y1 {
                     continue;
                 }
+                // 取包含完整三角形的网格块边界，跨分段的抗锯齿边缘也会正常绘制。
+                low = low.min(y0 * TILE);
+                high = high.max(y1 * TILE);
                 // 透明对象的混合顺序也参与摘要；仅凭几何位置无法区分文字、颜色或 UV 的变化。
                 let vertex = |v: egui::epaint::Vertex| {
                     (coordinates(v.pos), coordinates(v.uv), v.color.to_array())
@@ -86,6 +100,7 @@ impl Damage {
                     }
                 }
             }
+            self.spans.push(low..high);
         }
         std::mem::swap(&mut self.next, &mut self.previous);
         if self.dimensions != (width, height, scale) || self.next.len() != self.previous.len() {

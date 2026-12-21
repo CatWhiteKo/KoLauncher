@@ -2,21 +2,16 @@
 use super::{Kind, Page, Project, Query, Source, curse, modrinth, network, text};
 use crate::{game, io, job::Job};
 use anyhow::{Context, Result, ensure};
-use flate2::read::GzDecoder;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
-    io::Read,
+    collections::HashSet,
     path::Path,
-    sync::{LazyLock, Mutex, OnceLock},
+    sync::Mutex,
 };
 
 // 固定槽位限定本地空间。遇到散列冲突时只会淘汰旧副本，不会用其他实例的结果填充列表。
 const MAX_PAGE: u64 = 256 * 1024;
-type Pages = HashMap<String, Page<Project>>;
-static BUNDLED: OnceLock<Pages> = OnceLock::new();
-static LOCAL: LazyLock<Mutex<Pages>> = LazyLock::new(Mutex::default);
 
 fn name(query: &Query) -> String {
     format!(
@@ -86,90 +81,47 @@ fn decode(source: Source, data: &Value, job: &Job) -> Result<(String, Page<Proje
     Ok((name(&query), result))
 }
 
-fn bundled(job: &Job) -> &'static Pages {
-    BUNDLED.get_or_init(|| {
-        let mut pages = Pages::new();
-        // 两站数据分别来自 MCIM 的 CurseForge 搜索和 Modrinth v2，压缩包只包含列表字段。
-        for (source, bytes) in [
-            (
-                Source::Modrinth,
-                include_bytes!("../../assets/catalog/content-mr.gz").as_slice(),
-            ),
-            (
-                Source::CurseForge,
-                include_bytes!("../../assets/catalog/content-cf.gz").as_slice(),
-            ),
-        ] {
-            let input = GzDecoder::new(bytes).take(16 * 1024 * 1024);
-            let rows = match serde_json::from_reader::<_, Vec<Value>>(input) {
-                Ok(rows) => rows,
-                Err(e) => {
-                    eprintln!("展开 {source:?} 内容列表失败，{e}");
-                    continue;
-                }
-            };
-            for row in rows {
-                match decode(source, &row, job) {
-                    Ok((key, page)) => {
-                        pages.insert(key, page);
-                    }
-                    Err(e) => eprintln!("忽略无效的 {source:?} 内置目录，{e:#}"),
-                }
-            }
-        }
-        pages
-    })
-}
-
 fn slot(key: &str) -> String {
     let index = Sha256::digest(key.as_bytes())[0] % 64;
     format!("cache/content-catalog/{index:02x}.json")
 }
 
-pub(super) fn warm(root: &Path, job: &Job) {
-    bundled(job);
-    // 只遍历确定的 64 个文件名，避免从任意外部目录或符号链接读取缓存。
-    for i in 0..64 {
-        let read = || -> Result<()> {
-            let relative = format!("cache/content-catalog/{i:02x}.json");
-            let file = game::checked_path(root, &relative, false)?;
-            if !file.try_exists()? {
-                return Ok(());
-            }
-            let data: Value = serde_json::from_slice(&io::read_limited(&file, MAX_PAGE)?)?;
-            let source = match text(&data["source"]) {
-                "Modrinth" => Source::Modrinth,
-                "CurseForge" => Source::CurseForge,
-                _ => anyhow::bail!("缓存平台无效。"),
-            };
-            let (key, page) = decode(source, &data, job)?;
-            ensure!(slot(&key) == relative, "缓存内容与文件名不匹配。");
-            LOCAL
-                .lock()
-                .expect("目录缓存锁异常")
-                .entry(key)
-                .or_insert(page);
-            Ok(())
-        };
-        if let Err(e) = read() {
-            eprintln!("跳过无效的实例目录缓存，{e:#}");
-        }
-    }
-}
-
-pub(super) fn get(query: &Query, ctx: &egui::Context) -> Option<Page<Project>> {
+/// 仅读取当前分类、版本和加载器对应的缓存槽，哈希碰撞时绝不显示其他筛选的结果。
+pub(super) fn get(root: &Path, query: &Query, job: &Job) -> Option<Page<Project>> {
     if !eligible(query) {
         return None;
     }
     let key = name(query);
-    if let Some(page) = LOCAL.lock().expect("目录缓存锁异常").get(&key) {
-        return Some(page.clone());
-    }
-    BUNDLED
-        .get()
-        .unwrap_or_else(|| bundled(&Job::new(ctx, "读取内置内容列表")))
-        .get(&key)
-        .cloned()
+    let source = query.source;
+    super::catalog_home::snapshot(
+        || {
+            let file = game::checked_path(root, &slot(&key), false)?;
+            if !file.try_exists()? {
+                return Ok(None);
+            }
+            let data: Value = serde_json::from_slice(&io::read_limited(&file, MAX_PAGE)?)?;
+            if text(&data["source"]) != format!("{source:?}") {
+                return Ok(None);
+            }
+            let (stored, page) = decode(source, &data, job)?;
+            Ok((stored == key).then_some(page))
+        },
+        || {
+            let bytes: &[u8] = match source {
+                Source::Modrinth => include_bytes!("../../assets/catalog/content-mr.gz"),
+                Source::CurseForge => include_bytes!("../../assets/catalog/content-cf.gz"),
+                Source::Ftb => return Ok(None),
+            };
+            let kind = format!("{:?}", query.kind).to_ascii_lowercase();
+            // 仅在查询键完全一致时构造项目列表，沿用线上数据的字段与权限校验。
+            let data = super::catalog_home::bundled::<Value>(bytes, |row| {
+                text(&row["kind"]) == kind
+                    && text(&row["mc"]) == query.mc
+                    && text(&row["loader"]) == query.loader
+            })?;
+            data.map(|row| decode(source, &row, job).map(|(_, page)| page)).transpose()
+        },
+    )
 }
 
 pub(super) fn save(
@@ -205,7 +157,7 @@ pub(super) fn save(
     };
     let data = json!({"source":format!("{:?}",query.source),"kind":format!("{:?}",query.kind).to_ascii_lowercase(),
         "mc":query.mc,"loader":query.loader,"page":payload});
-    let (key, verified) = decode(query.source, &data, job)?;
+    let (key, _) = decode(query.source, &data, job)?;
     let bytes = serde_json::to_vec(&data)?;
     ensure!(bytes.len() as u64 <= MAX_PAGE, "内容目录超出缓存限制。");
     static WRITE: Mutex<()> = Mutex::new(());
@@ -214,11 +166,6 @@ pub(super) fn save(
         return Ok(());
     }
     let relative = slot(&key);
-    {
-        let mut store = LOCAL.lock().expect("目录缓存锁异常");
-        store.retain(|old, _| slot(old) != relative);
-        store.insert(key, verified);
-    }
     io::write_atomic(&game::checked_path(root, &relative, false)?, &bytes)
 }
 
@@ -228,14 +175,7 @@ pub(super) fn save(
 fn content_home_opens_offline() {
     let ctx = egui::Context::default();
     let job = Job::new(&ctx, "检查实例内容目录");
-    let start = std::time::Instant::now();
-    let pages = bundled(&job);
-    eprintln!(
-        "{} 页实例内容展开及校验耗时 {:?}",
-        pages.len(),
-        start.elapsed()
-    );
-    assert_eq!(pages.len(), 108);
+    let root = tempfile::tempdir().unwrap();
     for source in [Source::CurseForge, Source::Modrinth] {
         for kind in [Kind::Mod, Kind::Resource, Kind::Shader] {
             let mut query = Query {
@@ -250,20 +190,20 @@ fn content_home_opens_offline() {
                 ..Query::packs(source)
             };
             let start = std::time::Instant::now();
-            let page = super::home_page(&query, &ctx).expect("常用内容应立即可用");
-            eprintln!("{source:?} {kind:?} 首页内存读取耗时 {:?}", start.elapsed());
+            let page = super::home_page(root.path(), &query, &job).expect("常用内容应立即可用");
+            eprintln!("{source:?} {kind:?} 首页读取耗时 {:?}", start.elapsed());
             assert_eq!(page.items.len(), query.limit);
             assert!(page.items.iter().all(|item| item.kind == kind
                 && item.source == source
                 && item.needs_confirmation() == (source == Source::CurseForge)));
             query.term = "test".into();
-            assert!(get(&query, &ctx).is_none());
+            assert!(get(root.path(), &query, &job).is_none());
             query.term.clear();
             query.offset = query.limit;
-            assert!(get(&query, &ctx).is_none());
+            assert!(get(root.path(), &query, &job).is_none());
             query.offset = 0;
             query.mc = "1.0.0".into();
-            assert!(get(&query, &ctx).is_none());
+            assert!(get(root.path(), &query, &job).is_none());
         }
     }
 }

@@ -112,6 +112,9 @@ impl From<&fs::Metadata> for Stamp {
 
 struct Scan<'a> {
     root: &'a Path,
+    // 只有清单已确认为模组的附件才允许移动，整合包和资源 ZIP 永远保留原件。
+    movable: HashSet<&'a str>,
+    recursive: bool,
     job: &'a Job,
     state: &'a State,
     wanted: HashMap<&'a str, u64>,
@@ -146,6 +149,11 @@ impl Scan<'_> {
             return Ok(());
         }
         // 下载器可能还没有关闭文件，临时打开失败不代表原件损坏，下轮再检查。
+        // 记录读取前的文件身份。更换、硬链接或被下载器占用的文件留到下一轮检查。
+        let Ok(identity) = files::identity(path) else {
+            self.partial = true;
+            return Ok(());
+        };
         let Ok(hash) = files::digest(path, meta.len(), 160, self.job) else {
             self.partial = true;
             return self.job.check();
@@ -158,9 +166,34 @@ impl Scan<'_> {
             self.checked.insert(path.to_owned(), stamp);
             return Ok(());
         }
-        // 匹配成功后立即复制到本机缓存，再核对一次摘要。保留用户原件，绝不移动或覆盖它。
+        // 用户开启移动后也只接收普通 JAR。受管目录、游戏实例和模板中的文件只能复制。
         let cache = files::cached(self.root, &hash)?;
-        if path != cache
+        let move_file = extension == "jar" && self.movable.contains(hash.as_str())
+            && self.can_move(path);
+        if move_file {
+            self.job.check()?;
+            ensure!(files::identity(path)? == identity, "下载文件已变化，请重新选择。");
+            // 同卷优先使用独占改名，拒绝覆盖。跨卷或缓存已有损坏副本时先复制核验。
+            let moved = if files::exists(&cache, false)? {
+                false
+            } else {
+                match super::managed::move_new(path, &cache) {
+                    Ok(()) => true,
+                    Err(error) if error.downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::CrossesDevices) => false,
+                    Err(error) => return Err(error).context("无法移动补齐的模组，请检查文件占用。"),
+                }
+            };
+            if moved {
+                ensure!(files::identity(&cache)? == identity, "已移动的模组文件发生变化。");
+            } else {
+                files::copy_checked(path, &cache, meta.len(), &hash, None, true, self.job)?;
+                self.job.check()?;
+                ensure!(files::identity(path)? == identity, "下载文件已变化，已保留原件。");
+                // 跨卷无法直接改名。目标已经完整发布后才回收原件，绝不永久删除。
+                crate::io::recycle(path).context("模组已缓存，原件无法移入回收站。")?;
+            }
+        } else if path != cache
             && let Err(error) =
                 files::copy_checked(path, &cache, meta.len(), &hash, None, true, self.job)
         {
@@ -193,6 +226,21 @@ impl Scan<'_> {
         Ok(())
     }
 
+    /// 自动目录可能覆盖整个便携库。禁止将已安装的模组、模板或受管文件搬离原目录。
+    fn can_move(&self, path: &Path) -> bool {
+        let Some(parent) = path.parent() else { return false };
+        if files::local_root(parent).is_err() {
+            return false;
+        }
+        let key = PathBuf::from(crate::java::path_key(path));
+        let config = crate::library::folders::active(self.root);
+        let roots = crate::library::folders::roots(self.root);
+        let protected = [self.root, &config.template, &config.mods, &config.java];
+        !protected.into_iter().chain(roots.iter().map(PathBuf::as_path))
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .any(|dir| key.starts_with(crate::java::path_key(dir)))
+    }
+
     fn paths(
         &mut self,
         individual: &HashSet<PathBuf>,
@@ -209,16 +257,27 @@ impl Scan<'_> {
         let mut active = Vec::new();
         for path in folders {
             self.job.check()?;
-            // 监听目录只读一层，即便路径后来变成文件，也不能把它当作用户手选的附件读取。
+            // 默认读取第一层。显式启用递归后仍不跟随符号链接、目录联接及其他重解析点。
             if !files::exists(path, true).unwrap_or(false) {
                 continue;
             }
-            let Ok(entries) = fs::read_dir(path) else {
-                continue;
-            };
+            let job = self.job;
+            let entries = walkdir::WalkDir::new(path)
+                .follow_links(false)
+                .follow_root_links(false)
+                .max_depth(if self.recursive { usize::MAX } else { 1 })
+                .into_iter()
+                .filter_entry(|item| {
+                    !job.cancelled() && (!item.file_type().is_dir()
+                        || fs::symlink_metadata(item.path()).is_ok_and(|meta| crate::io::regular(&meta)))
+                });
             active.push(path);
             for item in entries.flatten() {
-                self.candidate(&item.path(), false)?;
+                self.job.check()?;
+                if !item.file_type().is_file() {
+                    continue;
+                }
+                self.candidate(item.path(), false)?;
                 if self.wanted.is_empty() {
                     return Ok(String::new());
                 }
@@ -260,6 +319,11 @@ fn manual(
     }
     let mut scan = Scan {
         root,
+        recursive: options.preferences.scan_subfolders,
+        movable: missing.iter()
+            .filter(|file| options.preferences.move_matched && file.kind == Some(super::Kind::Mod))
+            .map(|file| file.sha1.as_str())
+            .collect(),
         job,
         state: &state,
         wanted: missing
@@ -541,9 +605,9 @@ fn request(
     let job = progress.job;
     let path = files::cached(root, &file.sha1)?;
     let mut previous = 0;
-    // 每个文件对临时网络故障和限流各最多重试一次。文件直连与同文件匹配共用这套规则。
-    let mut retried = false;
-    let mut waited = false;
+    // 临时故障与限流共用该文件的重试额度，只有来源明确给出等待时间才重试限流响应。
+    let retries = crate::library::network::retries();
+    let mut attempts = 0;
     loop {
         // 已有其他合法来源时直接切换，避免为可选的加速来源阻塞整个下载队列。
         if has_fallback
@@ -578,7 +642,7 @@ fn request(
                 continue;
             }
             // 限流后的整个批次停用额外分段，避免恢复时再次挤满服务端。网络重试也直接走单路。
-            !retried && state.until.is_none()
+            attempts == 0 && state.until.is_none()
         };
         // 按获得下载名额的实际文件登记，等待限流和转手动补齐期间不占用活动行。
         let activity = job.track_file(&file.name, file.size, FileAction::Download);
@@ -607,15 +671,15 @@ fn request(
             return Err(error);
         };
         if failure.status == 429 {
-            if !waited && let Some(seconds) = failure.after {
-                waited = true;
+            if attempts < retries && let Some(seconds) = failure.after {
+                attempts += 1;
                 quota.pause(seconds, job);
                 continue;
             }
             // 避免整合包内数百个附件在同一来源持续撞上限流，已开始的传输仍正常完成。
             quota.exhausted.store(true, Ordering::Release);
-        } else if !has_fallback && !retried && network::transient(&error) {
-            retried = true;
+        } else if !has_fallback && attempts < retries && network::transient(&error) {
+            attempts += 1;
             drop(permit);
             network::wait(job, Duration::from_millis(600))?;
             continue;

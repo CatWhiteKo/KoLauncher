@@ -415,10 +415,7 @@ impl Launcher {
             if fix && current {
                 self.leave_transfer();
                 if let Some((_, _, Some(page))) = action {
-                    let result = self
-                        .settings
-                        .open_page(&self.ctx, &self.lib, &item.id, page);
-                    self.report(result);
+                    self.open_settings(&item.id, Some(page));
                 } else if report.cause == Cause::Files && self.can_repair(&item) {
                     self.download(GameRequest::Repair(item));
                 } else if report.cause == Cause::Glfw && can_restore && !self.instance_busy(&item) {

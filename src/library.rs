@@ -1,5 +1,8 @@
 //! 本机实例库与偏好。主线程在配置目录写 launcher.json，安装线程只在数据目录发布实例文件。
 pub(crate) mod backups;
+pub(crate) mod folders;
+pub(crate) mod network;
+pub(crate) mod preferences;
 pub(crate) mod history;
 pub(crate) mod activity;
 mod identity;
@@ -201,9 +204,9 @@ impl Instance {
 
     /// 只接受当前实例库的直接子目录。修复及回收都不跟随实例根、实例目录或游戏目录中的联接。
     pub(crate) fn read_target(&self, root: &Path) -> Result<Self> {
-        let folder = root.join("instances");
+        let id = folders::key(root, &self.path)?;
         ensure!(
-            directory(&folder) && directory(&self.path) && self.path.parent() == Some(&folder),
+            directory(&self.path) && id == self.id,
             "实例目录已变化，请刷新。"
         );
         let game = self.game_dir();
@@ -212,7 +215,9 @@ impl Instance {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
             Err(error) => return Err(error).context("无法检查游戏目录。"),
         }
-        Self::load(self.path.clone())
+        let mut current = Self::load(self.path.clone())?;
+        current.id = id;
+        Ok(current)
     }
 
     /// 修复前和提交前都重新读取组件，外部改动过的实例必须刷新后再操作。
@@ -444,9 +449,7 @@ pub fn publish_game(
     // 显示名称和最终目录使用相同的输入，游戏依赖仍严格按原版版本号解析。
     let default = format!("Minecraft {id}");
     let title = Instance::creation_name(name, &default)?;
-    let folder = root.join("instances");
-    fs::create_dir_all(&folder)?;
-    ensure!(directory(&folder), "实例库不允许使用目录联接。");
+    let folder = folders::ensure_instances(root)?;
 
     // 暂存区根目录没有 mmc-pack.json。后台安装期间即使刷新实例库也不会看到半个实例。
     let staging = tempfile::Builder::new()
@@ -485,6 +488,7 @@ pub fn publish_game(
         None
     };
 
+    folders::apply_template(root, &game, job)?;
     // 发布前写入标准 MMC 实例配置，并回读检查组件与锁定文件。
     job.check()?;
     job.progress("登记实例", 0, 0);
@@ -519,6 +523,7 @@ struct Pending {
 #[derive(Clone, Serialize, Deserialize)]
 struct PendingInstance {
     id: String,
+    parent: String,
     fingerprint: String,
 }
 
@@ -532,6 +537,11 @@ fn instance_id(id: &str) -> bool {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 struct Config {
+    // 所有可变路径及代理只属于本机，不能由整合包或实例覆盖。
+    folders: folders::Folders,
+    network: network::Network,
+    behavior: preferences::Behavior,
+    mod_preferences: packs::preferences::Preferences,
     // 界面语言保存在便携配置，与 Minecraft 客户端的语言选项相互独立。
     language: crate::locale::Language,
     // 系统通知需要用户显式开启，独立于实例和游戏内通知。
@@ -572,6 +582,10 @@ impl Default for Config {
     fn default() -> Self {
         // 对齐首次使用的行为，启动时不主动写空配置。
         Self {
+            folders: Default::default(),
+            network: Default::default(),
+            behavior: Default::default(),
+            mod_preferences: Default::default(),
             language: crate::locale::Language::default(),
             notifications: false,
             check_launcher_updates: false,
@@ -720,6 +734,9 @@ impl Library {
         );
         let config: Config = serde_json::from_value(saved.clone().unwrap_or_else(|| json!({})))
             .context("配置文件格式无效，请检查 launcher.json。")?;
+        // 任何后台预热和自动更新都必须先使用已验证的本机网络设置。
+        config.network.activate()?;
+        config.behavior.validate()?;
         // 只恢复合法身份。保留原始 JSON 快照，编辑其他配置时不重写无关字段。
         let accounts = config
             .accounts
@@ -745,6 +762,7 @@ impl Library {
             saved,
             _lock: lock,
         };
+        lib.bind_folders()?;
         // 已独占数据目录后才检查上次替换的日志，先恢复缺失目录，再让扫描器绑定偏好。
         if let Err(error) = history::recover(&lib.root) {
             // 损坏记录不能让整个实例库无法打开。保留日志并阻止新的替换，仍可到备份中心另存副本。
@@ -753,11 +771,11 @@ impl Library {
         lib.scan()?;
         if let Some(pending) = &lib.config.pending_instance_removal {
             // 检查真实路径而不是扫描列表。清单损坏导致未入列、权限不足或路径被替换时，都保留原偏好。
-            let folder = lib.root.join("instances");
-            let moved = instance_id(&pending.id)
-                && directory(&folder)
-                && fs::symlink_metadata(folder.join(&pending.id))
-                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+            let moved = folders::resolve(&lib.root, &pending.id).is_ok_and(|path| {
+                // 切换主目录后，即便新目录没有同名实例，也不能据此判断原实例已回收。
+                path.parent().is_some_and(|dir| folders::namespace(dir) == pending.parent)
+                    && fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            });
             lib.finish_instance_removal(moved)?;
             lib.scan()?;
         }
@@ -801,7 +819,7 @@ impl Library {
         recycle: impl FnOnce(&Path) -> Result<()>,
     ) -> Result<()> {
         ensure!(
-            instance_id(&item.id) && self.instance(&item.id) == Some(item),
+            self.instance(&item.id) == Some(item),
             "所选实例已变化，请刷新后重新确认。"
         );
         ensure!(
@@ -809,8 +827,8 @@ impl Library {
             "上一次实例回收记录尚未保存，请检查配置后重启。"
         );
         // 目录从已锁定的数据根及单个实例标识重新推导，禁止信任确认窗口传回的任意路径。
-        let folder = self.root.join("instances");
-        let path = folder.join(&item.id);
+        let path = folders::resolve(&self.root, &item.id)?;
+        let folder = folders::parent(&self.root, &path)?.to_owned();
         ensure!(
             self.root.is_absolute()
                 && item.path == path
@@ -827,7 +845,6 @@ impl Library {
             identify_directory(&path).context("无法访问实例目录，请关闭占用它的程序后刷新。")?;
         ensure!(
             self.root_id == Some(root_id)
-                && root_id.volume == folder_id.volume
                 && target_id.volume == folder_id.volume
                 && item.directory_id == Some(target_id),
             "无法确认实例库或实例所在磁盘的身份，已保留原文件。"
@@ -854,6 +871,7 @@ impl Library {
         {
             self.mark_instance_removal(Some(PendingInstance {
                 id: item.id.clone(),
+                parent: folders::namespace(&folder),
                 fingerprint,
             }))
             .context("无法保存回收记录，请检查启动器配置目录的写入权限。")?;
@@ -861,12 +879,11 @@ impl Library {
         // 写配置期间外部程序也可能改变磁盘内容。真正移动前再核对边界、目录编号和组件快照。
         let result: Result<()> = (|| {
             let check = "无法核对实例目录或设置，请刷新后重试。";
-            let actual_root = fs::canonicalize(&self.root).context(check)?;
             let actual_folder = fs::canonicalize(&folder).context(check)?;
             let actual = fs::canonicalize(&path).context(check)?;
             ensure!(
-                actual_folder.parent() == Some(actual_root.as_path())
-                    && actual == actual_folder.join(&item.id)
+                folders::resolve(&self.root, &item.id).context(check)? == path
+                    && actual == actual_folder.join(path.file_name().context(check)?)
                     && identify_directory(&self.root).context(check)?.1 == root_id
                     && identify_directory(&folder).context(check)?.1 == folder_id
                     && read_config(&config_path).context(check)? == self.saved
@@ -1043,8 +1060,7 @@ impl Library {
             .instance(id)
             .context("实例已不存在，无法保存游戏设置。")?;
         ensure!(
-            instance_id(id)
-                && directory(&self.root.join("instances"))
+            folders::resolve(&self.root, id)? == item.path
                 && directory(&item.path)
                 && identity::read(&item.path)?.as_ref() == Some(&item.uuid)
                 && item.directory_id.is_none_or(|identity| {
@@ -1169,6 +1185,7 @@ impl Library {
     pub fn options(&self) -> packs::Options {
         let c = &self.config.curseforge;
         packs::Options {
+            preferences: self.mod_preferences().clone(),
             match_modrinth: c["matchModrinth"].as_bool().unwrap_or(true),
             watch_downloads: c["watchDownloads"].as_bool().unwrap_or(true),
             directory: PathBuf::from(c["directory"].as_str().unwrap_or("")),

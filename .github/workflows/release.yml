@@ -93,7 +93,14 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
-      - name: 归档并核对 ZIP 内的程序与签名步骤的输出相同
+      # 证书步骤已经结束。优先使用托管运行器自带的 Inno Setup，缺少时安装 6 系列。
+      - name: 准备 Windows 安装程序编译器
+        shell: bash
+        run: |
+          if [[ ! -f "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ]] && ! command -v iscc; then
+            choco install innosetup -y --no-progress
+          fi
+      - name: 制作安装程序和便携包并核对 ZIP 内主程序的摘要
         shell: bash
         env:
           # 归档脚本在独立的 Windows 运行器上执行，日志同样需要支持中文。
@@ -112,8 +119,8 @@ jobs:
           PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: portable-Windows
-          path: dist/KoLauncher-*-Windows-x86_64.zip
+          name: packages-Windows
+          path: dist/KoLauncher-*-Windows-x86_64*
           if-no-files-found: error
           compression-level: 0
           retention-days: 3
@@ -135,10 +142,10 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
-      - name: 收取本轮三个系统的便携包
+      - name: 收取本轮三个系统的安装包和便携包
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: portable-*
+          pattern: packages-*
           merge-multiple: true
           path: dist
       - name: 生成 SHA-256 清单并以 Ed25519 签名

@@ -6,7 +6,7 @@ use damage::{Damage, Region};
 
 use anyhow::{Context, Result, ensure};
 use egui::{
-    ClippedPrimitive, ColorImage, ImageData, TextureFilter, TextureId, TexturesDelta,
+    ClippedPrimitive, Color32, ColorImage, ImageData, TextureFilter, TextureId, TexturesDelta,
     epaint::Primitive,
 };
 use std::{
@@ -20,11 +20,74 @@ use winit::{
     window::Window,
 };
 
+/// 根据实际内容无损精简像素，保留透明度的彩色图片与 egui 共享原始数据。
+enum Pixels {
+    Color(Arc<ColorImage>),
+    Mask(Vec<u8>),
+    // 大幅不透明背景改存 BGR 三通道，取样时还原固定的不透明度。
+    Opaque(Vec<[u8; 3]>),
+}
+
 struct Texture {
-    pixels: Arc<ColorImage>,
+    size: [usize; 2],
+    pixels: Pixels,
     linear: bool,
     // 图片原地更新时纹理 ID 不会改变。用修订号让动画只重画覆盖到的那几块区域。
     revision: u64,
+}
+
+/// egui 的白色字形采用预乘形式，每个像素的 R、G、B、A 均等于覆盖度。
+/// 整图和增量都核验这一前提，避免将未来可能出现的彩色字形误当作灰度。
+fn is_mask(image: &ColorImage) -> bool {
+    image.pixels.iter().all(|p| p.to_array() == [p.a(); 4])
+}
+
+impl Texture {
+    fn update(&mut self, x: usize, y: usize, patch: &ColorImage) -> Result<()> {
+        let [stride, height] = self.size;
+        let [w, h] = patch.size;
+        ensure!(
+            x <= stride && w <= stride - x && y <= height && h <= height - y,
+            "纹理增量超出原图范围。"
+        );
+        // 纯覆盖度增量逐行写入已有缓冲，无需生成另一张等尺寸的彩色图集。
+        if let Pixels::Mask(mask) = &mut self.pixels {
+            if is_mask(patch) {
+                for row in 0..h {
+                    let start = (y + row) * stride + x;
+                    let source = &patch.pixels[row * w..(row + 1) * w];
+                    for (dst, src) in mask[start..start + w].iter_mut().zip(source) {
+                        *dst = src.a();
+                    }
+                }
+                return Ok(());
+            }
+            // 首次遇到非等通道增量时无损展开原像素，此后直接更新完整颜色。
+            let pixels = mask
+                .iter()
+                .copied()
+                .map(Color32::from_white_alpha)
+                .collect();
+            self.pixels = Pixels::Color(Arc::new(ColorImage::new(self.size, pixels)));
+        }
+        // 全景图通常只整幅替换。若后续遇到带透明度的增量，先还原再写入，避免丢失透明像素。
+        if let Pixels::Opaque(bgr) = &self.pixels {
+            let pixels = bgr
+                .iter()
+                .map(|&[b, g, r]| Color32::from_rgb(r, g, b))
+                .collect();
+            self.pixels = Pixels::Color(Arc::new(ColorImage::new(self.size, pixels)));
+        }
+        let Pixels::Color(image) = &mut self.pixels else {
+            unreachable!("紧凑纹理已转换为可写颜色")
+        };
+        let atlas = Arc::make_mut(image);
+        for row in 0..h {
+            let start = (y + row) * stride + x;
+            atlas.pixels[start..start + w].copy_from_slice(&patch.pixels[row * w..(row + 1) * w]);
+        }
+        Ok(())
+    }
 }
 
 /// 按客户区宽度创建一张自上而下的 DIB，高度按绘制分段计算。其像素同时是绘制区和 GDI 的源位图。
@@ -169,28 +232,32 @@ impl Painter {
                 let entry = self.textures.get_mut(&id).context("找不到待更新的纹理。")?;
                 entry.linear = linear;
                 entry.revision = entry.revision.wrapping_add(1);
-                let atlas = Arc::make_mut(&mut entry.pixels);
-                let [w, h] = image.size;
-                let stride = atlas.width();
-                ensure!(
-                    x + w <= stride && y + h <= atlas.height(),
-                    "纹理增量超出原图范围。"
-                );
-                for row in 0..h {
-                    let start = (y + row) * stride + x;
-                    atlas.pixels[start..start + w]
-                        .copy_from_slice(&image.pixels[row * w..row * w + w]);
-                }
+                entry.update(x, y, &image)?;
             } else {
                 // 整张替换和局部追加都参与脏区判断，防止尺寸相同的两帧动画被当成静止图片。
                 let revision = self
                     .textures
                     .get(&id)
                     .map_or(0, |t| t.revision.wrapping_add(1));
+                let size = image.size;
+                // 字体以及工具栏和设置页中的小型单色 SVG 共用一个覆盖度通道。
+                // 逐像素确认四通道完全相同。大图需独占并且完全不透明才去掉 Alpha，避免产生持久副本。
+                let small = size[0] <= 128 && size[1] <= 128;
+                let pixels = if (id == TextureId::Managed(0) || small) && is_mask(&image) {
+                    Pixels::Mask(image.pixels.iter().map(|p| p.a()).collect())
+                } else if image.pixels.len() >= 256 * 1024
+                    && Arc::strong_count(&image) == 1
+                    && image.pixels.iter().all(|p| p.a() == 255)
+                {
+                    Pixels::Opaque(image.pixels.iter().map(|p| [p.b(), p.g(), p.r()]).collect())
+                } else {
+                    Pixels::Color(image)
+                };
                 self.textures.insert(
                     id,
                     Texture {
-                        pixels: image,
+                        size,
+                        pixels,
                         linear,
                         revision,
                     },
@@ -207,9 +274,10 @@ impl Painter {
             self.damage
                 .update(width, height, scale, primitives, &self.textures)
         {
-            // 常规窗口一次绘制，最大化和高 DPI 窗口分段复用至多 3 MiB 的位图。
+            // 窗口各分段复用同一张 32 位位图，按字节限制在 512 KiB 左右。
             // 分段只改变目标位置，不降低渲染分辨率或重采样已经画好的文字。
-            let rows = height.min((768 * 1024 / width).max(1));
+            const BAND_BYTES: usize = 512 * 1024;
+            let rows = height.min((BAND_BYTES / size_of::<u32>() / width).max(1));
             if self
                 .surface
                 .as_ref()
@@ -233,7 +301,11 @@ impl Painter {
                 for row in frame.chunks_exact_mut(width).take(band.height) {
                     row[..band.width].fill(raster::bgra(crate::design::BG));
                 }
-                for primitive in primitives {
+                for (index, primitive) in primitives.iter().enumerate() {
+                    // 使用本帧计算脏区时顺带取得的覆盖范围，跳过当前分段之外的控件。
+                    if !self.damage.intersects(index, band) {
+                        continue;
+                    }
                     let Primitive::Mesh(mesh) = &primitive.primitive else {
                         anyhow::bail!("窗口绘制不支持外部图形回调。");
                     };

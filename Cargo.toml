@@ -1,6 +1,6 @@
 [package]
 name = "kolauncher"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 publish = false
 description = "KoLauncher 原生桌面启动器"
@@ -21,6 +21,8 @@ keyring = { version = "3.6", features = ["windows-native", "apple-native", "sync
 md-5 = "0.10"
 open = "5"
 percent-encoding = "2"
+# 与 image 共用 PNG 解码器，内置全景按行读取，避免同时保留整图和缩放副本。
+png = "0.18"
 # 项目正文只解析成静态段落、图片与链接，不执行上游 HTML。视频点击后交给专用播放器。
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 scraper = { version = "0.29", default-features = false }

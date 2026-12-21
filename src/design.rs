@@ -3,8 +3,8 @@ use crate::locale::tr;
 #[cfg(windows)]
 mod fonts;
 mod icons;
-pub(crate) mod theme;
 pub mod liquid;
+pub(crate) mod theme;
 use egui::{
     epaint::{
         Mesh,
@@ -222,17 +222,41 @@ pub fn line(
     span.x
 }
 
+/// 缓存只包含近期绘制过的内置图标，按帧淘汰已离开的页面，避免遍历过的所有按钮纹理常驻。
+#[derive(Clone, Default)]
+struct Glyphs {
+    checked: u64,
+    entries: std::collections::HashMap<Id, (TextureHandle, u64)>,
+}
+
 fn texture(ctx: &Context, name: &str, make: impl FnOnce() -> ColorImage) -> TextureHandle {
-    // 飞艇与山谷全景图共用一个缓存位置，切页后释放上一幅的像素。小图标继续按名称复用。
-    let scene = matches!(name, "sky" | "valley");
-    let id = Id::new(("ko-artwork", if scene { "current-scene" } else { name }));
-    if let Some(texture) = ctx.data(|d| d.get_temp::<TextureHandle>(id))
-        && (!scene || texture.name() == name)
-    {
+    let cache_id = Id::new("ko-artwork");
+    let key = Id::new(name);
+    let frame = ctx.cumulative_frame_nr();
+    let hit = ctx.data_mut(|data| {
+        let cache = data.get_temp_mut_or_default::<Glyphs>(cache_id);
+        // 以帧为单位，静止时不主动唤醒。允许短暂离开和过渡动画重复使用同一份图标。
+        if frame.saturating_sub(cache.checked) >= 60 {
+            cache
+                .entries
+                .retain(|_, (_, last)| frame.saturating_sub(*last) <= 90);
+            cache.checked = frame;
+        }
+        cache.entries.get_mut(&key).map(|(texture, last)| {
+            *last = frame;
+            texture.clone()
+        })
+    });
+    if let Some(texture) = hit {
         return texture;
     }
+    // 栅格化和上传必须放在数据锁外，避免重入 egui 上下文。
     let texture = ctx.load_texture(name, make(), TextureOptions::LINEAR);
-    ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
+    ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<Glyphs>(cache_id)
+            .entries
+            .insert(key, (texture.clone(), frame));
+    });
     texture
 }
 
@@ -384,19 +408,76 @@ pub fn scene(ui: &Ui, key: &str, area: Rect) {
 
 /// 角色预览与实例封面共享同一份山谷纹理，各自为不同宽高比选择画面和光照。
 pub fn scenery(ui: &Ui, key: &str) -> TextureHandle {
-    texture(ui.ctx(), key, || {
-        let data: &[u8] = match key {
-            "sky" => include_bytes!("../assets/sky.png"),
-            _ => include_bytes!("../assets/valley.png"),
+    // 按窗口实际像素切换分辨率。同一窗口里只保留一幅全景，缩放时留出回差防止边界反复解码。
+    let ctx = ui.ctx();
+    let id = Id::new("current-scene");
+    let previous = ctx.data(|d| d.get_temp::<(bool, TextureHandle)>(id));
+    let pixels = ctx.content_rect().size() * ctx.pixels_per_point();
+    let was_small = previous.as_ref().is_some_and(|v| v.0);
+    let small = pixels.x <= if was_small { 1240. } else { 1120. }
+        && pixels.y <= if was_small { 870. } else { 790. };
+    if let Some((old, handle)) = previous
+        && old == small
+        && handle.name() == key
+    {
+        return handle;
+    }
+    let data: &[u8] = match key {
+        "sky" => include_bytes!("../assets/sky.png"),
+        _ => include_bytes!("../assets/valley.png"),
+    };
+    let texture = ctx.load_texture(key, panorama_pixels(data, small), TextureOptions::LINEAR);
+    ctx.data_mut(|d| d.insert_temp(id, (small, texture.clone())));
+    texture
+}
+
+/// 两张内置 PNG 均为无透明度的 RGB8。全尺寸只分配最终像素，常规窗口按 2×2 区域平均以抑制锯齿。
+fn panorama_pixels(data: &[u8], small: bool) -> ColorImage {
+    let mut reader = png::Decoder::new(std::io::Cursor::new(data))
+        .read_info()
+        .expect("无法读取内置插画");
+    let info = reader.info();
+    assert!(
+        !info.interlaced
+            && reader.output_color_type() == (png::ColorType::Rgb, png::BitDepth::Eight)
+    );
+    let (width, height) = (info.width as usize, info.height as usize);
+    let step = if small { 2 } else { 1 };
+    let size = [width.div_ceil(step), height.div_ceil(step)];
+    let mut pixels = Vec::with_capacity(size[0] * size[1]);
+    let mut first = Vec::with_capacity(width * 3);
+    for y in (0..height).step_by(step) {
+        let row = reader
+            .next_row()
+            .expect("解码插画失败")
+            .expect("插画缺少像素行");
+        if !small {
+            pixels.extend(
+                row.data()
+                    .chunks_exact(3)
+                    .map(|p| Color32::from_rgb(p[0], p[1], p[2])),
+            );
+            continue;
+        }
+        // 仅保留上一条扫描线。原图宽高为奇数时复制最后一个像素，避免右下角访问越界。
+        first.clear();
+        first.extend_from_slice(row.data());
+        let second = reader.next_row().expect("解码插画失败");
+        let second = if y + 1 == height {
+            &first[..]
+        } else {
+            second.as_ref().expect("插画缺少像素行").data()
         };
-        let image = image::load_from_memory(data)
-            .expect("无法解码内置插画")
-            .into_rgba8();
-        ColorImage::from_rgba_unmultiplied(
-            [image.width() as usize, image.height() as usize],
-            &image,
-        )
-    })
+        for (a, b) in first.chunks(6).zip(second.chunks(6)) {
+            let next = a.len() - 3;
+            let mean = |i: usize| {
+                ((a[i] as u16 + a[next + i] as u16 + b[i] as u16 + b[next + i] as u16 + 2) / 4)
+                    as u8
+            };
+            pixels.push(Color32::from_rgb(mean(0), mean(1), mean(2)));
+        }
+    }
+    ColorImage::new(size, pixels)
 }
 
 /// 本地照片与内置插画使用相同的标题对比度，覆盖层只绘制少量顶点。

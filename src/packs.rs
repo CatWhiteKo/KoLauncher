@@ -9,7 +9,7 @@ mod catalog_home;
 mod content_home;
 mod version_display;
 pub(crate) use catalog_cache::{cached_search, cached_versions};
-pub(crate) use catalog_home::{home_page, warm as warm_packs};
+pub(crate) use catalog_home::{has_home_page, home_page};
 pub(crate) use version_display::display_versions;
 mod curse;
 pub mod description;
@@ -28,6 +28,7 @@ pub(crate) fn check_local(path: &Path) -> Result<()> {
 }
 mod ftb;
 mod pack_check;
+pub(crate) mod preferences;
 pub(crate) use pack_check::pack_updates;
 mod install;
 mod jarinfo;
@@ -48,6 +49,8 @@ pub use modrinth::content as search_content;
 mod modrinth_media;
 mod modrinth_mod;
 mod network;
+// 原版及加载器与整合包附件共用下载连接上限。
+pub(crate) use network::game_slot;
 mod transfer;
 mod ticket;
 pub(crate) use ticket::Ticket;
@@ -361,6 +364,7 @@ impl Release {
 /// 仅全局设置控制同文件查询及本机目录监听。空路径表示系统下载目录。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
+    pub(crate) preferences: preferences::Preferences,
     pub match_modrinth: bool,
     pub watch_downloads: bool,
     pub directory: PathBuf,
@@ -369,6 +373,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            preferences: preferences::Preferences::default(),
             match_modrinth: true,
             watch_downloads: true,
             directory: PathBuf::new(),

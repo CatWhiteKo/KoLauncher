@@ -42,19 +42,19 @@ cmake --build build-macos --parallel
 ## GitHub Actions
 
 - [三平台构建检查](../.github/workflows/build.yml) 在推送、创建或更新拉取请求时自动运行，也可在 Actions 页面手动触发。Windows、Linux 和 macOS 各自使用稳定版 Rust 和锁定依赖编译 Release 程序，核对 CMake 输出与 Cargo 链接结果。macOS 还会检查 Mach-O 可执行文件和动态库引用。各平台独立报告结果，日常检查不打包、不上传发布文件。
-- [macOS 手动打包](../.github/workflows/macos.yml) 仅在 Actions 页面手动运行时生成应用包，校验临时签名并上传 ZIP。只需检查编译时，请选择「三平台构建检查」。
-- [创建签名发布草稿](../.github/workflows/release.yml) 由维护者在默认分支手动运行。生成 Windows x86_64 ZIP、Linux x86_64 便携 tar.gz 和 macOS arm64 ZIP。所有平台通过检查后，独立任务对三份归档生成 SHA-256 清单并签名，校验后将五个文件上传至 GitHub Release 草稿。草稿需人工公开。
+- [macOS 手动打包](../.github/workflows/macos.yml) 仅在 Actions 页面手动运行时生成应用包，校验临时签名并上传 ZIP 与 DMG。只需检查编译时，请选择「三平台构建检查」。
+- [创建签名发布草稿](../.github/workflows/release.yml) 由维护者在默认分支手动运行。Windows x86_64 使用 Inno Setup 6.3+ 生成 EXE 安装程序并提供 ZIP，Linux x86_64 提供 DEB 和 tar.gz，macOS arm64 提供 DMG 和 ZIP。所有平台通过检查后，独立任务对六个包生成 SHA-256 清单并签名，校验后将八个文件上传至 GitHub Release 草稿。草稿需人工公开。
 
 ### 首次配置签名与发布
 
-Windows 的 Authenticode 签名在受保护的 `windows-signing` 环境中执行。限制到默认分支并配置审批人。仓库变量 `KO_WINDOWS_CERT_SHA256` 填写证书 DER 的 64 位十六进制 SHA-256 指纹，`KO_WINDOWS_TIMESTAMP_URL` 填写证书机构的 RFC 3161 时间戳地址。将可导出的 PFX 的 Base64 和密码分别存为该环境的 `KO_WINDOWS_PFX_BASE64`、`KO_WINDOWS_PFX_PASSWORD` 两个 Secret。日常构建不使用证书。
+Windows 主程序的 Authenticode 签名在受保护的 `windows-signing` 环境中执行。限制到默认分支并配置审批人。仓库变量 `KO_WINDOWS_CERT_SHA256` 填写证书 DER 的 64 位十六进制 SHA-256 指纹，`KO_WINDOWS_TIMESTAMP_URL` 填写证书机构的 RFC 3161 时间戳地址。将可导出的 PFX 的 Base64 和密码分别存为该环境的 `KO_WINDOWS_PFX_BASE64`、`KO_WINDOWS_PFX_PASSWORD` 两个 Secret。日常构建不使用证书。安装程序外层未做 Authenticode 签名，文件摘要纳入签名清单。
 
 正式发布流程先校验签名、发布者和时间戳，再核对 ZIP 内程序的摘要。只有上述四项都未配置并且维护者手动勾选 `allow_unsigned_windows` 时，才允许生成明确标注 Windows 未签名的草稿。所有草稿都需要以下更新清单签名。
 
 1. 在受控环境中准备专用于更新签名的 Ed25519 密钥对。将 **32 字节原始公钥的 64 位十六进制文本** 保存为仓库 Actions 变量 `KO_UPDATE_PUBLIC_KEY`。创建受保护的 `release` 环境，限制到默认分支，配置审批人。将对应的未加密 PKCS#8 PEM 私钥仅存为该环境的 Secret `KO_UPDATE_PRIVATE_KEY`，保留换行。请勿将私钥放进项目目录、构建参数或聊天记录。
 2. 本地构建可在执行 CMake 或 Cargo 前设置同名公钥环境变量。使用 CMake 时，也可在首次配置时传入 `-DKO_UPDATE_PUBLIC_KEY_FILE=公钥文件路径`，后续构建会复用该路径。已有客户端只信任编译时的公钥，轮换前需安排可信的过渡版本。缺少公钥时发布预检会停止，缺少私钥或密钥不匹配时无法生成签名草稿。
 3. 只修改 `Cargo.toml` 的 `[package].version`，使用三段数字。执行 `cargo metadata --format-version 1` 同步并检查 `Cargo.lock`，一并提交。CMake、Windows 版本资源、macOS 清单、归档名和发布标签均来自该版本。已存在的 `v<版本>` 标签不会被覆盖。
-4. 在 Actions 手动运行「创建签名发布草稿」。发布前核对三个包及随附的 `THIRD_PARTY_NOTICES.txt`，复查各平台缺少的许可声明、目录快照与运行库的再分发条件，最后在 Releases 中公开草稿。更新包签名与 Windows 程序签名、Apple 公证相互独立。
+4. 在 Actions 手动运行「创建签名发布草稿」。发布前核对各平台安装包、便携包及随附的 `THIRD_PARTY_NOTICES.txt`，复查各平台缺少的许可声明、目录快照与运行库的再分发条件，最后在 Releases 中公开草稿。更新包签名与 Windows 程序签名、Apple 公证相互独立。
 
 ## 维护者配置
 

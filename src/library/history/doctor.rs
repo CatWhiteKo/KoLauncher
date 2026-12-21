@@ -21,11 +21,12 @@ pub(crate) fn duplicate_test(
     let bytes = active
         .iter()
         .fold(metadata, |sum, m| sum.saturating_add(m.size));
-    io::space::require(root, bytes)?;
+    let parent = folders::ensure_instances(root)?;
+    io::space::require(&parent, bytes)?;
     let source = item.game_dir();
     let _game = identify_directory(&source)?;
     let _mods = identify_directory(&source.join("mods"))?;
-    let temp = Builder::new().prefix(".ko-test-").tempdir_in(root)?;
+    let temp = Builder::new().prefix(".ko-test-").tempdir_in(&parent)?;
     let stage = temp.path().join("instance");
     let dest = stage.join(item.game_folder).join("mods");
     fs::create_dir_all(&dest)?;
@@ -50,5 +51,5 @@ pub(crate) fn duplicate_test(
     // 发布之前再次核对来源与新目录，原实例没有任何写入步骤。
     Instance::load(stage.clone())?;
     verify(root, item)?;
-    publish_directory(&root.join("instances"), &stage, name, job)
+    publish_directory(&parent, &stage, name, job)
 }

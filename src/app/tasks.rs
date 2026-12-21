@@ -339,7 +339,7 @@ pub(super) struct Transfer {
     // 复制、快照和目录替换期间不允许重新打开该实例的编辑器。
     pub history: bool,
     // 仅给实际安装任务投递一次桌面结果，避免预览、备份、导出误报。
-    notify_install: bool,
+    pub(super) notify_install: bool,
     batch_kind: Option<Kind>,
     task: Option<Task<Completed>>,
 }
@@ -376,13 +376,13 @@ impl Launcher {
             self.lib.download_limits(),
             self.lib.download_sources(),
         );
-        job.limit_rate(self.downloads.rate);
+        job.share_rate(self.downloads.rate, self.downloads.parallel_count() + 1);
         Task::spawn(job, work)
     }
 
     /// 同一目录仍然互斥，避免两份客户端同时写入存档。不同实例各自解析账号、Java 与 JVM 参数。
     pub(super) fn in_use(&self, id: &str) -> bool {
-        self.studio.uses(id) || self.runs.contains_key(id) || self.authorizing.as_ref().is_some_and(|p| p.item.id == id)
+        self.downloads.uses_target(id) || self.studio.uses(id) || self.runs.contains_key(id) || self.authorizing.as_ref().is_some_and(|p| p.item.id == id)
     }
 
     pub(super) fn can_launch(&self, item: &Instance) -> bool {
@@ -397,6 +397,8 @@ impl Launcher {
 
     pub(super) fn can_repair(&self, item: &Instance) -> bool {
         self.transfer.is_none()
+            && !self.downloads.parallel()
+            && self.downloads.resolver().is_none()
             && !(self.settings.removing()
                 && game::installer_needs_java(&item.version, &item.loader))
             && !self
@@ -467,11 +469,13 @@ impl Launcher {
         let game_dir = play.item.game_dir();
         let item = play.item.clone();
         let options = Arc::clone(&play.options);
+        // 与本轮启动绑定，等待授权或准备文件期间不会改变检查范围。
+        let detect_conflicts = self.lib.mod_preferences().conflicts;
         let jvm = std::mem::take(&mut play.jvm);
         let selection = play.selection.clone();
         let quick=play.quick.take();
         // 每次启动都建立新的内存缓冲，旧实例的输出和退出通知不会被路由到当前选中的实例。
-        let console = game::Console::default();
+        let console = game::Console::configured(self.lib.behavior());
         self.consoles.insert(id.clone(), console.clone());
         if options.show_console || self.log_view.as_ref().is_some_and(|v| v.id == id) {
             self.open_console(&id);
@@ -508,7 +512,7 @@ impl Launcher {
                 None => selection.resolve(&metadata, job)?.0,
             };
             let (choice, inventory) =
-                preflight::before_play(&root, &item, &jvm, &selection.hooks, job)?;
+                preflight::before_play(&root, &item, &jvm, &selection.hooks, detect_conflicts, job)?;
             match choice {
                 preflight::Choice::Copy => {
                     return Ok(PlayResult::Copy(preflight::duplicate(&root, &item, job)?));
@@ -592,9 +596,10 @@ impl Launcher {
             return;
         }
         // 确认时一次性锁定原版版本、加载器版本与任务名称。后续切页面或刷新清单不改变本次操作。
+        let deferred = !self.lib.behavior().prepare_games;
         let (mc, title, target, uses_java) = match &request {
             GameRequest::Install { mc, name, loader } => {
-                let uses_java = loader
+                let uses_java = !deferred && loader
                     .as_ref()
                     .is_some_and(|selected| game::installer_needs_java(mc, selected.kind.id()));
                 if uses_java && self.settings.removing() {
@@ -656,6 +661,11 @@ impl Launcher {
         let selection = Selection::new(self, &target);
         let backup = self.lib.backup_enabled(Trigger::Change);
         let task = self.download_task("准备游戏文件", move |job| {
+            // 延迟准备只对新建生效。修改版本、修复仍须完成实际安装和校验。
+            if deferred && let GameRequest::Install { mc, name, loader } = &request {
+                let id = library::preferences::publish_deferred(&root, mc, name, loader.as_ref(), job)?;
+                return Ok(Completed::Published { id, java: None });
+            }
             // 所有加载器共享已核验的原版文件。安装需要 Java 时只使用本次清单所要求的主版本。
             let version = game::install(&root, &entry, job)?;
             match request {
@@ -867,7 +877,10 @@ impl Launcher {
             return;
         }
         // 在后台检查来源，避免安装弹窗每一帧读取所有实例的项目文件。
-        let instances = if project.kind == Kind::Pack {
+        // 从右键菜单明确发起的更新始终保留原目标。只有新安装时才按偏好推荐已有实例。
+        let instances = if project.kind == Kind::Pack
+            && (options.preferences.suggest_upgrade || target.is_some())
+        {
             self.lib.instances.clone()
         } else {
             vec![]
@@ -941,6 +954,8 @@ impl Launcher {
                 "此实例没有原始文件清单，无法安全比较。请安装为新实例。"
             );
         }
+        // 安装单个模组只刷新目标实例，不能在完成时把返回位置切换为实例库。
+        let installing_mod = pack.kind == Kind::Mod;
         let needs_java = pack.needs_java();
         ensure!(
             !needs_java || !self.settings.removing(),
@@ -953,6 +968,7 @@ impl Launcher {
         let title = pack.install_title()?.to_owned();
         let root = self.lib.root.clone();
         let options = self.lib.options();
+        let prepare_pack = self.lib.behavior().prepare_packs;
         let task = self.download_task("准备安装", move |job| {
             // 从处理整合包文件开始跟踪，切换到其他页面或收起面板不会中止记录。
             if pack.kind == Kind::Pack {
@@ -963,7 +979,7 @@ impl Launcher {
                     ensure!(pack.matches_pack(&record), "整合包来源已改变。");
                     let workspace = tempfile::Builder::new()
                         .prefix(".ko-upgrade-")
-                        .tempdir_in(&root)?;
+                        .tempdir_in(library::folders::parent(&root, &item.path)?)?;
                     packs::stage_upgrade(
                         &root,
                         &workspace.path().join("candidate"),
@@ -981,6 +997,10 @@ impl Launcher {
                     )?;
                     return Ok(Completed::Compared(Box::new(plan)));
                 }
+                // 更新已有实例不触发预下载。新整合包只提前准备原版文件，不发布虚假的运行记录。
+                if prepare_pack {
+                    game::install(&root, &json!({"id": &pack.mc}), job)?;
+                }
             }
             // ZIP 安装要求目标与确认时为同一个实体目录。持有目录句柄直到本轮发布或回退结束。
             let media = matches!(pack.kind, Kind::Resource | Kind::Shader);
@@ -989,7 +1009,7 @@ impl Launcher {
             } else {
                 None
             };
-            // 新建整合包及首启前的内容管理均不下载原版文件。已准备实例只读取本机运行记录。
+            // 新建整合包与首启前的内容管理不依赖运行记录。已准备实例只读取本机运行记录。
             let vanilla = match &target {
                 Some(instance) => instance.content_metadata(&root)?,
                 None => None,
@@ -1014,18 +1034,15 @@ impl Launcher {
                 return Ok(Completed::Media(pack.kind));
             }
             // 到达这里时，整合包和 MMC 索引已一起发布，UI 只需重新读取实例目录。
-            let id = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .context("实例目录名称无效。")?
-                .to_owned();
+            let id = crate::library::folders::key(&root, &path)?;
             Ok(Completed::Published { id, java: None })
         });
         let mut transfer = Transfer::new(title, task);
         transfer.target = target_id;
         transfer.notify_install = true;
         // 连续添加模组时保留当前项目和检索条件，安装成功由底栏反馈。
-        transfer.follow = !matches!(self.page, Page::Mods(_)) || transfer.target.is_empty();
+        transfer.follow = !installing_mod
+            && (!matches!(self.page, Page::Mods(_)) || transfer.target.is_empty());
         transfer.uses_java = needs_java;
         self.transfer = Some(transfer);
         Ok(())
@@ -1487,6 +1504,31 @@ impl Launcher {
         Ok(())
     }
 
+    // 倒序移除完成条目，避免同一帧完成多个任务时索引发生偏移。
+    fn poll_parallel(&mut self) {
+        for index in (0..self.downloads.parallel_count()).rev() {
+            let task = self.downloads.parallel_task(index);
+            let cancelled = task.job().cancelled();
+            let received = task.job().traffic().0;
+            let Some(result) = Task::take(&mut task.task) else { continue };
+            let outcome = Self::download_outcome(&result, cancelled);
+            let transfer = self.end_parallel(index, outcome, received);
+            // 各任务独立处理结果，失败不能结束前台预览或其他实例的下载。
+            let handled = self.finish_transfer(transfer, result, cancelled);
+            self.report(handled);
+        }
+    }
+
+    fn download_outcome(result: &Result<Completed>, cancelled: bool) -> downloads::Outcome {
+        use downloads::Outcome;
+        match result {
+            Ok(Completed::BatchResult(_, failed)) if !failed.is_empty() => Outcome::Failed,
+            Ok(_) => Outcome::Success,
+            Err(_) if cancelled => Outcome::Cancelled,
+            Err(_) => Outcome::Failed,
+        }
+    }
+
     fn poll_transfer(&mut self) -> Result<()> {
         let Some(transfer) = &mut self.transfer else {
             return Ok(());
@@ -1501,15 +1543,16 @@ impl Launcher {
         if self.downloads.resolver().is_none() && self.downloads.active() {
             self.count_bytes(received);
             // 预览与确认后的安装属于一个任务，等待用户选择时继续保留恢复入口。
-            use downloads::Outcome;
-            match &result {
-                Ok(Completed::Preview(_)) => (),
-                Ok(Completed::BatchResult(_, failed)) if !failed.is_empty() => self.end_download(Outcome::Failed),
-                Ok(_) => self.end_download(Outcome::Success),
-                Err(_) if cancelled => self.end_download(Outcome::Cancelled),
-                Err(_) => self.end_download(Outcome::Failed),
+            if !matches!(&result, Ok(Completed::Preview(_))) {
+                self.end_download(Self::download_outcome(&result, cancelled));
             }
         }
+        // 只收起前台任务自己的进度，后台完成不得影响正在查看的其他任务。
+        progress::close(&self.ctx);
+        self.finish_transfer(transfer, result, cancelled)
+    }
+
+    fn finish_transfer(&mut self, transfer: Transfer, result: Result<Completed>, cancelled: bool) -> Result<()> {
         if transfer.notify_install && !cancelled && !self.closing {
             match &result {
                 // 仅生成差异预览时尚未安装，等待确认后的应用任务完成。
@@ -1521,8 +1564,6 @@ impl Launcher {
                 Err(_) => Notice::Failed.send(&self.lib),
             }
         }
-        // 任务成功、失败和取消都结束本轮展开状态，下一项从收起的底栏开始。
-        progress::close(&self.ctx);
         // 即使用户中途取消，第一项也可能已完成加载器登记，必须同步组件和本地模组列表。
         let media = matches!(transfer.batch_kind, Some(Kind::Resource | Kind::Shader));
         if let Some(kind @ (Kind::Resource | Kind::Shader)) = transfer.batch_kind {
@@ -1660,7 +1701,7 @@ impl Launcher {
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Prompt::Installed(id, pick) => {
-                    self.downloaded_pick(&pick);
+                    self.downloaded_pick(&id, &pick);
                     // 通知可能在切换窗口后到达，始终按原实例与类别移除已成功的选择。
                     if let Some(cart) = self.carts.get_mut(&(id, pick.project.kind)) {
                         cart.installed(&pick);
@@ -1763,6 +1804,7 @@ impl Launcher {
                 }
             }
         }
+        self.poll_parallel();
         let update = self.poll_transfer();
         if update.is_err() && self.downloads.resolver().is_none() {
             self.end_download(downloads::Outcome::Failed);
@@ -1974,7 +2016,7 @@ impl Launcher {
                 return;
             }
             self.authorizing = None;
-            if self.downloads.resolver().is_some() || self.studio.cancel_work()
+            if self.downloads.parallel() || self.downloads.resolver().is_some() || self.studio.cancel_work()
                 || !self.stop_doctor()
                 || !self.runs.is_empty()
                 || self.transfer.is_some()
@@ -1996,6 +2038,7 @@ impl Launcher {
             self.login = None;
         }
         if self.closing
+            && !self.downloads.parallel()
             && self.downloads.resolver().is_none()
             && !self.studio.cancel_work()
             && self.stop_doctor()

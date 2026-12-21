@@ -5,10 +5,14 @@ import { lstat, readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { parseArgs } from 'node:util';
 
-// 只签名当前版本的三份原生构建，禁止混入其他版本、非预期附件或本机工作目录。
+// 只签名当前版本三个平台的安装包和便携包，禁止混入其他版本、非预期附件或本机工作目录。
 export function packageNames(version) {
     if (!/^[0-9]+\.[0-9]+\.[0-9]+$/.test(version)) throw new Error('需要三段数字版本号');
-    return ['Linux-x86_64.tar.gz', 'Windows-x86_64.zip', 'macOS-arm64.zip']
+    return [
+        'Linux-x86_64.tar.gz', 'Linux-x86_64.deb',
+        'Windows-x86_64.zip', 'Windows-x86_64-Setup.exe',
+        'macOS-arm64.zip', 'macOS-arm64.dmg',
+    ]
         .map(suffix => 'KoLauncher-' + version + '-' + suffix);
 }
 

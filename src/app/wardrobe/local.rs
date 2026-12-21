@@ -173,8 +173,14 @@ pub(super) struct Shelf {
 }
 
 impl Shelf {
-    fn path(root: &Path) -> PathBuf {
-        root.join("wardrobe.json")
+    fn path(root: &Path) -> Result<PathBuf> {
+        // 衣柜加载与写入必须使用同一份目录配置，旧目录和原始皮肤文件保持不变。
+        let skins = crate::library::folders::active(root).skins;
+        if skins.as_os_str().is_empty() {
+            return Ok(root.join("wardrobe.json"));
+        }
+        crate::packs::check_local(&skins)?;
+        crate::game::checked_path(&skins, "wardrobe.json", false)
     }
 
     pub fn open(ctx: &Context, root: &Path) -> Self {
@@ -191,7 +197,7 @@ impl Shelf {
     }
 
     fn load(ctx: &Context, root: &Path) -> Result<Self> {
-        let path = Self::path(root);
+        let path = Self::path(root)?;
         if !path.try_exists()? {
             return Ok(Self::default());
         }
@@ -225,7 +231,7 @@ impl Shelf {
             !self.blocked,
             "本机衣柜读取失败，请检查数据目录中的 wardrobe.json。"
         );
-        let path = Self::path(root);
+        let path = Self::path(root)?;
         let current = if path.try_exists()? {
             Some(Sha256::digest(io::read_limited(&path, io::MAX_CONFIG)?).into())
         } else {

@@ -2,6 +2,7 @@
 mod recycle;
 pub(crate) mod space;
 pub(crate) mod resume;
+use crate::library::network::{Network, Mode};
 use anyhow::{Context, Result, ensure};
 pub(crate) use recycle::{RecycleIssue, recycle};
 use reqwest::{Client, blocking, redirect::Policy};
@@ -25,9 +26,29 @@ const USER_AGENT: &str = concat!(
     " (https://github.com/CatWhiteKo/KoLauncher)"
 );
 
-/// 所有持久化目录都以程序位置为基准，快捷方式的起始目录不会改变数据位置。
+/// DEB 由系统安装到固定路径。DMG 内的应用有随包签名的标识，移动后仍沿用用户目录。
+/// 便携版没有这个标识，依旧可以把整个实例库随应用一起移动。
+pub(crate) fn system_install(executable: &Path) -> bool {
+    if cfg!(target_os = "linux") {
+        return executable == Path::new("/usr/bin/kolauncher");
+    }
+    cfg!(target_os = "macos")
+        && executable.ends_with("Contents/MacOS/KoLauncher")
+        && executable.ancestors().nth(2).is_some_and(|contents| {
+            contents.join("Resources/KoLauncher.installed").is_file()
+        })
+}
+
+/// 从实际程序定位数据根目录，快捷方式的起始目录不会改变数据位置。
 pub(crate) fn launcher_dir() -> Result<PathBuf> {
     let executable = std::env::current_exe().context("无法获取启动器程序路径。")?;
+    // 系统目录可能只读或由多名用户共享。每个账号独立存放实例、配置和 Java。
+    if system_install(&executable) {
+        return Ok(dirs::data_local_dir()
+            .filter(|path| path.is_absolute())
+            .context("无法确定当前用户的应用数据目录。")?
+            .join("KoLauncher"));
+    }
     let directory = executable
         .parent()
         .filter(|path| path.is_absolute())
@@ -187,34 +208,46 @@ pub fn write_json(path: &Path, value: &Value) -> Result<()> {
 
 pub fn client() -> Result<blocking::Client> {
     // 登录、目录和下载按任务隔离，禁止自动跟随重定向，避免票据跟随地址转发。
-    Ok(blocking::Client::builder()
+    let settings = Network::current();
+    let builder = blocking::Client::builder()
         .user_agent(USER_AGENT)
         .redirect(Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(60))
-        .build()?)
+        .retry(reqwest::retry::never())
+        .connect_timeout(Duration::from_secs(10).min(settings.timeout()))
+        .timeout(settings.timeout());
+    let builder = match settings.proxy()? {
+        Some(proxy) => builder.proxy(proxy),
+        None if settings.mode == Mode::Direct => builder.no_proxy(),
+        None => builder,
+    };
+    Ok(builder.build()?)
 }
 
 pub fn async_client() -> Result<Client> {
-    Ok(network_builder().http2_adaptive_window(true).build()?)
+    configured_client(&Network::current(), false)
 }
 
-/// 大附件使用独立的 HTTP/1.1 传输连接。小文件和目录继续通过 HTTP/2 复用会话，
-/// 避免几十个大文件一起排在少数几条遇到拥塞的长连接上。
-pub fn large_file_client() -> Result<Client> {
-    Ok(network_builder()
-        .http1_only()
-        .pool_max_idle_per_host(4)
-        .build()?)
-}
-
-fn network_builder() -> reqwest::ClientBuilder {
-    // 大文件仅限制连接和连续等待时间，传输持续有进度时不受固定总时长限制。
-    Client::builder()
+/// 大附件使用独立 HTTP/1.1 传输连接，小文件和目录通过 HTTP/2 复用会话。
+/// 使用创建连接池时的配置快照，避免配置切换期间旧代理被缓存到新的池中。
+pub(crate) fn configured_client(settings: &Network, large: bool) -> Result<Client> {
+    // 只限制连接和连续等待时间，大文件持续有进度时不限制总时长。
+    // 重试次数由各下载流程统一计数，底层不再附加隐式重试。
+    let builder = Client::builder()
         .user_agent(USER_AGENT)
         .redirect(Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(60))
+        .retry(reqwest::retry::never())
+        .connect_timeout(Duration::from_secs(10).min(settings.timeout()))
+        .read_timeout(settings.timeout());
+    let builder = match settings.proxy()? {
+        Some(proxy) => builder.proxy(proxy),
+        None if settings.mode == Mode::Direct => builder.no_proxy(),
+        None => builder,
+    };
+    Ok(if large {
+        builder.http1_only().pool_max_idle_per_host(4)
+    } else {
+        builder.http2_adaptive_window(true)
+    }.build()?)
 }
 
 pub fn java_command(path: &Path) -> Command {

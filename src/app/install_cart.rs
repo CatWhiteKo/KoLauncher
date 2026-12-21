@@ -238,9 +238,17 @@ impl Launcher {
             tr("安装已选模组和必需依赖，未指定版本时使用最新兼容正式版")
         };
         if btn(&controls, area, "download", tr("一键安装"), tip, Tone::Primary).clicked() {
-            let loader = cart.loader.clone();
-            let picks = cart.items.clone();
-            let result = self.install_batch(target, loader, picks);
+            self.pending_cart = Some(key.clone());
+        }
+    }
+
+    /// 同一帧只渲染一个目录。等设置页归还 Java 任务状态后，再提交本次选择。
+    pub(super) fn submit_cart(&mut self) {
+        if let Some(key) = self.pending_cart.take()
+            && let Some(cart) = self.carts.get(&key)
+            && let Some(target) = cart.target.clone()
+        {
+            let result = self.install_batch(target, cart.loader.clone(), cart.items.clone());
             self.report(result);
         }
     }

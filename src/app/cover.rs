@@ -1,8 +1,8 @@
 //! 实例封面。优先读取用户选定的图片，仅在需要时请求整合包项目图。
 //! 自动缓存与个人图片分开保存，恢复自动时无需重新下载，也不会修改用户选择的原文件。
-use crate::locale::tr;
 use super::*;
 use crate::io;
+use crate::locale::tr;
 use sha2::{Digest, Sha256};
 
 const CUSTOM: &str = "ko-cover";
@@ -28,6 +28,86 @@ pub(super) struct Covers {
     saving: Option<Task<Option<Picture>>>,
     target: Option<Instance>,
     failed: bool,
+}
+
+/// 优先查找稳定 UUID，再尝试 MMC 指定的图标名和实际目录名，避免重名实例共用个人图标。
+fn read_icon(item: &Instance, dir: &Path) -> Result<Option<ColorImage>> {
+    crate::packs::check_local(dir)?;
+    let _guard = item.cover_guard()?;
+    let config = io::read_limited(&item.path.join("instance.cfg"), 256 * 1024)?;
+    let key = crate::mmc::instance_value(&config, "iconKey")?;
+    let leaf = item.path.file_name().and_then(|s| s.to_str());
+    for name in [Some(item.uuid.as_str()), key.as_deref(), leaf]
+        .into_iter()
+        .flatten()
+    {
+        // 外部 MMC 字段绝不能拼成任意路径，所有候选都限制为图标目录内的单张图片。
+        if name.is_empty() || name.contains(['/', '\\']) {
+            continue;
+        }
+        let Ok(path) = game::checked_path(dir, &format!("{name}.png"), false) else {
+            continue;
+        };
+        if !path.try_exists()? {
+            continue;
+        }
+        let bytes = io::read_limited(&path, 4 * 1024 * 1024)?;
+        let image = io::decode_image(&bytes, true)?
+            .thumbnail(96, 96)
+            .into_rgba8();
+        return Ok(Some(ColorImage::from_rgba_unmultiplied(
+            [image.width() as usize, image.height() as usize],
+            image.as_raw(),
+        )));
+    }
+    Ok(None)
+}
+
+/// 每个可见实例只排一次后台解码；换目录、修改 MMC 或刷新实例列表后，旧纹理不会串到新目标。
+pub(super) fn instance_icon(ui: &Ui, lib: &Library, item: &Instance) -> Option<TextureHandle> {
+    use std::sync::{Arc, Mutex};
+    #[derive(Default)]
+    struct Icon {
+        source: Option<Id>,
+        loading: Option<Task<Option<ColorImage>>>,
+        texture: Option<TextureHandle>,
+    }
+    // 同一实例最多一个后台任务和一张纹理。手动刷新时重新检查图标，替换缓存而不累积旧显存。
+    let dir = if lib.folders().icons.as_os_str().is_empty() {
+        lib.root.join("icons")
+    } else {
+        lib.folders().icons.clone()
+    };
+    let id = Id::new(("instance-icon", &item.uuid));
+    let source = Id::new((&dir, &item.path, lib.icon_revision()));
+    let state = ui
+        .ctx()
+        .data_mut(|data| data.get_temp_mut_or_default::<Arc<Mutex<Icon>>>(id).clone());
+    let mut icon = state.lock().expect("图标读取状态锁异常");
+    if icon.source != Some(source) {
+        icon.source = Some(source);
+        icon.texture = None;
+        icon.loading = dir.is_dir().then(|| {
+            let item = item.clone();
+            Task::start(ui.ctx(), "加载实例图标", move |_| {
+                read_icon(&item, &dir)
+            })
+        });
+    }
+    if let Some(result) = Task::take(&mut icon.loading) {
+        match result {
+            Ok(Some(image)) => {
+                icon.texture = Some(ui.ctx().load_texture(
+                    "实例图标",
+                    image,
+                    TextureOptions::LINEAR,
+                ));
+            }
+            Ok(None) => (),
+            Err(error) => eprintln!("无法读取实例图标，{error:#}"),
+        }
+    }
+    icon.texture.clone()
 }
 
 /// 缓存头为来源清单的摘要及一字节图片类型。清单被替换时不能沿用上个项目的图片。

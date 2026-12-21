@@ -235,7 +235,7 @@ impl Panel {
                 {
                     self.jar = Some(path);
                     self.copy = None;
-                    self.console = game::Console::default();
+                    self.console = game::Console::configured(lib.behavior());
                 }
                 clipped(
                     ui,
@@ -339,7 +339,7 @@ impl Panel {
                             .as_deref()
                             .or_else(|| lib.choice(""))
                             .context("请选择 Java 可执行文件。")?;
-                        self.console = game::Console::default();
+                        self.console = game::Console::configured(lib.behavior());
                         self.process = Some(launch(jar, java, &self.console)?);
                     } else if icon(ui, "folder", t("打开服务端目录", "Open folder")).clicked()
                     {

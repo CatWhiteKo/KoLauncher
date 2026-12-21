@@ -8,7 +8,7 @@
 
 | 许可 | crate |
 | --- | --- |
-| MIT OR Apache-2.0 | anyhow、arboard、base64、crc32fast、dirs、eframe、egui、egui-winit、flate2、futures-util、hex、image、keyring、libc、md-5、percent-encoding、rand、rayon、regex、reqwest、resvg、semver、serde、serde_json、sha1、sha2、simd_cesu8、tar、tempfile、toml、url、uuid、wgpu、windows、windows-sys、x11rb |
+| MIT OR Apache-2.0 | anyhow、arboard、base64、crc32fast、dirs、eframe、egui、egui-winit、flate2、futures-util、hex、image、keyring、libc、md-5、percent-encoding、png、rand、rayon、regex、reqwest、resvg、semver、serde、serde_json、sha1、sha2、simd_cesu8、tar、tempfile、toml、url、uuid、wgpu、windows、windows-sys、x11rb |
 | MIT | open、pulldown-cmark、quick-xml、rfd、tokio、trash、webview2-com、winreg、winresource、zip |
 | Apache-2.0 | winit |
 | Apache-2.0 AND ISC | ring，另见随附的 BoringSSL 等来源声明 |

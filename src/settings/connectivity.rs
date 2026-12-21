@@ -83,7 +83,7 @@ pub(super) fn check(job: &Job) -> Result<Report> {
                 let request = async {
                     let result = client
                         .head(address)
-                        .timeout(Duration::from_secs(8))
+                        .timeout(crate::library::network::bounded(Duration::from_secs(8)))
                         .send()
                         .await;
                     let elapsed = start.elapsed().as_millis();

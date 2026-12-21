@@ -1,7 +1,7 @@
 //! 弹窗只处理确认、补齐和错误。下载、解压、身份验证均由对应工作线程执行。
-use crate::locale::tr;
 use super::*;
 use super::{browser::bytes_text, home::loader_title};
+use crate::locale::tr;
 
 pub(super) fn modal(key: &str) -> Modal {
     Modal::new(Id::new(key)).frame(
@@ -77,6 +77,14 @@ pub(super) fn instance_name_field(ui: &mut Ui, name: &mut String, default: &str)
     true
 }
 
+/// 每次重命名单独保存本次的文件夹选择，不修改全局策略。
+pub(super) struct Rename {
+    pub item: Instance,
+    pub name: String,
+    pub focus: bool,
+    pub folder: bool,
+}
+
 impl Launcher {
     pub(super) fn dropped(&mut self, ctx: &Context) {
         let paths = ctx.input(|i| {
@@ -102,7 +110,7 @@ impl Launcher {
             return;
         }
         // 实例管理中由各栏目自己的文件选择器校验输入，避免世界 ZIP 误入整合包安装流程。
-        if self.settings.managing_instance() {
+        if self.settings.page_scope().is_some_and(|id| !id.is_empty()) {
             self.warn("请在实例侧栏选择对应栏目，使用导入图标选择文件。");
             return;
         }
@@ -167,9 +175,9 @@ impl Launcher {
                 ui.add(Label::new(RichText::new(play.item.label()).strong()).truncate())
                     .on_hover_text(play.item.label());
                 ui.add(
-                    Label::new(
-                        tr("游戏可能还在保存世界。强制结束会丢失未保存的进度，也可能损坏存档。"),
-                    )
+                    Label::new(tr(
+                        "游戏可能还在保存世界。强制结束会丢失未保存的进度，也可能损坏存档。",
+                    ))
                     .wrap(),
                 );
                 ui.add_space(6.);
@@ -245,7 +253,13 @@ impl Launcher {
     }
 
     fn rename_dialog(&mut self, ctx: &Context) {
-        let Some((instance, name, focus)) = &mut self.rename else {
+        let Some(Rename {
+            item: instance,
+            name,
+            focus,
+            folder,
+        }) = &mut self.rename
+        else {
             return;
         };
         let mut cancel = false;
@@ -268,6 +282,15 @@ impl Launcher {
                     )));
                     state.store(ctx, edit.id);
                 }
+            }
+            // 仅“每次询问”显示本次选项；固定策略不再出现第二个输入来源。
+            if self.lib.behavior().rename == library::preferences::RenameMode::Ask {
+                let caption = if crate::locale::english() {
+                    "Rename instance folder too"
+                } else {
+                    "同时重命名实例文件夹"
+                };
+                ui.checkbox(folder, caption);
             }
             let validation = Instance::validate_name(name);
             if let Err(message) = &validation {
@@ -294,11 +317,16 @@ impl Launcher {
             // 确认时再次核对占用，不能让后台操作继续写入已经改名的旧路径。
             let item = instance.clone();
             let title = name.trim().to_owned();
+            let change_folder = *folder;
             if !self.can_move_instance(&item) {
                 self.warn("请先关闭该实例的游戏和设置，等待相关任务完成后再改名。");
                 return;
             }
-            let result = self.lib.rename_instance(&item, &title);
+            let result = if change_folder {
+                self.lib.rename_instance(&item, &title)
+            } else {
+                self.lib.rename_display(&item, &title)
+            };
             if let Some(id) = self.report(result) {
                 // 已结束游戏的日志也随目录迁移。
                 if let Some(console) = self.consoles.remove(&item.id) {
@@ -355,9 +383,11 @@ impl Launcher {
         if let Some(done) = Task::take(&mut current.loading) {
             match done {
                 Ok(files) => {
-                    current.chosen.retain(|id|files.iter().any(|f|f.available && f.id==*id));
+                    current
+                        .chosen
+                        .retain(|id| files.iter().any(|f| f.available && f.id == *id));
                     current.choices = files;
-                },
+                }
                 Err(e) => current.error = format!("{e:#}"),
             }
         }
@@ -393,19 +423,32 @@ impl Launcher {
             // 在线整合包、本地 ZIP 和目录导入共用此处。给现有实例添加内容时不提供改名入口。
             // 新建为默认行为，用户显式选择同一来源、同一项目的实例才进入更新预览。
             if package && !current.candidates.is_empty() {
-                ComboBox::from_id_salt("upgrade-target").width(ui.available_width())
-                    .selected_text(current.target.as_ref().map_or(tr("安装为新实例"),Instance::label))
+                ComboBox::from_id_salt("upgrade-target")
+                    .width(ui.available_width())
+                    .selected_text(
+                        current
+                            .target
+                            .as_ref()
+                            .map_or(tr("安装为新实例"), Instance::label),
+                    )
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut current.target, None, tr("安装为新实例"));
                         for item in &current.candidates {
-                            ui.selectable_value(&mut current.target, Some(item.clone()), format!("{} · {}", tr("更新整合包"), item.label()));
+                            ui.selectable_value(
+                                &mut current.target,
+                                Some(item.clone()),
+                                format!("{} · {}", tr("更新整合包"), item.label()),
+                            );
                         }
                     });
             }
-            let valid_name = !package || current.target.is_some()
+            let valid_name = !package
+                || current.target.is_some()
                 || instance_name_field(ui, &mut current.pack.instance_name, &current.pack.name);
             let pack = &current.pack;
-            if let Some(inst) = &current.target && !package {
+            if let Some(inst) = &current.target
+                && !package
+            {
                 // 安装现有实例内容时，以高对比目标栏标出实际接收文件的实例。
                 let (_, area) = ui.allocate_space(vec2(ui.available_width(), 34.));
                 ui.painter().rect_filled(area, 7, PANEL);
@@ -433,7 +476,17 @@ impl Launcher {
                     .on_hover_text(inst.path.display().to_string());
                 match pack.kind {
                     Kind::Mod => {
-                        if inst.loader.is_empty() {
+                        if !self.lib.mod_preferences().dependencies {
+                            // 关闭自动前置时仍须安装模组运行所需的加载器。
+                            if inst.loader.is_empty() {
+                                ui.label(format!(
+                                    "将安装 {}，前置模组需自行安装。",
+                                    loader_title(&pack.loader)
+                                ));
+                            } else {
+                                ui.label("前置模组需自行安装。");
+                            }
+                        } else if inst.loader.is_empty() {
                             ui.label(format!(
                                 "将为原版实例安装 {} 和模组所需的依赖。",
                                 loader_title(&pack.loader)
@@ -507,7 +560,10 @@ impl Launcher {
                 } else {
                     tr("安装")
                 };
-                let ready = current.loading.is_none() && (current.chosen.is_empty() || !current.choices.is_empty()) && valid_name && (!self.settings.removing() || !current.pack.needs_java());
+                let ready = current.loading.is_none()
+                    && (current.chosen.is_empty() || !current.choices.is_empty())
+                    && valid_name
+                    && (!self.settings.removing() || !current.pack.needs_java());
                 ui.add_enabled_ui(ready, |ui| {
                     accept = button(
                         ui,
@@ -526,7 +582,9 @@ impl Launcher {
         } else if accept && let Some(confirmation) = self.preview.take() {
             self.save_preview(&confirmation);
             let result = self.install_pack(confirmation);
-            if result.is_err() {self.end_download(downloads::Outcome::Failed);}
+            if result.is_err() {
+                self.end_download(downloads::Outcome::Failed);
+            }
             self.report(result);
         }
     }
@@ -548,7 +606,8 @@ impl Launcher {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     cancel = icon(ui, "close", tr("取消安装")).clicked();
                     if !left.is_empty()
-                        && icon(ui, "download", tr("打开下一组未匹配的下载页，每次最多五个")).clicked()
+                        && icon(ui, "download", tr("打开下一组未匹配的下载页，每次最多五个"))
+                            .clicked()
                     {
                         let group =
                             Id::new(("manual-group", request.files.first().map(|f| &f.sha1)));
@@ -573,7 +632,10 @@ impl Launcher {
                     }
                 });
             });
-            ui.colored_label(MUTED, tr("点击文件前往 CurseForge 下载，全部匹配后自动继续。"));
+            ui.colored_label(
+                MUTED,
+                tr("点击文件前往 CurseForge 下载，全部匹配后自动继续。"),
+            );
             // 已匹配文件数量变化时平滑移动，不为静止的人工下载列表持续重绘。
             let (id, track) = ui.allocate_space(vec2(ui.available_width(), 4.));
             ui.painter().rect_filled(track, 2, OUTLINE);
@@ -698,9 +760,10 @@ fn choices(ui: &mut Ui, current: &mut Confirmation) {
             if current.expanded && current.choices.is_empty() && current.loading.is_none() {
                 current.error.clear();
                 let pack = current.pack.clone();
-                current.loading = Some(Task::start(ui.ctx(), tr("获取可选文件"), move |job| {
-                    packs::choices(&pack, job)
-                }));
+                current.loading =
+                    Some(Task::start(ui.ctx(), tr("获取可选文件"), move |job| {
+                        packs::choices(&pack, job)
+                    }));
             }
         }
         if current.expanded && available > 0 {

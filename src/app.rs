@@ -44,6 +44,7 @@ use std::{
 };
 
 pub(crate) use browser::Browser;
+pub(crate) use mods::ModCatalog;
 use login::Login;
 use tasks::{Confirmation, GameRequest, Hooks, Play, Prompt, Transfer};
 // 实例侧栏和独立窗口共用相同的日志与模组管理组件，各自保留筛选和滚动位置。
@@ -113,6 +114,8 @@ pub struct Launcher {
     mods: Option<mods::Workspace>,
     // 按实例和内容类型保留选择，不同下载来源共用列表。
     carts: HashMap<(String, Kind), install_cart::Cart>,
+    // 点击一键安装后，在同帧归还设置管理器再检查 Java 移除和任务占用。
+    pending_cart: Option<(String, Kind)>,
     minimized_for_games: bool,
     // 与玩家手动最小化分开跟踪，只有启动器自己隐藏的窗口才需要在进程结束后重新显示。
     hidden_for_games: bool,
@@ -127,7 +130,7 @@ pub struct Launcher {
     // 在线 ZIP 的首次确认发生在下载之前，内容确认只在取得并验证清单后出现。
     before_download: Option<(packs::Project, packs::Release)>,
     preview: Option<Confirmation>,
-    rename: Option<(Instance, String, bool)>,
+    rename: Option<dialogs::Rename>,
     warnings: VecDeque<String>,
     notice: Option<(String, Instant)>,
     closing: bool,
@@ -147,12 +150,7 @@ impl Launcher {
             send,
             ctx: ctx.clone(),
         };
-        // 资源加载和网络预热放在后台，测试构造窗口时不触发联网。
-        if !cfg!(test) {
-            game::catalog::warm(&lib.root, &ctx);
-            // 解压内置推荐列表并读取上次浏览时保存的公开页面，启动过程不等待磁盘或网络。
-            packs::warm_packs(&lib.root, &ctx);
-        }
+        // 首页只需要实例和用户信息。版本索引及内容快照等到首次进入对应栏目时再加载。
         Self {
             ctx,
             lib,
@@ -185,6 +183,7 @@ impl Launcher {
             upgrade: None,
             mods: None,
             carts: HashMap::new(),
+            pending_cart: None,
             minimized_for_games: false,
             hidden_for_games: false,
             transfer: None,
@@ -263,6 +262,8 @@ impl Launcher {
                 self.sidebar.reveal = true;
             }
             Page::Vanilla => {
+                // 首次浏览游戏时后台刷新加载器索引，离线时仍可使用内置快照。
+                game::catalog::warm(&self.lib.root, &self.ctx);
                 // 重新进入版本页时保留分组和缓存，搜索条件只在当前页面内生效。
                 self.catalog.filter.clear();
                 self.catalog.selected.clear();
@@ -329,7 +330,7 @@ impl Launcher {
         {
             self.remove = None;
         }
-        if self.rename.as_ref().is_some_and(|(item, ..)| stale(item)) {
+        if self.rename.as_ref().is_some_and(|draft| stale(&draft.item)) {
             self.rename = None;
         }
         // 实例已被移走或替换时，不允许用之前填写的信息导出同名的新实例。
@@ -366,13 +367,14 @@ impl Launcher {
         self.transfer.as_ref().is_some_and(|t| t.history && t.target == id)
     }
 
-    fn open_settings(&mut self, id: &str) {
+    /// 首页、右键菜单与诊断共用同一入口，快捷跳转也必须检查目标目录的写入状态。
+    fn open_settings(&mut self, id: &str, page: Option<crate::settings::Page>) {
         if self.history_busy(id) {
             self.warn("正在复制或替换实例，请等任务完成后再打开实例设置。");
             return;
         }
         self.leave_transfer();
-        let result = self.settings.open(&self.ctx, &self.lib, id);
+        let result = self.settings.open(&self.ctx, &mut self.lib, id, page);
         self.report(result);
     }
 
@@ -451,25 +453,14 @@ impl Launcher {
                     loader,
                 });
             }
-            // Java 页由设置窗口直接切换，既不离开实例，也不触发安装。
+            // Java 页在当前工作区直接切换，既不离开实例，也不触发安装。
             Command::Version(Action::Java) => {
-                let result = self.settings.open_page(
-                    &self.ctx,
-                    &self.lib,
-                    &item.id,
-                    crate::settings::Page::Java,
-                );
-                self.report(result);
+                self.open_settings(&item.id, Some(crate::settings::Page::Java));
             }
             Command::Media(batch) => {
                 // 窗口提交选择后交给主任务队列，关闭设置不会打断正在进行的文件替换。
                 let result = self.change_media(item, batch);
                 self.report(result);
-            }
-            Command::DownloadMods => {
-                self.select_instance(&item.id);
-                self.open_mods(&item);
-                self.switch(Page::Mods(Some(Source::Modrinth)));
             }
         }
     }
@@ -495,9 +486,29 @@ impl Launcher {
             && !self.covers.busy() && !self.wardrobe.writing() && self.doctor.is_none()
     }
 
+    /// 只在首页和主页面设置停稳后交还闲置内存。下载、授权、游戏和文件写入期间不整理。
+    #[cfg(windows)]
+    pub(crate) fn idle_workspace(&self) -> Option<Id> {
+        if self.wardrobe.open || !self.warnings.is_empty() || self.rename.is_some()
+            || self.log_view.is_some() || self.has_status_bar() || !self.can_update_launcher()
+        {
+            return None;
+        }
+        // 用作用域标记一次页面切换，不因鼠标悬停、选中实例和普通重绘反复回收。
+        if let Some(scope) = self.settings.page_scope() {
+            Some(Id::new(("settings", scope)))
+        } else {
+            (self.page == Page::Library).then(|| Id::new("library"))
+        }
+    }
+
     pub(crate) fn frame(&mut self, ctx: &Context) {
         self.poll_tasks();
         self.tick_downloads();
+        // 定时检查只在启动器运行中生效，退出时不再发起新的网络任务。
+        if !self.closing {
+            self.updater.schedule(ctx, &self.lib);
+        }
         if let Some(message) = self.updater.poll() {
             // 启动时仅提示已验证的新版本，后台检查失败留在关于页供稍后重试。
             let duration = Duration::from_secs(8);
@@ -549,8 +560,12 @@ impl Launcher {
                 if self.closing {
                     ui.disable();
                 }
-                // 常驻实例栏先处理选择。内容宽度不足时，下载和模组页使用整个窗口。
-                let (workspace, visible_left) = if self.login.is_none() && !self.wardrobe.open {
+                // 帧开始时锁定页面归属。设置页接管整个工作区，返回后原页面、筛选和滚动位置仍在。
+                let scope = self.settings.page_scope()
+                    .filter(|_| self.login.is_none())
+                    .map(str::to_owned);
+                let show_library = self.login.is_none() && !self.wardrobe.open && scope.is_none();
+                let (workspace, visible_left) = if show_library {
                     self.library_layout(ui, body)
                 } else {
                     (body, body.left())
@@ -558,15 +573,18 @@ impl Launcher {
                 // 实例选择只影响实例库和模组页。登录、衣柜和各个下载来源有独立的页面身份。
                 let target = matches!(self.page, Page::Library | Page::Mods(_))
                     .then_some(&self.current);
-                let page = Id::new((self.page, target, self.login.is_some(), self.wardrobe.open));
+                let page = match &scope {
+                    Some(id) => Id::new(("settings", id)),
+                    None => Id::new((self.page, target, self.login.is_some(), self.wardrobe.open)),
+                };
                 liquid::content(ui, "workspace", page, body, |ui| {
                     if self.login.is_some() {
                         self.login_view(ui, body);
-                    } else if self.wardrobe.open {
+                    } else if self.wardrobe.open && scope.is_none() {
                         // 同一窗口只存在一个账号入口，衣柜不接收实例栏的快捷键或滚动事件。
                         let area = Rect::from_min_max(body.min + vec2(0., 52.), body.max);
                         self.wardrobe_view(ui, area);
-                    } else {
+                    } else if scope.is_none() {
                         let mut content =
                             ui.new_child(UiBuilder::new().id_salt("workspace").max_rect(workspace));
                         // 正文从第一帧就按最终宽度排版，侧栏经过的部分暂不参与绘制或点击。
@@ -578,8 +596,19 @@ impl Launcher {
                             Page::Mods(source) => self.mods_page(&mut content, workspace, source),
                         }
                     }
+                    // 所有页面都要接收 Java 任务结果。全局和实例设置共用标题栏下方的主画布。
+                    let busy = self.authorizing.is_some()
+                        || self.downloads.uses_java()
+                        || !self.runs.is_empty()
+                        || self.transfer.as_ref().is_some_and(|t| t.uses_java);
+                    let area = body.with_min_y(body.top() + 52.);
+                    let mut settings = std::mem::take(&mut self.settings);
+                    let canvas = scope.as_ref().map(|_| (ui, area));
+                    let result = settings.show(ctx, self, busy, canvas);
+                    self.settings = settings;
+                    self.report(result);
                 });
-                self.mast(ui, body, workspace, visible_left);
+                self.mast(ui, body, workspace, visible_left, scope.as_deref());
                 if body.bottom() < screen.bottom() {
                     self.status_bar(
                         ui,
@@ -588,17 +617,9 @@ impl Launcher {
                 }
                 self.resize_handles(ui, screen);
             });
-        // 设置窗口的任务寿命独立于窗口。即使窗口已关，仍要接收安装登记和移除完成消息。
-        let busy = self.authorizing.is_some()
-            || !self.runs.is_empty()
-            || self.transfer.as_ref().is_some_and(|t| t.uses_java);
-        // 渲染期间暂借启动器的实例服务，不复制实例库。跨窗口动作只在归还设置管理器后分派。
-        let mut settings = std::mem::take(&mut self.settings);
-        let result = settings.show(ctx, self, busy);
-        self.settings = settings;
         // 同步页不可见时及时释放 WebDAV 的本次凭据与临时预览。
         self.studio.finish_frame();
-        self.report(result);
+        self.submit_cart();
         if let Some((item, command)) = self.settings.command.take() {
             self.instance_command(item, command);
         }
@@ -611,6 +632,7 @@ impl Launcher {
             || !self.runs.is_empty()
             || self.transfer.is_some()
             || self.settings.active()
+            || self.downloads.parallel()
             || !self.manual.is_empty()
         {
             ctx.request_repaint_after(Duration::from_millis(150));

@@ -180,6 +180,23 @@ impl Library {
         if !options.directory.as_os_str().is_empty() {
             plan.paths.push(("CurseForge".into(), options.directory));
         }
+        // 用户选定的公共目录是本机绝对路径。搬迁报告列明它们，分享偏好时仍不导出。
+        let paths = self.folders();
+        for (label, path) in [
+            ("实例目录", &paths.instances),
+            ("实例模板", &paths.template),
+            ("实例图标", &paths.icons),
+            ("Mod 快速访问", &paths.mods),
+            ("受管 Java", &paths.java),
+            ("皮肤", &paths.skins),
+        ] {
+            if !path.as_os_str().is_empty() {
+                plan.paths.push((label.to_owned(), path.clone()));
+            }
+        }
+        for path in &paths.extra {
+            plan.paths.push(("额外实例目录".to_owned(), path.clone()));
+        }
         for scope in std::iter::once("").chain(self.instances.iter().map(|item| item.id.as_str())) {
             let label = if scope.is_empty() {
                 crate::locale::tr("全局设置")
@@ -241,7 +258,10 @@ impl Migration {
                 && directory(&self.config),
             "请检查启动器同级的 data 和 config 目录，不能使用链接。"
         );
-        let java = base.join("java");
+        let mut java = super::folders::active(&self.data).java;
+        if java.as_os_str().is_empty() {
+            java = base.join("java");
+        }
         let mut report = Report {
             instances: 0,
             java: directory(&java),
@@ -258,8 +278,10 @@ impl Migration {
                 .warnings
                 .push("配置文件已丢失，请核对 config/launcher.json。".into());
         }
-        let folder = self.data.join("instances");
-        if folder.try_exists()? {
+        for folder in super::folders::roots(&self.data) {
+            if !folder.try_exists()? {
+                continue;
+            }
             ensure!(directory(&folder), "实例库无效或为链接。");
             for entry in fs::read_dir(&folder)? {
                 job.check()?;
@@ -269,6 +291,10 @@ impl Migration {
                     continue;
                 }
                 let path = entry.path();
+                // 异盘替换需要同卷快照目录，这个专用目录不是损坏的实例。
+                if path.ends_with(".ko-snapshots") && io::regular(&meta) && meta.is_dir() {
+                    continue;
+                }
                 if !io::regular(&meta) || Instance::load(path.clone()).is_err() {
                     report.warnings.push(format!(
                         "实例入口无效或为链接 · {}",

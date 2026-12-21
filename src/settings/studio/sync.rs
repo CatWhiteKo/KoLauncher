@@ -73,7 +73,7 @@ impl Endpoint {
         } else {
             client.get(url)
         }
-        .timeout(Duration::from_secs(900));
+        .timeout(crate::library::network::bounded(Duration::from_secs(900)));
         Ok(if user.is_empty() {
             req
         } else {

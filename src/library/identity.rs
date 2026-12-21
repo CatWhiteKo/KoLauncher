@@ -57,8 +57,12 @@ impl Library {
             // 有未收尾的回收请求时，必须先按当时的键核对偏好摘要，再运行第二次扫描。
             return Ok(());
         }
-        let folder = self.root.join("instances");
-        let _parent = identify_directory(&folder)?;
+        // 登记时逐个锁定本次扫描实际使用的父目录，允许只有附加目录存在。
+        let parents: BTreeSet<_> = items.iter().filter_map(|item| item.path.parent()).collect();
+        let _guards = parents
+            .into_iter()
+            .map(identify_directory)
+            .collect::<Result<Vec<_>>>()?;
         let bindings = &self.config.instance_identities;
         // 外部直接复制整目录也会带走 UUID。优先保留上次登记的原目录，其余副本另发身份。
         let mut order: Vec<_> = items.iter_mut().collect();

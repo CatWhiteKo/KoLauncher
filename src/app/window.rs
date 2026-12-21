@@ -23,7 +23,14 @@ impl Launcher {
         }
     }
 
-    pub(super) fn mast(&mut self, ui: &mut Ui, body: Rect, workspace: Rect, visible_left: f32) {
+    pub(super) fn mast(
+        &mut self,
+        ui: &mut Ui,
+        body: Rect,
+        workspace: Rect,
+        visible_left: f32,
+        settings: Option<&str>,
+    ) {
         let x = body.left();
         let y = body.top();
         let right = body.right() - 12.;
@@ -37,34 +44,48 @@ impl Launcher {
             bar.bottom() - 0.5,
             Stroke::new(1.0_f32, DIVIDER),
         );
-        let center = self.login.is_none() && self.wardrobe.open;
+        let center = self.login.is_none() && self.wardrobe.open && settings.is_none();
         // 返回按钮与标题沿用主窗口基线，账号中心打开期间不重复显示当前角色。
-        if center {
+        if center || settings.is_some() {
             let back = rect(x + 12., y + 9., 34., 34.);
-            if self.wardrobe.writing() {
+            if center && self.wardrobe.writing() {
                 // 写请求可能已在服务端生效，等待结果期间不让用户误以为返回可以撤销操作。
                 glyph(ui, "back", centered(back.center(), 17.), OUTLINE);
                 ui.interact(back, ui.id().with("profile-writing"), Sense::hover())
                     .on_hover_text(tr("正在同步，请稍候"));
             } else if btn(ui, back, "back", "", tr("返回上一页  Esc"), Tone::Tab).clicked() {
-                self.close_wardrobe();
+                if settings.is_some() {
+                    // 先由编辑器接收本帧输入，返回前再补交尚未失焦的内容。
+                    let result = self.settings.back(&mut self.lib);
+                    self.report(result);
+                    ui.ctx().request_repaint();
+                } else {
+                    self.close_wardrobe();
+                }
             }
         } else {
             glyph(ui, "ko", rect(x + 19., y + 12., 28., 28.), TEXT);
         }
-        line(
-            ui,
-            rect(x + 56., y, 105., 52.),
-            if center {
-                tr("账号中心")
-            } else {
-                "KoLauncher"
-            },
-            18.,
-            true,
-            TEXT,
-            Align::Min,
-        );
+        // 标题按实际语言测宽，实例名使用剩余空间，始终避开右侧的窗口控制按钮。
+        let title = match settings {
+            Some("") => tr("全局设置"),
+            Some(_) => tr("实例设置"),
+            None if center => tr("账号中心"),
+            None => "KoLauncher",
+        };
+        let span = line(ui, rect(x + 56., y, 200., 52.), title, 18., true, TEXT, Align::Min);
+        // 名称跟随绑定目录，右键编辑其他实例时不读取实例库的当前选择。
+        if let Some(item) = settings.and_then(|id| self.lib.instance(id)) {
+            let name = item.label();
+            let divider = x + 56. + span + 16.;
+            ui.painter().vline(divider, y + 17. ..=y + 35., Stroke::new(1_f32, OUTLINE));
+            let left = divider + 16.;
+            let label = rect(left, y, right - 126. - left, 52.);
+            if line(ui, label, name, 15., true, MINT, Align::Min) >= label.width() - 3. {
+                ui.interact(label, ui.id().with("instance-name"), Sense::hover())
+                    .on_hover_text(name);
+            }
+        }
         for (index, (key, tip, command)) in [
             ("minimize", tr("最小化"), ViewportCommand::Minimized(true)),
             (
@@ -95,7 +116,7 @@ impl Launcher {
                 ui.ctx().send_viewport_cmd(command);
             }
         }
-        if self.login.is_some() || center {
+        if self.login.is_some() || center || settings.is_some() {
             return;
         }
         // 下载中心始终可达，缩短标题预留区，运行入口在窄窗口仅保留图标。
@@ -161,7 +182,7 @@ impl Launcher {
             )
             .clicked()
             {
-                self.open_settings("");
+                self.open_settings("", None);
             }
             // 根据昵称实际宽度收紧账号区，窄屏可只展示头像。
             let available = (gear.left() - body.center().x - 130.).min(200.);

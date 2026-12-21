@@ -215,7 +215,11 @@ async fn receive(
     let download = target.is_some();
     let limit = if download { MAX_ARCHIVE } else { MAX_JSON };
     let wait = Duration::from_secs(if download { 45 } else { 15 });
-    'request: for attempt in 0..2 {
+    let retries = crate::library::network::retries();
+    'request: for attempt in 0..=retries {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
         job.check()?;
         let mut request = client
             .get(url.clone())
@@ -259,16 +263,16 @@ async fn receive(
                     if let Some((part, _)) = &mut target {
                         part.reset()?;
                     }
-                    if attempt == 0 {
+                    if attempt < retries {
                         continue;
                     }
                     bail!("Java 下载区间不匹配。");
                 }
                 response
             }
-            Ok(Ok(response)) if attempt == 0 && response.status().is_server_error() => continue,
+            Ok(Ok(response)) if attempt < retries && response.status().is_server_error() => continue,
             Ok(Ok(response)) => bail!("Java 服务返回 HTTP {}。", response.status().as_u16()),
-            _ if attempt == 0 => continue,
+            _ if attempt < retries => continue,
             Ok(Err(reason)) => return Err(reason.without_url()).context("无法连接 Java 服务。"),
             Err(_) => bail!("连接 Java 服务超时。"),
         };
@@ -297,7 +301,7 @@ async fn receive(
             let chunk = match timeout(wait, response.chunk()).await {
                 Ok(Ok(Some(bytes))) => bytes,
                 Ok(Ok(None)) => break,
-                _ if attempt == 0 => continue 'request,
+                _ if attempt < retries => continue 'request,
                 Ok(Err(reason)) => return Err(reason.without_url()).context("Java 数据接收中断。"),
                 Err(_) => bail!("接收 Java 数据超时。"),
             };
@@ -324,7 +328,7 @@ async fn receive(
             part.file.flush()?;
             if part.digest(256, job)?.finish() != *expected {
                 part.reset()?;
-                if offset > 0 && attempt == 0 {
+                if offset > 0 && attempt < retries {
                     continue;
                 }
                 bail!("Java 安装包 SHA-256 校验失败，已停止安装。");
@@ -438,8 +442,15 @@ pub fn install(release: &Release, job: &Job) -> Result<(Runtime, Option<String>)
         .rand_bytes(6)
         .tempdir_in(root)
         .context("无法创建 Java 暂存目录，请检查写入权限。")?;
-    let data = io::launcher_dir()?.join("data");
-    let mut part = Part::open(&data, &release.source.sha256)?;
+    // 续传分片核验后以同盘改名移交解压器。受管 Java 选在另一卷时，分片也需放在目标卷。
+    let base = io::launcher_dir()?;
+    let data = base.join("data");
+    let cache = if root == base.join("java") {
+        data.as_path()
+    } else {
+        root
+    };
+    let mut part = Part::open(cache, &release.source.sha256)?;
     job.progress("正在下载 Java", 0, 0);
     run(job, async {
         let client = io::async_client()?;

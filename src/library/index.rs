@@ -1,5 +1,5 @@
 //! 只跟踪实例库的直接子目录及 MMC 入口。存档、日志、模组和下载暂存区都不参与轮询。
-use super::{Instance, Library, directory};
+use super::{Instance, Library, directory, folders};
 use crate::{io, job::Task};
 use anyhow::{Result, ensure};
 use std::{
@@ -35,12 +35,22 @@ impl Stamp {
 type Files = BTreeMap<PathBuf, ([Stamp; 2], [bool; 2], Option<Stamp>)>;
 
 fn inspect(root: &Path) -> Result<Files> {
-    let dir = root.join("instances");
     let mut files = Files::new();
+    for dir in folders::roots(root) {
+        // 只展开已登记的目录，磁盘离线不能导致其他库的扫描结果丢失。
+        if dir != root.join("instances") && crate::packs::check_local(&dir).is_err() {
+            continue;
+        }
+        inspect_folder(&dir, &mut files)?;
+    }
+    Ok(files)
+}
+
+fn inspect_folder(dir: &Path, files: &mut Files) -> Result<()> {
     // 首次安装前目录可以不存在，整个目录被移走时也应立即回到空库。
     let meta = match fs::symlink_metadata(&dir) {
         Ok(meta) => meta,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(files),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
     };
     ensure!(meta.is_dir() && io::regular(&meta), "实例根目录无效。");
@@ -66,16 +76,20 @@ fn inspect(root: &Path) -> Result<Files> {
             files.insert(path, ([pack, config], folders, marker));
         }
     }
-    Ok(files)
+    Ok(())
 }
 
-fn load(files: &Files) -> Vec<Instance> {
+fn load(root: &Path, files: &Files) -> Vec<Instance> {
     // 手动刷新与后台更新共用同一套入口校验。解析期间目录被替换时不跟随新的目录联接。
     files
         .keys()
         .filter(|path| directory(path))
         .filter_map(|path| match Instance::load(path.clone()) {
-            Ok(instance) => Some(instance),
+            Ok(mut instance) => {
+                // 同名的外部实例使用带目录命名空间的标识，显示名称仍来自 MMC。
+                instance.id = folders::key(root, path).ok()?;
+                Some(instance)
+            }
             Err(error) => {
                 eprintln!("略过无效实例，{error:#}");
                 None
@@ -87,6 +101,7 @@ fn load(files: &Files) -> Vec<Instance> {
 #[derive(Default)]
 pub(super) struct Index {
     files: Files,
+    revision: u64,
     pending: Option<Task<(Files, Vec<Instance>)>>,
 }
 
@@ -99,14 +114,20 @@ impl Index {
 }
 
 impl Library {
+    /// 刷新时使侧栏重新检查自定义图标，无需每次绘制都访问磁盘。
+    pub(crate) fn icon_revision(&self) -> u64 {
+        self.index.revision
+    }
+
     pub fn scan(&mut self) -> Result<()> {
         // 安装、导入、改名和手动刷新立即读取最新目录，同时废弃旧快照上的后台任务。
         let files = inspect(&self.root)?;
-        let mut instances = load(&files);
+        let mut instances = load(&self.root, &files);
         self.bind_identities(&mut instances)?;
         self.instances = instances;
         self.index = Index {
             files,
+            revision: self.index.revision.wrapping_add(1),
             pending: None,
         };
         Ok(())
@@ -126,6 +147,7 @@ impl Library {
                     changed = self.instances != instances;
                     self.instances = instances;
                     self.index.files = files;
+                    self.index.revision = self.index.revision.wrapping_add(1);
                 }
                 Err(error) => eprintln!("检查实例目录的任务异常结束，{error:#}"),
             }
@@ -153,7 +175,7 @@ impl Library {
                     failed = false;
                     if files != previous {
                         job.check()?;
-                        let instances = load(&files);
+                        let instances = load(&root, &files);
                         return Ok((files, instances));
                     }
                 }

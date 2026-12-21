@@ -160,8 +160,12 @@ fn cache_path(root: &Path, key: &str) -> Result<PathBuf> {
     checked_path(root, &format!("cache/loader-catalog/{key}"), false)
 }
 
-/// 启动时并发更新一次。缓存仍在有效期内就复用，接口失败时保留已有数据，每个来源独立完成。
+/// 首次进入版本相关页面时并发更新一次。命中有效缓存则复用，各来源独立完成。
 pub(crate) fn warm(root: &Path, ctx: &egui::Context) {
+    // 离线测试只读取随程序分发的索引，不启动后台网络任务。
+    if cfg!(test) {
+        return;
+    }
     REFRESH.call_once(|| {
         let root = root.to_owned();
         let ctx = ctx.clone();

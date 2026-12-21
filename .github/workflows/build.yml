@@ -131,7 +131,11 @@ jobs:
           export KO_NOTICES=build-ci/THIRD_PARTY_NOTICES.txt
           python packaging/notices.py "$KO_NOTICES"
           case "$RUNNER_OS" in
-            Linux)   bash packaging/linux.sh build-ci ;;
+            Linux)
+              # 相同的程序和许可分别归档为便携版和系统安装包。
+              bash packaging/linux.sh build-ci
+              bash packaging/ubuntu.sh build-ci
+              ;;
             macOS)   bash packaging/macos.sh build-ci ;;
           esac
 
@@ -151,7 +155,7 @@ jobs:
         if: inputs.package && runner.os != 'Windows'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: portable-${{ matrix.platform }}
+          name: packages-${{ matrix.platform }}
           path: dist/KoLauncher-*
           if-no-files-found: error
           compression-level: 0

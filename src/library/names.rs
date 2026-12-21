@@ -8,13 +8,13 @@ use uuid::Uuid;
 impl Instance {
     /// 只在目录采用同名编号时展示编号。原始标题保留给重命名输入框，避免反复追加后缀。
     pub fn label(&self) -> &str {
-        let numbered = self
-            .id
+        let leaf = self.id.rsplit('/').next().unwrap_or(&self.id);
+        let numbered = leaf
             .strip_prefix(&self.name)
             .and_then(|tail| tail.strip_prefix(" ("))
             .and_then(|tail| tail.strip_suffix(')'))
             .is_some_and(|n| n.parse::<u64>().is_ok_and(|value| value >= 2));
-        if numbered { &self.id } else { &self.name }
+        if numbered { leaf } else { &self.name }
     }
 }
 
@@ -37,8 +37,15 @@ fn available_name(folder: &Path, title: &str, current: Option<&Instance>) -> Res
                 if let Some(item) = current
                     && meta.is_dir()
                     && io::regular(&meta)
-                    && (item.id == candidate
-                        || (item.id.to_lowercase() == candidate.to_lowercase()
+                    && (item
+                        .path
+                        .file_name()
+                        .is_some_and(|name| name == candidate.as_str())
+                        || (item
+                            .id
+                            .rsplit('/')
+                            .next()
+                            .is_some_and(|name| name.to_lowercase() == candidate.to_lowercase())
                             && item.directory_id == Some(identify_directory(&path)?.1)))
                 {
                     return Ok(candidate);
@@ -96,13 +103,19 @@ impl Config {
 
 impl Library {
     pub(super) fn name_existing_instances(&mut self) -> Result<()> {
+        // 询问和仅显示名两种模式均不允许后台自行改名。
+        if self.behavior().rename != super::preferences::RenameMode::Folder {
+            return Ok(());
+        }
         // 只处理启动器曾生成的 32 位 UUID v4 目录。用户自行命名的文件夹不应被启动时的扫描改写。
         let pending: Vec<_> = self
             .instances
             .iter()
             .filter(|item| {
                 // 外部启动器也会使用 UUID。没有本机运行记录的目录不能因扫描自动改名。
-                item.id.len() == 32
+                // 只对原生数据目录执行既有命名规则，接入外部实例库不会自动重命名文件夹。
+                item.path.parent() == Some(self.root.join("instances").as_path())
+                    && item.id.len() == 32
                     && item.path.join("version.json").is_file()
                     && item.id != item.name
                     && Uuid::parse_str(&item.id).is_ok_and(|id| {
@@ -133,7 +146,7 @@ impl Library {
 
     fn move_instance(&mut self, item: &Instance, title: &str) -> Result<String> {
         // 从已加锁的数据根重新定位原目录，拒绝替换过的实例和仍在回收的配置。
-        let folder = self.root.join("instances");
+        let folder = super::folders::parent(&self.root, &item.path)?;
         let (_root, root_id) = identify_directory(&self.root)?;
         let (_parent, _) = identify_directory(&folder)?;
         ensure!(
@@ -143,8 +156,9 @@ impl Library {
                 && item.read_target(&self.root)? == *item,
             "实例已变化，请刷新后再重命名。"
         );
-        let id = available_name(&folder, title, Some(item))?;
-        let to = folder.join(&id);
+        let leaf = available_name(folder, title, Some(item))?;
+        let to = folder.join(leaf);
+        let id = super::folders::key(&self.root, &to)?;
         let moved = id != item.id;
         if moved {
             // 外部移出的实例可能留下独立偏好，不能让改名覆盖它。

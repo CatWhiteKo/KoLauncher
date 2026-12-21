@@ -5,15 +5,13 @@ use super::{
 };
 use crate::{game, io, job::Job};
 use anyhow::{Result, ensure};
-use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
-    io::Read,
+    collections::HashSet,
     path::Path,
-    sync::{LazyLock, Mutex},
+    sync::Mutex,
 };
 
 #[derive(Serialize, Deserialize)]
@@ -35,9 +33,7 @@ struct Row {
 }
 
 type Key = (Source, String);
-type Pages = HashMap<Key, Page<Release>>;
 const MAX_FILE: u64 = 128 * 1024;
-static LOCAL: LazyLock<Mutex<Pages>> = LazyLock::new(Mutex::default);
 
 /// 每个项目独立检查，损坏的记录不影响其余整合包。加载器仅用于标签，不传给安装器。
 fn decode(data: Snapshot) -> Result<(Key, Page<Release>)> {
@@ -107,26 +103,6 @@ fn decode(data: Snapshot) -> Result<(Key, Page<Release>)> {
     ))
 }
 
-static BUNDLED: LazyLock<Pages> = LazyLock::new(|| {
-    let input = GzDecoder::new(include_bytes!("../../assets/catalog/pack-versions.gz").as_slice())
-        .take(16 * 1024 * 1024);
-    let mut pages = Pages::new();
-    match serde_json::from_reader::<_, Vec<Snapshot>>(input) {
-        Ok(records) => {
-            for record in records {
-                match decode(record) {
-                    Ok((key, page)) => {
-                        pages.insert(key, page);
-                    }
-                    Err(e) => eprintln!("跳过内置版本页，{e:#}"),
-                }
-            }
-        }
-        Err(e) => eprintln!("无法读取内置版本列表，{e:#}"),
-    }
-    pages
-});
-
 /// 仅无版本筛选的第一页能复用。平台和不可变项目编号同时参与匹配。
 fn eligible(q: &Query, p: &Project) -> bool {
     q.source == p.source
@@ -140,13 +116,30 @@ fn eligible(q: &Query, p: &Project) -> bool {
         && q.loader.is_empty()
         && q.filters == Default::default()
 }
-pub(crate) fn display_versions(query: &Query, project: &Project) -> Option<Page<Release>> {
+/// 项目切换时只申请当前版本页。磁盘快照与内置快照均只允许显示，下载前仍须在线核验。
+pub(crate) fn display_versions(root: &Path, query: &Query, project: &Project) -> Option<Page<Release>> {
     if !eligible(query, project) {
         return None;
     }
     let key = (project.source, project.id.clone());
-    let local = LOCAL.lock().expect("版本缓存锁异常").get(&key).cloned();
-    local.or_else(|| BUNDLED.get(&key).cloned())
+    super::catalog_home::snapshot(
+        || {
+            let file = game::checked_path(root, &filename(slot(&key)), false)?;
+            if !file.try_exists()? {
+                return Ok(None);
+            }
+            let (stored, page) = decode(serde_json::from_slice(&io::read_limited(&file, MAX_FILE)?)?)?;
+            Ok((stored == key).then_some(page))
+        },
+        || {
+            let tag = if project.source == Source::CurseForge { "cf" } else { "mr" };
+            let bytes = include_bytes!("../../assets/catalog/pack-versions.gz");
+            let record = super::catalog_home::bundled::<Snapshot>(bytes, |row| {
+                row.source == tag && row.project == project.id
+            })?;
+            record.map(|data| decode(data).map(|(_, page)| page)).transpose()
+        },
+    )
 }
 
 /// 固定 128 个槽位，文件路径不使用来自网站的项目名。发生冲突时只替换该位置的旧页。
@@ -155,29 +148,6 @@ fn slot(key: &Key) -> u8 {
 }
 fn filename(index: u8) -> String {
     format!("cache/pack-versions/{index:02x}.json")
-}
-
-pub(super) fn warm(root: &Path) {
-    LazyLock::force(&BUNDLED);
-    for i in 0..128u8 {
-        let restore = || -> Result<()> {
-            let file = game::checked_path(root, &filename(i), false)?;
-            if !file.try_exists()? {
-                return Ok(());
-            }
-            let (key, page) = decode(serde_json::from_slice(&io::read_limited(&file, MAX_FILE)?)?)?;
-            ensure!(slot(&key) == i, "版本缓存位置无效。");
-            LOCAL
-                .lock()
-                .expect("版本缓存锁异常")
-                .entry(key)
-                .or_insert(page);
-            Ok(())
-        };
-        if let Err(e) = restore() {
-            eprintln!("跳过本地版本快照，{e:#}");
-        }
-    }
 }
 
 /// 从平台已核对的版本页投影展示字段。在写入锁内复查刷新轮次，避免旧请求覆盖新结果。
@@ -229,17 +199,12 @@ pub(super) fn save(
     };
     let bytes = serde_json::to_vec(&snapshot)?;
     ensure!(bytes.len() as u64 <= MAX_FILE, "版本快照超出大小限制。");
-    let (key, verified) = decode(snapshot)?;
+    let (key, _) = decode(snapshot)?;
     let i = slot(&key);
     static WRITER: Mutex<()> = Mutex::new(());
     let _guard = WRITER.lock().expect("版本写入锁异常");
     if job.cancelled() || revision != network::revision() {
         return Ok(());
-    }
-    {
-        let mut local = LOCAL.lock().expect("版本缓存锁异常");
-        local.retain(|old, _| slot(old) != i);
-        local.insert(key, verified);
     }
     io::write_atomic(&game::checked_path(root, &filename(i), false)?, &bytes)
 }
@@ -248,19 +213,17 @@ pub(super) fn save(
 #[test]
 fn version_display_rejects_installation() {
     let ctx = egui::Context::default();
-    let start = std::time::Instant::now();
-    let pages = LazyLock::force(&BUNDLED);
-    eprintln!("{} 个版本首页解压耗时 {:?}", pages.len(), start.elapsed());
-    assert!(pages.len() >= 16);
+    let root = tempfile::tempdir().unwrap();
+    let job = Job::new(&ctx, "检查版本快照");
     for source in [Source::CurseForge, Source::Modrinth] {
         let mut q = Query::packs(source);
-        let projects = super::home_page(&q, &ctx).unwrap();
+        let projects = super::home_page(root.path(), &q, &job).unwrap();
         let project = &projects.items[0];
-        let page = display_versions(&q, project).unwrap();
+        let page = display_versions(root.path(), &q, project).unwrap();
         assert!(page.items.iter().all(|r| r.display_only()
             && r.website.is_empty()
             && r.validate_file(project).is_err()));
         q.term = "test".into();
-        assert!(display_versions(&q, project).is_none());
+        assert!(display_versions(root.path(), &q, project).is_none());
     }
 }

@@ -143,6 +143,39 @@ pub fn ease(ctx: &Context, id: Id, on: bool) -> f32 {
     value(ctx, id, if on { 1. } else { 0. }, Timing::Ease(0.22))
 }
 
+/// 拖动排序只对让位行建立动画。用列表中的绝对行号插值，松手后排序写入，
+/// 即使原始行号已经改变，目标行号仍一致，剩下的移动能自然结束。
+pub fn reorder_row(ctx: &Context, id: Id, home: usize, target: usize) -> f32 {
+    let key = id.with("reorder-row");
+    let (home, target) = (home as f32, target as f32);
+    let moving = state(ctx, |s| {
+        if s.still {
+            return false;
+        }
+        // 初次跨过此行，从它所在的位置出发。未参与拖动的行不为筛选和刷新播放动画。
+        if home != target {
+            s.values.entry(key).or_insert(Tween {
+                from: home,
+                to: home,
+                start: s.now,
+                last: s.frame,
+            });
+            return true;
+        }
+        if s.values.get(&key).is_some_and(|v| v.from != v.to || v.to != home) {
+            return true;
+        }
+        s.values.remove(&key);
+        false
+    });
+    if moving {
+        // 沿用统一的动画时钟和减少动效设置。方向改变时从当前画面继续，避免跳回起点。
+        value(ctx, key, target, Timing::Ease(0.16))
+    } else {
+        target
+    }
+}
+
 /// 导航与快捷入口的悬停底色从中心展开，列表行使用独立的静态绘制。
 pub fn hover(ui: &Ui, id: Id, area: Rect, active: bool, color: Color32) {
     if !ui.is_rect_visible(area) {

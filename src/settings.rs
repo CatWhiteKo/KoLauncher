@@ -1,4 +1,4 @@
-//! 非模态设置窗口与 Java 补选。配置按实例目录标识绑定，窗口之间共享一次本机搜索、
+//! 主页面的全局与实例设置、独立的 Java 补选。各入口共享一次本机搜索、
 //! 每个主版本的在线清单、一个下载任务和一份回收凭据队列，不共享编辑草稿或等待中的回复。
 
 use crate::locale::tr;
@@ -6,6 +6,10 @@ pub(crate) mod components;
 mod about;
 pub(crate) use about::online;
 mod frame;
+mod behavior;
+mod folders;
+mod mod_options;
+mod network;
 mod connectivity;
 mod maintenance;
 mod game_ui;
@@ -57,6 +61,11 @@ pub(crate) enum Page {
     Java,
     Jvm,
     Downloads,
+    Behavior,
+    Folders,
+    ModOptions,
+    Network,
+    Services,
     Launcher,
     Studio,
     About,
@@ -74,7 +83,6 @@ pub(crate) enum Command {
     Quick(saves::Quick),
     Media(MediaBatch),
     Version(components::Action),
-    DownloadMods,
 }
 
 /// 请求和设置分开建模。新游戏或整合包未发布时没有实例标识，不能把它的选择误写成全局配置。
@@ -93,7 +101,7 @@ struct Dialog {
     deferred_java: bool,
     request: Option<Request>,
     page: Page,
-    // 实例工具只在普通实例窗口中初始化，全局与 Java 补选不持有实例资源。
+    // 实例工具只在主页面中初始化，全局与 Java 补选不持有实例资源。
     tools: Option<Box<instance::Tools>>,
     // 首页快捷入口在下一次实际绘制时切页，与窗口内切换共用草稿校验和失败回退。
     requested_page: Option<Page>,
@@ -115,6 +123,7 @@ struct Dialog {
     about: about::About,
     portable: portable::Portable,
     maintenance: maintenance::Panel,
+    services: maintenance::Services,
     // 每个设置窗口独立记住启动器子页，离开再返回时继续先前的操作。
     launcher_tab: usize,
     // 拖动期间仅保留当前滑块刻度，松手后一次性写入，避免每一帧都重写启动器配置。
@@ -130,6 +139,22 @@ struct Dialog {
 impl Dialog {
     fn id(&self) -> Id {
         Id::new(("java-settings", self.serial))
+    }
+
+    /// 目录内部的返回只释放浏览状态。顶栏箭头和 Esc 共用层级，下载任务不受影响。
+    fn back_to_mod_list(&mut self) -> bool {
+        self.page == Page::Mods
+            && self.tools.as_mut().is_some_and(|tools| tools.mod_catalog.take().is_some())
+    }
+
+    /// 按离开前的栏目保存，确保返回、切换实例和侧栏跳转使用相同的校验规则。
+    fn flush_page(&mut self, page: Page, lib: &mut Library) -> Result<()> {
+        match page {
+            Page::Jvm => jvm::flush(self, lib),
+            Page::Game => game_ui::flush(self, lib),
+            Page::Notes => notes::flush(self, lib),
+            _ => Ok(()),
+        }
     }
 
     fn waiting(&self) -> bool {
@@ -316,11 +341,12 @@ pub struct Settings {
 }
 
 impl Settings {
-    /// 实例管理打开时，拖入的 ZIP 可能是世界或资源包，不能自动按整合包发布到实例库。
-    pub(crate) fn managing_instance(&self) -> bool {
+    /// 空标识对应全局设置，非空标识锁定实例。启动时的 Java 补选不占用主页面。
+    pub(crate) fn page_scope(&self) -> Option<&str> {
         self.dialogs
             .iter()
-            .any(|dialog| !dialog.closed && dialog.tools.is_some())
+            .find(|dialog| !dialog.closed && dialog.request.is_none())
+            .map(|dialog| dialog.scope.as_str())
     }
 
     /// ZIP 发布只与当前实例的一个目录有关。保留正在浏览的项目、Java 草稿及其他实例的列表。
@@ -386,14 +412,47 @@ impl Settings {
         }
     }
 
-    /// 全局与每个实例各至多一个窗口。再次触发只置顶，不丢弃当前页和输入中的参数。
-    pub fn open(&mut self, ctx: &egui::Context, lib: &Library, id: &str) -> Result<()> {
+    /// 顶栏箭头在模组下载中先退回已安装列表，下一次返回才离开整个设置页。
+    pub(crate) fn back(&mut self, lib: &mut Library) -> Result<()> {
+        if let Some(page) = self.dialogs.iter_mut().find(|d| d.request.is_none())
+            && page.back_to_mod_list()
+        {
+            return Ok(());
+        }
+        self.leave_page(lib)
+    }
+
+    /// 返回主界面或从诊断跳往另一实例时，先提交原页，写入失败就保留编辑器。
+    fn leave_page(&mut self, lib: &mut Library) -> Result<()> {
+        if let Some(index) = self.dialogs.iter().position(|d| d.request.is_none()) {
+            let dialog = &mut self.dialogs[index];
+            if let Err(error) = dialog.flush_page(dialog.page, lib) {
+                dialog.error = format!("{error:#}");
+                return Err(error);
+            }
+            // Java 补选和进行中的下载独立于设置页面。
+            self.dialogs.remove(index);
+        }
+        Ok(())
+    }
+
+    /// 全局设置和实例设置共用一个主工作区。同一实例的快捷跳转保留原有草稿与栏目状态。
+    pub(crate) fn open(
+        &mut self,
+        ctx: &egui::Context,
+        lib: &mut Library,
+        id: &str,
+        page: Option<Page>,
+    ) -> Result<()> {
+        // 快捷入口只复用普通设置，启动中的 Java 补选继续独立等待回复。
         if let Some(current) = self
             .dialogs
-            .iter()
+            .iter_mut()
             .find(|d| d.request.is_none() && d.scope == id && !d.closed)
         {
-            ctx.move_to_top(LayerId::new(Order::Middle, current.id()));
+            if page.is_some() {
+                current.requested_page = page;
+            }
             ctx.request_repaint();
             return Ok(());
         }
@@ -406,25 +465,9 @@ impl Settings {
                 .content_metadata(&lib.root)
                 .and_then(|value| value.as_ref().map(game::required_java).transpose())
         };
-        self.push(ctx, lib, id, required, None);
-        Ok(())
-    }
-
-    /// 首页的运行配置快捷入口直达对应页。只复用设置窗口，不能接管启动中的 Java 补选。
-    pub(crate) fn open_page(
-        &mut self,
-        ctx: &egui::Context,
-        lib: &Library,
-        id: &str,
-        page: Page,
-    ) -> Result<()> {
-        self.open(ctx, lib, id)?;
-        let dialog = self
-            .dialogs
-            .iter_mut()
-            .find(|d| d.request.is_none() && !d.closed && d.scope == id)
-            .context("找不到目标设置窗口。")?;
-        dialog.requested_page = Some(page);
+        // 确认新目标存在后才离开原页，避免诊断中的失效链接清空正在编辑的设置。
+        self.leave_page(lib)?;
+        self.push(ctx, lib, id, required, None, page);
         Ok(())
     }
 
@@ -439,7 +482,7 @@ impl Settings {
         job: Job,
     ) {
         if !job.cancelled() {
-            self.push(ctx, lib, id, Ok(Some(major)), Some(Request { reply, job }));
+            self.push(ctx, lib, id, Ok(Some(major)), Some(Request { reply, job }), None);
         }
     }
 
@@ -450,6 +493,7 @@ impl Settings {
         id: &str,
         required: Result<Option<u32>>,
         request: Option<Request>,
+        requested_page: Option<Page>,
     ) {
         // 实例与全局从相同的游戏页进入。只有启动或安装时的 Java 补选需要直接展示运行时。
         let game = request.is_none();
@@ -476,6 +520,7 @@ impl Settings {
         self.serial += 1;
         let dialog = Dialog {
             serial: self.serial,
+            requested_page,
             page: if game { Page::Game } else { Page::Java },
             // 每个窗口锁定真实目录。同名目录被外部替换后，旧的异步文件结果将随窗口一起失效。
             tools: if game && !id.is_empty() {
@@ -495,7 +540,10 @@ impl Settings {
             reveal: true,
             ..Dialog::default()
         };
-        ctx.move_to_top(LayerId::new(Order::Middle, dialog.id()));
+        // 内嵌页沿用主画布的图层，只有独立窗口才参与浮层排序。
+        if dialog.request.is_some() {
+            ctx.move_to_top(LayerId::new(Order::Middle, dialog.id()));
+        }
         self.dialogs.push(dialog);
         ctx.request_repaint();
     }
@@ -955,7 +1003,7 @@ impl Settings {
                 path
             };
             lib.set_options(&options)?;
-            if dialog.page == Page::Downloads {
+            if dialog.page == Page::Folders {
                 dialog.error.clear();
             }
         }
@@ -985,7 +1033,14 @@ impl Settings {
     }
 
     /// 每帧先接收后台结果，再逐窗展示。在最后一个选择器关闭后停止本机搜索，保留在途下载及回收。
-    pub fn show(&mut self, ctx: &egui::Context, app: &mut Launcher, busy: bool) -> Result<()> {
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        app: &mut Launcher,
+        busy: bool,
+        mut workspace: Option<(&mut egui::Ui, egui::Rect)>,
+    ) -> Result<()> {
+        let had_page = self.page_scope().is_some();
         self.dialogs.retain(|d| {
             !d.closed
                 && (d.scope.is_empty()
@@ -994,6 +1049,10 @@ impl Settings {
                     }))
                 && (d.request.is_none() || d.waiting())
         });
+        // 外部移走或替换目录后立即重排主页面，禁止向同名的新实例写入旧草稿。
+        if had_page && self.page_scope().is_none() {
+            ctx.request_discard("实例设置目标已变更");
+        }
         if let Some(result) = Task::take(&mut self.cleaning) {
             for dialog in &mut self.dialogs {
                 dialog.maintenance.finished(result.as_ref().ok().copied());
@@ -1043,15 +1102,17 @@ impl Settings {
                         dialog.reveal = true;
                     }
                 }
-                self.window(ctx, app, dialog, index, busy);
+                // 点击入口的当帧仍属于来源页。等主窗口分配好内容区后再绘制，避免两页重叠。
+                if dialog.request.is_none() {
+                    if let Some((ui, area)) = workspace.take() {
+                        self.settings_page(ui, area, app, dialog, busy);
+                    }
+                } else {
+                    self.java_window(ctx, app, dialog, index, busy);
+                }
                 // Esc、关闭按钮及切换页签都可能跳过编辑器的失焦事件，离开前需要主动提交。
                 if (dialog.closed || dialog.page != previous)
-                    && let Err(error) = match previous {
-                        Page::Jvm => jvm::flush(dialog, &mut app.lib),
-                        Page::Game => game_ui::flush(dialog, &mut app.lib),
-                        Page::Notes => notes::flush(dialog, &app.lib),
-                        _ => Ok(()),
-                    }
+                    && let Err(error) = dialog.flush_page(previous, &mut app.lib)
                 {
                     dialog.closed = false;
                     dialog.page = previous;

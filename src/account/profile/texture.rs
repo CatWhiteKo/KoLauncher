@@ -96,7 +96,7 @@ fn download(client: &Client, raw: &str, cape: bool, deadline: Instant) -> Result
         .context("纹理加载超时。")?;
     let response = client
         .get(format!("https://textures.minecraft.net/texture/{key}"))
-        .timeout(remaining)
+        .timeout(crate::library::network::bounded(remaining))
         .send()
         .map_err(|_| anyhow!("无法连接 Minecraft 纹理服务。"))?;
     ensure!(

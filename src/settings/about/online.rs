@@ -58,8 +58,16 @@ enum Outcome {
 fn t(zh: &'static str, en: &'static str) -> &'static str {
     if english() { en } else { zh }
 }
+/// 系统安装版核对对应安装包，避免把便携包覆盖到系统目录或丢失应用签名标识。
+fn update_target() -> Result<&'static str> {
+    if io::system_install(&std::env::current_exe()?) {
+        verify::installer_target()
+    } else {
+        verify::target()
+    }
+}
 fn filename(version: &Version) -> Result<String> {
-    Ok(format!("KoLauncher-{version}{}", verify::target()?))
+    Ok(format!("KoLauncher-{version}{}", update_target()?))
 }
 fn newer(version: &Version) -> Result<bool> {
     ensure!(
@@ -105,6 +113,43 @@ fn http_error(status: StatusCode, headers: &HeaderMap) -> anyhow::Error {
     anyhow::anyhow!("{detail} (HTTP {})", status.as_u16())
 }
 
+/// 只对固定的只读发布请求重试；保留限流、权限错误和重定向的原有检查。
+fn release_get(
+    client: &reqwest::blocking::Client,
+    address: &str,
+    job: &Job,
+    timeout: Duration,
+) -> Result<Response> {
+    let mut remaining = crate::library::network::retries();
+    loop {
+        job.check()?;
+        let response = client
+            .get(address)
+            .timeout(crate::library::network::bounded(timeout))
+            .send();
+        let temporary = match &response {
+            Ok(reply) => {
+                matches!(reply.status().as_u16(), 408 | 502 | 503 | 504)
+                    && !reply.headers().contains_key(RETRY_AFTER)
+            }
+            Err(error) => error.is_timeout() || error.is_connect(),
+        };
+        if !temporary || remaining == 0 {
+            return response.map_err(|error| error.without_url()).context(t(
+                "无法连接 GitHub，请检查网络或代理",
+                "Cannot reach GitHub. Check your network or proxy.",
+            ));
+        }
+        remaining -= 1;
+        drop(response);
+        // 短间隔检查取消，避免关窗时额外等完全部重试。
+        for _ in 0..6 {
+            job.check()?;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
 /// 不使用发布说明或上游返回的任意链接。仅允许 GitHub 自身及固定的发行资产域名跳转。
 fn fetch(address: &str, job: &Job, timeout: Duration) -> Result<Response> {
     let client = io::client()?;
@@ -127,15 +172,7 @@ fn fetch(address: &str, job: &Job, timeout: Duration) -> Result<Response> {
                 ),
             "发布下载地址无效。"
         );
-        let response = client
-            .get(url.clone())
-            .timeout(timeout)
-            .send()
-            .map_err(|err| err.without_url())
-            .context(t(
-                "无法连接 GitHub，请检查网络或代理",
-                "Cannot reach GitHub. Check your network or proxy.",
-            ))?;
+        let response = release_get(&client, url.as_str(), job, timeout)?;
         if response.status().is_redirection() {
             url = url.join(
                 response
@@ -253,17 +290,7 @@ mod tests {
 fn latest(job: &Job) -> Result<(Version, Option<serde_json::Value>)> {
     let client = io::client()?;
     // 公共客户端关闭自动跳转，两个请求都只访问编译时固定的 HTTPS 地址。
-    let request = |address: &str| {
-        client
-            .get(address)
-            .timeout(METADATA_TIMEOUT)
-            .send()
-            .map_err(|err| err.without_url())
-            .context(t(
-                "无法连接 GitHub，请检查网络或代理",
-                "Cannot reach GitHub. Check your network or proxy.",
-            ))
-    };
+    let request = |address: &str| release_get(&client, address, job, METADATA_TIMEOUT);
     job.check()?;
     let now = || UNIX_EPOCH.elapsed().unwrap_or_default().as_secs();
     let primary = if now() < API_RETRY_AT.load(Ordering::Relaxed) {
@@ -349,7 +376,7 @@ fn check(job: &Job) -> Result<Outcome> {
         &sums,
         &sig,
         &name,
-        verify::target()?,
+        update_target()?,
     )?;
     // 说明按纯文本显示，不将网页内容解释成操作、路径或可执行命令。
     let notes = doc
@@ -420,6 +447,8 @@ fn download(release: Release, job: &Job) -> Result<Outcome> {
 
 #[derive(Default)]
 pub(crate) struct Updater {
+    // 使用单调时钟，避免本机调整系统日期导致反复发起请求。
+    last_check: Option<std::time::Instant>,
     task: Option<Task<Outcome>>,
     release: Option<Release>,
     package: Option<Package>,
@@ -430,15 +459,35 @@ pub(crate) struct Updater {
 impl Updater {
     pub(crate) fn new(ctx: &Context, lib: &Library) -> Self {
         let mut update = Self::default();
-        if !cfg!(test)
-            && lib.auto_updates()
-            && !verify::PUBLIC_KEY.is_empty()
-            && verify::target().is_ok()
-        {
-            update.automatic = true;
-            update.task = Some(Task::start(ctx, "检查启动器更新", check));
-        }
+        update.schedule(ctx, lib);
         update
+    }
+
+    /// 启动时立即检查，之后按配置唤醒；已有更新待确认时不重复请求或覆盖下载。
+    pub(crate) fn schedule(&mut self, ctx: &Context, lib: &Library) {
+        if cfg!(test)
+            || !lib.auto_updates()
+            || verify::PUBLIC_KEY.is_empty()
+            || self.task.is_some()
+            || self.release.is_some()
+            || self.package.is_some()
+        {
+            return;
+        }
+        let interval =
+            std::time::Duration::from_secs(u64::from(lib.behavior().update_hours) * 3600);
+        if let Some(left) = self
+            .last_check
+            .and_then(|last| interval.checked_sub(last.elapsed()))
+        {
+            ctx.request_repaint_after(left);
+            return;
+        }
+        if verify::target().is_ok() {
+            self.last_check = Some(std::time::Instant::now());
+            self.automatic = true;
+            self.task = Some(Task::start(ctx, "检查启动器更新", check));
+        }
     }
     pub(crate) fn poll(&mut self) -> Option<String> {
         let result = Task::take(&mut self.task)?;
@@ -499,6 +548,26 @@ impl Updater {
             true,
         ) {
             lib.set_auto_updates(!auto)?;
+            ui.ctx().request_repaint();
+        }
+        if lib.auto_updates() {
+            let mut behavior = lib.behavior();
+            ui.horizontal(|ui| {
+                ui.label(t("运行期间每隔", "While running, check every"));
+                ui.add(
+                    egui::DragValue::new(&mut behavior.update_hours)
+                        .range(1..=8760)
+                        .suffix(t(" 小时", " h"))
+                        .update_while_editing(false),
+                );
+                if !crate::locale::english() {
+                    ui.label("检查一次");
+                }
+            });
+            if behavior != lib.behavior() {
+                lib.set_behavior(behavior)?;
+                ui.ctx().request_repaint();
+            }
         }
         if let Some(task) = &self.task {
             let p = task.job.snapshot();
@@ -560,18 +629,29 @@ impl Updater {
             if let Some(size) = release.size {
                 title.push_str(&format!("   ·   {:.1} MiB", size as f64 / 1048576.));
             }
+            // DEB 和 DMG 由系统安装。只打开已核验版本的固定发布页，不执行外部安装命令。
+            let managed = io::system_install(&std::env::current_exe()?);
             let clicked = entry(
                 ui,
                 "download",
                 &title,
-                t("下载并验证发布包", "Download and verify"),
+                if managed {
+                    t("前往发布页获取安装包", "Get installer from GitHub")
+                } else {
+                    t("下载并验证发布包", "Download and verify")
+                },
                 "forward",
                 true,
             );
             if !release.notes.is_empty() {
                 ui.add(egui::Label::new(&release.notes).wrap().selectable(true));
             }
-            if clicked && let Some(item) = self.release.take() {
+            if clicked && managed {
+                open::that_detached(format!(
+                    "https://github.com/CatWhiteKo/KoLauncher/releases/tag/v{}",
+                    release.version
+                )).context("无法打开安装包发布页。")?;
+            } else if clicked && let Some(item) = self.release.take() {
                 self.task = Some(Task::start(ui.ctx(), "下载启动器更新", move |job| {
                     download(item, job)
                 }));
@@ -589,6 +669,7 @@ impl Updater {
             true,
         ) {
             self.status.clear();
+            self.last_check = Some(std::time::Instant::now());
             self.task = Some(Task::start(ui.ctx(), "检查启动器更新", check));
         }
         Ok(())

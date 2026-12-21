@@ -1,6 +1,6 @@
 //! 实例修复只处理 MMC 已登记的加载器。验证通过的实例不联网、不探测 Java，也不改写加载器。
 
-use super::{MAX_JSON, checked_path, field, launch::Parts, loader, prepare_loader, valid_id};
+use super::{MAX_JSON, field, launch::Parts, loader, prepare_loader, valid_id};
 use crate::{
     io::{read_json, read_limited, write_json},
     job::Job,
@@ -59,12 +59,11 @@ pub fn repair_loader(
 ) -> Result<Option<LoaderRepair>> {
     job.check()?;
     let mc = field(metadata, "id")?;
-    let instances = checked_path(root, "instances", true)?;
     let instance = game_dir.parent().context("无法定位修复目标。")?;
+    // 修复暂存目录与目标保持同一卷，附加实例库也必须通过路径校验。
+    let instances = crate::library::folders::parent(root, instance)?;
     ensure!(
-        super::valid_version_id(mc)
-            && instance.parent() == Some(instances.as_path())
-            && instance.is_dir(),
+        super::valid_version_id(mc) && instance.is_dir(),
         "修复目标不是有效的游戏实例。"
     );
     // 允许 .minecraft 缺失，由实例库在提交时重建。已有文件、目录联接和符号链接仍由路径检查拒绝。
@@ -115,7 +114,7 @@ pub fn repair_loader(
     // 安装器仅接触新建的暂存目录和已校验的原版清单，不访问存档、模组或实例内的用户文件。
     let stage = Builder::new()
         .prefix(".ko-repair-")
-        .tempdir_in(&instances)?;
+        .tempdir_in(instances)?;
     let game = stage.path().join(".minecraft");
     fs::create_dir(&game)?;
     write_json(&stage.path().join("version.json"), metadata)?;

@@ -3,6 +3,7 @@ use super::{
     Kind, Project, Query, Release, Source, Target, curse, files, managed::Item, modrinth,
     modrinth_mod, network, rows, supported_loader, text,
 };
+use super::preferences::Channel;
 use crate::job::Job;
 use anyhow::{Context, Result, ensure};
 use jiff::Timestamp;
@@ -155,10 +156,10 @@ fn curse_versions(
     ))
 }
 
-/// 单项检查仍提供同一项目全部较新的兼容版本，让用户自行选择发布渠道。
-pub fn check(item: &Item, target: &Target, job: &Job) -> Result<Available> {
+/// 检查和更新使用同一渠道。跟随已装版本时，手动选择仍允许查看所有兼容发布。
+pub fn check(item: &Item, target: &Target, channel: Channel, job: &Job) -> Result<Available> {
     ensure!(!item.locked, "此模组已锁定，请先解除版本锁。");
-    lookup(item, target, None, job)
+    lookup(item, target, None, channel, job)
 }
 
 /// 两种批量操作共用分组查询。服务明确限流时停止，网络不支持 POST 时沿用逐个查询。
@@ -191,6 +192,7 @@ fn identify_group(chunk: &[Item], job: &Job) -> Result<Option<Value>> {
 pub fn check_many(
     items: &[Item],
     target: &Target,
+    channel: Channel,
     job: &Job,
     mut report: impl FnMut(&Item, Result<bool>),
 ) -> Result<()> {
@@ -205,7 +207,7 @@ pub fn check_many(
                 job.progress(&item.name, done, items.len());
                 continue;
             }
-            let result = lookup(item, target, group.as_ref(), job);
+            let result = lookup(item, target, group.as_ref(), channel, job);
             if let Err(error) = &result
                 && limited(error)
             {
@@ -226,7 +228,13 @@ fn limited(error: &anyhow::Error) -> bool {
         .is_some_and(|e| e.status == 429)
 }
 
-fn lookup(item: &Item, target: &Target, group: Option<&Value>, job: &Job) -> Result<Available> {
+fn lookup(
+    item: &Item,
+    target: &Target,
+    group: Option<&Value>,
+    channel: Channel,
+    job: &Job,
+) -> Result<Available> {
     ensure!(
         supported_loader(&target.loader),
         "请先为实例安装模组加载器。"
@@ -294,7 +302,14 @@ fn lookup(item: &Item, target: &Target, group: Option<&Value>, job: &Job) -> Res
     let mut newer = Vec::new();
     for row in releases {
         job.check()?;
-        if row.id == current {
+        // 平台返回的渠道编码统一为 1 正式、2 Beta、3 Alpha，未知渠道不作稳定版处理。
+        let allowed = match channel {
+            Channel::Installed => true,
+            Channel::Release => row.data["releaseType"] == 1,
+            Channel::Beta => matches!(row.data["releaseType"].as_u64(), Some(1..=2)),
+            Channel::Alpha => matches!(row.data["releaseType"].as_u64(), Some(1..=3)),
+        };
+        if !allowed || row.id == current {
             continue;
         }
         let Ok(published) = timestamp(&row.data["fileDate"]) else {
@@ -359,6 +374,7 @@ fn collect_updates<'a>(
     target: &Target,
     job: &Job,
     summary: &mut Summary,
+    channel: Channel,
 ) -> Result<Vec<Pending<'a>>> {
     let mut pending = Vec::new();
     let mut pins_in_use = HashSet::new();
@@ -383,7 +399,7 @@ fn collect_updates<'a>(
                 summary.skipped += 1;
                 continue;
             }
-            let result = lookup(item, target, group.as_ref(), job);
+            let result = lookup(item, target, group.as_ref(), channel, job);
             job.check()?;
             let available = match result {
                 Ok(available) => available,
@@ -413,7 +429,7 @@ fn collect_updates<'a>(
             }
             // lookup 已按真实发布时间倒序排列。仅保留当前渠道允许的首项，其他发布立即释放。
             let chosen = releases.into_iter().find(|row| {
-                automatic(current.channel, &row.data)
+                (channel != Channel::Installed || automatic(current.channel, &row.data))
                     && (project.source != Source::Modrinth || row.data["status"] == "listed")
             });
             if let Some(release) = chosen {
@@ -556,7 +572,7 @@ pub fn update_all(
     let initial = super::install::verify_target(root, target)?;
     let mut summary = Summary::default();
     let result = (|| -> Result<()> {
-        let pending = collect_updates(items, target, job, &mut summary)?;
+        let pending = collect_updates(items, target, job, &mut summary, options.preferences.channel)?;
         // 找到待更新项后只做一次整实例备份，失败时尚未替换任何文件。
         if !pending.is_empty() { before_write()?; }
         let edges = dependencies(&pending);

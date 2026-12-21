@@ -125,6 +125,8 @@ impl Replacement<'_> {
 /// 当前批次只新增缺失内容，已存在而被复用的条目也要在用户补齐其他文件之后重新确认。
 #[derive(Default)]
 struct Resources {
+    // 用事务中明确记录的写入意图决定是否发布，不能由暂存文件是否仍存在决定。
+    publish_record: bool,
     pending: Vec<(String, u64, String)>,
     reused: Vec<(String, u64, String)>,
     absent: Vec<String>,
@@ -595,7 +597,14 @@ impl Installer<'_> {
                     resources.absent.push(format!("mods/{old}.disabled"));
                 }
             }
-            record[&id] = json!({"file":file.name, "fileId":file.id, "sha1":file.sha1});
+            // 关闭跟踪后不登记新模组。已登记的条目仍需维护，避免旧摘要在更新后指向错误文件。
+            let track = kind != Kind::Mod
+                || self.options.preferences.track_metadata
+                || previous.get(&id).is_some()
+                || replacing.is_some_and(|update| update.item.source.is_some());
+            if track {
+                record[&id] = json!({"file":file.name, "fileId":file.id, "sha1":file.sha1});
+            }
             let destination = existing_game.join(&relative);
             if let Some(update) = replacing {
                 // 更新与同名复用要严格区分，目标位置已有其他文件时即使内容一致也不能接管。
@@ -603,7 +612,7 @@ impl Installer<'_> {
                     update.old == relative || !files::exists(&destination, false)?,
                     "更新目标 {relative} 已存在，未覆盖其他模组。"
                 );
-                if !update.item.enabled {
+                if track && !update.item.enabled {
                     record[&id]["disabled"] = json!(true);
                 }
                 resources
@@ -653,14 +662,25 @@ impl Installer<'_> {
             self.job
                 .progress("写入已校验的资源", index + 1, pending.len());
         }
-        io::write_json(&self.stage.join("curseforge.json"), &record)?;
+        // 纯模组安装且未登记任何来源时不生成空清单；资源包与光影包的记录独立保留。
+        if self.options.preferences.track_metadata || &record != previous {
+            io::write_json(&self.stage.join("curseforge.json"), &record)?;
+            resources.publish_record = true;
+        }
         Ok(resources)
     }
 
     /// 将 Modrinth 的选定发布与依赖一起放进临时目录，原实例只参与查重和校验。
     fn modrinth(&self, game: &Path, row: &Value, previous: &Value) -> Result<Resources> {
-        let entries =
-            modrinth_mod::resolve(self.root, row, &self.plan.profile, game, previous, self.job)?;
+        let entries = modrinth_mod::resolve(
+            self.root,
+            row,
+            &self.plan.profile,
+            game,
+            previous,
+            self.options.preferences.dependencies,
+            self.job,
+        )?;
         let mut record = previous.clone();
         let mut resources = Resources {
             absent: entries.absent,
@@ -723,12 +743,14 @@ impl Installer<'_> {
                     update.next
                 );
                 // 只更新选中项目的记录，其他项目和用户禁用状态原样保留。
-                record[&item.project] = json!({
-                    "file":name, "versionId":item.version, "hash":file.hash,
-                    "size":file.size, "incompatible":item.incompatible,
-                });
-                if !update.item.enabled {
-                    record[&item.project]["disabled"] = json!(true);
+                if self.options.preferences.track_metadata || update.item.source.is_some() {
+                    record[&item.project] = json!({
+                        "file":name, "versionId":item.version, "hash":file.hash,
+                        "size":file.size, "incompatible":item.incompatible,
+                    });
+                    if !update.item.enabled {
+                        record[&item.project]["disabled"] = json!(true);
+                    }
                 }
                 resources
                     .pending
@@ -800,6 +822,10 @@ impl Installer<'_> {
                     .push((file.path.clone(), file.size, file.hash.clone()));
                 pending.push(item);
             }
+            // 下载、依赖复用、同名冲突检查不受元数据开关影响，只跳过新的平台记录。
+            if !self.options.preferences.track_metadata && old.is_none() {
+                continue;
+            }
             // 记录实际生效的文件名和版本。声明的冲突供以后从相反的安装顺序核对。
             record[&item.project] = json!({
                 "file":selected.unwrap_or(name), "versionId":item.version, "hash":file.hash,
@@ -825,7 +851,10 @@ impl Installer<'_> {
             "下载并写入模组及依赖",
             self.job,
         )?;
-        io::write_json(&self.stage.join("modrinth.json"), &record)?;
+        if self.options.preferences.track_metadata || &record != previous {
+            io::write_json(&self.stage.join("modrinth.json"), &record)?;
+            resources.publish_record = true;
+        }
         Ok(resources)
     }
 
@@ -894,6 +923,7 @@ impl Installer<'_> {
         let mut record = previous.clone();
         record[&relative] = json!({"projectId":plan.project,"versionId":plan.release,"size":file.size,"hash":file.hash});
         io::write_json(&self.stage.join(MODRINTH_MEDIA), &record)?;
+        resources.publish_record = true;
         Ok(resources)
     }
 
@@ -921,6 +951,8 @@ impl Installer<'_> {
             None => json!({}),
         };
         ensure!(previous.is_object(), "实例的资源安装记录无效。");
+        // 手动替换的 JAR 可能留有同名项目旧记录，关闭跟踪时也要避免保留已失效的标识。
+        let mut stale_record = false;
         if let Some(update) = &self.replacement {
             // 仅在本轮内存副本中去掉将被替换的旧发布，旧版独有的冲突不能套在新版上。
             // 若从外部 JAR 识别到的项目还绑定着其他实际文件，则没有替换其他文件的授权。
@@ -929,6 +961,7 @@ impl Installer<'_> {
                 .context("实例安装记录无效。")?
                 .remove(&self.plan.project);
             if let Some(old) = previous_item {
+                stale_record = update.item.source.is_none();
                 let name = super::text(&old["file"]);
                 ensure!(
                     curse::safe_name(name, Kind::Mod),
@@ -951,7 +984,7 @@ impl Installer<'_> {
                 );
             }
         }
-        let resources = if self.plan.source == Some(Source::Modrinth)
+        let mut resources = if self.plan.source == Some(Source::Modrinth)
             && matches!(self.plan.kind, Kind::Resource | Kind::Shader)
         {
             self.media(&existing, row, &previous)?
@@ -964,10 +997,16 @@ impl Installer<'_> {
                 self.plan.kind,
                 row,
                 &previous,
+                self.options.preferences.dependencies,
                 self.job,
             )?;
             self.resources(&existing, entries, &previous)?
         };
+        // 主项目没有新记录且该项目旧记录已失效时，只移除旧键，保留其他项目和平台记录。
+        if stale_record && !resources.publish_record {
+            io::write_json(&self.stage.join(record_name), &previous)?;
+            resources.publish_record = true;
+        }
         let add_loader = target.loader.is_empty() && self.plan.kind == Kind::Mod;
         let staged_index = self.stage.join("mmc-pack.json");
         let runtime = if add_loader {
@@ -1080,7 +1119,10 @@ impl Installer<'_> {
                 record(&lock, self.job)? == original,
                 "安装记录在提交期间已改变。"
             );
-            changes.publish(self.stage.join(record_name), lock, backup)?;
+            // 关闭跟踪时若没有需要维护的旧记录，不触碰实例中的来源文件。
+            if resources.publish_record {
+                changes.publish(self.stage.join(record_name), lock, backup)?;
+            }
             if add_loader {
                 // 启用加载器是最后一次可能失败的操作。原子替换失败时旧 MMC 索引仍然有效。
                 let destination = target.path.join("mmc-pack.json");
@@ -1146,7 +1188,7 @@ pub(super) fn record(path: &Path, job: &Job) -> Result<Option<Vec<u8>>> {
 
 pub(super) fn verify_target(root: &Path, target: &Target) -> Result<Value> {
     ensure!(
-        target.path.parent() == Some(root.join("instances").as_path())
+        crate::library::folders::parent(root, &target.path).is_ok()
             && target
                 .path
                 .file_name()
@@ -1455,7 +1497,7 @@ pub(crate) fn update(
         "更新文件不属于原项目，或仍是当前版本。"
     );
     // 所有下载、依赖解析、手动补齐与回退共用现有单模组安装器，不在更新时重建 MMC 索引。
-    let parent = files::directory(root, "instances")?;
+    let parent = crate::library::folders::parent(root, &target.path)?;
     let staging = Builder::new().prefix(".ko-update-").tempdir_in(parent)?;
     let stage = files::directory(staging.path(), "instance")?;
     let game = files::directory(&stage, ".minecraft")?;
@@ -1489,7 +1531,11 @@ pub(super) fn run(
     let plan = &preview.plan;
     // 确认后固定发布名称，后续始终用它写入显示名和分配目录。
     let title = preview.install_title()?;
-    let parent = files::directory(root, "instances")?;
+    let parent = match (&plan.payload, upgrade) {
+        (Payload::Single { target, .. }, _) => crate::library::folders::parent(root, &target.path)?.to_owned(),
+        (_, Some(destination)) => destination.parent().context("无法定位升级目录。")?.to_owned(),
+        _ => crate::library::folders::ensure_instances(root)?,
+    };
     // 在实例库同一卷创建暂存目录，尚未提交的部分只在该目录内，失败或取消由 TempDir 自动回收。
     let staging = Builder::new().prefix(".ko-pack-").tempdir_in(&parent)?;
     let stage = files::directory(staging.path(), "instance")?;

@@ -1,8 +1,8 @@
-//! 每个实例窗口都有自己的功能侧栏、列表、筛选条件和后台任务，切换主界面实例不会改变操作目标。
+//! 实例设置页独立管理功能侧栏、列表、筛选条件和后台任务，切换主界面实例不会改变操作目标。
 use super::{Command, Dialog, Page, components, logs, media, mod_import, notes, saves, widgets};
 use crate::locale::tr;
 use crate::{
-    app::{Browser, Launcher, LogView, ModList},
+    app::{Browser, Launcher, LogView, ModCatalog, ModList},
     design::{ACCENT_FILL, BG, Tone, btn, centered, liquid, rect},
     library::Instance,
     packs::{Kind, Source},
@@ -15,6 +15,8 @@ pub(super) struct Tools {
     import: mod_import::Import,
     pub components: components::Components,
     pub mods: Option<ModList>,
+    // 模组下载只接管 Mod 栏目的正文，主窗口的模组管理页与当前选择保持原样。
+    pub mod_catalog: Option<(Source, ModCatalog)>,
     live: Option<LogView>,
     history: logs::Archive,
     pub notes: Option<notes::Notes>,
@@ -32,6 +34,7 @@ impl Tools {
             import: Default::default(),
             components: Default::default(),
             mods: None,
+            mod_catalog: None,
             live: None,
             history: Default::default(),
             notes: None,
@@ -49,6 +52,10 @@ impl Tools {
 impl Tools {
     pub(super) fn enter(&mut self, next: Page) {
         self.catalog = None;
+        // 离开 Mod 栏目释放未完成的目录查询，已提交的安装任务仍由主窗口负责。
+        if next != Page::Mods {
+            self.mod_catalog = None;
+        }
         // 重返目录时发现游戏刚写入的日志，沿用上次的文件选择和搜索词。
         if next == Page::Logs {
             self.history.invalidate();
@@ -56,22 +63,15 @@ impl Tools {
     }
 }
 
-/// 依据正文标题栏的实际可用宽度折叠来源文字，避免挤占左侧标题或关闭按钮。
+/// 依据正文标题栏的实际可用宽度折叠来源文字，避免挤占左侧标题或目录按钮。
 pub(super) fn media_width(top: Rect) -> f32 {
     if top.width() < 650. { 138. } else { 348. }
 }
 
-/// 资源包和光影包在当前窗口内切换来源，两个在线目录都沿用当前实例作为安装目标。
-fn media_sources(
-    ui: &Ui,
-    top: Rect,
-    app: &mut Launcher,
-    item: &Instance,
-    kind: Kind,
-    tools: &mut Tools,
-) {
+/// 三类内容共享来源栏，返回已安装列表和切换平台均由当前栏目处理。
+fn sources(ui: &Ui, top: Rect, selected: Option<Source>) -> Option<Source> {
     let width = media_width(top);
-    let track = rect(top.right() - 92. - width, top.center().y - 19., width, 38.);
+    let track = rect(top.right() - 58. - width, top.center().y - 19., width, 38.);
     ui.painter().rect_filled(track, 19, BG);
     let slot = |i: usize| {
         let w = (track.width() - 6.) / 3.;
@@ -92,7 +92,6 @@ fn media_sources(
             tr("从 CurseForge 直接下载并安装"),
         ),
     ];
-    let selected = tools.catalog.as_ref().map(|b| b.source());
     if let Some(i) = tabs.iter().position(|(s, ..)| *s == selected) {
         liquid::selection(ui, ui.id().with("media-sources"), slot(i), ACCENT_FILL);
     }
@@ -109,20 +108,11 @@ fn media_sources(
         .clicked()
             && !active
         {
-            // 进入在线目录时停止加载本地图片，清单和筛选词继续保留。
-            if selected.is_none() {
-                tools.media.leave(if kind == Kind::Resource {
-                    Page::Resources
-                } else {
-                    Page::Shaders
-                });
-            }
-            // 只在打开来源时发起查询。资源包和光影包按游戏版本过滤，无需先装模组加载器。
-            tools.catalog =
-                source.map(|src| Box::new(Browser::media(ui.ctx(), &app.lib, src, item, kind)));
             ui.ctx().request_repaint();
+            return source;
         }
     }
+    selected
 }
 
 /// 本地文件管理与在线目录共用游戏目标，切换回已安装页即可继续管理本地内容。
@@ -131,7 +121,6 @@ pub(super) fn header_action(
     top: Rect,
     app: &mut Launcher,
     dialog: &mut Dialog,
-    next: &mut Option<(Instance, Command)>,
 ) {
     let kind = match dialog.page {
         Page::Mods => Kind::Mod,
@@ -142,18 +131,46 @@ pub(super) fn header_action(
     let Some(item) = app.lib.instance(&dialog.scope).cloned() else {
         return;
     };
-    let tools = dialog.tools.as_deref_mut().expect("实例窗口持有目录状态");
+    let tools = dialog.tools.as_deref_mut().expect("实例设置持有目录状态");
     if kind != Kind::Mod {
-        media_sources(ui, top, app, &item, kind, tools);
+        let selected = tools.catalog.as_ref().map(|b| b.source());
+        let source = sources(ui, top, selected);
+        if source != selected {
+            // 进入在线目录时停止加载本地图片，清单和筛选词继续保留。
+            if selected.is_none() {
+                tools.media.leave(dialog.page);
+            }
+            tools.catalog = source.map(|src| {
+                Box::new(Browser::media(ui.ctx(), &app.lib, src, &item, kind))
+            });
+        }
+        return;
+    }
+    if let Some((current, catalog)) = &mut tools.mod_catalog {
+        // 在线模式下，来源栏替换导入与下载按钮。版本信息使用标题与来源栏之间的可用空间。
+        let Some(source) = sources(ui, top, Some(*current)) else {
+            tools.mod_catalog = None;
+            return;
+        };
+        if source != *current {
+            *current = source;
+            catalog.select(ui.ctx(), &app.lib, &item, source);
+        }
+        let left = top.left() + 92.;
+        let end = top.right() - 70. - media_width(top);
+        let details = rect(left, top.center().y - 19., end - left, 38.);
+        if catalog.details(ui, details, app, &item, Some(source)) {
+            catalog.change_loader(app, &item, source);
+        }
         return;
     }
     let busy = app.instance_busy(&item);
-    let area = rect(top.right() - 202., top.center().y - 17., 116., 34.);
+    let area = rect(top.right() - 168., top.center().y - 17., 116., 34.);
     {
         let icon = centered(area.left_center() - vec2(24., 0.), 34.);
-        match tools.import.show(ui, icon, &item, busy) {
+        match tools.import.show(ui, icon, &item, &app.lib.root, busy) {
             Ok(true) => {
-                // 侧栏与独立的模组管理页可能同时打开，同一批导入只发布一次，两处都更新。
+                // 从模组管理页进入设置时，导入成功后也刷新原来的列表。
                 if let Some(list) = &mut tools.mods {
                     list.after_change(ui.ctx(), &app.lib.root, &item);
                 }
@@ -168,7 +185,7 @@ pub(super) fn header_action(
             }
         }
     }
-    if !busy
+    if !busy && !tools.import.pending()
         && btn(
             ui,
             area,
@@ -179,8 +196,12 @@ pub(super) fn header_action(
         )
         .clicked()
     {
-        *next = Some((item, Command::DownloadMods));
-        dialog.closed = true;
+        // 沿用下载入口原有的 Modrinth 来源，原版实例先在此处选择加载器。
+        let source = Source::Modrinth;
+        let mut catalog = ModCatalog::new(&item, true);
+        catalog.select(ui.ctx(), &app.lib, &item, source);
+        tools.mod_catalog = Some((source, catalog));
+        ui.ctx().request_repaint();
     }
 }
 
@@ -202,8 +223,10 @@ pub(super) fn show(
     let mut pane = widgets::pane(ui, area, ("instance-content", page));
     let ui = &mut pane;
     let tools = dialog.tools.as_deref_mut().context("当前窗口没有实例。")?;
-    // 资源包和光影包各用自己的内容区。来源为空表示已安装列表，切换目录时保留顶部来源栏。
-    if matches!(page, Page::Resources | Page::Shaders) {
+    // 各类内容只对更换来源的正文做过渡，切换目录时保持标题与侧栏位置。
+    if page == Page::Mods {
+        liquid::page(ui, "mod-source", tools.mod_catalog.as_ref().map(|(source, _)| *source));
+    } else if matches!(page, Page::Resources | Page::Shaders) {
         let source = tools.catalog.as_ref().map(|catalog| catalog.source());
         liquid::page(ui, "media-source", source);
     }
@@ -213,6 +236,8 @@ pub(super) fn show(
             app.console_body(ui, view, true);
         }
         Page::Version => {
+            // 用户可以直接从既有实例进入版本管理，不依赖先打开添加实例页。
+            crate::game::catalog::warm(&app.lib.root, ui.ctx());
             if let Some(action) = tools.components.show(
                 ui,
                 area,
@@ -224,6 +249,10 @@ pub(super) fn show(
             )? {
                 *next = Some((item, Command::Version(action)));
             }
+        }
+        Page::Mods if tools.mod_catalog.is_some() => {
+            let (source, catalog) = tools.mod_catalog.as_mut().expect("模组来源已选中");
+            catalog.show(app, ui, area, &item, *source);
         }
         Page::Mods => {
             // 复用完整的已安装模组列表与确认流程，避免出现两份更新策略。

@@ -39,8 +39,13 @@ fn available(mods: &Path, names: &HashSet<String>) -> Result<()> {
 }
 
 impl Batch {
-    fn select(item: &Instance, job: &Job) -> Result<Option<Self>> {
-        let Some(paths) = rfd::FileDialog::new()
+    fn select(item: &Instance, start: &Path, job: &Job) -> Result<Option<Self>> {
+        // 指定的快速访问目录只改变选择器起点，导入目标始终是打开时的实例。
+        let mut picker = rfd::FileDialog::new();
+        if start.is_dir() {
+            picker = picker.set_directory(start);
+        }
+        let Some(paths) = picker
             .set_title("导入本地模组")
             .add_filter("Java 模组", &["jar"])
             .pick_files()
@@ -154,12 +159,18 @@ impl Batch {
 }
 
 impl Import {
+    /// 本地选择和发布在同一栏目完成，等待期间不能用在线目录替换导入控件。
+    pub(super) fn pending(&self) -> bool {
+        self.task.is_some()
+    }
+
     /// 只在提交成功时请求外层列表刷新。窗口关闭时丢弃后台任务和未发布的临时副本。
     pub(super) fn show(
         &mut self,
         ui: &Ui,
         area: Rect,
         item: &Instance,
+        root: &Path,
         busy: bool,
     ) -> Result<bool> {
         if let Some(result) = Task::take(&mut self.task)
@@ -191,8 +202,12 @@ impl Import {
                 .on_hover_text("实例空闲后可导入本地模组");
         } else if btn(ui, area, "add", "", "导入本地 JAR，可多选", Tone::Tab).clicked() {
             let item = item.clone();
+            let mut start = crate::library::folders::active(root).mods;
+            if start.as_os_str().is_empty() {
+                start = root.join("mods");
+            }
             self.task = Some(Task::start(ui.ctx(), "选择本地模组", move |job| {
-                Batch::select(&item, job)
+                Batch::select(&item, &start, job)
             }));
         }
         Ok(false)

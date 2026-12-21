@@ -66,7 +66,7 @@ impl Sample {
             )
             .await;
             // 镜像的分发节点可能短暂失联。仅对临时故障重问同一镜像入口，计时包含失败请求。
-            if mirror && result.as_ref().is_err_and(download::retry_mirror_sample) {
+            if mirror && crate::library::network::retries() > 0 && result.as_ref().is_err_and(download::retry_mirror_sample) {
                 job.check()?;
                 bytes.clear();
                 download::mojang(

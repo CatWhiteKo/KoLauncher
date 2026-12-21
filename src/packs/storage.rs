@@ -57,8 +57,11 @@ pub(crate) fn scan(root: &Path, java: &Path, job: &Job) -> Result<Report> {
     if files::local_root(&cache).is_ok() {
         report.folder = identify_directory(&cache).ok().map(|v| v.1);
     }
-    for (category, name) in [
-        (0, "instances"),
+    // 统计登记的主库及附加库，回收权限仍只属于 pack-cache。
+    let libraries = crate::library::folders::roots(root)
+        .into_iter()
+        .map(|path| (0, path));
+    let shared = [
         (1, "java"),
         (2, "assets"),
         (2, "libraries"),
@@ -70,12 +73,19 @@ pub(crate) fn scan(root: &Path, java: &Path, job: &Job) -> Result<Report> {
         (4, "logs"),
         (5, "snapshots"),
         (6, "mod-history"),
-    ] {
-        let base = if category == 1 {
-            java.to_owned()
-        } else {
-            root.join(name)
-        };
+    ]
+    .into_iter()
+    .map(|(category, name)| {
+        (
+            category,
+            if category == 1 {
+                java.to_owned()
+            } else {
+                root.join(name)
+            },
+        )
+    });
+    for (category, base) in libraries.chain(shared) {
         if fs::symlink_metadata(&base).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
         {
             continue;

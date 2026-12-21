@@ -1031,10 +1031,7 @@ pub(super) fn preview(
     }
     let target = target.context("请先选择接收文件的实例。")?;
     ensure!(
-        target
-            .path
-            .parent()
-            .is_some_and(|parent| parent == root.join("instances")),
+        crate::library::folders::parent(root, &target.path).is_ok(),
         "所选实例不属于当前实例库。"
     );
     let mut profile = Profile {
@@ -1235,6 +1232,7 @@ pub(super) fn single(
     kind: Kind,
     row: &Value,
     previous: &Value,
+    dependencies: bool,
     job: &Job,
 ) -> Result<Selection> {
     let mut selection = Selection::default();
@@ -1261,7 +1259,8 @@ pub(super) fn single(
                     5 => {
                         conflicts.insert(id);
                     }
-                    3 if seen.insert(id) => {
+                    // 不自动下载前置时仍保留冲突判定和文件来源检查。
+                    3 if dependencies && seen.insert(id) => {
                         ensure!(seen.len() <= 128, "模组必需依赖超过 128 个项目。");
                         // 在首次出现必需依赖时才扫描。普通主文件及更新仍走原有的目标和替换许可检查。
                         let mods = match local {

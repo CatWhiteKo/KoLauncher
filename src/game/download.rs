@@ -267,6 +267,13 @@ async fn observed_transfer(
     part: Option<&mut Part>,
     exact: bool,
 ) -> Result<u64> {
+    // 同时安装多个实例时，所有游戏文件、模组附件及分段仍共同遵守下载并发数。
+    // 排队耗时不参与网络测速，连接释放后由作用域自动归还名额。
+    let _slot = if let (Some(_), Some(job)) = (kind, job) {
+        Some(crate::packs::game_slot(job).await?)
+    } else {
+        None
+    };
     let mut attempt = Attempt {
         source,
         kind,
@@ -851,7 +858,7 @@ fn read_part(mut part: Part, limit: u64, hash: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// 加载器元数据和官方安装器有单独的严格大小上限。仅临时网络故障重试一次，第二次使用 HTTP/1.1。
+/// 加载器元数据和官方安装器有单独的严格大小上限。仅重试临时网络故障，重试时使用 HTTP/1.1。
 pub(super) async fn loader(client: &Client, address: &str, limit: u64) -> Result<Vec<u8>> {
     loader_file(client, address, limit, None, None).await
 }
@@ -919,7 +926,9 @@ pub(super) async fn loader_file(
     } else {
         None
     };
-    for source in [Source::Loader, Source::LoaderRetry] {
+    let retries = crate::library::network::retries();
+    for attempt in 0..=retries {
+        let source = if attempt == 0 { Source::Loader } else { Source::LoaderRetry };
         let other = trusted.and_then(|(job, hash, exact)| {
             (exact
                 && job.mirror()
@@ -950,7 +959,7 @@ pub(super) async fn loader_file(
         .await
         {
             Ok(_) => break,
-            Err(error) if source == Source::Loader && transient(&error) => {
+            Err(error) if attempt < retries && transient(&error) => {
                 // 新连接从头接收，不能把上一份未完成的正文叠加到重试进度。
                 bytes.clear();
                 if let Some(file) = progress {

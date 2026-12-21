@@ -233,7 +233,7 @@ pub(super) fn preview(
     validate(project, release)?;
     let target = target.context("请选择要安装模组的实例。")?;
     ensure!(
-        target.path.parent() == Some(root.join("instances").as_path())
+        crate::library::folders::parent(root, &target.path).is_ok()
             && target.mc == release.mc
             && supported_loader(loader)
             && loader == release.loader
@@ -571,6 +571,7 @@ pub(super) fn resolve(
     profile: &Profile,
     game: &Path,
     previous: &Value,
+    dependencies: bool,
     job: &Job,
 ) -> Result<Selection> {
     let root = Arc::new(Mod::parse(row, &profile.mc, &profile.loader)?);
@@ -586,7 +587,8 @@ pub(super) fn resolve(
         let mut required = HashMap::from([(root.project.clone(), root.clone())]);
         let mut index = 0;
         let mut count = 0;
-        while index < selection.items.len() {
+        // 关闭自动前置后只处理明确选择的主项目，仍检查主文件与已安装模组的冲突。
+        while dependencies && index < selection.items.len() {
             let current = selection.items[index].clone();
             index += 1;
             count += current.required.len() + current.incompatible.len();

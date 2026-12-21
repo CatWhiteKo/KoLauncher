@@ -83,7 +83,7 @@ pub(super) fn before_change(
     let protected = !risks.is_empty();
     if ask(hooks, job, &item, mc, risks, vec![], true, false)? == Choice::Copy {
         let id = duplicate(root, &item, job)?;
-        return Instance::load(root.join("instances").join(id));
+        return Instance::load(crate::library::folders::resolve(root, &id)?);
     }
     // 需要降级保护时只生成一份完整快照，无须再执行相同的自动备份。
     if protected || backup {
@@ -107,6 +107,7 @@ pub(super) fn before_play(
     item: &Instance,
     jvm: &[String],
     hooks: &Hooks,
+    detect_conflicts: bool,
     job: &Job,
 ) -> Result<(Choice, diagnose::Inventory)> {
     job.progress("检查运行环境和存档", 0, 0);
@@ -145,8 +146,9 @@ pub(super) fn before_play(
     let inventory = if !game.try_exists()? {
         diagnose::Inventory::from_items(&[])
     } else {
-        job.progress("检查模组依赖与冲突", 0, 0);
-        match packs::managed::scan(root, &item.target(), job) {
+        // 关闭声明冲突提醒不影响依赖、版本锁或启动参数校验。
+        job.progress(if detect_conflicts { "检查模组依赖与冲突" } else { "检查模组依赖" }, 0, 0);
+        match packs::managed::rescan(root, &item.target(), &[], detect_conflicts, job) {
             Ok(items) => {
                 if item.loader.is_empty() && items.iter().any(|m| m.enabled) {
                     issues.push(

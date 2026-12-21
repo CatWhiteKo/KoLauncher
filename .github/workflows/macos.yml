@@ -29,9 +29,9 @@ jobs:
           KO_CLIENT_ID: ${{ vars.KO_CLIENT_ID }}
           KO_UPDATE_PUBLIC_KEY: ${{ vars.KO_UPDATE_PUBLIC_KEY }}
         run: bash packaging/macos.sh
-      - name: 保留可下载的应用包
+      - name: 保留可下载的应用包和磁盘映像
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: KoLauncher-macOS
-          path: dist/KoLauncher-*-macOS-*.zip
+          path: dist/KoLauncher-*-macOS-*
           if-no-files-found: error

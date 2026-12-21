@@ -10,9 +10,10 @@ enum Results {
     Versions(packs::Page<packs::Release>),
 }
 
-// 版本请求和项目核验共用同一轮生命周期。取消、切换或刷新时一起释放两个接收端。
+// 版本请求、展示快照和项目核验共用同一轮生命周期。取消、切换或刷新时一起释放接收端。
 struct Request {
     task: Option<Task<Results>>,
+    snapshot: Receiver<Results>,
     confirmed: Option<Receiver<packs::Project>>,
 }
 
@@ -34,7 +35,21 @@ impl Request {
             (None, None)
         };
         let root = root.to_owned();
+        let (sender, snapshot) = mpsc::channel();
+        let wake = ctx.clone();
         let task = Task::start(ctx, "获取目录", move |job| {
+            // 在原请求线程先取一份本地展示页，避免首页预热和界面线程等待磁盘。
+            // 收到快照即可浏览，真正的项目授权、附件和下载仍由后续在线请求确认。
+            job.check()?;
+            let cached = match &project {
+                Some(item) => packs::display_versions(&root, &query, item).map(Results::Versions),
+                None => packs::home_page(&root, &query, job).map(Results::Projects),
+            };
+            job.check()?;
+            if let Some(page) = cached {
+                ensure!(sender.send(page).is_ok(), "目录已关闭。");
+                wake.request_repaint();
+            }
             let Some(item) = project else {
                 return Ok(Results::Projects(packs::search(&root, &query, job)?));
             };
@@ -58,6 +73,7 @@ impl Request {
         });
         Self {
             task: Some(task),
+            snapshot,
             confirmed,
         }
     }
@@ -212,9 +228,15 @@ impl Browser {
     }
 
     // 实例页从固定目标开始，独立于添加实例页的项目、搜索词与加载器选项。
-    pub(super) fn for_instance(source: Source, item: &Instance, loader: &str) -> Self {
+    pub(super) fn for_instance(
+        source: Source,
+        item: &Instance,
+        loader: &str,
+        embedded: bool,
+    ) -> Self {
         let mut browser = Self::new(source);
         browser.target.clone_from(&item.id);
+        browser.embedded = embedded;
         browser.query.kind = Kind::Mod;
         browser.query.sort = Kind::Mod.initial_sort(source);
         browser.query.loader = loader.to_owned();
@@ -260,7 +282,9 @@ impl Browser {
         if (!self.updating && self.pending.take().is_some()) || self.delayed.is_some() {
             self.delayed = Some(Instant::now());
         }
-        self.icons.pause(self.projects.is_some());
+        // 推荐页的缩略图已有磁盘缓存。离开时释放像素，返回时只恢复可见行。
+        // FTB 未使用磁盘缩略图缓存，保留当前页以避免额外网络请求。
+        self.icons.pause(self.query.source == Source::Ftb && self.projects.is_some());
         self.composition = None;
         self.reader.leave();
         // 取消浮层内尚未结束的候选搜索，生效的条件保留在 query 中。
@@ -338,28 +362,17 @@ impl Browser {
                 ctx.request_repaint();
                 return;
             }
-            // 版本快照仅用于显示，必须等项目和在线版本核验完毕才可操作。
-            if let Some(page) = packs::display_versions(&query, item) {
-                self.versions = Some(page);
-                ctx.request_repaint();
-            }
             if let Some((_, request)) = warm {
                 self.pending = Some(request);
                 self.poll(ctx, lib);
                 return;
             }
         } else {
-            // 内存中的最新结果直接展示。没有热页时，先同步展示默认推荐页，再交给后台联网核对。
+            // 内存中的最新结果直接展示。未命中时交给后台按页读取快照并联网核对。
             if let Some(page) = packs::cached_search(&query) {
                 self.receive(ctx, lib, Ok(Results::Projects(page)));
                 ctx.request_repaint();
                 return;
-            }
-            if let Some(page) = packs::home_page(&query, ctx) {
-                self.icons.retain_page(&page.items);
-                self.projects = Some(page);
-                self.updating = true;
-                ctx.request_repaint();
             }
             // 用户在预取完成前翻页时沿用同一任务，不重复发起网络请求。
             if let Some((next, request)) = ahead
@@ -428,7 +441,7 @@ impl Browser {
         next.mc = next.mc.trim().to_owned();
         if next.offset >= total
             || packs::cached_search(&next).is_some()
-            || packs::home_page(&next, ctx).is_some()
+            || packs::has_home_page(&next)
         {
             return;
         }
@@ -500,6 +513,18 @@ impl Browser {
         } else if let Some(request) = &mut self.pending {
             // 先读取终态再取中间通知。即使版本命中缓存且同帧返回，也先应用官方项目身份。
             let result = Task::take(&mut request.task);
+            // 快照只进入展示层，绝不触发预取或进入已核验的版本缓存。
+            // 先应用快照再处理同帧到达的在线结果，离线时保留可浏览内容。
+            if let Ok(snapshot) = request.snapshot.try_recv() {
+                match snapshot {
+                    Results::Projects(page) => {
+                        self.icons.retain_page(&page.items);
+                        self.projects = Some(page);
+                        self.updating = true;
+                    }
+                    Results::Versions(page) => self.versions = Some(page),
+                }
+            }
             if let Some(item) = request.confirmed.as_ref().and_then(|rx| rx.try_recv().ok()) {
                 request.confirmed = None;
                 self.confirmed.insert(item.id.clone(), item.clone());
@@ -848,7 +873,7 @@ impl Browser {
                     refresh = true;
                 }
             }
-        } else if self.embedded {
+        } else if self.embedded && self.query.kind != Kind::Mod {
             // 来源和实例已由标题栏标明。搜索、兼容版本和排序共占一行，右边留出操作区。
             let kind = if self.query.kind == Kind::Resource {
                 tr("资源包")

@@ -2,12 +2,14 @@
 mod curseforge;
 mod partial;
 mod segments;
+pub(crate) use segments::game_slot;
 pub(super) use curseforge::{authorized, curse_api, file_source, official_api};
 
 use super::{Artifact, Origin, Project, Source, files};
 use crate::{
-    io::{MAX_DOWNLOAD_PARALLELISM, async_client},
+    io::MAX_DOWNLOAD_PARALLELISM,
     job::{FileAction, Job},
+    library::network::{Network, retries},
     mmc::Digest,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -20,7 +22,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        Arc, LazyLock, Mutex, OnceLock,
+        Arc, LazyLock, Mutex,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
@@ -44,36 +46,38 @@ const VIDEO_COVER_HOST: &str = "i.ytimg.com";
 // 后台任务通常只存活到本次翻页、解码或下载结束。所有任务共用长期存活的网络运行时，
 // 这样切换页面不会销毁连接池，上一页的 TLS 连接还可继续承载同站点的 HTTP/2 请求。
 // 创建客户端时不附加凭据。目录密钥仍只加到单独的官方请求，不会随连接转发。
-static NETWORK: LazyLock<Result<(Runtime, Client)>> = LazyLock::new(|| {
-    let runtime = Builder::new_multi_thread()
+static NETWORK: LazyLock<Result<Runtime>> = LazyLock::new(|| {
+    Ok(Builder::new_multi_thread()
         .worker_threads(2)
         .thread_name("ko-pack-io")
         .enable_all()
-        .build()?;
-    let client = {
-        let _guard = runtime.enter();
-        async_client()?
-    };
-    Ok((runtime, client))
+        .build()?)
 });
 
-/// 大附件各占一条传输连接，连接空闲后允许下一个文件复用。大量小文件仍共享 HTTP/2 连接池。
-fn file_client(size: u64) -> Result<Client> {
-    static LARGE: OnceLock<Result<Client>> = OnceLock::new();
-    if size >= files::MIB {
-        return LARGE
-            .get_or_init(crate::io::large_file_client)
-            .as_ref()
-            .cloned()
-            .map_err(|error| anyhow::anyhow!("无法初始化大文件下载连接，{error:#}"));
+// 已在传输中的连接保持有效，新请求使用与当前代理及超时设置匹配的连接池。
+type Pool = Mutex<Option<(Network, Client)>>;
+fn pooled(pool: &Pool, large: bool) -> Result<Client> {
+    let mut slot = pool.lock().expect("网络连接池锁异常");
+    let current = Network::current();
+    if let Some((settings, client)) = &*slot
+        && settings == &current
+    {
+        return Ok(client.clone());
     }
-    static POOLS: [OnceLock<Result<Client>>; 4] = [const { OnceLock::new() }; 4];
+    let client = crate::io::configured_client(&current, large)?;
+    *slot = Some((current, client.clone()));
+    Ok(client)
+}
+
+fn file_client(size: u64) -> Result<Client> {
+    static LARGE: Pool = Mutex::new(None);
+    if size >= files::MIB {
+        return pooled(&LARGE, true);
+    }
+    static POOLS: [Pool; 4] = [const { Mutex::new(None) }; 4];
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     let pool = &POOLS[NEXT.fetch_add(1, Ordering::Relaxed) % POOLS.len()];
-    pool.get_or_init(async_client)
-        .as_ref()
-        .cloned()
-        .map_err(|error| anyhow::anyhow!("无法初始化文件下载连接，{error:#}"))
+    pooled(pool, false)
 }
 
 /// 同步工作线程仅等待自己的请求。套接字始终由公共运行时驱动，图片解码、哈希与磁盘写入
@@ -87,12 +91,14 @@ pub(super) fn run<T, F: Future<Output = Result<T>>>(
         tokio::runtime::Handle::try_current().is_err(),
         "整合包网络请求不能嵌套执行。"
     );
-    let (runtime, client) = NETWORK
+    static CATALOG: Pool = Mutex::new(None);
+    let runtime = NETWORK
         .as_ref()
         .map_err(|e| anyhow::anyhow!("初始化整合包网络失败。{e:#}"))?;
     runtime.block_on(async {
+        let client = pooled(&CATALOG, false)?;
         tokio::select! {
-            value = request(client.clone()) => value,
+            value = request(client) => value,
             error = async {
                 loop {
                     tokio::time::sleep(Duration::from_millis(60)).await;
@@ -412,16 +418,18 @@ async fn get(client: Client, source: Source, purpose: Purpose, mut url: Url) -> 
         let request = client.get(url.clone());
         let request = match purpose {
             // 版本历史和正文可由客户端自动协商 gzip，接收时仍逐块核对解压后的大小。
-            Purpose::Catalog { seconds } => request.timeout(Duration::from_secs(seconds)),
+            Purpose::Catalog { seconds } => request.timeout(crate::library::network::bounded(
+                Duration::from_secs(seconds),
+            )),
             // 需要校验长度和摘要的文件必须以原始字节传输。大文件只受连接和连续读超时限制。
             Purpose::File(offset) => partial::request(request, offset),
             // 视频缩略图很小，站点不可达时尽快使用本地预览样式，播放入口始终可用。
             Purpose::Illustration if url.host_str() == Some(VIDEO_COVER_HOST) => request
                 .header(header::ACCEPT_ENCODING, "identity")
-                .timeout(Duration::from_secs(5)),
+                .timeout(crate::library::network::bounded(Duration::from_secs(5))),
             Purpose::Icon | Purpose::Illustration => request
                 .header(header::ACCEPT_ENCODING, "identity")
-                .timeout(Duration::from_secs(20)),
+                .timeout(crate::library::network::bounded(Duration::from_secs(20))),
         };
         let response = request.send().await.map_err(Failure::from)?;
         if !response.status().is_redirection() {
@@ -570,14 +578,16 @@ fn read_catalog_with_policy<T>(
             bytes(response, METADATA_LIMIT, job).await
         })
     };
-    // 暂时故障只重试一次，限流、禁止访问或内容无效时均不切换到第二个地址。
-    let data = match fetch(url.clone(), alternate.is_some()) {
-        Err(error) if !fallback && !indexed && transient(&error) => {
-            wait(job, Duration::from_millis(600))?;
-            fetch(alternate.unwrap_or_else(|| url.clone()), false)?
+    // 只重试临时故障。限流、拒绝访问或内容无效时均不切换到第二个地址。
+    let mut data = fetch(url.clone(), alternate.is_some());
+    for _ in 0..retries() {
+        if fallback || indexed || !data.as_ref().is_err_and(transient) {
+            break;
         }
-        result => result?,
-    };
+        wait(job, Duration::from_millis(600))?;
+        data = fetch(alternate.clone().unwrap_or_else(|| url.clone()), false);
+    }
+    let data = data?;
     let parsed = parse(&data)?;
     job.check()?;
     // Arc<[u8]> 从 Vec 转换时会复制字节。先排除不可缓存的响应，避免大清单解析期间再复制一份。
@@ -592,7 +602,7 @@ fn read_catalog_with_policy<T>(
     Ok(parsed)
 }
 
-/// 图片请求遇到短暂网络故障只重试一次。格式不符、权限拒绝和超限不应触发重复下载。
+/// 图片请求只重试短暂网络故障。格式不符、权限拒绝和超限不应触发重复下载。
 fn media(source: Source, purpose: Purpose, url: Url, limit: usize, job: &Job) -> Result<Vec<u8>> {
     let fetch = || {
         run(job, |client| async {
@@ -606,13 +616,15 @@ fn media(source: Source, purpose: Purpose, url: Url, limit: usize, job: &Job) ->
             bytes(response, limit, job).await
         })
     };
-    match fetch() {
-        Err(error) if url.host_str() != Some(VIDEO_COVER_HOST) && transient(&error) => {
-            wait(job, Duration::from_millis(450))?;
-            fetch()
+    let mut data = fetch();
+    for _ in 0..retries() {
+        if url.host_str() == Some(VIDEO_COVER_HOST) || !data.as_ref().is_err_and(transient) {
+            break;
         }
-        result => result,
+        wait(job, Duration::from_millis(450))?;
+        data = fetch();
     }
+    data
 }
 
 pub(super) fn icon(project: &Project, job: &Job) -> Result<Vec<u8>> {
@@ -660,7 +672,9 @@ pub(super) fn post(url: Url, payload: &Value, timeout: u64, job: &Job) -> Result
             .header(header::ACCEPT_ENCODING, "identity")
             .header(header::CACHE_CONTROL, "no-store")
             .header(header::ACCEPT, "application/json")
-            .timeout(Duration::from_secs(timeout))
+            .timeout(crate::library::network::bounded(Duration::from_secs(
+                timeout,
+            )))
             .json(payload)
             .send()
             .await
@@ -687,7 +701,7 @@ pub(super) async fn translation_events(
         .post("https://index-translate.bilibili.com/v1/chat/completions")
         .header(header::ACCEPT, "text/event-stream")
         .header(header::CACHE_CONTROL, "no-store")
-        .timeout(Duration::from_secs(120))
+        .timeout(crate::library::network::bounded(Duration::from_secs(120)))
         .json(payload)
         .send()
         .await
@@ -1018,6 +1032,8 @@ static DOWNLOADS: Mutex<Downloads> = Mutex::new(Downloads {
     extra: 0,
 });
 static AVAILABLE: std::sync::Condvar = std::sync::Condvar::new();
+// 同步附件队列使用条件变量，异步游戏文件使用通知，避免阻塞游戏任务的运行时线程。
+static GAME_AVAILABLE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 pub(super) struct DownloadSlot(Arc<Path>);
 
@@ -1028,6 +1044,7 @@ impl Drop for DownloadSlot {
         let mut state = DOWNLOADS.lock().expect("下载队列锁异常");
         state.active.retain(|entry| !Arc::ptr_eq(entry, &self.0));
         state.waiting.retain(|entry| !Arc::ptr_eq(entry, &self.0));
+        GAME_AVAILABLE.notify_one();
         if !state.waiting.is_empty() {
             AVAILABLE.notify_all();
         }
@@ -1137,8 +1154,7 @@ fn fetch_file(source: Source, file: &Artifact, destination: &Path, job: &Job) ->
         "整合包文件没有有效下载源。"
     );
     let mut last = None;
-    let mut retry = Vec::new();
-    // 每个地址独立验证。优先使用作者给出的下一镜像，仅对暂时失败的原始地址重试一次。
+    // 每个地址独立验证。优先使用作者给出的下一镜像，仅重试暂时失败的原始地址。
     let fetch = |url: &Url, split: bool| {
         run(job, |_| async move {
             // 每个镜像从零报告本次传输，沿用 save 的分块节流和最终校验时机。
@@ -1158,34 +1174,33 @@ fn fetch_file(source: Source, file: &Artifact, destination: &Path, job: &Job) ->
             Ok(())
         })
     };
-    for url in urls {
-        match fetch(url, true) {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                job.check()?;
-                let Some(failure) = error.downcast_ref::<Failure>() else {
-                    return Err(error);
-                };
-                if failure.temporary {
-                    retry.push((Instant::now() + Duration::from_millis(600), url));
-                } else if failure.status == 429
-                    && let Some(seconds) = failure.after
-                {
-                    // 只按来源明确给出的等待时间重试。先试清单的其他镜像，避免把等待叠加到换源耗时上。
-                    retry.push((Instant::now() + Duration::from_secs(seconds), url));
-                }
-                last = Some(error);
-            }
+    let mut retry: Vec<_> = urls.iter().map(|url| (Instant::now(), url)).collect();
+    for attempt in 0..=retries() {
+        if retry.is_empty() {
+            break;
         }
-    }
-    retry.sort_by_key(|(ready, _)| *ready);
-    for (ready, url) in retry {
-        wait(job, ready.saturating_duration_since(Instant::now()))?;
-        // 若额外连接发生故障，重试时只保留原始请求，不重复尝试同一组分段。
-        match fetch(url, false) {
-            Ok(()) => return Ok(()),
-            Err(error) if error.downcast_ref::<Failure>().is_some() => last = Some(error),
-            Err(error) => return Err(error),
+        // 后续重试仅保留原始请求，不重复建立失败的分段连接。
+        retry.sort_by_key(|(ready, _)| *ready);
+        for (ready, url) in std::mem::take(&mut retry) {
+            wait(job, ready.saturating_duration_since(Instant::now()))?;
+            match fetch(url, attempt == 0) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    job.check()?;
+                    let Some(failure) = error.downcast_ref::<Failure>() else {
+                        return Err(error);
+                    };
+                    if failure.temporary {
+                        retry.push((Instant::now() + Duration::from_millis(600), url));
+                    } else if failure.status == 429
+                        && let Some(seconds) = failure.after
+                    {
+                        // 只按来源明确给出的等待时间重试。先试清单的其他镜像，避免把等待叠加到换源耗时上。
+                        retry.push((Instant::now() + Duration::from_secs(seconds), url));
+                    }
+                    last = Some(error);
+                }
+            }
         }
     }
     Err(last.context("没有可用的整合包镜像。")?)

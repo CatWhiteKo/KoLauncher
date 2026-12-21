@@ -126,6 +126,8 @@ pub(super) struct Sidebar {
     pub(super) reveal: bool,
     // 框架的双击只比较时间，另外核对上次点击的行，避免跨控件连点误启动。
     pub(super) last_click: Option<(Id, f64)>,
+    // 落位只保留实例标识和松手时的几何信息，不复制实例、图标或封面。
+    pub(super) landing: Option<Landing>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -149,8 +151,96 @@ enum Action {
     Remove,
 }
 
+/// 菜单栏、右键菜单和工具栏的更多菜单共用同一组动作及禁用规则。
+#[derive(Clone, Copy, PartialEq)]
+enum ShelfMenu {
+    All,
+    More,
+    Instance,
+    Manage,
+    Files,
+}
+
+// 排序使用含上下留白的整行高度。预览、滚动和落点均以同一个行距计算。
+const INSTANCE_STEP: f32 = 60.;
+
 // 独立拖放类型避免与文件导入或安装队列互相接收。
-struct Drag(String);
+struct Drag {
+    uuid: String,
+    // 记录按下时的抓取点，越过拖动阈值后也保持鼠标在卡片内的原始位置。
+    offset: Vec2,
+    size: Vec2,
+}
+
+impl Drag {
+    /// 拖动和松手共用窗口边缘限制，避免在边缘放手时预览跳回未裁剪的位置。
+    fn card(&self, bounds: Rect, pointer: Pos2) -> Rect {
+        let size = self.size.min(bounds.size());
+        let origin = (pointer - self.offset).clamp(bounds.min, bounds.max - size);
+        Rect::from_min_size(origin, size)
+    }
+}
+
+pub(super) struct Landing {
+    uuid: String,
+    from: Rect,
+    start: f64,
+}
+
+impl Landing {
+    /// 用绝对时间计算位置，帧率较低时也能按时抵达，后半段逐渐减速。
+    fn progress(&self, now: f64) -> f32 {
+        let t = ((now - self.start) / 0.18).clamp(0., 1.) as f32;
+        1. - (1. - t).powi(3)
+    }
+}
+
+/// 用固定的列表坐标判断落点，绝不依据正在移动的行反推位置。
+/// 邻居的绘制和松手提交共用同一份结果，拖动过程中不写入实例库。
+#[derive(Clone, Copy)]
+struct Reorder {
+    source: usize,
+    gap: usize,
+    anchor: usize,
+    after: bool,
+}
+
+impl Reorder {
+    fn new(source: usize, center: f32, items: &[&Instance], lib: &Library) -> Self {
+        // 以卡片中心越过原行边界为换位时机。列表尾部空白也能放到末尾。
+        let position = center / INSTANCE_STEP;
+        let anchor = (position.floor() as usize).min(items.len() - 1);
+        let here = lib.placement(items[source]);
+        let there = lib.placement(items[anchor]);
+        let cross_group = here.pinned != there.pinned || here.group != there.group;
+        // 跨组时保留目标行上下半区的区别，允许直接插入新分组之首或之尾。
+        let after = if cross_group {
+            position >= anchor as f32 + 0.5
+        } else {
+            anchor > source
+        };
+        let gap = anchor + usize::from(after) - usize::from(anchor > source);
+        Self {
+            source,
+            gap,
+            anchor,
+            after,
+        }
+    }
+
+    fn slot(self, n: usize) -> usize {
+        // 从列表中抽出源卡，只有它与目标空位之间的邻居需要让出一格。
+        if n == self.source {
+            self.gap
+        } else if self.source < n && n <= self.gap {
+            n - 1
+        } else if self.gap <= n && n < self.source {
+            n + 1
+        } else {
+            n
+        }
+    }
+}
 
 impl Launcher {
     // 键盘动作只属于最前面的界面，避免弹窗回车触发后台启动。
@@ -247,12 +337,17 @@ impl Launcher {
                 self.switch(Page::Mods(None))
             }
             Action::Mods => self.open_mods(item),
-            Action::Settings => self.open_settings(&item.id),
+            Action::Settings => self.open_settings(&item.id, None),
             Action::Folder => self.folder(&item.game_dir()),
             Action::Logs => self.open_console(&item.id),
             Action::Rename => {
                 self.switch(Page::Library);
-                self.rename = Some((item.clone(), item.name.clone(), true));
+                self.rename = Some(dialogs::Rename {
+                    item: item.clone(),
+                    name: item.name.clone(),
+                    focus: true,
+                    folder: self.lib.behavior().rename != library::preferences::RenameMode::Display,
+                });
             }
             Action::Repair => self.download(GameRequest::Repair(item.clone())),
             Action::History => self.open_history(item),
@@ -268,7 +363,7 @@ impl Launcher {
     }
 
     // 常用动作排在上半部，回收实例放在单独的危险操作区，仍需原有二次确认。
-    fn instance_menu(&self, ui: &mut Ui, item: &Instance, full: bool) -> Option<Action> {
+    fn instance_menu(&self, ui: &mut Ui, item: &Instance, menu: ShelfMenu) -> Option<Action> {
         ui.set_width(218.);
         ui.spacing_mut().item_spacing.y = 2.;
         let mut result = None;
@@ -297,24 +392,36 @@ impl Launcher {
             (Action::Export, "upload", tr("导出整合包")),
             (Action::Remove, "trash", tr("删除实例")),
         ] {
-            if !full
-                && !matches!(
+            // 同一动作只出现一次；“更多”排除工具栏已经直接提供的入口。
+            let group = match op {
+                Action::Launch
+                | Action::Settings
+                | Action::Rename
+                | Action::Pin
+                | Action::Group
+                | Action::Bind
+                | Action::Desktop
+                | Action::Remove => ShelfMenu::Instance,
+                Action::Mods | Action::Check | Action::Repair | Action::History => {
+                    ShelfMenu::Manage
+                }
+                _ => ShelfMenu::Files,
+            };
+            if menu == ShelfMenu::More {
+                if matches!(
                     op,
-                    Action::Rename
-                        | Action::Repair
-                        | Action::History
-                        | Action::Export
-                        | Action::Remove
-                        | Action::Pin
-                        | Action::Group
-                        | Action::Desktop
-                        | Action::Bind
-                        | Action::Check
-                )
-            {
+                    Action::Launch
+                        | Action::Mods
+                        | Action::Settings
+                        | Action::Logs
+                        | Action::Folder
+                ) {
+                    continue;
+                }
+            } else if menu != ShelfMenu::All && menu != group {
                 continue;
             }
-            if op == Action::Remove || (full && op == Action::Rename) {
+            if op == Action::Remove || (menu == ShelfMenu::All && op == Action::Rename) {
                 ui.separator();
             }
             // 用停止替换运行实例的启动项，仍保留下方独立的日志入口。
@@ -405,7 +512,11 @@ impl Launcher {
         // 动画边界独立于目标排版，收起时图标立刻可用，展开时按边界逐步露出完整名称。
         let wide = rect(area.left(), area.top() + 52., width, area.height() - 52.);
         let visible = liquid::rail(ui, "library-rail", wide, compact);
-        let side = if compact { wide.with_max_x(wide.left() + 60.) } else { wide };
+        let side = if compact {
+            wide.with_max_x(wide.left() + 60.)
+        } else {
+            wide
+        };
         ui.painter().rect_filled(visible, 0, SURFACE);
         ui.painter().vline(
             visible.right() - 0.5,
@@ -416,6 +527,155 @@ impl Launcher {
         pane.shrink_clip_rect(side.intersect(visible));
         self.instance_index(&mut pane, side, compact);
         (area.with_min_x(side.right()), visible.right())
+    }
+
+    /// 列表和拖动预览共用图标、分组、版本及长名称截断规则，返回值表示是否需要完整名称提示。
+    fn paint_instance_row(
+        &self,
+        ui: &Ui,
+        row: Rect,
+        item: &Instance,
+        compact: bool,
+        selected: bool,
+        active: bool,
+    ) -> bool {
+        let placement = self.lib.placement(item);
+        let icon = centered(
+            if compact {
+                row.center() - vec2(0., 6.)
+            } else {
+                row.left_center() + vec2(26., 0.)
+            },
+            if compact { 23. } else { 31. },
+        );
+        // 用户放在图标库中的实例 PNG 优先，同一个纹理也用于跟随鼠标的拖动预览。
+        if let Some(texture) = super::cover::instance_icon(ui, &self.lib, item) {
+            Image::new((texture.id(), texture.size_vec2()))
+                .fit_to_exact_size(icon.size())
+                .corner_radius(5)
+                .paint_at(ui, icon);
+        } else {
+            glyph(
+                ui,
+                match item.loader.as_str() {
+                    "forge" => "loader-forge",
+                    "liteloader" => "mods",
+                    "neoforge" => "loader-neoforge",
+                    "quilt" => "loader-quilt",
+                    "fabric" => "loader-fabric",
+                    _ => "release",
+                },
+                icon,
+                TEXT,
+            );
+        }
+        if placement.pinned {
+            let spot = centered(icon.right_top(), 14.);
+            ui.painter().circle_filled(spot.center(), 8., SURFACE);
+            glyph(ui, "pushpin", spot, MINT);
+        }
+        if compact {
+            // 同加载器仍可按版本区分，完整名称与版本在悬停时显示。
+            line(
+                ui,
+                rect(row.left(), row.bottom() - 19., row.width(), 17.),
+                &item.version,
+                12.,
+                false,
+                if selected { MINT } else { MUTED },
+                Align::Center,
+            );
+            true
+        } else {
+            let left = row.left() + 51.;
+            let width = row.right() - left - 24.;
+            let measured = line(
+                ui,
+                rect(left, row.top() + 7., width, 21.),
+                item.label(),
+                14.,
+                selected,
+                if selected { MINT } else { TEXT },
+                Align::Min,
+            );
+            let label = if item.extra_lite.is_some() {
+                "Forge + LiteLoader"
+            } else {
+                loader_title(&item.loader)
+            };
+            let details = if item.label().contains(&item.version) {
+                label.to_owned()
+            } else {
+                format!("{}  ·  {}", item.version, label)
+            };
+            let details = if placement.group.is_empty() || self.sidebar.group.is_some() {
+                details
+            } else {
+                format!("{}  ·  {}", placement.group, details)
+            };
+            line(
+                ui,
+                rect(left, row.top() + 28., width, 20.),
+                &details,
+                12.,
+                false,
+                MUTED,
+                Align::Min,
+            );
+            if active {
+                ui.painter()
+                    .circle_filled(row.right_center() - vec2(14., 0.), 3.5, MINT);
+            } else if selected {
+                glyph(
+                    ui,
+                    "forward",
+                    centered(row.right_center() - vec2(14., 0.), 14.),
+                    MINT,
+                );
+            }
+            measured >= width - 5.
+        }
+    }
+
+    /// 拖动与落位共用同一张卡片，松手后沿两个轴靠近空位，同时恢复列表的颜色和透明度。
+    fn drag_preview(&self, ui: &mut Ui, item: &Instance, card: Rect, progress: f32) {
+        // 使用不可交互的提示层，解除滚动区的裁剪，跨过侧栏边界时也能显示完整预览。
+        let layer = LayerId::new(Order::Tooltip, ui.id().with("instance-drag-preview"));
+        let mut preview = ui.new_child(UiBuilder::new().layer_id(layer).max_rect(card));
+        preview.set_clip_rect(ui.ctx().content_rect());
+        // 仅淡化跟随鼠标的整张卡片，图标、文字和背景一起透出下方实例。
+        // 列表中的目标空位独立绘制，不受预览透明度影响。
+        preview.multiply_opacity(0.60 + 0.40 * progress);
+        let selected = item.id == self.current;
+        let destination = if selected {
+            SELECTED
+        } else {
+            Color32::TRANSPARENT
+        };
+
+        // 阴影也会覆盖卡片内部，减弱它以免叠加后遮暗目标行。
+        let shadow = epaint::Shadow {
+            offset: [0, 3],
+            blur: 12,
+            spread: 0,
+            color: Color32::from_black_alpha(42).gamma_multiply(1. - progress),
+        };
+        preview.painter().add(shadow.as_shape(card, 9));
+        preview.painter().rect(
+            card,
+            9,
+            liquid::mix(PANEL, destination, progress),
+            Stroke::new(1_f32, OUTLINE.gamma_multiply(1. - progress)),
+            StrokeKind::Inside,
+        );
+        self.paint_instance_row(
+            &preview,
+            card,
+            item,
+            false,
+            selected && progress > 0.45,
+            self.in_use(&item.id),
+        );
     }
 
     fn instance_index(&mut self, ui: &mut Ui, side: Rect, compact: bool) {
@@ -689,150 +949,152 @@ impl Launcher {
         let mut scroll = ScrollArea::vertical().auto_shrink([false, false]);
         if std::mem::take(&mut self.sidebar.reveal) {
             let target = chosen.map(|(n, _)| n).or(index).unwrap_or(0);
-            scroll = scroll
-                .vertical_scroll_offset((target as f32 * 60. + 30. - list.height() * 0.5).max(0.));
+            scroll = scroll.vertical_scroll_offset(
+                ((target as f32 + 0.5) * INSTANCE_STEP - list.height() * 0.5).max(0.),
+            );
         }
         let mut last_click = None;
         let mut dropped = None;
-        scroll.show_rows(&mut nested, 60., items.len(), |ui, range| {
-            for n in range {
+        let drag = !compact && needle.is_empty() && self.lib.shelf_sort() == 0;
+        // 窗口缩放、筛选或下一次按下时终止前一次落位，防止旧浮层遮挡新的交互。
+        let now = ui.input(|i| i.time);
+        let animate = drag && ui.style().animation_time > 0.;
+        if !animate
+            || ui.input(|i| i.pointer.any_pressed())
+            || self
+                .sidebar
+                .landing
+                .as_ref()
+                .is_some_and(|v| v.progress(now) >= 1.)
+        {
+            self.sidebar.landing = None;
+        }
+        // 动画状态在本帧绘制结束后归还，绘制单行时仍可只读访问整个启动器。
+        let mut landing_state = self.sidebar.landing.take();
+        let mut landing_card = None;
+        scroll.show_viewport(&mut nested, |ui, viewport| {
+            // 滚动高度只取决于实例数量。动画期间保留上下各一行，避免滑入视野的卡片被提前裁掉。
+            ui.set_height(items.len() as f32 * INSTANCE_STEP);
+            let first = (viewport.top() / INSTANCE_STEP).floor() as usize;
+            let end = (viewport.bottom() / INSTANCE_STEP).ceil() as usize + 1;
+            let area = ui.max_rect();
+            let row_at = |slot: f32| {
+                rect(
+                    area.left(),
+                    area.top() + slot * INSTANCE_STEP,
+                    area.width(),
+                    INSTANCE_STEP,
+                )
+                .shrink2(vec2(1., 2.))
+            };
+            let id = ui.id();
+            let row_id = |item: &Instance| id.with(("instance", &item.uuid));
+
+            // 在画第一行前识别本帧刚开始的拖动，向上和向下让位同时响应。
+            // 读取按下时实际显示的行矩形，上一段动画尚未结束时也能从正确的抓取点开始。
+            if drag
+                && let Some(started) = ui.ctx().drag_started_id()
+                && let Some(item) = items.iter().find(|item| row_id(item) == started)
+                && let Some(r) = ui.ctx().read_response(started)
+                && r.drag_started_by(PointerButton::Primary)
+                && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+            {
+                r.dnd_set_drag_payload(Drag {
+                    uuid: item.uuid.clone(),
+                    offset: origin - r.rect.min,
+                    size: r.rect.size(),
+                });
+            }
+
+            let released = ui.input(|i| i.pointer.primary_released());
+            let plan = if drag
+                && let Some(payload) = DragAndDrop::payload::<Drag>(ui.ctx())
+                && let Some(source) = items.iter().position(|item| item.uuid == payload.uuid)
+                && let Some(pointer) = ui.ctx().pointer_interact_pos()
+            {
+                // 指针移出列表时空位回到原处，仍只显示一张跟随鼠标的卡片。
+                let center = if ui.rect_contains_pointer(list) {
+                    pointer.y - payload.offset.y + payload.size.y * 0.5 - area.top()
+                } else {
+                    (source as f32 + 0.5) * INSTANCE_STEP
+                };
+                let plan = Reorder::new(source, center, &items, &self.lib);
+                if released {
+                    // 排序当帧提交，后续仅做视觉过渡。横向拖动后落回原位也能平滑归位。
+                    if animate && ui.rect_contains_pointer(list) {
+                        landing_state = Some(Landing {
+                            uuid: payload.uuid.clone(),
+                            from: payload.card(ui.ctx().content_rect(), pointer),
+                            start: now,
+                        });
+                    }
+                    // 松在原位、按 Esc 或拖出列表都不会改变顺序。
+                    if plan.anchor != source {
+                        dropped =
+                            Some((payload.uuid.clone(), items[plan.anchor].clone(), plan.after));
+                    }
+                    ui.ctx().request_repaint();
+                } else {
+                    // 在内容下方标出整格空位，移动中的邻居与半透明预览都不会被插入线穿过。
+                    ui.painter().rect(
+                        row_at(plan.gap as f32),
+                        9,
+                        MINT.gamma_multiply(0.055),
+                        Stroke::new(1_f32, MINT.gamma_multiply(0.38)),
+                        StrokeKind::Inside,
+                    );
+                }
+                Some(plan)
+            } else {
+                None
+            };
+            for n in first.saturating_sub(1)..end.min(items.len()) {
                 let item = items[n];
-                let (_, slot) = ui.allocate_space(vec2(ui.available_width(), 60.));
-                let row = slot.shrink2(vec2(1., 2.));
+                let target = plan.map_or(n, |p| p.slot(n));
+                let source = plan.is_some_and(|p| p.source == n);
+                // 位移绑定实例 UUID，选中底色、图标、名称和命中矩形始终一起移动。
+                let slot = if source {
+                    target as f32
+                } else if drag {
+                    liquid::reorder_row(ui.ctx(), row_id(item), n, target)
+                } else {
+                    n as f32
+                };
+                let row = row_at(slot);
                 let placement = self.lib.placement(item);
-                let drag = !compact && needle.is_empty() && self.lib.shelf_sort() == 0;
                 let r = ui
                     .interact(
                         row,
-                        ui.id().with(("instance", &item.uuid)),
+                        row_id(item),
                         if drag {
                             Sense::click_and_drag()
                         } else {
                             Sense::click()
                         },
                     )
-                    .on_hover_cursor(if drag {
-                        CursorIcon::Grab
-                    } else {
-                        CursorIcon::PointingHand
-                    });
+                    // 悬停时统一提示可点击，只有真正拖动排序时才切换为抓取光标。
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                // 松手当帧用预计算的空位，下一帧按 UUID 跟随重排后的真实行，避免原地闪出第二张卡片。
+                if let Some(landing) = &landing_state
+                    && landing.uuid == item.uuid
+                {
+                    let progress = landing.progress(now);
+                    let card = Rect::from_min_max(
+                        landing.from.min.lerp(row.min, progress),
+                        landing.from.max.lerp(row.max, progress),
+                    );
+                    landing_card = Some((item, card, progress));
+                    continue;
+                }
+                // 拖动中的原卡只保留拖动事件，画面交给跟随鼠标的预览。
+                if source && !released {
+                    continue;
+                }
                 let selected = index == Some(n);
                 let active = self.in_use(&item.id);
                 // 展开和图标模式共用实例标识，切换时选中底色从当前位置继续变化。
                 liquid::rail_item(ui, &r, row, selected);
-                let icon = centered(
-                    if compact {
-                        row.center() - vec2(0., 6.)
-                    } else {
-                        row.left_center() + vec2(26., 0.)
-                    },
-                    if compact { 23. } else { 31. },
-                );
-                // 只在手动顺序、无筛选时接受落点，保证上下插入线和最终顺序一致。
-                if drag {
-                    if r.drag_started() {
-                        r.dnd_set_drag_payload(Drag(item.uuid.clone()));
-                    }
-                    if r.dragged() {
-                        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
-                    }
-                    if let Some(source) = r.dnd_hover_payload::<Drag>()
-                        && source.0 != item.uuid
-                    {
-                        let after = ui.input(|i| {
-                            i.pointer
-                                .interact_pos()
-                                .is_some_and(|p| p.y > row.center().y)
-                        });
-                        ui.painter().hline(
-                            row.x_range(),
-                            if after { row.bottom() } else { row.top() },
-                            Stroke::new(2_f32, MINT),
-                        );
-                        if r.dnd_release_payload::<Drag>().is_some() {
-                            dropped = Some((source.0.clone(), item.clone(), after));
-                        }
-                    }
-                }
-                glyph(
-                    ui,
-                    match item.loader.as_str() {
-                        "forge" => "loader-forge",
-                        "liteloader" => "mods",
-                        "neoforge" => "loader-neoforge",
-                        "quilt" => "loader-quilt",
-                        "fabric" => "loader-fabric",
-                        _ => "release",
-                    },
-                    icon,
-                    TEXT,
-                );
-                if placement.pinned {
-                    let spot = centered(icon.right_top(), 14.);
-                    ui.painter().circle_filled(spot.center(), 8., SURFACE);
-                    glyph(ui, "pushpin", spot, MINT);
-                }
-                let truncated = if compact {
-                    // 同加载器仍可按版本区分，完整名称与版本在悬停时显示。
-                    line(
-                        ui,
-                        rect(row.left(), row.bottom() - 19., row.width(), 17.),
-                        &item.version,
-                        12.,
-                        false,
-                        if selected { MINT } else { MUTED },
-                        Align::Center,
-                    );
-                    true
-                } else {
-                    let left = row.left() + 51.;
-                    let width = row.right() - left - 24.;
-                    let measured = line(
-                        ui,
-                        rect(left, row.top() + 7., width, 21.),
-                        item.label(),
-                        14.,
-                        selected,
-                        if selected { MINT } else { TEXT },
-                        Align::Min,
-                    );
-                    let label = if item.extra_lite.is_some() {
-                        "Forge + LiteLoader"
-                    } else {
-                        loader_title(&item.loader)
-                    };
-                    let details = if item.label().contains(&item.version) {
-                        label.to_owned()
-                    } else {
-                        format!("{}  ·  {}", item.version, label)
-                    };
-                    let details = if placement.group.is_empty() || self.sidebar.group.is_some() {
-                        details
-                    } else {
-                        format!("{}  ·  {}", placement.group, details)
-                    };
-                    line(
-                        ui,
-                        rect(left, row.top() + 28., width, 20.),
-                        &details,
-                        12.,
-                        false,
-                        MUTED,
-                        Align::Min,
-                    );
-                    if active {
-                        ui.painter()
-                            .circle_filled(row.right_center() - vec2(14., 0.), 3.5, MINT);
-                    } else if selected {
-                        glyph(
-                            ui,
-                            "forward",
-                            centered(row.right_center() - vec2(14., 0.), 14.),
-                            MINT,
-                        );
-                    }
-                    measured >= width - 5.
-                };
+                let truncated = self.paint_instance_row(ui, row, item, compact, selected, active);
                 if r.clicked() {
                     let now = ui.input(|i| i.time);
                     let same_row = self.sidebar.last_click.is_some_and(|(id, at)| {
@@ -841,15 +1103,17 @@ impl Launcher {
                                 <= ui.ctx().options(|o| o.input_options.max_double_click_delay)
                     });
                     // 只有实例库中同一行的连续两次点击可以启动，管理页不会因切换实例意外运行游戏。
-                    let launch = library && selected && same_row && r.double_clicked();
-                    last_click = if library && !launch {
+                    let double = library && selected && same_row && r.double_clicked();
+                    last_click = if library && !double {
                         Some((r.id, now))
                     } else {
                         None
                     };
                     chosen = Some((
                         n,
-                        if launch {
+                        if double && self.lib.behavior().double_click_edit {
+                            Action::Settings
+                        } else if double {
                             Action::Launch
                         } else {
                             Action::Select
@@ -857,12 +1121,23 @@ impl Launcher {
                     ));
                 }
                 r.context_menu(|ui| {
-                    if let Some(op) = self.instance_menu(ui, item, true) {
+                    if let Some(op) = self.instance_menu(ui, item, ShelfMenu::All) {
                         chosen = Some((n, op));
                     }
                 });
-                if truncated || active || !placement.group.is_empty() || placement.played.is_some()
+                // 多库中的实例可能完全同名，悬停时用实际路径区分，不展示内部目录标识。
+                let show_path = !self.lib.folders().extra.is_empty() || item.id.contains('/');
+                if truncated
+                    || active
+                    || !placement.group.is_empty()
+                    || placement.played.is_some()
+                    || show_path
                 {
+                    let path = if show_path {
+                        format!("\n{}", item.path.display())
+                    } else {
+                        String::new()
+                    };
                     let status = self.runs.get(&item.id).map_or("", |p| p.label());
                     let played = placement
                         .played
@@ -872,23 +1147,41 @@ impl Launcher {
                         })
                         .unwrap_or_default();
                     r.on_hover_text(format!(
-                        "{}  {}\n{}  {}  {}{}",
+                        "{}  {}\n{}  {}  {}{}{}",
                         item.label(),
                         placement.group,
                         item.version,
                         loader_title(&item.loader),
                         status,
-                        played
+                        played,
+                        path
                     ));
                 }
             }
         });
+        self.sidebar.landing = landing_state;
+        // 从拖放载荷找回实例，原行滚出可见范围时仍能跟随。松开或按 Esc 后立即移除预览。
+        if drag
+            && let Some(source) = DragAndDrop::payload::<Drag>(ui.ctx())
+            && ui.input(|i| i.pointer.primary_down())
+            && let Some(pointer) = ui.ctx().pointer_interact_pos()
+            && let Some(item) = items.iter().find(|item| item.uuid == source.uuid)
+        {
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+            self.drag_preview(ui, item, source.card(ui.ctx().content_rect(), pointer), 0.);
+        } else if let Some((item, card, progress)) = landing_card {
+            // 归位时恢复正常光标，不再读取鼠标位置；仅在动画未结束时请求下一帧。
+            self.drag_preview(ui, item, card, progress);
+            ui.ctx().request_repaint();
+        }
         if ui.input(|i| i.pointer.any_click()) {
             self.sidebar.last_click = last_click;
         }
         if let Some((from, to, after)) = dropped {
             let result = self.lib.reorder(&from, &to, after);
-            self.report(result);
+            if self.report(result).is_none() {
+                self.sidebar.landing = None;
+            }
         } else if let Some((n, op)) = chosen {
             let item = items[n].clone();
             self.perform(&item, op);
@@ -949,49 +1242,73 @@ impl Launcher {
         );
         self.instance_cover(ui, cover, &item);
         let tools = rect(cover.left(), cover.bottom(), cover.width(), controls);
-        // 模组和实例设置保持在第一层，日志、目录与低频操作不挤占启动按钮。
-        let gap = 8.;
-        let width = (tools.width() - 36. - gap * 4.) / 4.;
-        let h = if tight { 34. } else { 38. };
-        let y = tools.center().y - h * 0.5;
-        for (n, (op, key, title)) in [
-            (Action::Mods, "mods", tr("模组管理")),
-            (Action::Settings, "settings", tr("实例设置")),
-            (Action::Logs, "terminal", tr("实时日志")),
-            (Action::Folder, "folder", tr("游戏目录")),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let zone = rect(tools.left() + (width + gap) * n as f32, y, width, h);
-            let mut child = ui.new_child(
+        if self.lib.behavior().menu_bar {
+            // 菜单模式沿用原操作栏高度，按用途分组，键盘导航交给菜单组件。
+            let mut bar = ui.new_child(
                 UiBuilder::new()
-                    .id_salt(("instance-action", key))
-                    .max_rect(zone),
+                    .id_salt("instance-menu-bar")
+                    .max_rect(tools.shrink2(vec2(0., (tools.height() - 36.) / 2.))),
             );
-            if !self.allowed(&item, op) {
-                child.disable();
-            }
-            if btn(&child, zone, key, title, "", Tone::Plain)
-                .on_disabled_hover_text(tr("请先关闭正在运行的实例"))
-                .clicked()
+            bar.spacing_mut().interact_size.y = 32.;
+            let english = crate::locale::english();
+            egui::MenuBar::new().ui(&mut bar, |ui| {
+                for (group, zh, en) in [
+                    (ShelfMenu::Instance, "实例", "Instance"),
+                    (ShelfMenu::Manage, "管理", "Manage"),
+                    (ShelfMenu::Files, "文件", "Files"),
+                ] {
+                    ui.menu_button(if english { en } else { zh }, |ui| {
+                        if let Some(action) = self.instance_menu(ui, &item, group) {
+                            self.perform(&item, action);
+                        }
+                    });
+                }
+            });
+        } else {
+            // 模组和实例设置保持在第一层，日志、目录与低频操作不挤占启动按钮。
+            let gap = 8.;
+            let width = (tools.width() - 36. - gap * 4.) / 4.;
+            let h = if tight { 34. } else { 38. };
+            let y = tools.center().y - h * 0.5;
+            for (n, (op, key, title)) in [
+                (Action::Mods, "mods", tr("模组管理")),
+                (Action::Settings, "settings", tr("实例设置")),
+                (Action::Logs, "terminal", tr("实时日志")),
+                (Action::Folder, "folder", tr("游戏目录")),
+            ]
+            .into_iter()
+            .enumerate()
             {
-                self.perform(&item, op);
+                let zone = rect(tools.left() + (width + gap) * n as f32, y, width, h);
+                let mut child = ui.new_child(
+                    UiBuilder::new()
+                        .id_salt(("instance-action", key))
+                        .max_rect(zone),
+                );
+                if !self.allowed(&item, op) {
+                    child.disable();
+                }
+                if btn(&child, zone, key, title, "", Tone::Plain)
+                    .on_disabled_hover_text(tr("请先关闭正在运行的实例"))
+                    .clicked()
+                {
+                    self.perform(&item, op);
+                }
             }
+            let extra = btn(
+                ui,
+                rect(view.right() - 36., y, 36., h),
+                "more",
+                "",
+                tr("更多实例操作"),
+                Tone::Plain,
+            );
+            Popup::menu(&extra).show(|ui| {
+                if let Some(action) = self.instance_menu(ui, &item, ShelfMenu::More) {
+                    self.perform(&item, action);
+                }
+            });
         }
-        let extra = btn(
-            ui,
-            rect(view.right() - 36., y, 36., h),
-            "more",
-            "",
-            tr("更多实例操作"),
-            Tone::Plain,
-        );
-        Popup::menu(&extra).show(|ui| {
-            if let Some(action) = self.instance_menu(ui, &item, false) {
-                self.perform(&item, action);
-            }
-        });
         // 文件入口与运行配置共用基线，一边直接定位目录，另一边直达设置页。
         let region = rect(view.left(), tools.bottom() + 2., view.width(), bottom - 2.);
         let split = region.center().x;
@@ -1262,13 +1579,9 @@ impl Launcher {
                 MUTED,
             );
             if r.clicked() {
-                self.leave_transfer();
                 use crate::settings::Page as SettingsPage;
                 let target = [SettingsPage::Java, SettingsPage::Jvm, SettingsPage::Game][i];
-                let result = self
-                    .settings
-                    .open_page(&self.ctx, &self.lib, &item.id, target);
-                self.report(result);
+                self.open_settings(&item.id, Some(target));
             }
         }
     }
@@ -1354,11 +1667,8 @@ impl Launcher {
 mod tests {
     use super::*;
 
-    #[test]
-    fn compact_sidebar_keeps_instance_target() -> Result<()> {
+    fn sidebar_fixture(root: &Path) -> Result<Launcher> {
         // 用独立离线库走真实命中流程，避免点击测试修改本机账号、设置和实例。
-        let tmp = tempfile::tempdir()?;
-        let root = tmp.path();
         let mut lib = Library::open(root.to_owned())?;
         lib.accounts.push(Account::local("Player")?);
         for (name, version) in [("原版存档", "1.20.1"), ("模组测试", "1.21.1")] {
@@ -1370,7 +1680,118 @@ mod tests {
         lib.scan()?;
         let ctx = Context::default();
         configure(&ctx);
-        let mut app = Launcher::new(ctx.clone(), lib, None);
+        Ok(Launcher::new(ctx, lib, None))
+    }
+
+    #[test]
+    fn instance_drag_preview_follows_pointer() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut app = sidebar_fixture(tmp.path())?;
+        let ctx = app.ctx.clone();
+        let source = app.lib.instances[0].clone();
+        let neighbor = app.lib.instances[1].label().to_owned();
+        let mut positions = Vec::new();
+        let mut travel = Vec::new();
+        // 从行右侧按下，验证松手时仍保持抓取位置，随后平滑滑向空位。
+        let mut frame = |pos: Pos2, pressed: Option<bool>| {
+            let mut events = vec![Event::PointerMoved(pos)];
+            if let Some(pressed) = pressed {
+                events.push(Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            let input = RawInput {
+                screen_rect: Some(rect(0., 0., 790., 560.)),
+                events,
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| app.frame(ctx));
+            // 从真实画面读取相邻实例的标题位置，验证经过中间帧且松手后不会跳回旧位置。
+            let y = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    Shape::Text(text) if text.galley.text() == neighbor && text.pos.x < 240. => {
+                        Some(text.pos.y)
+                    }
+                    _ => None,
+                })
+                .expect("邻居行保持可见");
+            positions.push(y);
+            let titles: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    Shape::Text(text)
+                        if text.galley.text() == source.label() && text.pos.x < 240. =>
+                    {
+                        Some(text.pos)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(titles.len(), 1, "落位期间只显示一张实例卡片");
+            travel.push(titles[0]);
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                // 同时检查底色和边框的透明度，避免只淡化原地占位行。
+                Shape::Rect(r)
+                    if r.fill == PANEL.gamma_multiply(0.60)
+                        && r.stroke.color == OUTLINE.gamma_multiply(0.60)
+                        && r.rect.height() == 56.
+                        && r.rect.width() > 150. =>
+                {
+                    Some(r.rect.min)
+                }
+                _ => None,
+            })
+        };
+        let start = pos2(160., 180.);
+        assert!(frame(start, None).is_none());
+        assert!(frame(start, Some(true)).is_none());
+        let a = frame(pos2(160., 236.), None).expect("拖动时显示实例预览");
+        let end = pos2(180., 254.);
+        let b = frame(end, None).expect("移到下一行仍应显示预览");
+        assert!((a.x - 11.).abs() < 2. && (a.y - 208.).abs() < 2.);
+        assert_eq!(b - a, vec2(20., 18.));
+        assert_eq!(frame(end, Some(false)), Some(b));
+        for _ in 0..12 {
+            frame(end, None);
+        }
+        // 松手后即使鼠标不再移动，卡片也会自行减速，且重排当帧位置连续。
+        assert_eq!(travel[3], travel[4]);
+        let last = *travel.last().unwrap();
+        assert!(
+            last.x < travel[6].x && travel[6].x < travel[4].x,
+            "{travel:?}"
+        );
+        assert!((last - travel[0] - vec2(0., INSTANCE_STEP)).length() < 1.);
+        let original = positions[0];
+        let final_y = original - INSTANCE_STEP;
+        assert!(
+            positions[3] < original && positions[3] > final_y,
+            "{positions:?}"
+        );
+        assert!(
+            positions.windows(2).all(|pair| pair[1] <= pair[0]),
+            "{positions:?}"
+        );
+        assert!(
+            (positions.last().unwrap() - final_y).abs() < 1.,
+            "{positions:?}"
+        );
+        // 预览层不能拦截下方目标行的松手事件。
+        assert_eq!(app.lib.placement(&source).rank, Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn compact_sidebar_keeps_instance_target() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut app = sidebar_fixture(tmp.path())?;
+        let ctx = app.ctx.clone();
         app.select_instance("原版存档");
         app.catalog.items = vec![json!({"id":"1.21.1","type":"release"})];
         let frame = |app: &mut Launcher, click: Option<Pos2>| {
@@ -1404,8 +1825,64 @@ mod tests {
         };
         // 限定点击真实文字中心，避免测试在控件挤出屏幕或标题被意外截断时继续通过。
         frame(&mut app, None);
+        // 点击标题栏齿轮，验证全局设置复用主画布，返回后恢复首页。
+        frame(&mut app, Some(pos2(628., 26.)));
+        let global = frame(&mut app, None);
+        assert_eq!(app.settings.page_scope(), Some(""));
+        assert!(global.contains_key("全局设置") && global.contains_key("游戏偏好"));
+        assert!(!global.contains_key("模组管理"));
+        assert!(ctx.memory(|m| {
+            !m.layer_ids()
+                .any(|layer| layer.order == Order::Middle && m.areas().is_visible(&layer))
+        }));
+        frame(&mut app, Some(pos2(29., 26.)));
         let first = frame(&mut app, None);
-        frame(&mut app, Some(first["模组管理"]));
+        // 从首页进入设置后，主画布只显示设置栏目，不应留下被遮挡的实例库按钮或独立窗口。
+        frame(&mut app, Some(first["实例设置"]));
+        let settings = frame(&mut app, None);
+        assert_eq!(app.settings.page_scope(), Some("原版存档"));
+        assert!(settings.contains_key("游戏偏好") && !settings.contains_key("模组管理"));
+        assert!(ctx.memory(|m| {
+            !m.layer_ids()
+                .any(|layer| layer.order == Order::Middle && m.areas().is_visible(&layer))
+        }));
+        // 原版实例在设置内选加载器。仅验证导航，不选择加载器或提交安装。
+        frame(&mut app, Some(settings["Mod"]));
+        let local = frame(&mut app, None);
+        frame(&mut app, Some(local["下载模组"]));
+        let online = frame(&mut app, None);
+        assert!(online.contains_key("选择模组加载器") && online.contains_key("实例设置"));
+        assert_eq!(app.page, Page::Library);
+        assert!(app.mods.is_none());
+        frame(&mut app, Some(pos2(29., 26.)));
+        let installed = frame(&mut app, None);
+        assert!(installed.contains_key("下载模组"));
+        assert_eq!(app.settings.page_scope(), Some("原版存档"));
+        // 点击主标题栏返回，原选择与首页操作区应一起恢复。
+        frame(&mut app, Some(pos2(29., 26.)));
+        assert_eq!(app.settings.page_scope(), None);
+        assert_eq!(app.current, "原版存档");
+        let home = frame(&mut app, None);
+        // 运行配置应直接定位内存编辑区，按 Esc 只退出设置，不能触发实例库的其他操作。
+        frame(&mut app, Some(home["内存分配"]));
+        let memory = frame(&mut app, None);
+        assert!(memory.contains_key("内存与 JVM") && !memory.contains_key("游戏偏好"));
+        let escape = Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let input = RawInput {
+            screen_rect: Some(rect(0., 0., 790., 560.)),
+            events: vec![escape],
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| app.frame(ctx));
+        assert_eq!(app.settings.page_scope(), None);
+        let home = frame(&mut app, None);
+        frame(&mut app, Some(home["模组管理"]));
         assert_eq!(app.page, Page::Mods(None));
         let mods = frame(&mut app, None);
         let target = mods["1.21.1"];

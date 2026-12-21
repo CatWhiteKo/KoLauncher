@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 在 Ubuntu 26.04 x86_64 上构建原生 deb，使用系统的 D-Bus 和图形驱动。
+# 在 Ubuntu x86_64 上构建原生 deb，使用系统的 D-Bus 和图形驱动。
 set -euo pipefail
 build="${1:?请提供 Release 构建目录}"
 
@@ -34,6 +34,11 @@ else
 fi
 test -s "$notices"
 
+# 从最终 ELF 导入的版本符号确定最低 glibc 版本，避免在旧系统上安装后才报缺少符号。
+test -x "$stage/usr/bin/kolauncher"
+glibc=$(LC_ALL=C readelf --version-info "$stage/usr/bin/kolauncher" |
+    grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | cut -d_ -f2 | sort -Vu | tail -1)
+test -n "$glibc"
 cat > "$stage/DEBIAN/control" <<CONTROL
 Package: kolauncher
 Version: $version
@@ -41,11 +46,19 @@ Section: games
 Priority: optional
 Architecture: amd64
 Maintainer: KoLauncher
-Depends: libc6 (>= 2.34), libgcc-s1, libdbus-1-3, libxkbcommon0, libvulkan1, ca-certificates
+Depends: libc6 (>= $glibc), libgcc-s1, libdbus-1-3, libxkbcommon0, libvulkan1, ca-certificates
 Recommends: fonts-noto-cjk, xdg-utils, xdg-desktop-portal, libwayland-client0, libx11-6, libx11-xcb1, libxkbcommon-x11-0
 Description: Native Minecraft Java Edition instance manager
  Manage independent Minecraft instances, modpacks and Java runtimes.
 CONTROL
 
 # root 属主仅写入归档，不需要管理员权限。游戏与 JRE 不在安装包内。
-dpkg-deb --root-owner-group --build "$stage" "dist/KoLauncher-$version-Ubuntu-26.04-amd64.deb"
+deb="dist/KoLauncher-$version-Linux-x86_64.deb"
+dpkg-deb --root-owner-group --build "$stage" "$deb"
+
+# 确认最终归档中的架构、版本、入口、图标与许可，遗漏任意一项都不交给发布任务。
+[[ "$(dpkg-deb -f "$deb" Version)" == "$version" && "$(dpkg-deb -f "$deb" Architecture)" == amd64 ]]
+files=$(dpkg-deb --fsys-tarfile "$deb" | tar -tf -)
+for file in bin/kolauncher share/applications/kolauncher.desktop share/icons/hicolor/scalable/apps/kolauncher.svg share/doc/kolauncher/THIRD_PARTY_NOTICES.txt; do
+    grep -Fxq "./usr/$file" <<< "$files"
+done

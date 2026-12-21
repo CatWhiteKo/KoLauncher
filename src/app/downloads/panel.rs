@@ -178,6 +178,12 @@ impl Launcher {
                     } else if !self.downloads.pending() {
                         ui.colored_label(MUTED, t("没有等待中的任务", "Queue is empty"));
                     }
+                    // 每个后台任务独立显示速度、进度和暂停/取消操作，不复用前台控件编号。
+                    for (index, task) in self.downloads.running().enumerate() {
+                        ui.push_id(("parallel", index), |ui| {
+                            live(ui, task.job(), &task.title, true)
+                        });
+                    }
                     let waiting = &self.downloads.log.waiting;
                     for (i, item) in waiting.iter().enumerate() {
                         ui.push_id(("queue", i), |ui| {

@@ -6,6 +6,12 @@ use super::*;
 pub(super) struct Workspace {
     pub(super) id: String,
     pub(super) installed: installed::List,
+    catalog: ModCatalog,
+}
+
+/// 首页与设置页复用同一套加载器筛选、来源缓存和下载目录，各自持有独立的浏览位置。
+pub(crate) struct ModCatalog {
+    embedded: bool,
     mc: String,
     loader: String,
     picker: Option<loaders::Picker>,
@@ -18,10 +24,7 @@ impl Launcher {
         self.mods = Some(Workspace {
             id: item.id.clone(),
             installed: installed::List::default(),
-            mc: item.version.clone(),
-            loader: item.loader.clone(),
-            picker: None,
-            browsers: HashMap::new(),
+            catalog: ModCatalog::new(item, false),
         });
         // 从常驻侧栏切换到另一个实例时，当前页枚举值可能不变，仍须读取新目录。
         if self.page == Page::Mods(None) {
@@ -40,32 +43,15 @@ impl Launcher {
         let Some(item) = self.lib.instance(&work.id) else {
             return;
         };
-        // 切换时暂停隐藏来源的查询，搜索词、项目详情和页码独立保留。
-        for browser in work.browsers.values_mut() {
-            browser.leave();
-        }
         work.installed.leave();
-        let Some(source) = source else {
-            work.loader.clone_from(&item.loader);
-            work.picker = None;
+        if let Some(source) = source {
+            work.catalog.select(&self.ctx, &self.lib, item, source);
+        } else {
+            // 返回本地列表时重读已安装文件，保留浏览位置供再次进入同一来源。
+            work.catalog.pause();
+            work.catalog.loader.clone_from(&item.loader);
+            work.catalog.picker = None;
             work.installed.reload(&self.ctx, &self.lib.root, item);
-            return;
-        };
-        // 两个在线来源都使用当前实例的兼容条件，原版实例先选择要安装的加载器。
-        if work.loader.is_empty() {
-            work.picker
-                .get_or_insert_with(|| loaders::Picker::new(&self.ctx, &item.version));
-            return;
-        }
-        // 目标版本或加载器变化后旧目录不再兼容，先丢弃缓存再创建对应查询。
-        work.browsers
-            .retain(|_, b| b.compatible(item, &work.loader));
-        let browser = work
-            .browsers
-            .entry(source)
-            .or_insert_with(|| Browser::for_instance(source, item, &work.loader));
-        if !browser.loaded() {
-            browser.fetch(&self.ctx, &self.lib);
         }
     }
 
@@ -129,44 +115,11 @@ impl Launcher {
                 item.label(),
                 item.path.display()
             ));
-        let can_change = item.loader.is_empty()
-            && !work.loader.is_empty()
-            && source.is_some_and(|src| work.browsers.contains_key(&src))
-            && self.transfer.as_ref().is_none_or(|t| t.target != item.id);
-        let label = format!("{}   ·   {}", item.version, loader_title(&work.loader));
         let details = rect(center + 189., y + 5., right - center - 189., 38.);
-        let offset = if can_change { 30. } else { 0. };
-        line(
-            ui,
-            rect(details.left(), details.top(), details.width() - offset, 39.),
-            &label,
-            14.,
-            false,
-            MUTED,
-            Align::Max,
-        );
-        if can_change {
-            // 仅让箭头随悬浮或焦点轻轻下沉，整个版本区仍可点击。
-            let menu = hit(ui, details, "mod-filter", tr("更换加载器"));
-            let reveal = liquid::ease(
-                ui.ctx(),
-                menu.id.with("arrow"),
-                menu.hovered() || menu.has_focus(),
-            );
-            glyph(
-                ui,
-                "down",
-                centered(details.right_center() + vec2(-13., reveal * 2.), 17.),
-                MINT,
-            );
-            if menu.clicked() {
-                self.mods.as_mut().expect("已打开实例模组页").loader.clear();
-                self.load_mod_source(source);
-                return;
-            }
-        } else {
-            ui.interact(details, ui.id().with("mod-version"), Sense::hover())
-                .on_hover_text(label);
+        if work.catalog.details(ui, details, self, item, source) {
+            self.mods.as_mut().expect("已打开实例模组页").catalog.loader.clear();
+            self.load_mod_source(source);
+            return;
         }
         // 来源切换只移动一枚底色胶囊，三项的文字和图标统一绘制在上层。
         let sources = [
@@ -205,43 +158,133 @@ impl Launcher {
             self.warn("目标实例已移出实例库。");
             return;
         };
-        // 本地管理无需联网或加载器。实例变化及文件操作完成后重新读取磁盘内容。
-        if source.is_none() {
-            if work.mc != item.version || work.loader != item.loader {
-                work.mc.clone_from(&item.version);
-                work.loader.clone_from(&item.loader);
+        // 主页面的来源由主导航决定，实例设置则由自身栏目决定，目录本身不切换主页面。
+        if let Some(source) = source {
+            work.catalog.show(self, ui, area, &item, source);
+        } else {
+            if work.catalog.mc != item.version || work.catalog.loader != item.loader {
+                work.catalog.mc.clone_from(&item.version);
+                work.catalog.loader.clone_from(&item.loader);
                 work.installed.reload(&self.ctx, &self.lib.root, &item);
             }
             work.installed.show(self, ui, area, &item, false);
-            self.mods = Some(work);
-            return;
-        }
-        // 外部改动可能改变兼容范围。强制重建查询，不能沿用异步返回的旧版本。
-        if item.version != work.mc || (!item.loader.is_empty() && item.loader != work.loader) {
-            work.mc.clone_from(&item.version);
-            work.loader.clone_from(&item.loader);
-            work.picker = None;
-            self.mods = Some(work);
-            self.load_mod_source(source);
-            return;
-        }
-        let source = source.expect("已选中下载来源");
-        // 从加载器选择进入在线目录时，来源保持不变，正文独立过渡。
-        liquid::page(ui, "mods-picker", work.picker.is_some());
-        if let Some(picker) = work.picker.as_mut() {
-            let body = Rect::from_min_max(area.min + vec2(0., 100.), area.max);
-            if let Some(loader) = picker.mod_filter(ui, body) {
-                work.loader = loader;
-                work.picker = None;
-                self.mods = Some(work);
-                self.load_mod_source(Some(source));
-                return;
-            }
-        } else if let Some(browser) = work.browsers.get_mut(&source) {
-            ui.push_id(("mods", source, &work.id), |ui| {
-                browser.page(self, ui, area)
-            });
         }
         self.mods = Some(work);
+    }
+}
+
+impl ModCatalog {
+    pub(crate) fn new(item: &Instance, embedded: bool) -> Self {
+        Self {
+            embedded,
+            mc: item.version.clone(),
+            loader: item.loader.clone(),
+            picker: None,
+            browsers: HashMap::new(),
+        }
+    }
+
+    fn pause(&mut self) {
+        // 停止隐藏来源的查询，搜索词、项目详情和页码仍由各自的浏览器保留。
+        for browser in self.browsers.values_mut() {
+            browser.leave();
+        }
+    }
+
+    pub(crate) fn select(&mut self, ctx: &Context, lib: &Library, item: &Instance, source: Source) {
+        self.pause();
+        // 原版实例只选择本次检索使用的加载器，确认安装前不改写实例。
+        if self.loader.is_empty() {
+            self.picker.get_or_insert_with(|| loaders::Picker::new(ctx, &item.version));
+            return;
+        }
+        // 兼容范围变化后丢弃旧查询，防止把上个版本的结果安装到当前实例。
+        self.browsers.retain(|_, b| b.compatible(item, &self.loader));
+        let browser = self.browsers.entry(source).or_insert_with(|| {
+            Browser::for_instance(source, item, &self.loader, self.embedded)
+        });
+        if !browser.loaded() {
+            browser.fetch(ctx, lib);
+        }
+    }
+
+    /// 只有原版实例可以重新选择加载器。两个入口共用相同的任务互斥和悬停反馈。
+    pub(crate) fn details(
+        &self,
+        ui: &Ui,
+        details: Rect,
+        app: &Launcher,
+        item: &Instance,
+        source: Option<Source>,
+    ) -> bool {
+        let can_change = item.loader.is_empty()
+            && !self.loader.is_empty()
+            && source.is_some_and(|src| self.browsers.contains_key(&src))
+            && app.transfer.as_ref().is_none_or(|t| t.target != item.id);
+        let label = format!("{}   ·   {}", item.version, loader_title(&self.loader));
+        let offset = if can_change { 30. } else { 0. };
+        line(
+            ui,
+            rect(details.left(), details.top(), details.width() - offset, 39.),
+            &label,
+            14.,
+            false,
+            MUTED,
+            Align::Max,
+        );
+        if can_change {
+            // 仅让箭头随悬浮或焦点轻轻下沉，整个版本区仍可点击。
+            let menu = hit(ui, details, "mod-filter", tr("更换加载器"));
+            let reveal = liquid::ease(
+                ui.ctx(),
+                menu.id.with("arrow"),
+                menu.hovered() || menu.has_focus(),
+            );
+            glyph(
+                ui,
+                "down",
+                centered(details.right_center() + vec2(-13., reveal * 2.), 17.),
+                MINT,
+            );
+            menu.clicked()
+        } else {
+            ui.interact(details, ui.id().with("mod-version"), Sense::hover())
+                .on_hover_text(label);
+            false
+        }
+    }
+
+    pub(crate) fn change_loader(&mut self, app: &Launcher, item: &Instance, source: Source) {
+        self.loader.clear();
+        self.select(&app.ctx, &app.lib, item, source);
+    }
+
+    pub(crate) fn show(
+        &mut self,
+        app: &mut Launcher,
+        ui: &mut Ui,
+        area: Rect,
+        item: &Instance,
+        source: Source,
+    ) {
+        // 安装完成可能改变兼容范围，已经打开的搜索页仅在确有变化时重新查询。
+        if item.version != self.mc || (!item.loader.is_empty() && item.loader != self.loader) {
+            self.mc.clone_from(&item.version);
+            self.loader.clone_from(&item.loader);
+            self.picker = None;
+            self.select(&app.ctx, &app.lib, item, source);
+        }
+        liquid::page(ui, "mods-picker", self.picker.is_some());
+        if let Some(picker) = self.picker.as_mut() {
+            // 设置页传入的区域已经扣除了导航和标题，主模组页还需要避开两级导航。
+            let body = if self.embedded { area } else { area.with_min_y(area.top() + 100.) };
+            if let Some(loader) = picker.mod_filter(ui, body) {
+                self.loader = loader;
+                self.picker = None;
+                self.select(&app.ctx, &app.lib, item, source);
+            }
+        } else if let Some(browser) = self.browsers.get_mut(&source) {
+            ui.push_id(("mods", source, &item.id), |ui| browser.page(app, ui, area));
+        }
     }
 }

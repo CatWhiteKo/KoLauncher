@@ -18,8 +18,6 @@ pub(super) struct Panel {
     space: Option<storage::Report>,
     confirm: bool,
     moved: Option<usize>,
-    testing: Option<Task<connectivity::Report>>,
-    network: Option<connectivity::Report>,
     checking: Option<Task<Vec<health::Entry>>>,
     java: Option<Vec<health::Entry>>,
 }
@@ -140,7 +138,10 @@ fn storage_ui(ui: &mut Ui, settings: &mut Settings, p: &mut Panel, app: &Launche
     let Some(report) = &p.space else {
         if p.scanning.is_none() {
             let root = app.lib.root.clone();
-            let java = io::launcher_dir()?.join("java");
+            let mut java = crate::library::folders::active(&root).java;
+            if java.as_os_str().is_empty() {
+                java = io::launcher_dir()?.join("java");
+            }
             p.scanning = Some(Task::start(
                 ui.ctx(),
                 "正在统计存储空间",
@@ -215,8 +216,40 @@ fn storage_ui(ui: &mut Ui, settings: &mut Settings, p: &mut Panel, app: &Launche
     Ok(())
 }
 
-fn network_ui(ui: &mut Ui, p: &mut Panel) -> Result<()> {
+/// 服务诊断独立于维护页。打开服务页不会自动向外发送请求，展开时才开始检查。
+#[derive(Default)]
+pub(super) struct Services {
+    opened: bool,
+    testing: Option<Task<connectivity::Report>>,
+    network: Option<connectivity::Report>,
+}
+
+pub(super) fn network_ui(ui: &mut Ui, p: &mut Services) -> Result<()> {
+    if about::entry(
+        ui,
+        "globe",
+        t("网络诊断", "Network diagnostics"),
+        t(
+            "检查启动器服务、DNS 与代理配置",
+            "Check launcher services, DNS and proxy settings",
+        ),
+        if p.opened { "up" } else { "down" },
+        true,
+    ) {
+        *p = Services {
+            opened: !p.opened,
+            ..Default::default()
+        };
+        ui.ctx().request_repaint();
+    }
+    if !p.opened {
+        return Ok(());
+    }
     if let Some(result) = Task::take(&mut p.testing) {
+        // 检查失败时收起，避免重绘循环自动重试。
+        if result.is_err() {
+            p.opened = false;
+        }
         p.network = Some(result?);
     }
     let Some(report) = &p.network else {
@@ -435,14 +468,6 @@ pub(super) fn show(
             ),
         ),
         (
-            "globe",
-            t("网络诊断", "Network diagnostics"),
-            t(
-                "检查启动器服务、DNS 与代理配置",
-                "Check launcher services, DNS and proxy settings",
-            ),
-        ),
-        (
             "java",
             t("Java 体检", "Java health"),
             t(
@@ -476,7 +501,6 @@ pub(super) fn show(
             .indent(("maintenance", index), |ui| -> Result<()> {
                 match index {
                     0 => storage_ui(ui, settings, p, app)?,
-                    1 => network_ui(ui, p)?,
                     _ => {
                         if let Some(major) = java_ui(ui, p, settings, app)? {
                             dialog.major = major;

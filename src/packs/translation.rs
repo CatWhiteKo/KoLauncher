@@ -456,11 +456,11 @@ async fn send_batch(
             .await;
             let Err(error) = result else { break };
             job.check()?;
-            // 不对权限、限流及永久性传输故障重试。连接故障至多补发一次。
+            // 权限、限流及永久故障立即返回。网络重试和译文分批调整各自遵守上限。
             let transport = error.downcast_ref::<network::Failure>().is_some();
             if start >= end
-                || attempts >= 2
-                || (transport && (attempts > 0 || !network::transient(&error)))
+                || (!transport && attempts >= 2)
+                || (transport && (attempts >= crate::library::network::retries() || !network::transient(&error)))
             {
                 return Err(error.context("Index-Translate 未能完成翻译。"));
             }

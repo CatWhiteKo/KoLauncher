@@ -15,7 +15,7 @@ use tempfile::NamedTempFile;
 const MIN_SIZE: u64 = 16 * files::MIB;
 const MAX_PARTS: usize = 4;
 
-struct ExtraSlots(usize);
+pub(crate) struct ExtraSlots(usize);
 
 impl ExtraSlots {
     fn borrow(job: &Job, wanted: usize) -> Option<Self> {
@@ -39,9 +39,27 @@ impl Drop for ExtraSlots {
         // 取消、超时、回退和正常传输结束走同一路径，及时唤醒尚未发出请求的文件。
         let mut state = DOWNLOADS.lock().expect("下载队列锁异常");
         state.extra -= self.0;
+        for _ in 0..self.0 {
+            super::GAME_AVAILABLE.notify_one();
+        }
         if !state.waiting.is_empty() {
             AVAILABLE.notify_all();
         }
+    }
+}
+
+/// 原版和加载器队列各自负责调速，发出实际请求前还需取得全局余量。
+/// 等待只让出当前异步任务，不阻塞其他游戏文件释放名额；定时复查扩容和取消。
+pub(crate) async fn game_slot(job: &Job) -> Result<ExtraSlots> {
+    loop {
+        job.check()?;
+        if let Some(slot) = ExtraSlots::borrow(job, 1) {
+            return Ok(slot);
+        }
+        let _ = tokio::time::timeout(
+            Duration::from_millis(100),
+            super::GAME_AVAILABLE.notified(),
+        ).await;
     }
 }
 

@@ -114,7 +114,7 @@ pub(crate) fn publish_change(
     // 暂存区没有 instance.cfg，后台扫描不会把它视为新实例。新旧 Forge 目录相互独立。
     let staging = tempfile::Builder::new()
         .prefix(".ko-components-")
-        .tempdir_in(root.join("instances"))?;
+        .tempdir_in(library::folders::parent(root, &item.path)?)?;
     let stage = staging.path();
     let game = stage.join(".minecraft");
     fs::create_dir(&game)?;

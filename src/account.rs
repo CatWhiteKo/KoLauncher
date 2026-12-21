@@ -199,7 +199,7 @@ impl Session<'_> {
         self.job.check()?;
         // 认证只与官方端点直连，不使用游戏镜像、Cookie 或下载缓存。限制每阶段大小和时长。
         let response = req
-            .timeout(timeout)
+            .timeout(crate::library::network::bounded(timeout))
             .header("Accept", "application/json")
             .header("Cache-Control", "no-store")
             .send()

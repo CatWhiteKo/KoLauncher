@@ -305,7 +305,8 @@ fn preview(item: Candidate, root: &Path, job: &Job) -> Result<Plan> {
         rows,
         hashes,
         bytes,
-        free: io::space::available(root)?,
+        // 跨卷实例库以实际发布目录所在卷的空间作为预览依据。
+        free: io::space::available(&library::folders::instances(root))?,
         identity,
     })
 }
@@ -315,8 +316,7 @@ fn publish(plan: Plan, root: &Path, job: &Job) -> Result<String> {
     ensure!(id == plan.identity, "来源目录已改变，请重新预览。");
     let index = library::component_index(&item.mc, &item.loader, &item.version)?;
     Instance::validate_name(&item.name)?;
-    let folder = game::checked_path(root, "instances", true)?;
-    fs::create_dir_all(&folder)?;
+    let folder = library::folders::ensure_instances(root)?;
     let _guard = identify_directory(&folder)?;
     io::space::require(&folder, plan.bytes)?;
     // 暂存顶层无实例索引。逐文件核对预览摘要后才建立全新的 MMC 身份。

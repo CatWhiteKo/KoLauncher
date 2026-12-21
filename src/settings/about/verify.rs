@@ -56,13 +56,25 @@ pub(super) fn target() -> Result<&'static str> {
     Ok(target)
 }
 
+/// 安装包与便携包共用签名清单。安装包仅供离线验证或系统安装，不能交给便携更新器解压。
+pub(super) fn installer_target() -> Result<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Ok("-Windows-x86_64-Setup.exe"),
+        ("linux", "x86_64") => Ok("-Linux-x86_64.deb"),
+        ("macos", "aarch64") => Ok("-macOS-arm64.dmg"),
+        _ => anyhow::bail!("当前平台没有匹配的官方安装包。"),
+    }
+}
+
 pub(super) fn check(path: &Path, job: &Job) -> Result<String> {
-    let target = target()?;
     ensure!(!PUBLIC_KEY.is_empty(), "当前构建没有内置发布公钥。");
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
         .context("文件名不正确。")?;
+    // 先限制为本机对应的两种后缀，再由签名校验完整文件名、版本与摘要。
+    let installer = installer_target()?;
+    let target = if name.ends_with(installer) { installer } else { target()? };
     let sums = io::read_limited(&path.with_file_name("SHA256SUMS"), 16384)
         .context("无法读取同目录的 SHA256SUMS，请下载对应版本的校验清单。")?;
     let signature = io::read_limited(&path.with_file_name("SHA256SUMS.sig"), 64)

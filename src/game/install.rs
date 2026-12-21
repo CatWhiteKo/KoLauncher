@@ -58,7 +58,21 @@ fn cached_list(root: &Path) -> Result<Vec<Value>> {
     parse_list(&read_limited(&path, MAX_JSON)?)
 }
 
+// 版本目录加载失败时只重试连接故障，校验失败和服务器限流直接上报。
 async fn remote_list(root: &Path, client: &Client, mirror: bool, job: &Job) -> Result<Vec<Value>> {
+    let mut result = query_list(root, client, mirror, job).await;
+    for _ in 0..crate::library::network::retries() {
+        if !result.as_ref().is_err_and(download::transient) {
+            break;
+        }
+        sleep(Duration::from_millis(600)).await;
+        job.check()?;
+        result = query_list(root, client, mirror, job).await;
+    }
+    result
+}
+
+async fn query_list(root: &Path, client: &Client, mirror: bool, job: &Job) -> Result<Vec<Value>> {
     network::check_rate_limit(DownloadKind::Manifest, mirror)?;
     let mut bytes = Vec::new();
     let url = Url::parse(MANIFEST)?;
@@ -194,13 +208,16 @@ async fn json(
     let progress = job.track_file(&artifact.path, expected.unwrap_or(0), FileAction::Download);
     let mut bytes = Vec::new();
     let first = network::preferred(kind, mirror);
-    let sources = [first, !first];
-    let count = if mirror && network::alternate_ready(kind, !first) {
-        2
-    } else {
-        1
-    };
-    for (i, &via_mirror) in sources[..count].iter().enumerate() {
+    let retries = crate::library::network::retries();
+    for attempt in 0..=retries {
+        let via_mirror = if mirror && attempt % 2 == 1 && network::alternate_ready(kind, !first) {
+            !first
+        } else {
+            first
+        };
+        if attempt > 0 {
+            sleep(Duration::from_millis(600)).await;
+        }
         job.check()?;
         bytes.clear();
         let result = download::mojang(
@@ -217,11 +234,12 @@ async fn json(
         .await;
         match result {
             Ok(size) if expected.is_none_or(|n| n == size) => break,
-            Err(error) if i + 1 < count => {
-                eprintln!("游戏元数据下载失败，将尝试另一来源，{error:#}")
+            Err(error) if attempt < retries && (download::transient(&error)
+                || (mirror && network::alternate_ready(kind, !via_mirror))) => {
+                eprintln!("游戏元数据下载失败，将重试，{error:#}")
             }
             Err(error) => return Err(error).with_context(|| format!("{phase}失败。")),
-            Ok(_) if i + 1 < count => eprintln!("游戏元数据长度不匹配，将尝试另一来源。"),
+            Ok(_) if attempt < retries && mirror => eprintln!("游戏元数据长度不匹配，将重试。"),
             Ok(_) => anyhow::bail!("{phase}失败，文件长度不匹配。"),
         }
     }
@@ -280,7 +298,7 @@ async fn resource(
         None
     };
     let progress = job.track_file(name, size, FileAction::Download);
-    let tries = if via_mirror() { 4 } else { 2 };
+    let tries = 1 + crate::library::network::retries();
     for attempt in 0..tries {
         if attempt > 1 {
             sleep(Duration::from_millis(400 * (attempt - 1))).await;

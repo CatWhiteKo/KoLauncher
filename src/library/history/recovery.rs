@@ -9,6 +9,8 @@ static ACTIVE: Mutex<()> = Mutex::new(());
 #[derive(Serialize, Deserialize)]
 struct Record {
     id: String,
+    // 主实例库切换后不能把旧快照还原到新盘下的同名目录。
+    parent: String,
     uuid: String,
     snapshot: String,
     fingerprint: String,
@@ -57,6 +59,7 @@ pub(super) fn begin(root: &Path, item: &Instance, destination: &Path) -> Result<
     let file = game::checked_path(destination, "snapshot.json", false)?;
     let record = Record {
         id: item.id.clone(),
+        parent: folders::namespace(folders::parent(root, &item.path)?),
         uuid: item.uuid.clone(),
         snapshot: destination
             .file_name()
@@ -75,15 +78,19 @@ pub(in crate::library) fn recover(root: &Path) -> Result<()> {
         return Ok(());
     };
     ensure!(
-        instance_id(&record.id)
-            && identity::valid(&record.uuid)
+        identity::valid(&record.uuid)
             && instance_id(&record.snapshot)
             && record.snapshot.starts_with("ko-"),
         "实例替换日志包含无效路径或身份。"
     );
-    let instances = root.join("instances");
-    let _parent = identify_directory(&instances)?;
-    let target = instances.join(&record.id);
+    // 只允许当前已登记目录，磁盘离线时保留恢复日志，不能回退到另一个同名实例。
+    let target = folders::resolve(root, &record.id)?;
+    let instances = folders::parent(root, &target)?;
+    ensure!(
+        record.parent == folders::namespace(instances),
+        "实例根目录已更换，原快照已保留。"
+    );
+    let _parent = identify_directory(instances)?;
     match fs::symlink_metadata(&target) {
         Ok(_) => {
             // 可能已经完成发布，或用户自行放入了同名目录。任何已有目标（包括损坏链接）都不得覆盖。
@@ -101,13 +108,13 @@ pub(in crate::library) fn recover(root: &Path) -> Result<()> {
         Err(error) => return Err(error.into()),
     }
     // 只允许访问真实备份根下的一个快照，分层校验目录避免沿联接跨出数据根。
-    let home = root.join("snapshots");
+    let home = replacement_home(root, instances)?;
     let _home = identify_directory(&home)?;
     let snapshot = home.join(record.snapshot);
     let _snapshot = identify_directory(&snapshot)?;
     let (entry, manifest) = read_entry(&snapshot)?;
     ensure!(
-        entry.id == record.id
+        manifest.id == record.id
             && entry.uuid.as_ref() == Some(&record.uuid)
             && hex::encode(entry.fingerprint) == record.fingerprint,
         "中断时的实例快照已变化，已保留原文件。"

@@ -187,7 +187,8 @@ impl Commands {
         // 加载前尚未解析版本或选择 Java。此时只提供已知的 JVM 偏好，不能伪造运行时路径。
         let variables = BTreeMap::from([
             ("INST_NAME", item.name.clone()),
-            ("INST_ID", item.id.clone()),
+            // 命令变量表示实际目录名，不暴露附加库内部标识。
+            ("INST_ID", item.id.rsplit('/').next().unwrap_or(&item.id).to_owned()),
             ("INST_DIR", native(&item.path)?),
             ("INST_MC_DIR", native(&item.game_dir())?),
             ("INST_JAVA", String::new()),

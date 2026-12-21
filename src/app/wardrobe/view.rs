@@ -1,6 +1,6 @@
 //! 左栏只管身份，中央试穿，右栏只管外观。以明确的操作值延后提交，避免同一帧混用两个角色。
-use crate::locale::tr;
 use super::*;
+use crate::locale::tr;
 use dialog::Prompt;
 
 enum Command {
@@ -99,7 +99,13 @@ impl Launcher {
             Some(Command::Confirm(prompt)) => self.wardrobe.person.dialog = Some(prompt),
             Some(Command::Explain(detail)) => self.warn(detail),
             Some(Command::Import) => {
-                if let Some(path) = rfd::FileDialog::new()
+                // 从设置绑定的皮肤目录开始浏览，选择文件仍然不会自动收藏。
+                let skins = crate::library::folders::active(&self.lib.root).skins;
+                let mut picker = rfd::FileDialog::new();
+                if skins.is_dir() {
+                    picker = picker.set_directory(skins);
+                }
+                if let Some(path) = picker
                     .set_title(tr("试穿皮肤"))
                     .add_filter(tr("PNG 皮肤"), &["png"])
                     .pick_file()
@@ -656,7 +662,10 @@ impl Wardrobe {
             ui,
             settings,
             "model-width",
-            [("", tr("经典"), tr("四像素手臂")), ("", tr("纤细"), tr("三像素手臂"))],
+            [
+                ("", tr("经典"), tr("四像素手臂")),
+                ("", tr("纤细"), tr("三像素手臂")),
+            ],
             selection.slim,
         ) {
             let mut next = selection.clone();
@@ -667,7 +676,9 @@ impl Wardrobe {
         let favorite = self.shelf.looks.iter().find(|v| v.id == look.id);
         if !builtin {
             let (key, tip) = match favorite {
-                Some(entry) if entry.slim != look.slim => ("favorite", tr("用当前手臂模型更新收藏")),
+                Some(entry) if entry.slim != look.slim => {
+                    ("favorite", tr("用当前手臂模型更新收藏"))
+                }
                 Some(_) => ("favorited", tr("取消收藏")),
                 None => ("favorite", tr("收藏到本机")),
             };
@@ -771,7 +782,12 @@ impl Tile<'_> {
                 p.cloak.as_ref() == Some(&cape.id),
                 p.active_cape.as_ref() == Some(&cape.id),
             ),
-            Self::Hidden => ("hide", tr("无披风"), p.cloak.is_none(), p.active_cape.is_none()),
+            Self::Hidden => (
+                "hide",
+                tr("无披风"),
+                p.cloak.is_none(),
+                p.active_cape.is_none(),
+            ),
             Self::Import => ("import", tr("导入皮肤"), false, false),
         };
         let tip = match self {

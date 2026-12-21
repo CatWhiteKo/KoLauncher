@@ -252,7 +252,7 @@ impl Launcher {
             line(
                 ui,
                 rect(row.left() + 52., row.top() + 28., row.width() - 62., 20.),
-                &format!("instances/{}", item.id),
+                &item.path.display().to_string(),
                 13.,
                 false,
                 MUTED,

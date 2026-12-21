@@ -1,4 +1,4 @@
-//! 下载中心在主线程串行派发写入。持久化仅使用稳定标识，重启后等待用户确认，不执行队列内的命令。
+//! 下载中心由主线程派发独立任务，同一实例写入及待确认步骤串行执行。持久化仅使用稳定标识，重启后等待用户确认，不执行队列内的命令。
 use super::*;
 use crate::{io, packs::Ticket};
 use serde::{Deserialize, Serialize};
@@ -47,7 +47,34 @@ enum Request {
         files: Vec<Ticket>,
     },
 }
-#[derive(Clone, Serialize, Deserialize)]
+impl Request {
+    // 目标用实例 UUID 判重。路径或显示名变化时也不能并发写入同一实例。
+    fn target(&self) -> Option<&Target> {
+        match self {
+            Self::Batch { target, .. }
+            | Self::Online {
+                target: Some(target),
+                ..
+            } => Some(target),
+            _ => None,
+        }
+    }
+
+    fn conflicts(&self, other: &Self) -> bool {
+        if let (Some(a), Some(b)) = (self.target(), other.target()) {
+            return a.uuid == b.uuid;
+        }
+        // 原版清单和加载器准备会写共享版本目录，避免同时创建同版本或同名的实例。
+        if let (Self::Game { mc: a, name: x, .. }, Self::Game { mc: b, name: y, .. }) =
+            (self, other)
+        {
+            return a == b || (!x.trim().is_empty() && x.trim().eq_ignore_ascii_case(y.trim()));
+        }
+        false
+    }
+}
+
+#[derive(Serialize, Deserialize)]
 struct Entry {
     title: String,
     request: Request,
@@ -55,6 +82,11 @@ struct Entry {
     // 仅保留当前会话中的选中项身份，关闭程序后从平台编号重新查询。
     #[serde(skip)]
     picks: Vec<Arc<install_cart::Pick>>,
+    // 只有转入并行区的任务持有工作句柄和先前预览的字节数，重启后都重新核对。
+    #[serde(skip)]
+    transfer: Option<Transfer>,
+    #[serde(skip)]
+    received: u64,
 }
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) enum Outcome {
@@ -73,6 +105,8 @@ struct Past {
 #[derive(Default, Serialize, Deserialize)]
 struct Log {
     active: Option<Entry>,
+    #[serde(default)]
+    parallel: Vec<Entry>,
     waiting: Vec<Entry>,
     history: VecDeque<Past>,
     rate: u32,
@@ -101,6 +135,8 @@ impl Center {
             if let Some(active) = log.active.take() {
                 log.waiting.insert(0, active);
             }
+            // 后台条目比当前前台条目更早开始。恢复时按派发顺序排在未开始条目之前。
+            log.waiting.splice(0..0, std::mem::take(&mut log.parallel));
             ensure!(
                 log.waiting.len() <= 128 && log.history.len() <= 100 && log.rate <= 1048576,
                 "下载记录超出限制。"
@@ -138,7 +174,34 @@ impl Center {
         )
     }
     pub(super) fn pending(&self) -> bool {
-        self.log.active.is_some() || !self.log.waiting.is_empty() || self.fault.is_some()
+        self.parallel()
+            || self.log.active.is_some()
+            || !self.log.waiting.is_empty()
+            || self.fault.is_some()
+    }
+    pub(super) fn parallel(&self) -> bool {
+        !self.log.parallel.is_empty()
+    }
+    pub(super) fn parallel_count(&self) -> usize {
+        self.log.parallel.len()
+    }
+    pub(super) fn parallel_task(&mut self, index: usize) -> &mut Transfer {
+        self.log.parallel[index]
+            .transfer
+            .as_mut()
+            .expect("后台传输句柄")
+    }
+    fn running(&self) -> impl Iterator<Item = &Transfer> + Clone {
+        self.log
+            .parallel
+            .iter()
+            .filter_map(|entry| entry.transfer.as_ref())
+    }
+    pub(super) fn uses_java(&self) -> bool {
+        self.running().any(|task| task.uses_java)
+    }
+    pub(super) fn uses_target(&self, id: &str) -> bool {
+        !id.is_empty() && self.running().any(|task| task.target == id)
     }
     pub(super) fn active(&self) -> bool {
         self.log.active.is_some()
@@ -148,7 +211,7 @@ impl Center {
     }
     fn enqueue(&mut self, root: &Path, title: String, request: Request) -> Result<()> {
         ensure!(
-            self.log.waiting.len() + usize::from(self.active()) < 128,
+            self.log.waiting.len() + self.parallel_count() + usize::from(self.active()) < 128,
             "下载队列已满。"
         );
         ensure!(
@@ -157,6 +220,7 @@ impl Center {
                 .waiting
                 .iter()
                 .chain(self.log.active.iter())
+                .chain(self.log.parallel.iter())
                 .any(|v| v.request == request),
             "相同的任务已经在下载队列中。"
         );
@@ -165,6 +229,8 @@ impl Center {
             request,
             held: false,
             picks: vec![],
+            transfer: None,
+            received: 0,
         });
         if let Err(e) = self.save(root) {
             self.log.waiting.pop();
@@ -189,6 +255,7 @@ impl Launcher {
             || self.preview.is_some()
             || self.upgrade.is_some()
             || self.downloads.active()
+            || self.downloads.parallel()
             || self.downloads.log.waiting.iter().any(|e| !e.held)
     }
     fn save_downloads(&mut self) {
@@ -330,44 +397,80 @@ impl Launcher {
         }
     }
     // 批量安装每次成功只从重试清单移除已提交的项目，崩溃后不重新安装已完成项。
-    pub(super) fn downloaded_pick(&mut self, pick: &install_cart::Pick) {
-        if let Some(Entry {
-            request: Request::Batch { files, .. },
-            ..
-        }) = &mut self.downloads.log.active
-        {
-            files.retain(|file| file.id != pick.project.id || file.source != pick.project.source);
-            self.save_downloads();
+    pub(super) fn downloaded_pick(&mut self, id: &str, pick: &install_cart::Pick) {
+        let Some(item) = self.lib.instance(id) else {
+            return;
+        };
+        // 不同实例可以同时安装同一项目。只从本次提交所属实例的恢复清单移除文件。
+        let log = &mut self.downloads.log;
+        for entry in log.active.iter_mut().chain(log.parallel.iter_mut()) {
+            if let Request::Batch { target, files, .. } = &mut entry.request
+                && target.uuid == item.uuid
+            {
+                files.retain(|file| {
+                    file.id != pick.project.id || file.source != pick.project.source
+                });
+                self.save_downloads();
+                break;
+            }
         }
     }
-    pub(super) fn end_download(&mut self, outcome: Outcome) {
-        if let Some(mut entry) = self.downloads.log.active.take() {
-            let bytes = std::mem::take(&mut self.downloads.total);
-            if self.closing && outcome == Outcome::Cancelled {
-                entry.held = true;
-                self.downloads.log.waiting.insert(0, entry);
-            } else {
-                self.downloads.completed(entry, outcome, bytes);
-            }
-            self.save_downloads();
-            self.ctx.request_repaint();
+
+    fn record_download(&mut self, mut entry: Entry, outcome: Outcome, bytes: u64) {
+        if self.closing && outcome == Outcome::Cancelled {
+            entry.held = true;
+            self.downloads.log.waiting.insert(0, entry);
+        } else {
+            self.downloads.completed(entry, outcome, bytes);
         }
+        self.save_downloads();
+        self.ctx.request_repaint();
+    }
+    pub(super) fn end_download(&mut self, outcome: Outcome) {
+        if let Some(entry) = self.downloads.log.active.take() {
+            let bytes = std::mem::take(&mut self.downloads.total);
+            self.record_download(entry, outcome, bytes);
+        }
+    }
+    pub(super) fn end_parallel(&mut self, index: usize, outcome: Outcome, bytes: u64) -> Transfer {
+        let mut entry = self.downloads.log.parallel.remove(index);
+        let transfer = entry.transfer.take().expect("已完成的后台任务");
+        let total = std::mem::take(&mut entry.received).saturating_add(bytes);
+        self.record_download(entry, outcome, total);
+        transfer
     }
     pub(super) fn count_bytes(&mut self, bytes: u64) {
         self.downloads.total = self.downloads.total.saturating_add(bytes);
     }
     pub(super) fn tick_downloads(&mut self) {
-        if let Some(job) = self
+        // 前台空闲时恢复最早的后台任务，底栏继续显示实时进度，不抢走页面选择。
+        if !self.downloads.active()
+            && self.transfer.is_none()
+            && self.preview.is_none()
+            && self.downloads.parallel()
+            && self.upgrade.is_none()
+        {
+            let mut entry = self.downloads.log.parallel.remove(0);
+            self.transfer = entry.transfer.take();
+            self.downloads.total = std::mem::take(&mut entry.received);
+            self.downloads.log.active = Some(entry);
+        }
+        // 下载中心限速为所有传输共享，暂停的任务让出带宽。关窗通知每个任务安全结束。
+        let foreground = self
             .transfer
             .as_ref()
             .map(Transfer::job)
-            .or_else(|| self.downloads.resolver())
-        {
-            job.limit_rate(self.downloads.rate);
+            .or_else(|| self.downloads.resolver());
+        let jobs = self
+            .downloads
+            .running()
+            .map(Transfer::job)
+            .chain(foreground);
+        let count = jobs.clone().filter(|job| !job.paused()).count().max(1);
+        for job in jobs {
+            job.share_rate(self.downloads.rate, count);
             job.traffic();
-        }
-        if self.closing {
-            if let Some(job) = self.downloads.resolver() {
+            if self.closing {
                 job.cancel();
             }
         }
@@ -383,20 +486,51 @@ impl Launcher {
             }
         }
         if self.closing
-            || self.transfer.is_some()
             || self.preview.is_some()
             || self.upgrade.is_some()
             || self.login.is_some()
-            || self.downloads.active()
+            || self.downloads.resolver().is_some()
+            || self.downloads.parallel_count() + usize::from(self.downloads.active())
+                >= self.lib.network().tasks
             || self.settings.active()
             || self.before_download.is_some()
             || !self.warnings.is_empty()
         {
             return;
         }
-        let Some(i) = self.downloads.log.waiting.iter().position(|v| !v.held) else {
+        let log = &self.downloads.log;
+        // 仅将已确认的独立安装转到后台。预览、差异比较、修复等仍占用唯一前台入口。
+        if self.transfer.is_some() || log.active.is_some() {
+            let (Some(active), Some(task)) = (&log.active, &self.transfer) else {
+                return;
+            };
+            if !task.notify_install
+                || matches!(&active.request,
+                Request::Online { file, .. } if file.kind == Kind::Pack && !task.target.is_empty())
+            {
+                return;
+            }
+        }
+        // 冲突项原位排队，后面无关的实例可以先运行；降低上限只暂停派发。
+        let Some(i) = log.waiting.iter().position(|entry| {
+            !entry.held
+                && !log
+                    .active
+                    .iter()
+                    .chain(&log.parallel)
+                    .any(|other| entry.request.conflicts(&other.request))
+        }) else {
             return;
         };
+        if let Some(mut entry) = self.downloads.log.active.take() {
+            let mut task = self.transfer.take().expect("已确认的安装任务");
+            task.follow = false;
+            entry.transfer = Some(task);
+            entry.received = std::mem::take(&mut self.downloads.total);
+            self.downloads.log.parallel.push(entry);
+            progress::close(&self.ctx);
+        }
+        self.ctx.request_repaint();
         let entry = self.downloads.log.waiting.remove(i);
         let request = entry.request.clone();
         self.downloads.log.active = Some(entry);

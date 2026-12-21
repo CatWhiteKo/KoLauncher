@@ -286,3 +286,11 @@ pub(super) fn setting_row(
     }
     enabled && response.clicked()
 }
+
+/// 按照下载页的行高和边距布局，整行可切换，窄窗口自动提供完整说明。
+pub(super) fn toggle(ui: &mut Ui, icon: &str, title: &str, detail: &str, value: &mut bool) {
+    let row = slot(ui, 56.);
+    if setting_row(ui, row, icon, title, detail, Some(*value), true) {
+        *value = !*value;
+    }
+}

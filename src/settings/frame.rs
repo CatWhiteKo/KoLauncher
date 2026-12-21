@@ -1,6 +1,5 @@
-//! 设置窗口、全局下载偏好和回收确认。
-//! 独立窗口的标题、作用域与操作区固定，正文滚动时也能识别当前正在修改的实例。
-
+//! 全局与实例设置直接使用主页面，只有启动任务的 Java 补选独立显示。
+//! 三个入口共享栏目、保存错误提示和快捷键处理。
 use super::{Dialog, Page, Settings, widgets};
 use crate::{
     design::{
@@ -17,7 +16,22 @@ use egui::*;
 use std::{collections::HashMap, fs, path::PathBuf};
 
 impl Settings {
-    pub(super) fn window(
+    /// 由主窗口分配已经扣除标题栏和任务栏的区域，不创建浮层或额外的关闭按钮。
+    pub(super) fn settings_page(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        app: &mut crate::app::Launcher,
+        dialog: &mut Dialog,
+        busy: bool,
+    ) {
+        // 按本次打开的设置分隔焦点、滚动位置和动画，并将所有内容裁剪在工作区内。
+        let mut pane = widgets::pane(ui, area, dialog.id());
+        pane.painter().rect_filled(area, 0, SURFACE);
+        self.content(&mut pane, area, app, dialog, busy);
+    }
+
+    pub(super) fn java_window(
         &mut self,
         ctx: &Context,
         app: &mut crate::app::Launcher,
@@ -25,41 +39,24 @@ impl Settings {
         index: usize,
         busy: bool,
     ) {
-        let request = dialog.request.is_some();
-        let mut bounds = ctx.content_rect().shrink(10.0);
-        // 任务由主窗口统一执行，露出完整的进度条、阶段说明和取消按钮。
-        if dialog.tools.is_some() && app.has_status_bar() {
-            bounds.max.y -= 56.;
-        }
-        let desired = if request {
-            // 缺少 Java 时不留整页空白。多项可选或切到构建列表时按内容扩展，其他窗口仍可操作。
-            let count = self
-                .choices
-                .iter()
-                .filter(|entry| entry.runtime.compatible(dialog.required))
-                .count()
-                .min(3);
-            let height = if dialog.downloads {
-                440.0
-            } else {
-                190.0
-                    + count as f32 * (super::rows::LOCAL_HEIGHT + 2.0)
-                    + if dialog.error.is_empty() { 0.0 } else { 34.0 }
-            };
-            vec2(552.0, height)
+        let bounds = ctx.content_rect().shrink(10.0);
+        // 缺少 Java 时不留整页空白。多项可选或切到构建列表时按内容扩展，其他窗口仍可操作。
+        let count = self
+            .choices
+            .iter()
+            .filter(|entry| entry.runtime.compatible(dialog.required))
+            .count()
+            .min(3);
+        let height = if dialog.downloads {
+            440.0
         } else {
-            // 共用窗口尺寸和侧栏宽度，切换全局与实例设置时保持编辑控件的位置。
-            vec2(964., 648.)
+            190.0
+                + count as f32 * (super::rows::LOCAL_HEIGHT + 2.0)
+                + if dialog.error.is_empty() { 0.0 } else { 34.0 }
         };
+        let desired = vec2(552.0, height);
         let size = desired.min((bounds.size() - Vec2::splat(2.0)).max(Vec2::splat(1.0)));
         let offset = Vec2::splat((index % 5) as f32 * 20.0);
-        let title = if request {
-            "Java 运行环境"
-        } else if dialog.scope.is_empty() {
-            "全局设置"
-        } else {
-            "实例设置"
-        };
         // 背景采用单层实色。标题栏只填充上侧圆角，保留一圈完整描边。
         let radius = CornerRadius::same(12);
         let frame = Frame::window(&ctx.style())
@@ -68,7 +65,7 @@ impl Settings {
             .outer_margin(0)
             .stroke(Stroke::new(1.0_f32, OUTLINE))
             .corner_radius(radius);
-        Window::new(title)
+        Window::new(tr("Java 运行环境"))
             .id(dialog.id())
             .default_pos(bounds.center() - size / 2.0 + offset)
             .fixed_size(size)
@@ -79,81 +76,83 @@ impl Settings {
             .frame(frame)
             .show(ctx, |ui| {
                 ui.set_min_size(size);
-                let mut body = Rect::from_min_size(ui.min_rect().min, size);
-                if !request {
-                    // 先划分导航，再按剩余宽度布置标题和工具；Java 补选仍独立显示。
-                    let identity = if dialog.scope.is_empty() {
-                        format!("KoLauncher  {}", env!("CARGO_PKG_VERSION"))
-                    } else {
-                        app.lib
-                            .instance(&dialog.scope)
-                            .map(|v| v.label().to_owned())
-                            .unwrap_or_default()
-                    };
-                    let compact =
-                        super::navigation::sidebar(ui, &mut body, dialog, tr(title), &identity);
-                    let h = if body.height() < 500. { 52. } else { 62. };
-                    let top = rect(body.left(), body.top(), body.width(), h);
-                    body.min.y = top.bottom();
-                    let subtitle = if !compact {
-                        ""
-                    } else if dialog.scope.is_empty() {
-                        tr(title)
-                    } else {
-                        &identity
-                    };
-                    header(ui, top, subtitle, &app.lib, dialog);
-                    if dialog.tools.is_some() && !dialog.page.preference() {
-                        body.min.y += 14.;
-                        super::instance::header_action(ui, top, app, dialog, &mut self.command);
-                    }
-                }
-                let pad = if request { 18. } else { padding(body) };
-                body = body.shrink2(vec2(pad, 0.0));
-                body.max.y -= if request { 18.0 } else { 8.0 };
-                if !dialog.error.is_empty() {
-                    let strip = rect(body.left(), body.bottom() - 32.0, body.width(), 32.0);
-                    error_strip(ui, strip, dialog);
-                    body.max.y -= 34.0;
-                }
-                // 正文切换独立于窗口的进出动画，标题和左侧导航不随正文位移。
-                let key = (dialog.page, dialog.downloads);
-                let result = liquid::content(ui, "settings-content", key, body, |ui| {
-                    match dialog.page {
-                        Page::Game => super::game_ui::show(ui, body, &mut app.lib, dialog),
-                        Page::Java => {
-                            if !request && !dialog.deferred_java && dialog.metadata_error.is_empty() {
-                                self.start_search(ctx, &app.lib, true);
-                            }
-                            self.java_page(ui, body, &mut app.lib, dialog, busy)
-                        }
-                        Page::Jvm => super::jvm::show(ui, body, &mut app.lib, dialog),
-                        Page::Downloads => download_page(ui, body, &mut app.lib, dialog),
-                        Page::Launcher => launcher_page(ui, body, app, dialog, self),
-                        Page::Studio => app.studio.show(ui, body, &mut app.lib, busy),
-                        Page::About => dialog.about.show(ui, body, app, self.active()),
-                        _ => super::instance::show(ui, body, app, dialog, &mut self.command),
-                    }
-                });
-                if let Err(error) = result
-                    && dialog.error != format!("{error:#}")
-                {
-                    // 损坏的配置可能每次读取都报同一错误。只在提示变化时再请求重绘和记录日志。
-                    dialog.error = format!("{error:#}");
-                    eprintln!("设置操作失败，{}", dialog.error);
-                    ctx.request_repaint();
-                }
-                // 先让多选、预览和编辑器处理 Esc，再由最前方的设置窗口消费剩余按键。
-                if self.confirm.is_none()
-                    && design::accepts_shortcuts(ui)
-                    && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
-                {
-                    dialog.closed = true;
-                }
-                if dialog.closed {
-                    ctx.request_repaint();
-                }
+                let body = Rect::from_min_size(ui.min_rect().min, size);
+                self.content(ui, body, app, dialog, busy);
             });
+    }
+
+    /// 先划分导航和标题，再将余下的空间交给当前栏目。补选只显示 Java 内容。
+    fn content(
+        &mut self,
+        ui: &mut Ui,
+        mut body: Rect,
+        app: &mut crate::app::Launcher,
+        dialog: &mut Dialog,
+        busy: bool,
+    ) {
+        let ctx = ui.ctx().clone();
+        let request = dialog.request.is_some();
+        if !request {
+            super::navigation::sidebar(ui, &mut body, dialog);
+            let h = if body.height() < 500. { 52. } else { 62. };
+            let top = rect(body.left(), body.top(), body.width(), h);
+            body.min.y = top.bottom();
+            header(ui, top, &app.lib, dialog);
+            if dialog.tools.is_some() && !dialog.page.preference() {
+                body.min.y += 14.;
+                super::instance::header_action(ui, top, app, dialog);
+            }
+        }
+        let pad = if request { 18. } else { padding(body) };
+        body = body.shrink2(vec2(pad, 0.0));
+        body.max.y -= if request { 18.0 } else { 8.0 };
+        if !dialog.error.is_empty() {
+            let strip = rect(body.left(), body.bottom() - 32.0, body.width(), 32.0);
+            error_strip(ui, strip, dialog);
+            body.max.y -= 34.0;
+        }
+        // 正文切换独立于窗口的进出动画，标题和左侧导航不随正文位移。
+        let key = (dialog.page, dialog.downloads);
+        let result = liquid::content(ui, "settings-content", key, body, |ui| match dialog.page {
+            Page::Game => super::game_ui::show(ui, body, &mut app.lib, dialog),
+            Page::Java => {
+                if !request && !dialog.deferred_java && dialog.metadata_error.is_empty() {
+                    self.start_search(&ctx, &app.lib, true);
+                }
+                self.java_page(ui, body, &mut app.lib, dialog, busy)
+            }
+            Page::Jvm => super::jvm::show(ui, body, &mut app.lib, dialog),
+            Page::Behavior | Page::ModOptions | Page::Folders | Page::Network | Page::Services => {
+                global_options(ui, body, &mut app.lib, dialog)
+            }
+            Page::Downloads => download_page(ui, body, &mut app.lib, dialog),
+            Page::Launcher => launcher_page(ui, body, app, dialog, self),
+            Page::Studio => app.studio.show(ui, body, &mut app.lib, busy),
+            Page::About => dialog.about.show(ui, body, app, self.active()),
+            _ => super::instance::show(ui, body, app, dialog, &mut self.command),
+        });
+        if let Err(error) = result
+            && dialog.error != format!("{error:#}")
+        {
+            // 损坏的配置可能每次读取都报同一错误。只在提示变化时再请求重绘和记录日志。
+            dialog.error = format!("{error:#}");
+            eprintln!("设置操作失败，{}", dialog.error);
+            ctx.request_repaint();
+        }
+        // 详情、预览和多选优先消费 Esc。模组目录再退回已安装，其他情况才退出设置。
+        if self.confirm.is_none()
+            && design::accepts_shortcuts(ui)
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            if dialog.back_to_mod_list() {
+                ctx.request_repaint();
+            } else {
+                dialog.closed = true;
+            }
+        }
+        if dialog.closed {
+            ctx.request_repaint();
+        }
     }
 
     /// 确认内容由只读快照产生。点击后仍须在 Library 重新核对引用与登记，不能接受过时确认。
@@ -243,16 +242,12 @@ fn padding(area: Rect) -> f32 {
     if area.width() < 610. { 14. } else { 22. }
 }
 
-/// 左侧展示当前功能，右侧保留目录、关闭以及实例管理操作。
-fn header(ui: &Ui, area: Rect, subtitle: &str, lib: &Library, dialog: &mut Dialog) {
+/// 返回由主标题栏统一处理，栏目右侧只保留目录和当前操作。
+fn header(ui: &Ui, area: Rect, lib: &Library, dialog: &mut Dialog) {
     let mid = area.center().y;
     ui.painter()
         .hline(area.x_range(), area.bottom(), Stroke::new(1_f32, DIVIDER));
-    let close = centered(pos2(area.right() - 26., mid), 32.);
-    if btn(ui, close, "close", "", tr("关闭设置  Esc"), Tone::Caption).clicked() {
-        dialog.closed = true;
-    }
-    let folder = close.translate(vec2(-36., 0.));
+    let folder = centered(pos2(area.right() - 28., mid), 32.);
     if let Err(error) = directory_action(ui, folder, lib, dialog) {
         dialog.error = format!("{error:#}");
         ui.ctx().request_repaint();
@@ -260,23 +255,24 @@ fn header(ui: &Ui, area: Rect, subtitle: &str, lib: &Library, dialog: &mut Dialo
 
     // 来源按钮会跟随窗口收缩，预留区与按钮使用同一计算，禁止长实例名覆盖操作区。
     let right = match dialog.page {
-        Page::Resources | Page::Shaders => area.right() - 104. - super::instance::media_width(area),
-        Page::Mods => area.right() - 252.,
+        Page::Resources | Page::Shaders => area.right() - 70. - super::instance::media_width(area),
+        // 模组下载时，标题旁为加载器与来源栏留出独立空间。
+        Page::Mods
+            if dialog
+                .tools
+                .as_ref()
+                .is_some_and(|tools| tools.mod_catalog.is_some()) =>
+        {
+            area.left() + 88.
+        }
+        Page::Mods => area.right() - 218.,
         _ => folder.left() - 12.,
     };
     let x = area.left() + padding(area);
     let width = right - x;
     let title = dialog.page.heading();
-    let center = if subtitle.is_empty() { mid } else { mid - 9. };
-    let heading = rect(x, center - 15., width, 30.);
+    let heading = rect(x, mid - 15., width, 30.);
     line(ui, heading, title, 24., true, TEXT, Align::Min);
-    if !subtitle.is_empty() {
-        let caption = rect(x, mid + 4., width, 20.);
-        if widgets::path_line(ui, caption, subtitle, 13., MINT) {
-            ui.interact(caption, ui.id().with("scope-caption"), Sense::hover())
-                .on_hover_text(subtitle);
-        }
-    }
 }
 
 fn error_strip(ui: &Ui, area: Rect, dialog: &mut Dialog) {
@@ -651,7 +647,7 @@ fn launcher_page(
         .inner
 }
 
-/// 下载上限作用于所有来源。CurseForge 的补齐规则和下载目录仍按原有范围独立保存。
+/// 下载上限与各来源测速共用一页，跨平台文件匹配在服务页管理。
 fn download_page(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog) -> Result<()> {
     // 各类别独立采用经过校验的测速结果。缺测项保留当时设置，整个结果只保存一次。
     if let Some(result) = Task::take(&mut dialog.speed_test) {
@@ -667,8 +663,6 @@ fn download_page(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog
     let mut pane = widgets::pane(ui, area, "download-settings");
     let saved = lib.download_parallelism();
     let mut parallelism = dialog.pending_parallelism.take().unwrap_or(saved);
-    let mut options = lib.options();
-    let original = options.clone();
     ScrollArea::vertical()
         .id_salt("download-options")
         .auto_shrink([false, false])
@@ -681,97 +675,6 @@ fn download_page(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog
             ui.add_space(2.0);
             // 独立绘制选源和速率比较，沿用当前窗口的测速任务与结果。
             super::source_table::show(ui, lib, dialog);
-            ui.separator();
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(tr("CurseForge · 文件下载与补齐"))
-                    .font(face(18.0, true))
-                    .color(TEXT),
-            );
-            ui.label(
-                RichText::new(tr(
-                    "用于 CurseForge 整合包、单独安装的资源和 FTB 引用的文件。",
-                ))
-                .font(face(13.0, false))
-                .color(MUTED),
-            );
-            let first = widgets::slot(ui, 56.0);
-            if widgets::setting_row(
-                ui,
-                first,
-                "globe",
-                tr("在 Modrinth 查找同一文件"),
-                tr("分流大文件并补齐缺件，仅发送 SHA-1。"),
-                Some(options.match_modrinth),
-                true,
-            ) {
-                options.match_modrinth = !options.match_modrinth;
-            }
-            let second = widgets::slot(ui, 56.0);
-            if widgets::setting_row(
-                ui,
-                second,
-                "automatic",
-                tr("自动识别本地文件"),
-                tr("仅在等待补齐时检查下载目录。关闭后仍可拖入文件。"),
-                Some(options.watch_downloads),
-                true,
-            ) {
-                options.watch_downloads = !options.watch_downloads;
-            }
-            let row = widgets::slot(ui, 56.0);
-            let explicit = !options.directory.as_os_str().is_empty();
-            let location = if explicit {
-                Some(options.directory.clone())
-            } else {
-                dirs::download_dir()
-            };
-            let text = location
-                .as_deref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| tr("选择目录").into());
-            let folder = rect(
-                row.left(),
-                row.top(),
-                row.width() - if explicit { 47.0 } else { 0.0 },
-                row.height(),
-            );
-            let enabled = options.watch_downloads && dialog.directory.is_none();
-            if widgets::setting_row(ui, folder, "download", tr("下载目录"), &text, None, enabled)
-            {
-                dialog.directory =
-                    Some(Task::start(ui.ctx(), tr("选择下载目录"), move |job| {
-                        let mut picker = rfd::FileDialog::new().set_title(tr("选择下载目录"));
-                        if let Some(location) = location {
-                            picker = picker.set_directory(location);
-                        }
-                        let Some(path) = picker.pick_folder() else {
-                            return Ok(None);
-                        };
-                        job.check()?;
-                        let meta = fs::symlink_metadata(&path)?;
-                        ensure!(
-                            path.is_absolute()
-                                && io::regular(&meta)
-                                && meta.is_dir()
-                                && fs::read_dir(&path).is_ok(),
-                            "请选择可读取的普通目录。"
-                        );
-                        Ok(Some(path))
-                    }));
-            }
-            if explicit
-                && widgets::tool(
-                    ui,
-                    centered(row.right_center() - vec2(19.0, 0.0), 38.0),
-                    "reset",
-                    tr("恢复系统下载目录"),
-                    Tone::Tab,
-                    enabled,
-                )
-            {
-                options.directory = PathBuf::new();
-            }
         });
     // 释放滑块、确认键盘输入或点击恢复图标后自动保存，仅失败时走设置窗口的错误提示。
     if dialog.pending_parallelism.is_none() && parallelism != saved {
@@ -779,13 +682,57 @@ fn download_page(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog
         dialog.error.clear();
         ui.ctx().request_repaint();
     }
+    Ok(())
+}
+
+/// 第三方文件服务与服务连通性检查只保留一个入口，复用同一份下载选项。
+fn services_page(ui: &mut Ui, lib: &mut Library, dialog: &mut Dialog) -> Result<()> {
+    let mut options = lib.options();
+    let original = options.clone();
+    ui.label(
+        RichText::new(tr("CurseForge · 文件下载与补齐"))
+            .font(face(18.0, true))
+            .color(TEXT),
+    );
+    ui.label(
+        RichText::new(tr(
+            "用于 CurseForge 整合包、单独安装的资源和 FTB 引用的文件。",
+        ))
+        .font(face(13.0, false))
+        .color(MUTED),
+    );
+    let first = widgets::slot(ui, 56.0);
+    if widgets::setting_row(
+        ui,
+        first,
+        "globe",
+        tr("在 Modrinth 查找同一文件"),
+        tr("分流大文件并补齐缺件，仅发送 SHA-1。"),
+        Some(options.match_modrinth),
+        true,
+    ) {
+        options.match_modrinth = !options.match_modrinth;
+    }
+    let second = widgets::slot(ui, 56.0);
+    if widgets::setting_row(
+        ui,
+        second,
+        "automatic",
+        tr("自动识别本地文件"),
+        tr("仅在等待补齐时检查下载目录。关闭后仍可拖入文件。"),
+        Some(options.watch_downloads),
+        true,
+    ) {
+        options.watch_downloads = !options.watch_downloads;
+    }
+
     if original != options {
         lib.set_options(&options)?;
         dialog.error.clear();
         // 开关读取的是行绘制前的值，保存后立即送出新目标，避免等待下次鼠标移动。
         ui.ctx().request_repaint();
     }
-    Ok(())
+    super::maintenance::network_ui(ui, &mut dialog.services)
 }
 
 #[test]
@@ -895,4 +842,87 @@ fn removal_summary(lib: &Library, plan: &Removal) -> String {
         lines.push("\n全局和实例均未选择此安装。".into());
     }
     lines.join("\n")
+}
+
+/// 每个全局栏目独立记忆滚动位置，沿用主页面的尺寸、主题和统一错误提示。
+fn global_options(ui: &mut Ui, body: Rect, lib: &mut Library, dialog: &mut Dialog) -> Result<()> {
+    let mut pane = widgets::pane(ui, body, ("global-options", dialog.page));
+    ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(&mut pane, |ui| -> Result<()> {
+            ui.set_width((ui.available_width() - 9.).max(1.));
+            ui.spacing_mut().item_spacing.y = 8.;
+            match dialog.page {
+                Page::Behavior => super::behavior::show(ui, lib),
+                Page::Network => super::network::show(ui, lib),
+                Page::Services => services_page(ui, lib, dialog),
+                Page::ModOptions => super::mod_options::show(ui, lib),
+                Page::Folders => {
+                    // 下载目录仍由原任务选择和校验，所有路径只提供一个编辑入口。
+                    download_location(ui, lib, dialog)?;
+                    super::folders::show(ui, lib)
+                }
+                _ => unreachable!("仅全局栏目可进入此处"),
+            }
+        })
+        .inner
+}
+
+fn download_location(ui: &mut Ui, lib: &mut Library, dialog: &mut Dialog) -> Result<()> {
+    let mut options = lib.options();
+    let row = widgets::slot(ui, 56.0);
+    let explicit = !options.directory.as_os_str().is_empty();
+    let location = if explicit {
+        Some(options.directory.clone())
+    } else {
+        dirs::download_dir()
+    };
+    let text = location
+        .as_deref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| tr("选择目录").into());
+    let folder = rect(
+        row.left(),
+        row.top(),
+        row.width() - if explicit { 47.0 } else { 0.0 },
+        row.height(),
+    );
+    let enabled = dialog.directory.is_none();
+    if widgets::setting_row(ui, folder, "download", tr("下载目录"), &text, None, enabled) {
+        dialog.directory = Some(Task::start(ui.ctx(), tr("选择下载目录"), move |job| {
+            let mut picker = rfd::FileDialog::new().set_title(tr("选择下载目录"));
+            if let Some(location) = location {
+                picker = picker.set_directory(location);
+            }
+            let Some(path) = picker.pick_folder() else {
+                return Ok(None);
+            };
+            job.check()?;
+            let meta = fs::symlink_metadata(&path)?;
+            ensure!(
+                path.is_absolute()
+                    && io::regular(&meta)
+                    && meta.is_dir()
+                    && fs::read_dir(&path).is_ok(),
+                "请选择可读取的普通目录。"
+            );
+            Ok(Some(path))
+        }));
+    }
+    if explicit
+        && widgets::tool(
+            ui,
+            centered(row.right_center() - vec2(19.0, 0.0), 38.0),
+            "reset",
+            tr("恢复系统下载目录"),
+            Tone::Tab,
+            enabled,
+        )
+    {
+        options.directory = PathBuf::new();
+        lib.set_options(&options)?;
+        dialog.error.clear();
+        ui.ctx().request_repaint();
+    }
+    Ok(())
 }

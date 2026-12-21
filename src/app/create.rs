@@ -414,7 +414,7 @@ impl Launcher {
                 ui.new_child(UiBuilder::new().max_rect(editor).id_salt("instance-editor"));
             pane.shrink_clip_rect(editor);
             if let Some(request) =
-                picker.editor(&mut pane, editor, self.settings.removing(), narrow)
+                picker.editor(&mut pane, editor, self.settings.removing() && self.lib.behavior().prepare_games, narrow)
             {
                 // 成功入队后清空草稿，提交失败则继续保留名称和精确构建供修正。
                 let queued = self.queue_game(request);

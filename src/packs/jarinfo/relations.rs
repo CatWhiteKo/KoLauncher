@@ -273,7 +273,12 @@ impl Rule {
 }
 
 /// 先索引所有启用项，再逐个核对依赖。禁用项仅用于定位可重新启用的 JAR，不会参与满足版本或触发冲突。
-pub(in crate::packs) fn analyse(items: &mut [Item], target: &Target, job: &Job) -> Result<()> {
+pub(in crate::packs) fn analyse(
+    items: &mut [Item],
+    target: &Target,
+    detect_conflicts: bool,
+    job: &Job,
+) -> Result<()> {
     let mut index = HashMap::<String, Provider>::new();
     let mut reverse = HashMap::<String, Vec<String>>::new();
     let loader = match target.loader.as_str() {
@@ -338,7 +343,8 @@ pub(in crate::packs) fn analyse(items: &mut [Item], target: &Target, job: &Job) 
                 }
             }
         }
-        for rule in &data.rules {
+        // 只过滤不兼容声明，缺少前置、重复 ID、锁定版本变化均继续提示。
+        for rule in data.rules.iter().filter(|rule| detect_conflicts || !rule.conflict) {
             rows.push(rule.inspect(index.get(&rule.id), active));
         }
         rows.sort_by_key(|(issue, _)| !issue);

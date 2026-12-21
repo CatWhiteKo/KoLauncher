@@ -67,7 +67,13 @@ fn read_entry(path: &Path) -> Result<(Entry, Manifest)> {
         Entry {
             path: path.to_owned(),
             label,
-            id: manifest.id.clone(),
+            // 恢复为新实例时只把原目录名作为标题建议，禁止把内部命名空间写进实例名称。
+            id: manifest
+                .id
+                .rsplit('/')
+                .next()
+                .unwrap_or(&manifest.id)
+                .to_owned(),
             uuid: manifest.uuid.clone(),
             fingerprint: Sha256::digest(bytes).to_vec(),
         },
@@ -80,9 +86,7 @@ pub(crate) fn entry(path: &Path) -> Result<Entry> {
 
 pub(crate) fn list(root: &Path, id: &str, job: &Job) -> Result<Vec<Entry>> {
     // 从当前目录反查身份。曾有其他实例使用过相同目录名时仍不会串入其快照。
-    ensure!(instance_id(id), "实例目录名无效。");
-    let parent = game::checked_path(root, "instances", true)?;
-    let path = parent.join(id);
+    let path = folders::resolve(root, id)?;
     let _guard = identify_directory(&path)?;
     let uuid = identity::read(&path)?.context("缺少实例身份，请刷新后再试。")?;
     let mut entries = list_all(root, job)?;
@@ -92,21 +96,29 @@ pub(crate) fn list(root: &Path, id: &str, job: &Job) -> Result<Vec<Entry>> {
 
 /// 备份中心独立遍历历史目录，原实例已移走或改名时也能找到记录。
 pub(crate) fn list_all(root: &Path, job: &Job) -> Result<Vec<Entry>> {
-    let home = game::checked_path(root, "snapshots", true)?;
-    if !home.try_exists()? {
-        return Ok(vec![]);
-    }
     let mut result = Vec::new();
-    for row in fs::read_dir(home)? {
-        job.check()?;
-        let path = row?.path();
-        if path
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().starts_with("ko-"))
-        {
-            match entry(&path) {
-                Ok(info) => result.push(info),
-                Err(error) => eprintln!("无法读取快照 {}，{error:#}", path.display()),
+    let mut homes = vec![game::checked_path(root, "snapshots", true)?];
+    // 异盘实例替换前的快照保留在同一卷，避免原子移动跨卷失效。
+    for parent in folders::roots(root) {
+        if packs::check_local(&parent).is_ok() {
+            homes.push(game::checked_path(&parent, ".ko-snapshots", true)?);
+        }
+    }
+    for home in homes {
+        if !home.try_exists()? {
+            continue;
+        }
+        for row in fs::read_dir(home)? {
+            job.check()?;
+            let path = row?.path();
+            if path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with("ko-"))
+            {
+                match entry(&path) {
+                    Ok(info) => result.push(info),
+                    Err(error) => eprintln!("无法读取快照 {}，{error:#}", path.display()),
+                }
             }
         }
     }
@@ -196,6 +208,15 @@ fn scan(source: &Path, dest: Option<&Path>, job: &Job) -> Result<Tree> {
     Ok(tree)
 }
 
+/// 实例跨卷时，将需原地替换的旧目录保存在其同卷快照区，恢复日志同样通过该函数定位。
+fn replacement_home(root: &Path, parent: &Path) -> Result<PathBuf> {
+    if identify_directory(root)?.1.volume == identify_directory(parent)?.1.volume {
+        game::checked_path(root, "snapshots", true)
+    } else {
+        game::checked_path(parent, ".ko-snapshots", true)
+    }
+}
+
 fn snapshots(root: &Path) -> Result<PathBuf> {
     let home = game::checked_path(root, "snapshots", true)?;
     fs::create_dir_all(&home)?;
@@ -228,7 +249,7 @@ fn describe(folder: &Path, item: &Instance, reason: &str, tree: Tree) -> Result<
     io::write_atomic(&folder.join("snapshot.json"), &bytes)?;
     Ok(PathBuf::from(format!(
         "ko-{}-{}-{}",
-        packs::instance_stem(&item.id)
+        packs::instance_stem(item.id.rsplit('/').next().unwrap_or(&item.id))
             .chars()
             .take(36)
             .collect::<String>(),
@@ -291,10 +312,14 @@ fn save_to(
     let home = if let Some(folder) = external {
         packs::check_local(folder)?;
         // 不能把工作目录建在任何实例内，包括通过大小写别名选中的目录。
-        let instances = identify_directory(&root.join("instances"))?.1;
+        let instances: Vec<_> = folders::roots(root)
+            .into_iter()
+            .filter(|folder| directory(folder))
+            .map(|folder| identify_directory(&folder).map(|(_, id)| id))
+            .collect::<Result<_>>()?;
         for p in folder.ancestors() {
             ensure!(
-                identify_directory(p)?.1 != instances,
+                !instances.contains(&identify_directory(p)?.1),
                 "请选择实例库外的备份目录。"
             );
         }
@@ -323,8 +348,9 @@ pub(crate) fn duplicate(root: &Path, item: &Instance, name: &str, job: &Job) -> 
     Instance::validate_name(name)?;
     let _guard = item.cover_guard()?;
     verify(root, item)?;
-    io::space::require_tree(root, &item.path, job)?;
-    let temp = Builder::new().prefix(".ko-copy-").tempdir_in(root)?;
+    let parent = folders::ensure_instances(root)?;
+    io::space::require_tree(&parent, &item.path, job)?;
+    let temp = Builder::new().prefix(".ko-copy-").tempdir_in(&parent)?;
     let payload = temp.path().join("instance");
     fs::create_dir(&payload)?;
     scan(&item.path, Some(&payload), job)?;
@@ -338,8 +364,7 @@ fn publish_copy(root: &Path, payload: &Path, name: &str, job: &Job) -> Result<St
     let cfg = payload.join("instance.cfg");
     mmc::save_instance(&cfg, Some(&io::read_limited(&cfg, 256 * 1024)?), name)?;
     Instance::load(payload.to_owned())?;
-    let parent = game::checked_path(root, "instances", true)?;
-    fs::create_dir_all(&parent)?;
+    let parent = folders::ensure_instances(root)?;
     let _guard = identify_directory(&parent)?;
     publish_directory(&parent, payload, name, job)
 }
@@ -353,13 +378,16 @@ fn replace(
     reason: &str,
     job: &Job,
 ) -> Result<()> {
-    let _parent = identify_directory(&root.join("instances"))?;
+    let parent = folders::parent(root, &item.path)?;
+    let _parent = identify_directory(parent)?;
     ensure!(
         Instance::load(stage.to_owned())?.uuid == item.uuid,
         "待替换目录的实例身份不符。"
     );
     verify(root, item)?;
-    let home = snapshots(root)?;
+    let home = replacement_home(root, parent)?;
+    fs::create_dir_all(&home)?;
+    let _snapshots = identify_directory(&home)?;
     let record = Builder::new().prefix(".ko-previous-").tempdir_in(&home)?;
     let destination = home.join(describe(record.path(), item, reason, before)?);
     verify(root, item)?;
@@ -389,7 +417,7 @@ pub(crate) fn restore(root: &Path, item: &Instance, selected: &Entry, job: &Job)
         selected.uuid.as_ref() == Some(&item.uuid),
         "备份属于其他实例，请恢复为新实例。"
     );
-    let temp = restore_payload(root, selected, job)?;
+    let temp = restore_payload(folders::parent(root, &item.path)?, selected, job)?;
     let payload = temp.path().join("instance");
     let before = scan(&item.path, None, job)?;
     replace(root, item, &payload, before, "恢复前", job)
@@ -403,7 +431,7 @@ pub(crate) fn restore_as_new(
     job: &Job,
 ) -> Result<String> {
     Instance::validate_name(name)?;
-    let temp = restore_payload(root, selected, job)?;
+    let temp = restore_payload(&folders::ensure_instances(root)?, selected, job)?;
     publish_copy(root, &temp.path().join("instance"), name, job)
 }
 

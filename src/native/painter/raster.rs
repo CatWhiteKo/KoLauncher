@@ -1,6 +1,6 @@
 //! 对 egui 已经细分好的三角形做逐行绘制。边缘抗锯齿来自网格携带的透明度，
 //! 所有三角形都用包含左上边、排除右下边的规则，避免半透明对角线被重复混合。
-use super::{Texture, damage::Region};
+use super::{Pixels, Texture, damage::Region};
 use egui::{Color32, Mesh, Rect, Vec2, epaint::Vertex};
 
 pub(super) fn bgra(c: Color32) -> u32 {
@@ -54,15 +54,22 @@ fn tint(sample: u32, color: u32) -> u32 {
     }))
 }
 
-impl Texture {
+/// 将像素读取方式绑定在单个网格上，采样循环中不必反复判断纹理格式。
+struct Sampler<F> {
+    size: [usize; 2],
+    linear: bool,
+    read: F,
+}
+
+impl<F: Fn(usize) -> u32> Sampler<F> {
     #[inline(always)]
     fn texel(&self, at: Vec2) -> u32 {
-        let [w, h] = self.pixels.size;
-        let pixels = &self.pixels.pixels;
+        let [w, h] = self.size;
+        let read = &self.read;
         if !self.linear {
             let x = ((at.x + 0.5) as usize).min(w - 1);
             let y = ((at.y + 0.5) as usize).min(h - 1);
-            return bgra(pixels[y * w + x]);
+            return read(y * w + x);
         }
         // egui 以纹素中心为采样点。坐标在边界以外时延用最外一列或一行。
         let x = at.x.clamp(0., (w - 1) as f32);
@@ -73,14 +80,14 @@ impl Texture {
             ((y - iy as f32) * 256. + 0.5) as u64,
         );
         let p = iy * w + ix;
-        let first = bgra(pixels[p]);
+        let first = read(p);
         if fx == 0 && fy == 0 {
             return first;
         }
         let dx = usize::from(ix + 1 < w);
         let q = if iy + 1 < h { p + w } else { p };
-        let top = mix(expand(first), expand(bgra(pixels[p + dx])), fx);
-        let bottom = mix(expand(bgra(pixels[q])), expand(bgra(pixels[q + dx])), fx);
+        let top = mix(expand(first), expand(read(p + dx)), fx);
+        let bottom = mix(expand(read(q)), expand(read(q + dx)), fx);
         pack(mix(top, bottom, fy))
     }
 }
@@ -130,9 +137,53 @@ pub(super) fn draw(
         top: pixel(clip.top()).max(band.y),
         bottom: pixel(clip.bottom()).min(band.y + band.height),
     };
-    if clip.left >= clip.right || clip.top >= clip.bottom || texture.pixels.pixels.is_empty() {
+    let size = texture.size;
+    if clip.left >= clip.right || clip.top >= clip.bottom || size.contains(&0) {
         return;
     }
+    let linear = texture.linear;
+    match &texture.pixels {
+        Pixels::Color(image) => {
+            let sampler = Sampler {
+                size,
+                linear,
+                read: |i: usize| bgra(image.pixels[i]),
+            };
+            draw_mesh(frame, width, band, clip, scale, sampler, mesh);
+        }
+        Pixels::Opaque(bgr) => {
+            // 在进入网格循环前选择采样器。内层只需补上恒为 255 的 Alpha，不改变双线性插值。
+            let sampler = Sampler {
+                size,
+                linear,
+                read: |i: usize| {
+                    let [b, g, r] = bgr[i];
+                    u32::from_le_bytes([b, g, r, 255])
+                },
+            };
+            draw_mesh(frame, width, band, clip, scale, sampler, mesh);
+        }
+        Pixels::Mask(mask) => {
+            // 覆盖度无损复制到四个通道，线性插值、顶点着色与原有预乘颜色路径完全一致。
+            let sampler = Sampler {
+                size,
+                linear,
+                read: |i: usize| u32::from_le_bytes([mask[i]; 4]),
+            };
+            draw_mesh(frame, width, band, clip, scale, sampler, mesh);
+        }
+    }
+}
+
+fn draw_mesh(
+    frame: &mut [u32],
+    width: usize,
+    band: Region,
+    clip: Clip,
+    scale: f32,
+    texture: Sampler<impl Fn(usize) -> u32>,
+    mesh: &Mesh,
+) {
     // 通过同一套顶点排序处理两种绕序。共享边始终从上向下求交，浮点舍入结果保持一致。
     for idx in mesh.indices.chunks_exact(3) {
         let mut a = mesh.vertices[idx[0] as usize];
@@ -169,8 +220,8 @@ pub(super) fn draw(
         let col = |vertex: Vertex| bgra(vertex.color).to_le_bytes().map(f32::from);
         let uv = |vertex: Vertex| {
             [
-                vertex.uv.x * texture.pixels.width() as f32 - 0.5,
-                vertex.uv.y * texture.pixels.height() as f32 - 0.5,
+                vertex.uv.x * texture.size[0] as f32 - 0.5,
+                vertex.uv.y * texture.size[1] as f32 - 0.5,
             ]
         };
         let inv = det.recip();

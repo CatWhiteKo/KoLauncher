@@ -54,6 +54,7 @@ pub(crate) fn run(library: Library, icon: IconData, profile: Option<Instant>) ->
         error: None,
         wake: None,
         earliest: Instant::now(),
+        memory: IdleMemory::default(),
     };
     event_loop.run_app(&mut desktop)?;
     desktop.error.map_or(Ok(()), Err)
@@ -79,6 +80,66 @@ struct Desktop {
     // 同一帧只保留最早一次请求。窗口事件密集时鼠标和按键仍全部进入输入队列。
     wake: Option<Instant>,
     earliest: Instant,
+    memory: IdleMemory,
+}
+
+/// 启动及离开其他工作区后，仅在窗口安静时考虑移出不再使用的代码页和缓存页。
+/// 同一页面连续使用不轮询；快速往返只保留最后一次切换，并给重新载入的页面留出复用时间。
+#[derive(Default)]
+struct IdleMemory {
+    workspace: Option<egui::Id>,
+    pending: bool,
+    due: Option<Instant>,
+    last_release: Option<Instant>,
+}
+
+impl IdleMemory {
+    fn observe(&mut self, workspace: Option<egui::Id>, quiet: bool) {
+        if workspace != self.workspace {
+            self.workspace = workspace;
+            self.pending = workspace.is_some();
+        }
+        // 输入、动画或新任务会延后或取消回收，绝不在拖动或加载进度更新时抢占帧时间。
+        self.due = (self.pending && quiet).then(|| {
+            let idle = Instant::now() + Duration::from_secs(2);
+            self.last_release
+                .map_or(idle, |last| idle.max(last + Duration::from_secs(12)))
+        });
+    }
+
+    fn release(&mut self) -> bool {
+        use windows_sys::Win32::System::{
+            ProcessStatus::{K32EmptyWorkingSet, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
+            Threading::GetCurrentProcess,
+        };
+        // 消费本次机会，包括当前占用已经很低或系统拒绝操作的情况。不会按固定周期重试。
+        self.pending = false;
+        self.due = None;
+        let mut info = PROCESS_MEMORY_COUNTERS::default();
+        let bytes = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        info.cb = bytes;
+        // SAFETY: 只操作本进程的伪句柄，无需关闭；结构体的长度和可写范围相符。
+        unsafe {
+            let process = GetCurrentProcess();
+            if K32GetProcessMemoryInfo(process, &mut info, bytes) == 0 {
+                eprintln!("查询启动器工作集失败，{}", std::io::Error::last_os_error());
+                return false;
+            }
+            // 此处仅用目标值跳过无必要的回收，不给进程设置硬上限，下载与游戏仍能正常分配内存。
+            if info.WorkingSetSize < 15_000_000 {
+                return false;
+            }
+            if K32EmptyWorkingSet(process) == 0 {
+                eprintln!(
+                    "释放启动器空闲工作集失败，{}",
+                    std::io::Error::last_os_error()
+                );
+                return false;
+            }
+        }
+        self.last_release = Some(Instant::now());
+        true
+    }
 }
 
 struct View {
@@ -289,6 +350,13 @@ impl Desktop {
         self.earliest = start + FRAME_TIME;
         match view.frame(&self.ctx, &mut self.app) {
             Ok(Some(delay)) => {
+                // 等待主界面动画完全停止，并检查当前没有鼠标按下或键盘操作。
+                let quiet = delay >= Duration::from_secs(2)
+                    && view.visible()
+                    && !self
+                        .ctx
+                        .input(|i| i.pointer.any_down() || !i.keys_down.is_empty());
+                self.memory.observe(self.app.idle_workspace(), quiet);
                 // egui 用 Duration::MAX 表示无需重绘，保持消息泵休眠直到再次输入。
                 if let Some(time) = start.checked_add(delay) {
                     self.schedule(time);
@@ -413,11 +481,24 @@ impl ApplicationHandler<Event> for Desktop {
             // 应用自身的重绘可以只提交发生变化的屏幕区域。隐藏时同样推进游戏恢复与退出。
             self.redraw(events);
         }
-        // 隐藏期间最后一个任务结束时可能在上面的 redraw 中直接退出，也不能阻塞在无限等待。
+        if !events.exiting() && self.memory.due.is_some_and(|time| time <= Instant::now()) {
+            self.memory.due = None;
+            if self.app.idle_workspace() == self.memory.workspace
+                && let Some(view) = self.view.as_mut().filter(|v| v.visible())
+                && self.memory.release()
+            {
+                // Windows 可能同时移出热页。立即完整重绘，让真正需要的代码、字体与纹理重新驻留，
+                // 避免把整个界面的缺页开销推给下一次输入，测量时也能反映实际使用的页面。
+                view.painter.invalidate();
+                self.redraw(events);
+            }
+        }
+        // 没有新的切页事件时只保留原来的唤醒请求，不引入周期性定时器。
+        let next = self.wake.into_iter().chain(self.memory.due).min();
         events.set_control_flow(if events.exiting() {
             ControlFlow::Poll
         } else {
-            self.wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil)
+            next.map_or(ControlFlow::Wait, ControlFlow::WaitUntil)
         });
     }
 }

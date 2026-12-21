@@ -32,7 +32,7 @@ fn desktop(stage: &mut &'static str) -> Result<()> {
     let start = Instant::now();
     let profile = std::env::args_os().any(|arg| arg == "--profile");
     let instance=shortcut::argument()?;
-    // 从当前启动器旁打开数据与配置。目录不可写时报告实际路径，避免生成另一套空库。
+    // 按安装方式定位实例与配置。目录不可写时报告实际路径，避免生成另一套空库。
     let directory = io::launcher_dir()?;
     let library = match library::Library::open_portable(&directory) {
         Ok(library) => library,

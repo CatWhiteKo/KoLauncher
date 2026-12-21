@@ -27,6 +27,9 @@ type Line = (u64, bool, Arc<str>);
 #[derive(Default)]
 struct History {
     lines: VecDeque<Line>,
+    // 每次进程启动时固定上限，避免后台线程在持锁时读取或写入全局配置。
+    limits: Option<(usize, bool)>,
+    stopped: bool,
     bytes: usize,
     sequence: u64,
     // 每次启动独享采样快照，界面只读数值，无须重新打开进程。
@@ -38,6 +41,13 @@ struct History {
 pub struct Console(Arc<Mutex<History>>);
 
 impl Console {
+    pub(crate) fn configured(settings: crate::library::preferences::Behavior) -> Self {
+        Self(Arc::new(Mutex::new(History {
+            limits: Some((settings.console_lines, settings.stop_at_limit)),
+            ..History::default()
+        })))
+    }
+
     pub(crate) fn usage(&self) -> Option<(Option<f64>, u64)> {
         self.0.lock().expect("日志缓冲区锁异常").usage
     }
@@ -91,7 +101,19 @@ impl Console {
         // 所有文本处理都在锁外完成。锁内仅回收最早的记录，插入新行，不等待游戏或 UI。
         let text: Arc<str> = Arc::from(visible);
         let mut history = self.0.lock().expect("日志缓冲区锁异常");
-        while history.lines.len() >= MAX_LINES || history.bytes + text.len() > MAX_BYTES {
+        // 放宽行数限制的同时仍给异常的大行保留独立内存保护。停止只冻结显示，管道持续排空。
+        let (limit, stop) = history.limits.unwrap_or((MAX_LINES, false));
+        let bytes = limit
+            .saturating_mul(512)
+            .clamp(MAX_BYTES, 128 * 1024 * 1024);
+        if history.stopped {
+            return;
+        }
+        while history.lines.len() >= limit || history.bytes + text.len() > bytes {
+            if stop {
+                history.stopped = true;
+                return;
+            }
             let Some((_, _, removed)) = history.lines.pop_front() else {
                 break;
             };
@@ -118,6 +140,7 @@ impl Console {
     pub fn clear(&self) {
         let mut history = self.0.lock().expect("日志缓冲区锁异常");
         history.lines.clear();
+        history.stopped = false;
         history.bytes = 0;
     }
 }
@@ -453,7 +476,9 @@ impl<'a> GameProcess<'a> {
             }
             if exited.is_none() {
                 let now = Instant::now();
-                if !self.wrapped && let Some(usage) = monitor.tick(&self.child, now) {
+                if !self.wrapped
+                    && let Some(usage) = monitor.tick(&self.child, now)
+                {
                     self.console.0.lock().expect("日志缓冲区锁异常").usage = usage;
                 }
                 match requests.try_recv() {

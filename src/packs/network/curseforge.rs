@@ -51,6 +51,21 @@ async fn send(request: RequestBuilder, has_alternate: bool) -> Result<Response> 
 
 /// 起始 URL 必须由内置适配器按官方路径构造。查询参数已经经过 URL 编码，切换镜像时保持原值。
 fn catalog(url: &Url, body: Option<&Value>, key: Option<&HeaderValue>, job: &Job) -> Result<Value> {
+    let mut result = query(url, body, key, job);
+    // 只重发目录的只读查询。存在合法官方备用接口时优先交给上层切换，避免两边叠加等待。
+    if key.is_some() || KEY.is_none() {
+        for _ in 0..crate::library::network::retries() {
+            if !result.as_ref().is_err_and(transient) {
+                break;
+            }
+            super::wait(job, Duration::from_millis(600))?;
+            result = query(url, body, key, job);
+        }
+    }
+    result
+}
+
+fn query(url: &Url, body: Option<&Value>, key: Option<&HeaderValue>, job: &Job) -> Result<Value> {
     ensure!(
         secure(url) && url.host_str() == Some(API) && url.path().starts_with("/v1/"),
         "CurseForge 目录地址无效。"
@@ -72,7 +87,7 @@ fn catalog(url: &Url, body: Option<&Value>, key: Option<&HeaderValue>, job: &Job
         let request = request
             .header(header::ACCEPT, "application/json")
             .header(header::CACHE_CONTROL, "no-store")
-            .timeout(Duration::from_secs(24));
+            .timeout(crate::library::network::bounded(Duration::from_secs(24)));
         // 未配置官方密钥时只有 MCIM 可用，保留完整的目录请求时限。
         let response = send(request, key.is_none() && KEY.is_some()).await?;
         status(&response)?;
