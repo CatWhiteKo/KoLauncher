@@ -117,18 +117,11 @@ fn run(library: library::Library, icon: IconData, profile: Option<Instant>) -> R
 }
 
 fn main() {
-    // 独立更新进程不初始化账号、游戏库或窗口。
-    if settings::online::run_helper() { return; }
     // 在读取配置和创建原生窗口前接管异常。主线程与之后创建的后台线程共用同一套报告规则。
     crash::install();
     // 初始化失败时尚无主窗口，由操作系统提供可关闭的错误提示。
     let mut stage = "打开数据和配置目录";
-    if let Err(error) = desktop(&mut stage).and_then(|_| settings::online::handoff()) {
-        // 新版启动失败时立即退出，由仍在等待的旧版辅助进程回退并统一报告错误。
-        if settings::online::restarting() {
-            eprintln!("新版启动失败，{error:#}");
-            std::process::exit(1);
-        }
+    if let Err(error) = desktop(&mut stage) {
         // 数据目录可能已被另一个启动器占用。普通的重复启动只保留原有提示，不记为崩溃。
         let mut message = format!("{error:#}");
         if crash::desktop_error(stage, &error) {
@@ -141,5 +134,14 @@ fn main() {
             .set_description(message)
             .show();
         std::process::exit(1);
+    }
+    // 窗口和实例库正常释放后才交接安装包。交接失败只提示用户，当前版本仍可启动。
+    if let Err(error) = settings::online::handoff() {
+        eprintln!("无法打开启动器安装包，{error:#}");
+        rfd::MessageDialog::new()
+            .set_title("KoLauncher")
+            .set_level(rfd::MessageLevel::Error)
+            .set_description(format!("更新未完成，当前版本保持不变。\n\n{error:#}"))
+            .show();
     }
 }

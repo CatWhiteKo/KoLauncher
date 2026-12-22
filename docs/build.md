@@ -4,11 +4,13 @@
 
 ## 从源码构建
 
-桌面端使用 Rust 和 egui。Windows 通过 winit 和 GDI 分区绘制，Linux 和 macOS 使用 eframe 和 wgpu。实例配置、组件清单、Maven 路径、依赖规则和摘要校验由 [Rust 模块](../src/mmc.rs) 直接编入主程序，无需单独分发 MMC 动态库或 Qt。可使用稳定版 Rust 执行 `cargo build --release --locked`。以下命令通过 CMake 3.22+ 和 Ninja 复用固定构建与运行目录。
+在仓库根目录使用稳定版 Rust，直接执行 `cargo build --release --locked`，或用下方 CMake 3.22+ 和 Ninja 命令复用构建目录。
+
+Windows 使用 winit / GDI，Linux 和 macOS 使用 eframe / wgpu。[MMC 模块](../src/mmc.rs)编入主程序，无需 Qt 或独立 MMC 库。
 
 ### Windows x64
 
-安装 Rust MSVC 工具链和 Visual Studio C++ 生成工具。在 MSYS2 UCRT64 中安装 `mingw-w64-ucrt-x86_64-{cmake,ninja}`，将 UCRT64 的 `bin` 加入 PATH。在仓库根目录用 Git Bash 执行，已有 CMake 缓存时可跳过配置步骤。
+安装 Rust MSVC 工具链、Visual Studio C++ 生成工具和 MSYS2 UCRT64 的 `mingw-w64-ucrt-x86_64-{cmake,ninja}`。在 Git Bash 执行，按实际位置调整 PATH。已有缓存可跳过 `cmake -S`。
 
 ```bash
 export PATH="$PWD/build-windows/ucrt64/bin:$PATH"
@@ -41,23 +43,33 @@ cmake --build build-macos --parallel
 
 ## GitHub Actions
 
-- [三平台构建检查](../.github/workflows/build.yml) 在推送、创建或更新拉取请求时自动运行，也可在 Actions 页面手动触发。Windows、Linux 和 macOS 各自使用稳定版 Rust 和锁定依赖编译 Release 程序，核对 CMake 输出与 Cargo 链接结果。macOS 还会检查 Mach-O 可执行文件和动态库引用。各平台独立报告结果，日常检查不打包、不上传发布文件。
-- [macOS 手动打包](../.github/workflows/macos.yml) 仅在 Actions 页面手动运行时生成应用包，校验临时签名并上传 ZIP 与 DMG。只需检查编译时，请选择「三平台构建检查」。
-- [创建签名发布草稿](../.github/workflows/release.yml) 由维护者在默认分支手动运行。Windows x86_64 使用 Inno Setup 6.3+ 生成 EXE 安装程序并提供 ZIP，Linux x86_64 提供 DEB、Arch Linux 的 pacman 包和 tar.gz，macOS arm64 提供 DMG 和 ZIP。所有平台通过检查后，独立任务对七个包生成 SHA-256 清单并签名，校验后将九个文件上传至 GitHub Release 草稿。草稿需人工公开。
+| 工作流 | 触发与产物 |
+| --- | --- |
+| [三平台构建检查](../.github/workflows/build.yml) | 推送、拉取请求或手动触发。核对 Cargo 与 CMake 产物，macOS 另查 Mach-O 和动态库。仅编译检查 |
+| [macOS 手动打包](../.github/workflows/macos.yml) | 手动生成应用，检查临时签名，上传 ZIP 和 DMG |
+| [创建签名发布草稿](../.github/workflows/release.yml) | 从默认分支手动运行。Windows x64 生成 Inno Setup 6.3+ 安装包和 ZIP，Linux x64 生成 DEB、pacman 包和 tar.gz，macOS arm64 生成 DMG 和 ZIP |
 
 ### 首次配置签名与发布
 
-Windows 主程序的 Authenticode 签名在受保护的 `windows-signing` 环境中执行。限制到默认分支并配置审批人。仓库变量 `KO_WINDOWS_CERT_SHA256` 填写证书 DER 的 64 位十六进制 SHA-256 指纹，`KO_WINDOWS_TIMESTAMP_URL` 填写证书机构的 RFC 3161 时间戳地址。将可导出的 PFX 的 Base64 和密码分别存为该环境的 `KO_WINDOWS_PFX_BASE64`、`KO_WINDOWS_PFX_PASSWORD` 两个 Secret。日常构建不使用证书。安装程序外层未做 Authenticode 签名，文件摘要纳入签名清单。
+保护 `release` 和 `windows-signing` 环境，限制到默认分支并配置审批人。日常构建无需签名私钥。
 
-正式发布流程先校验签名、发布者和时间戳，再核对 ZIP 内程序的摘要。只有上述四项都未配置并且维护者手动勾选 `allow_unsigned_windows` 时，才允许生成明确标注 Windows 未签名的草稿。所有草稿都需要以下更新清单签名。
+| 位置 | 配置 |
+| --- | --- |
+| 仓库变量 | `KO_UPDATE_PUBLIC_KEY` 为 Ed25519 原始公钥，32 字节、64 个十六进制字符 |
+| `release` 环境 Secret | `KO_UPDATE_PRIVATE_KEY` 为对应的未加密 PKCS#8 PEM 私钥，保留换行。勿写入仓库、构建参数或聊天 |
+| Windows 签名仓库变量 | `KO_WINDOWS_CERT_SHA256` 为 DER 证书的 SHA-256 指纹（64 个十六进制字符），`KO_WINDOWS_TIMESTAMP_URL` 为 RFC 3161 时间戳地址 |
+| `windows-signing` 环境 Secret | `KO_WINDOWS_PFX_BASE64` 为可导出 PFX 的 Base64，`KO_WINDOWS_PFX_PASSWORD` 为密码 |
 
-1. 在受控环境中准备专用于更新签名的 Ed25519 密钥对。将 **32 字节原始公钥的 64 位十六进制文本** 保存为仓库 Actions 变量 `KO_UPDATE_PUBLIC_KEY`。创建受保护的 `release` 环境，限制到默认分支，配置审批人。将对应的未加密 PKCS#8 PEM 私钥仅存为该环境的 Secret `KO_UPDATE_PRIVATE_KEY`，保留换行。请勿将私钥放进项目目录、构建参数或聊天记录。
-2. 本地构建可在执行 CMake 或 Cargo 前设置同名公钥环境变量。使用 CMake 时，也可在首次配置时传入 `-DKO_UPDATE_PUBLIC_KEY_FILE=公钥文件路径`，后续构建会复用该路径。已有客户端只信任编译时的公钥，轮换前需安排可信的过渡版本。缺少公钥时发布预检会停止，缺少私钥或密钥不匹配时无法生成签名草稿。
-3. 只修改 `Cargo.toml` 的 `[package].version`，使用三段数字。执行 `cargo metadata --format-version 1` 同步并检查 `Cargo.lock`，一并提交。CMake、Windows 版本资源、macOS 清单、归档名和发布标签均来自该版本。已存在的 `v<版本>` 标签不会被覆盖。
-4. 在 Actions 手动运行「创建签名发布草稿」。发布前核对各平台安装包、便携包及随附的 `THIRD_PARTY_NOTICES.txt`，复查各平台缺少的许可声明、目录快照与运行库的再分发条件，最后在 Releases 中公开草稿。更新包签名与 Windows 程序签名、Apple 公证相互独立。
+**更新清单必须签名**。公钥缺失、私钥缺失或密钥不匹配均会阻止发布。本机可设同名公钥环境变量，或在 CMake 首次配置时传 `-DKO_UPDATE_PUBLIC_KEY_FILE=公钥文件路径`。已发布客户端只信任内置公钥，轮换需安排可信过渡版本。
+
+**Windows 主程序**单独验证 Authenticode 签名、发布者、时间戳及 ZIP 内程序摘要。仅当 Windows 四项配置全空且勾选 `allow_unsigned_windows` 时，可创建明确标注未签名的草稿。安装器外层未做 Authenticode 签名，摘要纳入更新清单。Apple 公证也独立于清单签名。
+
+1. 修改 `Cargo.toml` 的 `[package].version` 为三段数字。运行 `cargo metadata --format-version 1`，核对并一并提交 `Cargo.lock`。已有版本标签不可覆盖。
+2. 运行「创建签名发布草稿」。确认七个包、`SHA256SUMS` 和 `SHA256SUMS.sig` 均已上传。
+3. 按[许可复核步骤](../THIRD_PARTY.md#维护者复核)检查各平台随附声明、目录快照和运行库，再手动公开草稿。
 
 ## 维护者配置
 
-- 自行发布时，通过 `-DKO_CLIENT_ID=应用程序客户端ID` 指定自己的微软应用，并[申请 Minecraft 服务权限](https://aka.ms/mce-reviewappid)。应用 ID 是可公开的标识。桌面端按[微软公共客户端配置](https://learn.microsoft.com/zh-cn/entra/identity-platform/msal-client-applications)运行，不嵌入 Client Secret。将 `http://localhost` 注册为移动和桌面应用回调地址，浏览器登录使用 PKCE。设备码登录需要启用公共客户端流。
-- KoLauncher 已[登记 MCIM 接入信息](https://github.com/mcmod-info-mirror/mcim-rust-api/issues/12#issuecomment-7765026718)。独立发布其他客户端时请按[接入规则](https://www.mcimirror.top/guide/rules/policy)登记自己的名称和 User-Agent。
-- 保留 [CurseForge 官方 API](https://docs.curseforge.com/rest-api/)。需要使用自己的授权时，仅在启动器进程的运行环境设置 `CURSEFORGE_API_KEY`。配置后，镜像缺项或暂时不可用时会尝试官方查询，项目正文和文件优先从官方获取。密钥不会编入程序或发给镜像，请勿随安装文件分发。
+- **微软登录**　用 `-DKO_CLIENT_ID=应用程序客户端ID` 指定自己的[公共客户端](https://learn.microsoft.com/zh-cn/entra/identity-platform/msal-client-applications)，[申请 Minecraft 权限](https://aka.ms/mce-reviewappid)。桌面回调注册 `http://localhost`，浏览器使用 PKCE，设备码需启用公共客户端流。勿嵌入 Client Secret。
+- **MCIM**　KoLauncher [已登记](https://github.com/mcmod-info-mirror/mcim-rust-api/issues/12#issuecomment-7765026718)。其他客户端按[接入规则](https://www.mcimirror.top/guide/rules/policy)登记名称和 User-Agent。
+- **[CurseForge](https://docs.curseforge.com/rest-api/)**　如有授权，仅在运行时设置 `CURSEFORGE_API_KEY`。缺项时补查官方接口，正文和文件优先取自官方。密钥不传给镜像，勿编入或随包分发。

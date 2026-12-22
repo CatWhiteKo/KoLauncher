@@ -64,7 +64,13 @@ pub(super) fn show(
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
         .width(area.width())
         .frame(Frame::NONE);
-    response.on_hover_text(format!("{tip}\n{title}"));
+    // 实时派发并发数与用户设定的上限可能不同，悬停时再展示当前调度值。
+    let mut hint = format!("{tip}\n{title}");
+    if let Some(slots) = job.game_slots() {
+        let label = t("当前并发上限", "Current concurrency limit");
+        hint.push_str(&format!("\n{label} {slots}"));
+    }
+    response.on_hover_text(hint);
     // 面板只回传已确认的变更，统一由主窗口经实例库保存并通知当前下载队列。
     let shown = popup.show(|ui| {
         let details = job.install_details()?;

@@ -167,6 +167,11 @@ pub(crate) fn tr(source: &'static str) -> &'static str {
         "实例目录" => "Instance folder",
         "游戏数据" => "Game data",
         "下载并发数" => "Parallel downloads",
+        "下载限速" => "Download speed limit",
+        "所有任务共享上限，0 表示不限速。" => "Shared by all tasks. 0 means unlimited.",
+        "不限速" => "Unlimited",
+        "恢复不限速" => "Remove speed limit",
+        "拖动或点击数值输入，单位为 KiB/s" => "Drag or click to enter a limit in KiB/s",
         "立即生效，设为 1 路可关闭并行下载。" => {
             "Applies immediately. Set to 1 to turn off parallel downloads."
         }

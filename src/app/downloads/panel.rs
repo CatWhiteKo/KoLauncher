@@ -1,358 +1,314 @@
-//! 任务控制集中在一个滚动面板，窄窗口保留图标和悬停提示。行操作在列表绘制结束后提交。
+//! 底栏一次只显示一个任务。切换查看对象不改变下载顺序，等待中的项目可以直接继续或取消。
 use super::*;
-use progress::size;
+use crate::locale::tr;
+
 fn t(zh: &'static str, en: &'static str) -> &'static str {
     if crate::locale::english() { en } else { zh }
 }
-fn action(ui: &Ui, row: Rect, index: usize, key: &str, tip: &str) -> bool {
-    let area = centered(row.right_center() - vec2(17. + index as f32 * 34., 0.), 30.);
+
+/// 等待中与传输中的操作保持相同位置，取消始终在最右侧。
+fn toggle(ui: &Ui, right: Pos2, paused: bool) -> bool {
+    let (key, tip) = if paused {
+        ("play", t("继续", "Resume"))
+    } else {
+        ("pause", t("暂停", "Pause"))
+    };
     btn(
         ui,
-        area,
+        centered(right - vec2(58., 0.), 36.),
         key,
         "",
         tip,
-        if key == "close" {
-            Tone::Stop
-        } else {
-            Tone::Tab
-        },
+        Tone::Tab,
     )
     .clicked()
 }
-fn row(ui: &mut Ui, title: &str, detail: &str, color: Color32, buttons: usize) -> Rect {
-    let (_, area) = ui.allocate_space(vec2(ui.available_width(), 54.));
-    let width = (area.width() - 34. * buttons as f32 - 12.).max(1.);
-    let top = rect(area.left() + 4., area.top() + 3., width, 23.);
-    // 文件和整合包的版本号常在末尾，保留首尾以区分同名任务。
-    middle_line(ui, top, title, 15., true, TEXT);
-    line(
+
+fn cancel(ui: &Ui, right: Pos2) -> bool {
+    btn(
         ui,
-        top.translate(vec2(0., 22.)),
-        detail,
-        13.,
-        false,
-        color,
-        Align::Min,
-    );
-    ui.interact(
-        Rect::from_min_size(top.min, vec2(width, 44.)),
-        ui.next_auto_id(),
-        Sense::hover(),
+        centered(right - vec2(18., 0.), 36.),
+        "close",
+        "",
+        tr("取消当前任务"),
+        Tone::Tab,
     )
-    .on_hover_text(format!("{title} · {detail}"));
-    area
+    .clicked()
 }
-fn live(ui: &mut Ui, job: &Job, title: &str, controls: bool) {
-    let p = job.snapshot();
-    let (downloaded, speed) = job.traffic();
-    // 阶段、速度和预计时间各有独立空间。暂停后不再用旧流量显示仍在下载的假象。
-    let paused = job.paused();
-    let phase = if paused { t("已暂停", "Paused") } else { &p.phase };
-    let volume = size(downloaded);
-    let mut traffic = if paused {
-        volume
-    } else {
-        format!("{volume}   ·   {}/s", size(speed))
-    };
-    if let Some((done, total)) = p.bytes
-        && total > done
-        && speed > 0
-        && !paused
-    {
-        let eta = (total - done).div_ceil(speed);
-        traffic.push_str(&format!(
-            "   ·   {} {}:{:02}",
-            t("剩余", "ETA"),
-            eta / 60,
-            eta % 60
-        ));
-    }
-    // 连接数、写入量等诊断信息保留在悬停详情，长文件名不会挤走关键指标。
-    let mut detail = format!("{title}
-{phase}
-{traffic}");
-    if let Some(files) = job.install_details() {
-        if let Some(slots) = job.game_slots() {
-            detail.push_str(&format!("   ·   {} {slots}", t("并发上限", "Concurrency")));
-        }
-        // 汇总实际连接，不用全局偏好推断这一批正在从哪边下载。
-        let mut current = [0usize; 2];
-        let mut switched = 0;
-        for source in files.active.iter().filter_map(|file| file.source) {
-            current[usize::from(source.mirror)] += 1;
-            switched += usize::from(source.previous.is_some());
-        }
-        for mirror in [true, false] {
-            let count = current[usize::from(mirror)];
-            if count > 0 {
-                detail.push_str(&format!(
-                    "   ·   {} ×{count}",
-                    progress::source_name(mirror)
-                ));
-            }
-        }
-        if switched > 0 {
-            detail.push_str(&format!("   ·   {} {switched}", t("已换源", "Switched")));
-        }
-        detail.push_str(&format!(
-            "   ·   {} {}",
-            t("写入", "Written"),
-            size(files.written)
-        ));
-    }
-    // 分离控制区和传输区。一个任务使用一条轨道，未知总量仅显示等待动画。
-    let actionable = controls && job.can_cancel();
-    let (_, area) = ui.allocate_space(vec2(ui.available_width(), 78.));
-    let content = area.with_max_x(area.right() - if actionable { 84. } else { 4. })
-        .with_min_x(area.left() + 4.);
-    let rail = rect(content.left(), content.top() + 36., content.width(), 6.);
-    let color = if paused { AMBER } else { MINT };
-    let ratio = (p.total > 0).then(|| (p.done as f32 / p.total as f32).clamp(0., 1.));
-    let title_box = rect(content.left(), area.top() + 2.,
-        content.width() - if ratio.is_some() { 58. } else { 0. }, 28.);
-    middle_line(ui, title_box, title, 16., true, TEXT);
-    if let Some(value) = ratio {
-        // 直到当前阶段的计数达到总量才显示 100%，不用四舍五入提前宣告完成。
-        let percent = if p.done >= p.total { 100 } else { ((value * 100.) as u32).min(99) };
-        line(ui, rect(content.right() - 52., title_box.top(), 52., 28.),
-            &format!("{percent}%"), 15., true, color, Align::Max);
-    }
-    ui.painter().rect_filled(rail, CORNER_RADIUS, DIVIDER);
-    if !paused || ratio.is_some() {
-        liquid::progress(ui, ui.id().with(("transfer", title)), rail, ratio, color);
-    }
-    // 在窄窗口为速度和剩余时间保留右端，阶段名优先从中间折叠。
-    let stats = ui.painter().layout_no_wrap(traffic.clone(), face(13., false), MUTED)
-        .size().x.ceil().min((content.width() - 74.).max(1.));
-    let metrics = rect(content.right() - stats, rail.bottom() + 5., stats, 23.);
-    line(ui, metrics, &traffic, 13., false, MUTED, Align::Max);
-    middle_line(ui, rect(content.left(), metrics.top(), metrics.left() - content.left() - 12., 23.),
-        phase, 13., false, color);
-    ui.interact(content, ui.id().with(("transfer-detail", title)), Sense::hover())
-        .on_hover_text(detail);
-    if actionable {
-        let (key, tip) = if job.paused() {
-            ("play", t("继续", "Resume"))
-        } else {
-            ("pause", t("暂停", "Pause"))
-        };
-        if action(ui, area, 1, key, tip) {
-            job.pause(!job.paused());
-        }
-        if action(ui, area, 0, "close", t("取消任务", "Cancel task")) {
-            job.cancel();
-        }
-    }
-    ui.ctx().request_repaint_after(Duration::from_millis(400));
-}
-enum Action {
-    Toggle(usize),
-    Move(usize, usize),
-    Cancel(usize),
-    Retry(usize, Option<usize>),
-}
+
 impl Launcher {
-    pub(in crate::app) fn download_center(&mut self, ctx: &Context) {
-        let mut change = None;
-        let mut close = false;
-        let mut rate = self.downloads.rate;
-        let modal = dialogs::modal("downloads-center").show(ctx, |ui| {
-            // 标题栏固定限速与关闭入口。列表按实际任务数扩展，空队列只占一小段居中空间。
-            let idle = self.transfer.is_none() && !self.downloads.pending()
-                && self.downloads.resolver().is_none();
-            let empty = idle && self.downloads.log.history.is_empty();
-            let max_width = if empty { 460. } else { 660. };
-            ui.set_width((ctx.content_rect().width() - 90.).clamp(300., max_width));
-            let (_, header) = ui.allocate_space(vec2(ui.available_width(), 36.));
-            let dismiss = centered(header.right_center() - vec2(17., 0.), 34.);
-            close = btn(ui, dismiss, "close", "", t("关闭", "Close"), Tone::Tab).clicked();
-            let field = rect(dismiss.left() - 154., header.top() + 2., 142., 32.);
-            let caption = t("下载限速", "Speed limit");
-            let label_width = if header.width() >= 418. { 86. } else { 0. };
-            let title = header.with_max_x(field.left() - label_width - 6.);
-            line(ui, title, t("下载任务中心", "Downloads"), 21., true, TEXT, Align::Min);
-            if label_width > 0. {
-                line(ui, rect(field.left() - label_width, header.top(), label_width - 8., 36.),
-                    caption, 13., false, MUTED, Align::Max);
-            }
-            // 数值控件沿用原有拖动及键入操作，点击输入时不需要手动删掉 KiB/s 后缀。
-            let mut speed = ui.new_child(UiBuilder::new().max_rect(field).id_salt("rate-limit"));
-            speed.spacing_mut().interact_size = field.size();
-            speed.put(field, DragValue::new(&mut rate)
-                .speed(64.)
-                .range(0..=1048576)
-                .custom_formatter(|n, _| {
-                    if n == 0. { t("不限速", "Unlimited").into() } else { format!("{n:.0} KiB/s") }
-                })
-                .custom_parser(|text| {
-                    let number = text.trim().trim_end_matches("KiB/s").trim();
-                    if number == t("不限速", "Unlimited") { Some(0.) } else { number.parse().ok() }
-                }))
-                .on_hover_text(caption);
-            ui.separator();
-            if empty {
-                // 只在确实没有队列、错误和历史时显示空态，保留限速编辑和 Esc 关闭。
-                let (_, body) = ui.allocate_space(vec2(ui.available_width(), 132.));
-                let icon = centered(body.center() - vec2(0., 18.), 52.);
-                ui.painter().rect_filled(icon, CORNER_RADIUS, SELECTED);
-                glyph(ui, "download", icon.shrink(12.), MINT);
-                line(ui, body.with_min_y(icon.bottom() + 4.).with_max_y(icon.bottom() + 36.),
-                    t("暂无下载任务", "No downloads yet"), 15., false, MUTED, Align::Center);
-                return;
-            }
-            // 限制最长队列高度，短队列不占用多余空间；追加历史时不移动顶部控件。
-            ScrollArea::vertical()
-                .auto_shrink([false, true])
-                .max_height((ctx.content_rect().height() - 166.).clamp(90., 510.))
-                .show(ui, |ui| {
-                    ui.set_width((ui.available_width() - 10.).max(1.));
-                    if let Some(err) = &self.downloads.fault {
-                        ui.colored_label(ERROR, err);
-                    }
-                    if let Some(task) = &self.transfer {
-                        live(
-                            ui,
-                            task.job(),
-                            &task.title,
-                            self.downloads.active() && self.downloads.resolver().is_none(),
-                        );
-                    } else if let Some(job) = self.downloads.resolver() {
-                        live(
-                            ui,
-                            job,
-                            &self.downloads.log.active.as_ref().unwrap().title,
-                            true,
-                        );
-                    }
-                    // 每个后台任务独立显示速度、进度和暂停/取消操作，不复用前台控件编号。
-                    for (index, task) in self.downloads.running().enumerate() {
-                        ui.push_id(("parallel", index), |ui| {
-                            live(ui, task.job(), &task.title, true)
-                        });
-                    }
-                    let waiting = &self.downloads.log.waiting;
-                    for (i, item) in waiting.iter().enumerate() {
-                        ui.push_id(("queue", i), |ui| {
-                            let area = row(
-                                ui,
-                                &item.title,
-                                if item.held {
-                                    t(
-                                        "等待继续 · 请先核对已安装内容",
-                                        "Paused · Check installed content before resuming",
-                                    )
-                                } else {
-                                    t("排队中", "Queued")
-                                },
-                                if item.held { AMBER } else { MUTED },
-                                4,
-                            );
-                            if i > 0 && action(ui, area, 3, "up", t("上移", "Move up")) {
-                                change = Some(Action::Move(i, i - 1));
-                            }
-                            if i + 1 < waiting.len()
-                                && action(ui, area, 2, "down", t("下移", "Move down"))
-                            {
-                                change = Some(Action::Move(i, i + 1));
-                            }
-                            let (key, tip) = if item.held {
-                                ("play", t("继续", "Resume"))
-                            } else {
-                                ("pause", t("暂停排队", "Hold"))
-                            };
-                            if action(ui, area, 1, key, tip) {
-                                change = Some(Action::Toggle(i));
-                            }
-                            if action(ui, area, 0, "close", t("取消任务", "Cancel task")) {
-                                change = Some(Action::Cancel(i));
-                            }
-                        });
-                    }
-                    if !self.downloads.log.history.is_empty() {
-                        if !idle {
-                            ui.separator();
-                        }
-                        ui.strong(t("下载历史", "History"));
-                    }
-                    for (i, item) in self.downloads.log.history.iter().enumerate() {
-                        ui.push_id(("history", i), |ui| {
-                            let (status, color) = match item.result {
-                                Outcome::Failed => (t("失败", "Failed"), ERROR),
-                                Outcome::Success => (t("完成", "Completed"), MINT),
-                                Outcome::Cancelled => (t("已取消", "Cancelled"), MUTED),
-                            };
-                            let time = item.when.get(..19).unwrap_or(&item.when).replace('T', " ");
-                            let area = row(
-                                ui,
-                                &item.title,
-                                &format!("{status}   ·   {}   ·   {time} UTC", size(item.received)),
-                                color,
-                                1,
-                            );
-                            if let Some(request) = &item.retry {
-                                if action(
-                                    ui,
-                                    area,
-                                    0,
-                                    "reset",
-                                    t("重试未完成项目", "Retry unfinished items"),
-                                ) {
-                                    change = Some(Action::Retry(i, None));
-                                }
-                                if let Request::Batch { files, .. } = request
-                                    && files.len() > 1
-                                {
-                                    ui.collapsing(t("逐项重试", "Retry individually"), |ui| {
-                                        for (j, file) in files.iter().enumerate() {
-                                            ui.push_id(j, |ui| {
-                                                let area = row(ui, &file.name, &file.id, MUTED, 1);
-                                                if action(
-                                                    ui,
-                                                    area,
-                                                    0,
-                                                    "reset",
-                                                    t("仅重试此项目", "Retry this item"),
-                                                ) {
-                                                    change = Some(Action::Retry(i, Some(j)));
-                                                }
-                                            });
-                                        }
-                                    });
-                                }
-                            }
-                        });
-                    }
-                });
-        });
-        if close || modal.should_close() {
-            self.downloads.open = false;
+    // 重启后队列处于暂停状态。只有用户明确点击继续才允许重新核对并派发该项。
+    fn waiting_bar(&mut self, ui: &mut Ui, area: Rect, index: usize) {
+        let item = &mut self.downloads.log.waiting[index];
+        let phase = if item.held {
+            t("已暂停", "Paused")
+        } else {
+            t("排队中", "Queued")
+        };
+        let mut row = ui.new_child(
+            UiBuilder::new()
+                .id_salt(("waiting", index, &item.title))
+                .max_rect(area),
+        );
+        let ui = &mut row;
+        let right = area.right_center() - vec2(20., 0.);
+        let label = area.shrink2(vec2(64., 0.)).with_max_x(right.x - 90.);
+        glyph(
+            ui,
+            "download",
+            centered(area.left_center() + vec2(40., 0.), 21.),
+            AMBER,
+        );
+        let text = format!("{phase}   ·   {}", item.title);
+        line(ui, label, &text, 14., true, TEXT, Align::Min);
+        ui.interact(label, ui.id().with("title"), Sense::hover())
+            .on_hover_text(text);
+
+        // 不移动暂停项。调度器会自动跳过它，并优先处理后面的可运行任务。
+        if toggle(ui, right, item.held) {
+            item.held = !item.held;
+        } else if cancel(ui, right) {
+            let entry = self.downloads.log.waiting.remove(index);
+            self.downloads.completed(entry, Outcome::Cancelled, 0);
+        } else {
+            return;
         }
-        if rate != self.downloads.rate || change.is_some() {
-            self.downloads.rate = rate;
-            let log = &mut self.downloads.log;
-            match change {
-                Some(Action::Toggle(i)) => log.waiting[i].held = !log.waiting[i].held,
-                Some(Action::Cancel(i)) => {
-                    let entry = log.waiting.remove(i);
-                    self.downloads.completed(entry, Outcome::Cancelled, 0);
-                }
-                Some(Action::Move(i, j)) => log.waiting.swap(i, j),
-                Some(Action::Retry(i, one)) => {
-                    let mut title = log.history[i].title.clone();
-                    let mut request = log.history[i].retry.clone().unwrap();
-                    if let (Some(index), Request::Batch { files, .. }) = (one, &mut request) {
-                        let file = files.remove(index);
-                        title = file.name.clone();
-                        *files = vec![file];
-                    }
-                    let result = self.downloads.enqueue(&self.lib.root, title, request);
-                    self.report(result);
-                }
-                None => (),
+        self.save_downloads();
+        ui.ctx().request_repaint();
+    }
+
+    pub(in crate::app) fn status_bar(&mut self, ui: &mut Ui, mut area: Rect) {
+        ui.painter().rect_filled(area, 0, SURFACE);
+        ui.painter()
+            .hline(area.x_range(), area.top(), Stroke::new(1.0_f32, OUTLINE));
+        // 展开的文件明细沿用整个窗口宽度，序号按钮只占用底栏这一行。
+        let full_area = area;
+        let point = area.left_center();
+
+        // 前台包含解析阶段，后台与排队项顺次跟随。没有安装时保留原来的首启补全进度。
+        let has_foreground = self.transfer.is_some()
+            || self.downloads.resolver().is_some()
+            || self.preparing_game().is_some();
+        let live = usize::from(has_foreground) + self.downloads.parallel_count();
+        let total = live + self.downloads.log.waiting.len();
+        let mut index = self.downloads.selected.min(total.saturating_sub(1));
+        // 多任务时通过序号切换，不打开额外的窗口。单个任务保留完整进度宽度。
+        if total > 1 {
+            let switch =
+                Rect::from_center_size(area.right_center() - vec2(54., 0.), vec2(92., 36.));
+            if btn(
+                ui,
+                switch,
+                "",
+                &format!("{} / {total}", index + 1),
+                t("切换到下一个任务", "Show next task"),
+                Tone::Tab,
+            )
+            .clicked()
+            {
+                progress::close(ui.ctx());
+                index = (index + 1) % total;
+                ui.ctx().request_repaint();
             }
-            self.save_downloads();
-            ctx.request_repaint();
+            area.max.x = switch.left();
+        }
+        self.downloads.selected = index;
+        if index >= live && index < total {
+            progress::close(ui.ctx());
+            self.waiting_bar(ui, area, index - live);
+            return;
+        }
+        let foreground = self
+            .transfer
+            .as_ref()
+            .map(|task| (task.job(), task.title.as_str(), self.downloads.active()))
+            .or_else(|| {
+                let job = self.downloads.resolver()?;
+                let entry = self.downloads.log.active.as_ref()?;
+                Some((job, entry.title.as_str(), true))
+            })
+            .or_else(|| {
+                self.preparing_game()
+                    .map(|(job, title)| (job, title, false))
+            });
+        let background = self
+            .downloads
+            .running()
+            .map(|task| (task.job(), task.title.as_str(), true));
+        let current = foreground.into_iter().chain(background).nth(index);
+        if let Some((job, task_title, pausable)) = current {
+            // 独立的控件标识防止任务结束时把鼠标松开事件发送给下一项。
+            let mut row = ui.new_child(
+                UiBuilder::new()
+                    .id_salt(("running", index, task_title))
+                    .max_rect(area),
+            );
+            let ui = &mut row;
+            let progress = job.snapshot();
+            let phase = if job.cancelled() {
+                tr("正在取消")
+            } else if job.paused() {
+                t("已暂停", "Paused")
+            } else {
+                &progress.phase
+            };
+            let text = format!("{task_title}   ·   {phase}");
+            let controls = area.right_center() - vec2(20., 0.);
+            let right = controls.x - if pausable { 40. } else { 0. };
+            // 整合包直接点底栏展开。右边单独给取消按钮留出间距，收起时也不移动它。
+            let expandable = job.tracks_install();
+            let (expanded, parallelism) = if expandable {
+                progress::show(
+                    ui,
+                    full_area,
+                    right - 44.,
+                    job,
+                    &text,
+                    self.lib.download_parallelism(),
+                )
+            } else {
+                (false, None)
+            };
+            let key = match (expandable, expanded) {
+                (false, _) => "download",
+                (true, false) => "up",
+                (true, true) => "down",
+            };
+            glyph(ui, key, centered(point + vec2(40., 0.), 21.), AMBER);
+            // 窄窗口先收缩任务标题，给字节读数和进度条各自保留足够空间。
+            let span = (area.width() * 0.51).min(right - point.x - 270.).max(96.);
+            let label = rect(point.x + 64., area.top(), span - 76., area.height());
+            // 展开后当前阶段已在步骤列表置顶，底栏让出空间显示完整的实例名。
+            let title = if expanded && !job.cancelled() {
+                task_title
+            } else {
+                &text
+            };
+            line(ui, label, title, 14., true, TEXT, Align::Min);
+            if !expandable {
+                ui.interact(label, ui.id().with("transfer"), Sense::hover())
+                    .on_hover_text(text);
+            }
+            if job.can_cancel() {
+                if pausable && toggle(ui, controls, job.paused()) {
+                    job.pause(!job.paused());
+                    ui.ctx().request_repaint();
+                }
+                if cancel(ui, controls) {
+                    job.cancel();
+                }
+            }
+            // 按字节传输的阶段单独显示大小，避免把 KiB 当作件数。分母未知时沿用等待动效。
+            let (value, count, width) = match progress.bytes {
+                Some((done, total)) if total > 0 && expandable => (
+                    Some(done as f32 / total as f32),
+                    format!("{} / {}", progress::size(done), progress::size(total)),
+                    158.,
+                ),
+                _ if progress.total > 0 => {
+                    let ratio = (progress.done as f32 / progress.total as f32).clamp(0., 1.);
+                    let count = if progress.total > 100_000 {
+                        format!("{:.0}%", 100. * ratio)
+                    } else {
+                        format!("{} / {}", progress.done, progress.total)
+                    };
+                    (Some(ratio), count, 92.)
+                }
+                _ => (None, String::new(), 92.),
+            };
+            let bar = rect(
+                point.x + span,
+                point.y - 3.,
+                right - point.x - span - width - 48.,
+                6.,
+            );
+            ui.painter().rect_filled(bar, CORNER_RADIUS, OUTLINE);
+            liquid::progress(ui, ui.id().with("transfer-progress"), bar, value, AMBER);
+            if value.is_some() {
+                line(
+                    ui,
+                    rect(bar.right() + 5., area.top(), width, area.height()),
+                    &count,
+                    13.,
+                    false,
+                    MUTED,
+                    Align::Center,
+                );
+            }
+            // 等底栏读完本帧的任务状态再保存。失败时统一提示，下一帧重新显示已生效的数值。
+            if let Some(value) = parallelism {
+                let result = self.lib.set_download_parallelism(value);
+                self.report(result);
+                ui.ctx().request_repaint();
+            }
+        } else if let Some((notice, _)) = &self.notice {
+            glyph(ui, "check", centered(point + vec2(40., 0.), 21.), MINT);
+            line(
+                ui,
+                rect(point.x + 64., area.top(), area.width() - 96., area.height()),
+                notice,
+                14.,
+                true,
+                TEXT,
+                Align::Min,
+            );
         }
     }
+}
+
+#[test]
+fn waiting_bar_resumes_selected_task() -> Result<()> {
+    // 只绘制重启后的底栏，不启动调度器或进行网络请求。
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let mut queue = Queue::open(root);
+    for mc in ["1.21.1", "1.21.2"] {
+        queue.enqueue(
+            root,
+            mc.into(),
+            Request::Game {
+                mc: mc.into(),
+                name: String::new(),
+                loader: None,
+            },
+        )?;
+    }
+    let ctx = Context::default();
+    crate::design::configure(&ctx);
+    let mut app = Launcher::new(ctx.clone(), Library::open(root.to_owned())?, None);
+    assert!(app.has_status_bar());
+    let mut frame = |events| {
+        let _ = ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    app.status_bar(ui, rect(10., 10., 640., 56.));
+                });
+            },
+        );
+    };
+    // 先切换到第二项再点击继续，第一项必须保留原顺序和暂停状态。
+    frame(vec![]);
+    for x in [596., 472.] {
+        frame(vec![]);
+        let pos = pos2(x, 38.);
+        for pressed in [true, false] {
+            frame(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+    }
+    let waiting = &app.downloads.log.waiting;
+    assert_eq!(waiting[0].title, "1.21.1");
+    assert!(waiting[0].held && !waiting[1].held);
+    Ok(())
 }

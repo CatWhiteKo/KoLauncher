@@ -124,7 +124,7 @@ impl Settings {
             Page::Behavior | Page::ModOptions | Page::Folders | Page::Network | Page::Services => {
                 global_options(ui, body, &mut app.lib, dialog)
             }
-            Page::Downloads => download_page(ui, body, &mut app.lib, dialog),
+            Page::Downloads => download_page(ui, body, app, dialog),
             Page::Launcher => launcher_page(ui, body, app, dialog, self),
             Page::Studio => app.studio.show(ui, body, &mut app.lib, busy),
             Page::About => dialog.about.show(ui, body, app, self.active()),
@@ -376,8 +376,8 @@ fn directory_action(ui: &Ui, area: Rect, lib: &Library, dialog: &Dialog) -> Resu
     Ok(())
 }
 
-/// 并发数是整个下载任务的上限。滑块自带可以点击输入的数值区，键盘与拖动共用同一份值。
-fn parallelism_row(ui: &mut Ui, value: &mut usize) -> bool {
+/// 两项下载设置共用标题、滑块区域和重置按钮的位置，窗口缩放时同时换行。
+fn download_setting(ui: &mut Ui, title: &str, detail: &str) -> (Rect, Rect) {
     // 窄窗口将控件移到说明下方，数字和恢复图标始终预留固定宽度。
     let stacked = ui.available_width() < 560.;
     let row = widgets::slot(ui, if stacked { 96. } else { 62. });
@@ -390,7 +390,7 @@ fn parallelism_row(ui: &mut Ui, value: &mut usize) -> bool {
     line(
         ui,
         rect(row.left(), mid - 26., width, 26.),
-        tr("下载并发数"),
+        title,
         18.,
         true,
         TEXT,
@@ -399,7 +399,7 @@ fn parallelism_row(ui: &mut Ui, value: &mut usize) -> bool {
     line(
         ui,
         rect(row.left(), mid + 2., width, 22.),
-        tr("游戏文件按网络调整，上限立即生效。"),
+        detail,
         13.,
         false,
         MUTED,
@@ -414,6 +414,16 @@ fn parallelism_row(ui: &mut Ui, value: &mut usize) -> bool {
         row.left() + width + 12.
     };
     let area = rect(left, center - 16., (reset.left() - left - 6.).max(1.), 32.);
+    (area, reset)
+}
+
+/// 并发数是整个下载任务的上限。滑块自带可以点击输入的数值区，键盘与拖动共用同一份值。
+fn parallelism_row(ui: &mut Ui, value: &mut usize) -> bool {
+    let (area, reset) = download_setting(
+        ui,
+        tr("下载并发数"),
+        tr("游戏文件按网络调整，上限立即生效。"),
+    );
     let mut field = widgets::pane(ui, area, "download-parallelism");
     field.spacing_mut().slider_width = (area.width() - 78.).max(32.);
     field.spacing_mut().interact_size = vec2(62., 30.);
@@ -436,6 +446,49 @@ fn parallelism_row(ui: &mut Ui, value: &mut usize) -> bool {
         *value != io::DEFAULT_DOWNLOAD_PARALLELISM,
     ) {
         *value = io::DEFAULT_DOWNLOAD_PARALLELISM;
+    }
+    response.dragged()
+}
+
+/// 对数刻度兼顾低速网络与高速连接，最左端的零单独表示解除限速。
+fn rate_row(ui: &mut Ui, value: &mut u32) -> bool {
+    let (area, reset) = download_setting(
+        ui,
+        tr("下载限速"),
+        tr("所有任务共享上限，0 表示不限速。"),
+    );
+    // 为最大值和单位留足空间，切换到不限速时滑轨宽度不变。
+    let mut field = widgets::pane(ui, area, "download-rate");
+    field.spacing_mut().slider_width = (area.width() - 140.).max(32.);
+    field.spacing_mut().interact_size = vec2(124., 30.);
+    let response = field
+        .put(
+            area,
+            Slider::new(value, 0..=crate::app::MAX_DOWNLOAD_RATE)
+                .logarithmic(true)
+                .smallest_positive(1.)
+                .trailing_fill(true)
+                .custom_formatter(|n, _| {
+                    if n == 0. {
+                        tr("不限速").into()
+                    } else {
+                        format!("{n:.0} KiB/s")
+                    }
+                })
+                // 数字输入允许保留界面显示的单位，空值或无效字符不改变现有设置。
+                .custom_parser(|text| {
+                    let number = text.trim().trim_end_matches("KiB/s").trim();
+                    if number == tr("不限速") {
+                        Some(0.)
+                    } else {
+                        number.parse::<u32>().ok().map(f64::from)
+                    }
+                })
+                .update_while_editing(false),
+        )
+        .on_hover_text(tr("拖动或点击数值输入，单位为 KiB/s"));
+    if widgets::tool(ui, reset, "reset", tr("恢复不限速"), Tone::Tab, *value != 0) {
+        *value = 0;
     }
     response.dragged()
 }
@@ -648,7 +701,16 @@ fn launcher_page(
 }
 
 /// 下载上限与各来源测速共用一页，跨平台文件匹配在服务页管理。
-fn download_page(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog) -> Result<()> {
+fn download_page(
+    ui: &mut Ui,
+    area: Rect,
+    app: &mut crate::app::Launcher,
+    dialog: &mut Dialog,
+) -> Result<()> {
+    // 读取当前队列的共享上限，拖动时仅预览，松开后再更新正在运行的任务。
+    let saved_rate = app.download_rate();
+    let mut rate = dialog.pending_rate.take().unwrap_or(saved_rate);
+    let lib = &mut app.lib;
     // 各类别独立采用经过校验的测速结果。缺测项保留当时设置，整个结果只保存一次。
     if let Some(result) = Task::take(&mut dialog.speed_test) {
         let rates = result?;
@@ -672,6 +734,9 @@ fn download_page(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog
             if parallelism_row(ui, &mut parallelism) {
                 dialog.pending_parallelism = Some(parallelism);
             }
+            if rate_row(ui, &mut rate) {
+                dialog.pending_rate = Some(rate);
+            }
             ui.add_space(2.0);
             // 独立绘制选源和速率比较，沿用当前窗口的测速任务与结果。
             super::source_table::show(ui, lib, dialog);
@@ -681,6 +746,10 @@ fn download_page(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog
         lib.set_download_parallelism(parallelism)?;
         dialog.error.clear();
         ui.ctx().request_repaint();
+    }
+    if dialog.pending_rate.is_none() && rate != saved_rate {
+        app.set_download_rate(rate)?;
+        dialog.error.clear();
     }
     Ok(())
 }
@@ -739,12 +808,14 @@ fn services_page(ui: &mut Ui, lib: &mut Library, dialog: &mut Dialog) -> Result<
 fn parallel_setting_roundtrip() -> Result<()> {
     // 在临时数据目录绘制真实下载页，模拟操作滑轨，核对自动保存及重新打开后的值。
     let root = tempfile::tempdir()?;
-    let mut lib = Library::open(root.path().to_owned())?;
+    let lib = Library::open(root.path().to_owned())?;
     assert_eq!(lib.download_parallelism(), io::DEFAULT_DOWNLOAD_PARALLELISM);
     let ctx = Context::default();
     design::configure(&ctx);
     let mut dialog = Dialog::default();
-    let mut frame = |lib: &mut Library, events| {
+    let mut app = crate::app::Launcher::new(ctx.clone(), lib, None);
+    assert_eq!(app.download_rate(), 0);
+    let mut frame = |app: &mut crate::app::Launcher, events| {
         let _ = ctx.run(
             RawInput {
                 events,
@@ -752,31 +823,52 @@ fn parallel_setting_roundtrip() -> Result<()> {
             },
             |ctx| {
                 CentralPanel::default().show(ctx, |ui| {
-                    download_page(ui, rect(12., 12., 760., 480.), lib, &mut dialog).unwrap();
+                    download_page(ui, rect(12., 12., 760., 480.), app, &mut dialog).unwrap();
                 });
             },
         );
     };
     // 首帧建立交互区域，再点击滑轨左侧以降低并发数。
-    frame(&mut lib, vec![]);
+    frame(&mut app, vec![]);
     let pos = pos2(410., 52.);
-    for pressed in [true, false] {
-        frame(
-            &mut lib,
-            vec![
-                Event::PointerMoved(pos),
-                Event::PointerButton {
-                    pos,
-                    button: PointerButton::Primary,
-                    pressed,
-                    modifiers: Modifiers::NONE,
-                },
-            ],
-        );
-    }
-    let saved = lib.download_parallelism();
+    let mut click = |app: &mut crate::app::Launcher, pos| {
+        for pressed in [true, false] {
+            frame(
+                app,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    };
+    click(&mut app, pos);
+    // 限速滑块独立生效，恢复按钮只清零带宽上限，随后再次设置以验证重启读取。
+    let rate_pos = pos2(470., 118.);
+    click(&mut app, rate_pos);
+    assert!(app.download_rate() > 0);
+    click(&mut app, pos2(753., 118.));
+    assert_eq!(app.download_rate(), 0);
+    // 点击数值区精确输入 KiB/s，回车确认后应写入原值，不受对数滑轨精度影响。
+    click(&mut app, pos2(632., 118.));
+    frame(&mut app, vec![Event::Text("1024".into())]);
+    frame(&mut app, vec![Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    let rate = app.download_rate();
+    assert_eq!(rate, 1024);
+    let saved = app.lib.download_parallelism();
     assert!(saved > 0 && saved < io::DEFAULT_DOWNLOAD_PARALLELISM);
-    drop(lib);
+    drop(app);
     let mut lib = Library::open(root.path().to_owned())?;
     assert_eq!(lib.download_parallelism(), saved);
     // 越界设置不能覆盖已保存的有效值。
@@ -786,6 +878,8 @@ fn parallel_setting_roundtrip() -> Result<()> {
             .is_err()
     );
     assert_eq!(lib.download_parallelism(), saved);
+    let reopened = crate::app::Launcher::new(ctx.clone(), lib, None);
+    assert_eq!(reopened.download_rate(), rate);
     Ok(())
 }
 

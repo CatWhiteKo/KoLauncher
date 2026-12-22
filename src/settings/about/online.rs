@@ -24,10 +24,9 @@ use std::{
     },
     time::{Duration, UNIX_EPOCH},
 };
-use tempfile::TempDir;
 use url::Url;
 mod install;
-pub(crate) use install::{handoff, ready, restarting, run_helper};
+pub(crate) use install::handoff;
 
 const MAX: u64 = 256 * 1024 * 1024;
 const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -39,7 +38,9 @@ static API_RETRY_AT: AtomicU64 = AtomicU64::new(0);
 // 交接只在本进程内保存一次，不接受磁盘上遗留的安装指令。
 static PENDING: Mutex<Option<Package>> = Mutex::new(None);
 struct Package {
-    folder: TempDir,
+    folder: std::path::PathBuf,
+    // 将交接限定在本次创建的目录内，防止等待用户确认期间被替换成别的目录。
+    identity: crate::library::DirectoryId,
     version: Version,
 }
 struct Release {
@@ -58,16 +59,9 @@ enum Outcome {
 fn t(zh: &'static str, en: &'static str) -> &'static str {
     if english() { en } else { zh }
 }
-/// 系统安装版核对对应安装包，避免把便携包覆盖到系统目录或丢失应用签名标识。
-fn update_target() -> Result<&'static str> {
-    if io::system_install(&std::env::current_exe()?) {
-        verify::installer_target()
-    } else {
-        verify::target()
-    }
-}
+/// 在线更新只接受原生安装包。便携归档仍可在关于页单独离线验签。
 fn filename(version: &Version) -> Result<String> {
-    let target = update_target()?;
+    let target = verify::installer_target()?;
     Ok(format!("{}{version}{target}", verify::prefix(target)))
 }
 fn newer(version: &Version) -> Result<bool> {
@@ -282,7 +276,7 @@ mod tests {
         match check(&job)? {
             Outcome::Checked(None) => eprintln!("当前版本 {CURRENT} 已是最新版"),
             Outcome::Checked(Some(release)) => eprintln!("已验签新版 {}", release.version),
-            Outcome::Downloaded(_) => anyhow::bail!("检查阶段不应下载发布包"),
+            Outcome::Downloaded(_) => anyhow::bail!("检查阶段不应下载安装包"),
         }
         Ok(())
     }
@@ -364,8 +358,8 @@ fn check(job: &Job) -> Result<Outcome> {
             .as_array()
             .and_then(|rows| rows.iter().find(|a| a["name"] == name))
             .and_then(|a| a["size"].as_u64())
-            .context("未找到当前平台发布包。")?;
-        ensure!((1..=MAX).contains(&size), "发布包大小无效。");
+            .context("未找到当前平台安装包。")?;
+        ensure!((1..=MAX).contains(&size), "安装包大小无效。");
         Some(size)
     } else {
         None
@@ -377,7 +371,7 @@ fn check(job: &Job) -> Result<Outcome> {
         &sums,
         &sig,
         &name,
-        update_target()?,
+        verify::installer_target()?,
     )?;
     // 说明按纯文本显示，不将网页内容解释成操作、路径或可执行命令。
     let notes = doc
@@ -396,8 +390,8 @@ fn check(job: &Job) -> Result<Outcome> {
     })))
 }
 fn download(release: Release, job: &Job) -> Result<Outcome> {
-    let base = io::launcher_dir()?;
-    install::layout(&base)?;
+    // 系统安装目录可能只读，下载位置与当前程序目录无关。
+    let base = install::download_directory()?;
     let name = filename(&release.version)?;
     let mut response = fetch(
         &asset(&release.version, &name),
@@ -408,20 +402,30 @@ fn download(release: Release, job: &Job) -> Result<Outcome> {
     let size = release
         .size
         .or(response.content_length())
-        .context("无法确认发布包大小。")?;
-    ensure!((1..=MAX).contains(&size), "发布包大小无效。");
+        .context("无法确认安装包大小。")?;
+    ensure!((1..=MAX).contains(&size), "安装包大小无效。");
     ensure!(
         response.content_length().is_none_or(|n| n == size),
-        "发布包大小与声明不符。"
+        "安装包大小与声明不符。"
     );
     io::space::require(&base, size)?;
-    let folder = tempfile::Builder::new()
-        .prefix(".ko-update-")
-        .tempdir_in(&base)?;
-    // 签名清单、原始签名与发布包同目录，先逐块写入再调用离线验签共用的检查器。
+    // 每次下载创建独立目录，避免复用同名文件。Unix 上仅允许当前用户进入。
+    let prefix = format!("KoLauncher-{}-", release.version);
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let folder = builder
+        .prefix(&prefix)
+        .tempdir_in(&base)
+        .context("无法创建安装包下载目录。")?;
+    let (_guard, identity) = crate::library::identify_directory(folder.path())?;
+    // 签名清单、原始签名与安装包同目录，先逐块写入再调用离线验签共用的检查器。
     let path = folder.path().join(&name);
-    std::fs::write(folder.path().join("SHA256SUMS"), release.sums)?;
-    std::fs::write(folder.path().join("SHA256SUMS.sig"), release.sig)?;
+    File::create_new(folder.path().join("SHA256SUMS"))?.write_all(&release.sums)?;
+    File::create_new(folder.path().join("SHA256SUMS.sig"))?.write_all(&release.sig)?;
     let mut file = File::create_new(&path)?;
     let mut buf = [0; 65536];
     let mut total = 0u64;
@@ -432,16 +436,19 @@ fn download(release: Release, job: &Job) -> Result<Outcome> {
             break;
         }
         total += n as u64;
-        ensure!(total <= size, "发布包超过声明大小。");
+        ensure!(total <= size, "安装包超过声明大小。");
         file.write_all(&buf[..n])?;
         job.download_progress(&name, total, size);
     }
-    ensure!(total == size, "发布包下载不完整。");
+    ensure!(total == size, "安装包下载不完整。");
     file.sync_all()?;
     drop(file);
+    job.progress(t("正在验证安装包", "Verifying installer"), 0, 0);
     verify::check(&path, job)?;
     Ok(Outcome::Downloaded(Package {
-        folder,
+        // 安装向导和系统包管理器会在主窗口退出后继续读取文件，核验通过才保留下载目录。
+        folder: folder.keep(),
+        identity,
         version: release.version,
     }))
 }
@@ -484,7 +491,7 @@ impl Updater {
             ctx.request_repaint_after(left);
             return;
         }
-        if verify::target().is_ok() {
+        if verify::installer_target().is_ok() {
             self.last_check = Some(std::time::Instant::now());
             self.automatic = true;
             self.task = Some(Task::start(ctx, "检查启动器更新", check));
@@ -524,7 +531,7 @@ impl Updater {
         }
     }
     pub(super) fn show(&mut self, ui: &mut Ui, lib: &mut Library, busy: bool) -> Result<()> {
-        if verify::PUBLIC_KEY.is_empty() || verify::target().is_err() {
+        if verify::PUBLIC_KEY.is_empty() || verify::installer_target().is_err() {
             ui.colored_label(
                 AMBER,
                 t(
@@ -542,8 +549,8 @@ impl Updater {
             "update",
             t("启动时检查更新", "Check at startup"),
             t(
-                "仅检查 GitHub 正式版，下载和重启需要确认。",
-                "Stable GitHub releases only. Confirm downloads and restarts.",
+                "仅检查 GitHub 正式版，下载和打开安装包需要确认。",
+                "Stable GitHub releases only. Confirm before downloading and opening the installer.",
             ),
             Some(auto),
             true,
@@ -596,23 +603,36 @@ impl Updater {
                 package.version,
                 t("已验证签名和摘要", "Signature and digest verified")
             );
-            let detail = if busy {
-                t(
-                    "请先结束游戏、服务端和文件任务。",
-                    "Finish games, servers and file operations first.",
-                )
-            } else {
-                t(
-                    "确认后备份旧版并自动重启，保留游戏与配置。",
-                    "Back up and restart. Games and settings are kept.",
-                )
-            };
             ui.colored_label(MINT, title);
-            ui.label(detail);
+            // 安装由外部向导接管，提前说明写入位置及便携版切换后的数据目录变化。
+            ui.label(install::instructions()?);
+            ui.add(
+                egui::Label::new(format!(
+                    "{}  {}",
+                    t("保存位置", "Saved in"),
+                    package.folder.display()
+                ))
+                .wrap()
+                .selectable(true),
+            );
+            if busy {
+                ui.colored_label(
+                    AMBER,
+                    t(
+                        "请先结束游戏、服务端和文件任务。",
+                        "Finish games, servers and file operations first.",
+                    ),
+                );
+            }
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled_ui(!busy, |ui| {
-                        button(ui, "update", t("安装并重启", "Install and restart"), true)
+                        button(
+                            ui,
+                            "update",
+                            t("退出并打开安装包", "Exit and open installer"),
+                            true,
+                        )
                     })
                     .inner
                     .clicked()
@@ -620,7 +640,14 @@ impl Updater {
                     self.confirmed = true;
                     ui.ctx().send_viewport_cmd(ViewportCommand::Close);
                 }
-                if button(ui, "close", t("放弃更新", "Discard"), false).clicked() {
+                if button(
+                    ui,
+                    "close",
+                    t("稍后手动安装", "Install manually later"),
+                    false,
+                )
+                .clicked()
+                {
                     self.package = None;
                     self.confirmed = false;
                 }
@@ -630,32 +657,24 @@ impl Updater {
             if let Some(size) = release.size {
                 title.push_str(&format!("   ·   {:.1} MiB", size as f64 / 1048576.));
             }
-            // Linux 和 macOS 安装包由系统安装。只打开已核验版本的固定发布页，不执行外部安装命令。
-            let managed = io::system_install(&std::env::current_exe()?);
+            // 与下载后再次核验所用的文件名一致，不根据发布说明打开任何链接。
             let clicked = entry(
                 ui,
                 "download",
                 &title,
-                if managed {
-                    t("前往发布页获取安装包", "Get installer from GitHub")
-                } else {
-                    t("下载并验证发布包", "Download and verify")
-                },
+                t("下载并验证安装包", "Download and verify installer"),
                 "forward",
                 true,
             );
             if !release.notes.is_empty() {
                 ui.add(egui::Label::new(&release.notes).wrap().selectable(true));
             }
-            if clicked && managed {
-                open::that_detached(format!(
-                    "https://github.com/CatWhiteKo/KoLauncher/releases/tag/v{}",
-                    release.version
-                )).context("无法打开安装包发布页。")?;
-            } else if clicked && let Some(item) = self.release.take() {
-                self.task = Some(Task::start(ui.ctx(), "下载启动器更新", move |job| {
-                    download(item, job)
-                }));
+            if clicked && let Some(item) = self.release.take() {
+                self.task = Some(Task::start(
+                    ui.ctx(),
+                    t("正在下载安装包", "Downloading installer"),
+                    move |job| download(item, job),
+                ));
             }
         } else if entry(
             ui,

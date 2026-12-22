@@ -1,448 +1,138 @@
-//! 退出后由旧程序的私有副本接手，重新验签，按发布脚本的清单逐项更换。所有备份同卷保留。
+//! 主窗口正常退出后将本次验证过的安装包交给安装向导。启动器自身不写入程序目录。
 use super::*;
 use crate::library::identify_directory;
-use sha2::{Digest, Sha256};
-use std::{
-    fs,
-    io::Cursor,
-    path::{Path, PathBuf},
-    process::Command,
-    sync::Once,
-    thread,
-    time::Instant,
-};
+#[cfg(windows)]
+use std::path::Path;
+use std::path::PathBuf;
 
-const PREFIX: &str = ".ko-update-";
-const HELPER: &str = "--ko-apply-release";
-const FIRST: &str = "--ko-first-frame";
-const EXE: &str = if cfg!(windows) {
-    "KoLauncher.exe"
-} else if cfg!(target_os = "macos") {
-    "KoLauncher.app/Contents/MacOS/KoLauncher"
-} else {
-    "kolauncher"
-};
-const RUNNER: &str = if cfg!(windows) {
-    "ko-apply.exe"
-} else {
-    "ko-apply"
-};
+/// 优先使用用户的下载目录。没有配置该目录的桌面环境使用启动器自己的数据根目录。
+pub(super) fn download_directory() -> Result<PathBuf> {
+    if let Some(path) = dirs::download_dir().filter(|p| p.is_absolute() && p.is_dir()) {
+        return Ok(path);
+    }
+    io::launcher_dir()
+}
 
-pub(super) fn layout(base: &Path) -> Result<()> {
+/// Windows 的实例、配置和 Java 均与程序同级，向导沿用运行中的这一份启动器目录。
+/// 从便携版切换到系统安装版时先说明数据差异，不擅自移动或合并两个实例库。
+pub(super) fn instructions() -> Result<&'static str> {
+    if cfg!(windows) {
+        Ok(t(
+            "安装向导将预填当前目录。保留该目录即可继续使用原有实例和设置。",
+            "Keep the current folder in Setup to continue using your instances and settings.",
+        ))
+    } else if io::system_install(&std::env::current_exe()?) {
+        Ok(t(
+            "请在系统打开的安装包中完成更新。",
+            "Complete the update using the system installer.",
+        ))
+    } else {
+        Ok(t(
+            "当前是便携版。安装版使用独立的数据目录，原有实例和设置需要手动迁移。",
+            "This portable copy uses a different data folder. Migrate instances and settings manually after installation.",
+        ))
+    }
+}
+
+/// 由 Inno Setup 显示项目自带的安装向导。参数直接传入进程，路径中的空格和中文保持原样。
+#[cfg(windows)]
+fn setup_command(path: &Path, directory: &Path) -> Result<std::process::Command> {
     ensure!(
-        base.join(EXE).canonicalize().ok() == Some(std::env::current_exe()?.canonicalize()?),
-        "请恢复官方程序名与目录结构后更新。"
+        path.is_absolute() && directory.is_absolute(),
+        "安装路径必须是绝对路径。"
     );
-    Ok(())
+    let mut destination = std::ffi::OsString::from("/DIR=");
+    destination.push(directory);
+    let mut command = std::process::Command::new(path);
+    command.current_dir(path.parent().context("无法定位安装包目录。")?);
+    command.arg(destination);
+    Ok(command)
 }
-fn runtime(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    cfg!(windows)
-        && lower.ends_with(".dll")
-        && ["vcruntime", "msvcp1", "concrt1", "vccorlib", "vcomp1"]
-            .iter()
-            .any(|p| lower.starts_with(p))
-}
-fn regular(path: &Path) -> Result<()> {
-    let info = fs::symlink_metadata(path)?;
-    ensure!(
-        info.is_file() && io::regular(&info),
-        "更新目标不是普通文件。"
-    );
-    Ok(())
-}
-/// 副本用独占创建，遇到被占用的名称直接失败，避免覆盖原始文件或跟随已有链接。
-fn copy_new(from: &Path, to: &Path) -> Result<()> {
-    regular(from)?;
-    let mut input = File::open(from)?;
-    let mut output = File::create_new(to)?;
-    let metadata = input.metadata()?;
-    ensure!(
-        std::io::copy(&mut input, &mut output)? == metadata.len(),
-        "无法完整复制更新工具。"
-    );
-    #[cfg(unix)]
-    output.set_permissions(metadata.permissions())?;
-    output.sync_all()?;
-    Ok(())
-}
-/// 只将本次明确确认的安装任务交给副本，交接路径从当前程序推导，命令行不接受目标路径。
+
+/// 只有下载、确认、正常退出三步全部完成后才有交接对象。禁止通过命令行指定安装包。
 pub(crate) fn handoff() -> Result<()> {
     let Some(package) = PENDING.lock().expect("更新交接锁异常").take() else {
         return Ok(());
     };
-    let base = io::launcher_dir()?;
-    layout(&base)?;
-    let folder = package.folder.path();
-    ensure!(folder.parent() == Some(base.as_path()), "更新目录已变化。");
-    let _guard = identify_directory(folder)?;
-    let helper = folder.join(RUNNER);
-    copy_new(&std::env::current_exe()?, &helper)?;
-    // Windows 便携发行包可能自带 VC 运行库，辅助进程也需要本地副本。
+    // 文件名始终从程序支持的平台与已确认版本生成，不从目录枚举结果或发布说明选取。
+    ensure!(newer(&package.version)?, "安装包版本必须高于当前版本。");
+    let name = filename(&package.version)?;
+    let folder = &package.folder;
+    let (_directory, identity) = identify_directory(folder)?;
+    ensure!(
+        identity == package.identity,
+        "安装包所在目录已被替换，请重新下载。"
+    );
+    let path = folder.join(&name);
+
+    // 用户确认前安装包可能已被更改，先复核大小上限，避免退出时读取异常的大文件。
+    let metadata = std::fs::symlink_metadata(&path)?;
+    ensure!(
+        metadata.is_file() && io::regular(&metadata) && (1..=MAX).contains(&metadata.len()),
+        "安装包类型或大小异常，请重新下载。"
+    );
+
+    // Windows 保持只读共享句柄直至安装向导进程创建，防止复核期间替换可执行文件。
     #[cfg(windows)]
-    for entry in fs::read_dir(&base)? {
-        let entry = entry?;
-        if entry.file_name().to_str().is_some_and(runtime) {
-            copy_new(&entry.path(), &folder.join(entry.file_name()))?;
-        }
-    }
-    Command::new(&helper)
-        .current_dir(folder)
-        .arg(HELPER)
-        .arg(package.version.to_string())
-        .spawn()
-        .context("无法启动更新进程，旧版保持不变。")?;
-    // 副本运行及回退所需的文件必须在父进程退出后继续存在。
-    let _ = package.folder.keep();
-    Ok(())
-}
-fn folder_name(s: &str) -> bool {
-    s.strip_prefix(PREFIX).is_some_and(|suffix| {
-        !suffix.is_empty() && suffix.bytes().all(|c| c.is_ascii_alphanumeric())
-    })
-}
-/// 新程序首帧到达才写入本次交接专用的空文件。路径只能是同级临时目录内唯一的随机标识。
-pub(crate) fn ready() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        if !restarting() {
-            return;
-        }
-        let signal = || -> Result<()> {
-            let mut args = std::env::args_os().skip(2);
-            let name = args
-                .next()
-                .and_then(|v| v.into_string().ok())
-                .filter(|v| folder_name(v))
-                .context("更新标识无效。")?;
-            let id = args
-                .next()
-                .and_then(|v| v.into_string().ok())
-                .context("启动标识无效。")?;
-            let dir = io::launcher_dir()?.join(name);
-            let _guard = identify_directory(&dir)?;
-            File::create_new(dir.join(uuid::Uuid::parse_str(&id)?.to_string()))?;
-            Ok(())
+    let _installer = {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
         };
-        if let Err(error) = signal() {
-            eprintln!("无法报告启动完成，{error:#}");
-        }
-    });
-}
-pub(crate) fn restarting() -> bool {
-    std::env::args_os().nth(1).is_some_and(|arg| arg == FIRST)
-}
-
-/// 归档必须符合项目维护的发行结构。拒绝额外文件、同名项、链接、绝对路径与父目录。
-fn allowed(name: &str) -> bool {
-    if !crate::packs::safe_relative(name) {
-        return false;
-    }
-    if cfg!(target_os = "macos") {
-        return matches!(
-            name,
-            "KoLauncher.app/Contents/Info.plist"
-                | "KoLauncher.app/Contents/Resources/ko.icns"
-                | "KoLauncher.app/Contents/Resources/PRIVACY.md"
-                | "KoLauncher.app/Contents/Resources/THIRD_PARTY.md"
-                | "KoLauncher.app/Contents/Resources/THIRD_PARTY_NOTICES.txt"
-                | "KoLauncher.app/Contents/_CodeSignature/CodeResources"
-        ) || name == EXE;
-    }
-    !name.contains('/')
-        && (name == EXE
-            || runtime(name)
-            || matches!(
-                name,
-                "PRIVACY.md" | "THIRD_PARTY.md" | "THIRD_PARTY_NOTICES.txt"
-            ))
-}
-struct Payload<'a> {
-    root: &'a Path,
-    files: Vec<String>,
-    size: u64,
-}
-impl Payload<'_> {
-    fn add(&mut self, raw: &str, size: u64, mut source: impl Read) -> Result<()> {
-        let name = if cfg!(target_os = "macos") {
-            raw
-        } else {
-            raw.strip_prefix("KoLauncher/")
-                .context("无效的发布目录。")?
-        };
-        ensure!(
-            allowed(name)
-                && !self
-                    .files
-                    .iter()
-                    .any(|other| other.eq_ignore_ascii_case(name)),
-            "发布包有重复或未授权的文件。"
-        );
-        self.size = self.size.checked_add(size).context("发布包过大。")?;
-        ensure!(size > 0 && self.size <= 2 * MAX, "解压大小异常。");
-        io::space::require(self.root, size)?;
-        let path = self.root.join(name);
-        fs::create_dir_all(path.parent().context("无法定位发布目录。")?)?;
-        let mut target = File::create_new(&path)?;
-        ensure!(
-            std::io::copy(&mut source.by_ref().take(size + 1), &mut target)? == size,
-            "解压内容不完整。"
-        );
-        #[cfg(unix)]
-        if name == EXE {
-            use std::os::unix::fs::PermissionsExt;
-            target.set_permissions(fs::Permissions::from_mode(0o755))?;
-        }
-        target.sync_all()?;
-        self.files.push(name.to_owned());
-        Ok(())
-    }
-}
-fn extract(bytes: &[u8], next: &Path) -> Result<Vec<String>> {
-    let mut payload = Payload {
-        root: next,
-        files: Vec::new(),
-        size: 0,
-    };
-    if cfg!(target_os = "linux") {
-        let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(Cursor::new(bytes)));
-        for entry in archive.entries()? {
-            let member = entry?;
-            let kind = member.header().entry_type();
-            if kind.is_dir() {
-                continue;
-            }
-            ensure!(kind.is_file(), "不接受链接或特殊文件。");
-            let name = member.path()?.into_owned();
-            payload.add(
-                name.to_str().context("发布包文件名无效。")?,
-                member.size(),
-                member,
-            )?;
-        }
-    } else {
-        let mut archive = zip::ZipArchive::new(Cursor::new(bytes))?;
-        for i in 0..archive.len() {
-            let member = archive.by_index(i)?;
-            if member.is_dir()
-                || (cfg!(target_os = "macos") && member.name().starts_with("__MACOSX/"))
-            {
-                continue;
-            }
+        // 安装器目录仅应包含本次下载的三个文件，避免加载随后放入的额外动态库。
+        for entry in std::fs::read_dir(folder)? {
+            let item = entry?.file_name();
             ensure!(
-                member.is_file() && !member.is_symlink(),
-                "不接受链接或特殊文件。"
+                item == std::ffi::OsStr::new(&name)
+                    || item == "SHA256SUMS"
+                    || item == "SHA256SUMS.sig",
+                "安装包目录中出现额外文件，请重新下载。"
             );
-            let name = member.name().to_owned();
-            payload.add(&name, member.size(), member)?;
         }
-    }
-    ensure!(
-        payload.files.iter().any(|name| name == EXE),
-        "发布包缺少启动器程序。"
-    );
-    if cfg!(target_os = "macos") {
-        // 保持应用包原有签名边界，整体切换，避免二进制与 Info.plist 版本混用。
-        ensure!(
-            Command::new("/usr/bin/codesign")
-                .args(["--verify", "--deep", "--strict"])
-                .arg(next.join("KoLauncher.app"))
-                .status()?
-                .success(),
-            "macOS 应用包签名验证失败。"
-        );
-        return Ok(vec!["KoLauncher.app".to_owned()]);
-    }
-    // 先替换依赖和许可文件，最后切换启动器入口。
-    payload.files.sort_by_key(|s| s == EXE);
-    Ok(payload.files)
-}
-
-/// 每个动作后立即登记反向移动。回退时将失败版本放回暂存区，保留用户目录及旧文件。
-fn publish(
-    base: &Path,
-    folder: &Path,
-    files: &[String],
-    start: impl FnOnce() -> Result<()>,
-    before_restore: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    let previous = folder.join("previous");
-    fs::create_dir(&previous)?;
-    let mut moves = Vec::<(PathBuf, PathBuf)>::new();
-    let mut relocate = |from: PathBuf, to: PathBuf| -> Result<()> {
-        ensure!(
-            matches!(fs::symlink_metadata(&to),Err(err) if err.kind()==std::io::ErrorKind::NotFound),
-            "更新目标已存在。"
-        );
-        fs::rename(&from, &to)?;
-        moves.push((to, from));
-        Ok(())
+        let file = File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&path)?;
+        ensure!(io::regular(&file.metadata()?), "安装包不能是链接。");
+        file
     };
-    let result = (|| -> Result<()> {
-        for name in files {
-            let target = base.join(name);
-            if target.try_exists()? {
-                if cfg!(target_os = "macos") && name == "KoLauncher.app" {
-                    identify_directory(&target)?;
-                } else {
-                    regular(&target)?;
-                }
-                relocate(target.clone(), previous.join(name))?;
-            }
-            relocate(folder.join("next").join(name), target)?;
-        }
-        start()
-    })();
-    if let Err(error) = result {
-        // 新版刚退出时，另一启动器有可能已抢先获得锁。此时不能移动正在使用的文件。
-        before_restore()
-            .with_context(|| format!("无法独占更新目录，保留备份 {}。", previous.display()))?;
-        for (from, to) in moves.into_iter().rev() {
-            ensure!(
-                !to.try_exists()?,
-                "回退目标被占用，已保留旧版 {}。",
-                previous.display()
-            );
-            fs::rename(from, to)
-                .with_context(|| format!("回退中断，旧版位于 {}，{error:#}", previous.display()))?;
-        }
-        return Err(error).context("启动器更新失败，已恢复旧版。");
+
+    // 等待确认时文件可能发生变化。再次验证签名与整个文件的 SHA-256，失败时禁止启动。
+    verify::verify_file(&path, None)?;
+    #[cfg(windows)]
+    {
+        let directory = io::launcher_dir()?;
+        setup_command(&path, &directory)?
+            .spawn()
+            .with_context(|| format!("无法启动安装向导，请检查安装包。\n{}", path.display()))?;
     }
+    // macOS 由系统挂载磁盘映像，Linux 由用户默认的包管理器处理。启动器不请求管理员权限。
+    #[cfg(not(windows))]
+    open::that(&path).with_context(|| {
+        format!(
+            "系统无法打开安装包，请使用系统安装工具手动安装。\n{}",
+            path.display()
+        )
+    })?;
     Ok(())
 }
 
-fn apply() -> Result<()> {
-    let exe = std::env::current_exe()?;
-    let folder = exe.parent().context("更新目录无效。")?;
-    let base = folder.parent().context("启动器目录无效。")?;
-    let name = folder
-        .file_name()
-        .and_then(|s| s.to_str())
-        .filter(|s| folder_name(s))
-        .context("请从启动器确认更新。")?;
-    ensure!(exe == folder.join(RUNNER), "更新进程路径异常。");
-    let version = Version::parse(
-        &std::env::args_os()
-            .nth(2)
-            .and_then(|v| v.into_string().ok())
-            .context("版本号无效。")?,
-    )?;
-    ensure!(newer(&version)?, "拒绝已安装版本或更早版本。");
-    let _folder = identify_directory(folder)?;
-    let _base = identify_directory(base)?;
-    // 辅助进程与原程序版本必须一致，防止遗留目录在后续版本上重新执行更新。
-    let original = base.join(EXE);
-    regular(&original)?;
-    ensure!(
-        io::read_limited(&original, MAX)? == io::read_limited(&exe, MAX)?,
-        "启动器已被更换，停止更新。"
-    );
-    // 只解压已验签的内存字节，避免校验后再次打开期间被置换。
-    let archive = filename(&version)?;
-    let digest = verify::expected(
-        &hex::decode(verify::PUBLIC_KEY)?,
-        &io::read_limited(&folder.join("SHA256SUMS"), 16384)?,
-        &io::read_limited(&folder.join("SHA256SUMS.sig"), 64)?,
-        &archive,
-        verify::target()?,
-    )?;
-    let data = io::read_limited(&folder.join(archive), MAX)?;
-    ensure!(
-        Sha256::digest(&data)[..] == digest,
-        "更新包的 SHA-256 不符。"
-    );
-    let next = folder.join("next");
-    fs::create_dir(&next)?;
-    let files = extract(&data, &next)?;
-    // 原进程释放实例锁后才能开始替换。其他启动器占用时停止，保持玩家数据不变。
-    let lock_path = base.join("data/launcher.lock");
-    let _data = identify_directory(&base.join("data"))?;
-    regular(&lock_path)?;
-    let lock = File::options().read(true).write(true).open(lock_path)?;
-    lock.try_lock().context("启动器仍被占用。")?;
-    let token = uuid::Uuid::new_v4().to_string();
-    let marker = folder.join(&token);
-    let released = std::cell::Cell::new(false);
-    publish(
-        base,
-        folder,
-        &files,
-        || {
-            lock.unlock()?;
-            released.set(true);
-            let mut child = Command::new(&original)
-                .current_dir(base)
-                .args([FIRST, name, &token])
-                .spawn()
-                .context("新版无法启动。")?;
-            let start = Instant::now();
-            loop {
-                if marker.is_file() {
-                    return Ok(());
-                }
-                if let Some(status) = child.try_wait()? {
-                    anyhow::bail!("新版未能完成启动，{status}。");
-                }
-                // 系统繁忙时保持正在启动的应用继续运行，避免强制结束或改动被占用的文件。
-                if start.elapsed() > Duration::from_secs(60) {
-                    eprintln!("未收到首帧确认，保留上版备份。");
-                    return Ok(());
-                }
-                thread::sleep(Duration::from_millis(180));
-            }
-        },
-        || {
-            if released.get() {
-                lock.try_lock().context("启动器目录已被占用。")?;
-            }
-            Ok(())
-        },
-    )
-}
-pub(crate) fn run_helper() -> bool {
-    if std::env::args_os().nth(1).is_none_or(|arg| arg != HELPER) {
-        return false;
-    }
-    if let Err(error) = apply() {
-        eprintln!("更新启动器失败，{error:#}");
-        rfd::MessageDialog::new()
-            .set_title("KoLauncher")
-            .set_level(rfd::MessageLevel::Error)
-            .set_description(format!("{error:#}"))
-            .show();
-    }
-    true
-}
-
+#[cfg(all(test, windows))]
 #[test]
-fn rollback_keeps_user_data() -> Result<()> {
-    // 只通过临时文件和失败回调模拟替换，不执行任何真实程序。
-    let scratch = tempfile::tempdir()?;
-    let root = scratch.path();
-    let stage = root.join("stage");
-    fs::create_dir_all(stage.join("next"))?;
-    fs::create_dir(root.join("data"))?;
-    fs::write(root.join("data/user"), b"save")?;
-    for file in ["one", "two"] {
-        fs::write(root.join(file), b"old")?;
-        fs::write(stage.join("next").join(file), b"new")?;
-    }
-    let result = publish(
-        root,
-        &stage,
-        &["one".into(), "two".into()],
-        || anyhow::bail!("模拟启动失败"),
-        || Ok(()),
+fn installer_command_preserves_directory() -> Result<()> {
+    // 只检查构建出的命令，不启动真实安装器或写入注册表。
+    let version = Version::new(1, 2, 3);
+    let name = filename(&version)?;
+    assert_eq!(name, "KoLauncher-1.2.3-Windows-x86_64-Setup.exe");
+    let folder = Path::new(r"C:\Downloads\KoLauncher Test");
+    let path = folder.join(name);
+    let command = setup_command(&path, Path::new(r"D:\游戏 目录\KoLauncher"))?;
+    assert_eq!(command.get_program(), path.as_os_str());
+    assert_eq!(command.get_current_dir(), Some(folder));
+    assert_eq!(
+        command.get_args().collect::<Vec<_>>(),
+        [std::ffi::OsStr::new(r"/DIR=D:\游戏 目录\KoLauncher")]
     );
-    assert!(result.is_err());
-    for file in ["one", "two"] {
-        assert_eq!(fs::read(root.join(file))?, b"old");
-    }
-    assert_eq!(fs::read(root.join("data/user"))?, b"save");
-    assert!(
-        !allowed("../data/world") && !allowed("config/launcher.json") && !allowed("java/bin/java")
-    );
-    assert!(allowed(EXE));
-    assert!(!newer(&Version::parse(CURRENT)?)?);
     Ok(())
 }

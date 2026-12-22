@@ -376,7 +376,7 @@ impl Launcher {
             self.lib.download_limits(),
             self.lib.download_sources(),
         );
-        job.share_rate(self.downloads.rate, self.downloads.parallel_count() + 1);
+        job.share_rate(self.download_rate(), self.downloads.parallel_count() + 1);
         Task::spawn(job, work)
     }
 
@@ -2047,7 +2047,7 @@ impl Launcher {
                     t.job().cancel();
                 }
             } else if updating && self.can_update_launcher() {
-                // 只有已完成所有保存、确定正常退出时才允许主程序交接已确认的发布包。
+                // 只有已完成所有保存、确定正常退出时才允许主程序打开已确认的安装包。
                 self.updater.arm();
             }
             self.login = None;

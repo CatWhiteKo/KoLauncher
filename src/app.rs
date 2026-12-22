@@ -21,6 +21,7 @@ mod preflight;
 mod progress;
 mod tasks;
 mod downloads;
+pub(crate) use downloads::MAX_DOWNLOAD_RATE;
 mod wardrobe;
 mod window;
 
@@ -102,7 +103,7 @@ pub struct Launcher {
     diagnoses: VecDeque<diagnose::Report>,
     checks: VecDeque<preflight::Question>,
     running_open: bool,
-    downloads: downloads::Center,
+    downloads: downloads::Queue,
     consoles: HashMap<String, game::Console>,
     log_view: Option<instances::LogView>,
     remove: Option<instances::Removal>,
@@ -142,7 +143,7 @@ pub struct Launcher {
 impl Launcher {
     pub fn new(ctx: Context, lib: Library, profile: Option<Instant>) -> Self {
         let updater = crate::settings::online::Updater::new(&ctx, &lib);
-        let downloads = downloads::Center::open(&lib.root);
+        let downloads = downloads::Queue::open(&lib.root);
         let studio = crate::settings::studio::Studio::new(&ctx, &lib);
         let current = lib.default_instance_id().to_owned();
         let wardrobe = wardrobe::Wardrobe::new(&ctx, &lib.root);
@@ -435,7 +436,10 @@ impl Launcher {
     }
 
     pub(crate) fn has_status_bar(&self) -> bool {
-        self.transfer.is_some() || self.notice.is_some() || self.preparing_game().is_some()
+        self.transfer.is_some()
+            || self.downloads.pending()
+            || self.notice.is_some()
+            || self.preparing_game().is_some()
     }
 
     /// 侧栏导入本地 JAR 后，同步更新已打开的独立模组管理页，保留原有搜索和筛选。
@@ -736,7 +740,6 @@ impl Launcher {
         {
             ctx.request_repaint_after(Duration::from_millis(150));
         }
-        crate::settings::online::ready();
         if let Some(start) = self.profile.take() {
             eprintln!("首帧绘制 {} ms", start.elapsed().as_millis());
         }

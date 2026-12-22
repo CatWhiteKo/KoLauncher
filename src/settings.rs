@@ -130,6 +130,7 @@ struct Dialog {
     launcher_tab: usize,
     // 拖动期间仅保留当前滑块刻度，松手后一次性写入，避免每一帧都重写启动器配置。
     pending_parallelism: Option<usize>,
+    pending_rate: Option<u32>,
     // 测速仅在用户主动操作时开始，关闭设置后丢弃尚未应用的请求。
     speed_test: Option<Task<crate::game::SourceRates>>,
     speed_result: Option<crate::game::SourceRates>,

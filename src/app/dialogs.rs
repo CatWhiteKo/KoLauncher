@@ -128,7 +128,6 @@ impl Launcher {
             || self.export.is_some()
             || self.history.is_some()
             || self.doctor.is_some()
-            || self.downloads.open
             || self.running_open
             || !self.checks.is_empty()
             || !self.diagnoses.is_empty()
@@ -200,8 +199,6 @@ impl Launcher {
             self.missing_files(ctx, &request);
         } else if !self.diagnoses.is_empty() {
             self.show_diagnosis(ctx);
-        } else if self.downloads.open {
-            self.download_center(ctx);
         } else if self.running_open && !self.runs.is_empty() {
             self.running_dialog(ctx);
         } else if self.mod_dialog_active() {

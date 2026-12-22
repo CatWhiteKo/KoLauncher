@@ -3,13 +3,16 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+// 设计基准独立于个性化设置。界面显示 100% 时使用原尺寸的 90%，系统 DPI 由 egui 另行叠加。
+const BASE_UI_SCALE: f32 = 0.90;
+
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Look {
     pub palette: u8,
     pub backdrop: u8,
     pub image: Option<PathBuf>,
-    // 保留相对系统 DPI 的百分比偏移，默认使用桌面设置。
+    // 只保存相对设计基准的百分比偏移，默认 0 对应设置页的 100%。
     pub zoom: i16,
     pub dim: u8,
     pub still: bool,
@@ -271,11 +274,26 @@ impl Look {
             // 原生弹出层的阴影在白色画布上要更轻，文字、边线与交互色仍由统一色板接管。
             let visuals = &mut style.visuals;
             visuals.dark_mode = !light;
+            // 小字号的笔画间隙往往不足一像素。浅色主题按真实覆盖度绘制深色文字，
+            // 深色主题仅轻微提亮边缘，避免默认的强增亮把相邻横竖笔画连成一片。
+            visuals.text_alpha_from_coverage = if light {
+                epaint::AlphaFromCoverage::Linear
+            } else {
+                epaint::AlphaFromCoverage::Gamma(0.85)
+            };
             let shadow = Color32::from_black_alpha(if light { 32 } else { 92 });
             visuals.window_shadow.color = shadow;
             visuals.popup_shadow.color = shadow;
         });
-        ctx.set_zoom_factor(1. + self.zoom.clamp(-20, 25) as f32 / 100.);
+        // 每次从保存的百分比重新计算，切换主题、背景或动效时不会重复缩小。
+        let scale = BASE_UI_SCALE * (1. + self.zoom.clamp(-20, 25) as f32 / 100.);
+        if ctx.cumulative_pass_nr() == 0 {
+            // 首帧还没有可用于换算的上一帧尺寸，在读取窗口与鼠标坐标前直接初始化比例。
+            ctx.options_mut(|options| options.zoom_factor = scale);
+        } else {
+            // 运行中沿用 egui 的帧间缩放，让绘制、弹窗与点击区域在同一帧切换。
+            ctx.set_zoom_factor(scale);
+        }
         ctx.request_repaint();
     }
 }
@@ -305,5 +323,22 @@ pub(crate) fn shade(ui: &Ui, area: Rect, radius: CornerRadius) {
             radius,
             Color32::from_black_alpha((u16::from(bg.dim) * 255 / 100) as u8),
         );
+    }
+}
+
+#[test]
+fn ui_scale_keeps_user_percentage_and_dpi() {
+    // 用 150% 的系统缩放验证首次布局及运行时调整，设置值与物理像素比例相互独立。
+    let ctx = Context::default();
+    let mut look = Look::default();
+    assert_eq!(look.zoom, 0);
+    for (offset, expected) in [(0, 0.90), (-20, 0.72), (25, 1.125), (0, 0.90)] {
+        look.zoom = offset;
+        look.apply(&ctx, None);
+        let mut input = RawInput::default();
+        input.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.5);
+        let frame = ctx.run(input, |_| {});
+        assert!((frame.pixels_per_point - expected * 1.5).abs() < 0.0001);
+        assert_eq!(look.zoom, offset);
     }
 }

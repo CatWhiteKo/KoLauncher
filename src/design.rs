@@ -42,13 +42,15 @@ const PRIMARY_TEXT: Color32 = Color32::from_rgb(38, 29, 38);
 const TRACK_OFF: Color32 = Color32::from_rgb(102, 122, 153);
 
 pub fn face(size: f32, bold: bool) -> FontId {
-    // 各处测量和实际排版共用字号映射。保留 12 号辅助文字下限，避免系统缩放后再次压缩。
+    // 正文、辅助说明和输入框共用字号映射。补偿小字原有的二次压缩，
+    // 让 90% 基准下的微软雅黑在标准 DPI 上仍有约 12 像素容纳常用汉字。
     let size = if size <= 12. {
-        size
+        size * (12.8 / 12.)
     } else if size <= 16. {
-        12. + (size - 12.) * 0.65
+        12.8 + (size - 12.) * 0.65
     } else if size <= 18. {
-        14.6 + (size - 16.) * 0.85
+        // 平滑过渡到原有标题字号，保留实例名、标题栏和导航的布局尺寸。
+        15.4 + (size - 16.) * 0.45
     } else {
         16.3 + (size - 18.) * 0.64
     };

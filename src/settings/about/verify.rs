@@ -66,7 +66,7 @@ pub(super) fn target() -> Result<&'static str> {
     Ok(target)
 }
 
-/// 安装包与便携包共用签名清单。安装包仅供离线验证或系统安装，不能交给便携更新器解压。
+/// 在线更新和离线验证使用相同的安装包命名规则，不根据下载地址猜测文件类型。
 pub(super) fn installer_target() -> Result<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", "x86_64") => Ok("-Windows-x86_64-Setup.exe"),
@@ -79,6 +79,11 @@ pub(super) fn installer_target() -> Result<&'static str> {
 }
 
 pub(super) fn check(path: &Path, job: &Job) -> Result<String> {
+    verify_file(path, Some(job))
+}
+
+/// 退出后的交接没有界面任务，复用相同的清单和摘要校验，避免只信任下载时的结果。
+pub(super) fn verify_file(path: &Path, job: Option<&Job>) -> Result<String> {
     ensure!(!PUBLIC_KEY.is_empty(), "当前构建没有内置发布公钥。");
     let name = path
         .file_name()
@@ -112,7 +117,9 @@ pub(super) fn check(path: &Path, job: &Job) -> Result<String> {
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 65536];
     loop {
-        job.check()?;
+        if let Some(job) = job {
+            job.check()?;
+        }
         let count = file.read(&mut buffer)?;
         if count == 0 {
             break;
@@ -141,8 +148,14 @@ fn signed_manifest_binds_name_hash_and_platform() -> Result<()> {
     // 同一份清单应能同时验证便携包和原生 pacman 包，并拒绝使用错误的包名大小写。
     let arch = format!("kolauncher-{}{ARCH_PACKAGE}", env!("CARGO_PKG_VERSION"));
     sums.extend_from_slice(format!("{}  {arch}\n", hex::encode(hash)).as_bytes());
+    // 同一版本的安装器和便携归档不能相互替用，即使两者都列在同一份签名清单中。
+    let setup = "-Windows-x86_64-Setup.exe";
+    let installer = format!("KoLauncher-{}{setup}", env!("CARGO_PKG_VERSION"));
+    sums.extend_from_slice(format!("{}  {installer}\n", hex::encode(hash)).as_bytes());
     let signature = pair.sign(&sums);
     let sig = signature.as_ref();
+    assert_eq!(expected(key, &sums, sig, &installer, setup)?[..], hash[..]);
+    assert!(expected(key, &sums, sig, &name, setup).is_err());
     assert_eq!(expected(key, &sums, sig, &name, target)?[..], hash[..]);
     assert_eq!(
         expected(key, &sums, sig, &arch, ARCH_PACKAGE)?[..],

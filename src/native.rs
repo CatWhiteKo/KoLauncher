@@ -166,8 +166,10 @@ struct View {
 
 impl View {
     fn create(events: &ActiveEventLoop, ctx: &Context, icon: IconData) -> Result<Self> {
-        // 按主屏的逻辑尺寸居中。先在不可见状态设置尺寸和图标，防止窗口闪现后再移动。
-        let mut size = egui::vec2(1040., 720.);
+        // egui_winit 创建窗口时会乘上界面缩放。先将桌面逻辑尺寸换算为界面坐标，
+        // 保持初始窗口和最小窗口大小不变，让缩放只影响窗口内的排版和控件。
+        let zoom = ctx.zoom_factor();
+        let mut size = egui::vec2(1040., 720.) / zoom;
         let mut builder = egui::ViewportBuilder::default()
             .with_title("KoLauncher")
             .with_app_id("kolauncher")
@@ -175,13 +177,14 @@ impl View {
             .with_visible(false)
             .with_decorations(false)
             .with_resizable(true)
-            .with_min_inner_size([790., 560.])
+            .with_min_inner_size(egui::vec2(790., 560.) / zoom)
             .with_drag_and_drop(true);
         if let Some(monitor) = events
             .primary_monitor()
             .or_else(|| events.available_monitors().next())
         {
-            let scale = monitor.scale_factor();
+            // 屏幕大小和原点也转换到同一坐标系，避免高 DPI 或多屏环境下窗口偏离中心。
+            let scale = monitor.scale_factor() * f64::from(zoom);
             let pixels = monitor.size().to_logical::<f32>(scale);
             let origin = monitor.position().to_logical::<f32>(scale);
             let screen = egui::vec2(pixels.width, pixels.height);

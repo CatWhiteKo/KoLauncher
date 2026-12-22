@@ -1,4 +1,4 @@
-//! 下载中心由主线程派发独立任务，同一实例写入及待确认步骤串行执行。持久化仅使用稳定标识，重启后等待用户确认，不执行队列内的命令。
+//! 下载队列由主线程派发独立任务，同一实例写入及待确认步骤串行执行。持久化仅使用稳定标识，重启后等待用户确认，不执行队列内的命令。
 use super::*;
 use crate::{io, packs::Ticket};
 use serde::{Deserialize, Serialize};
@@ -116,15 +116,18 @@ enum Resolved {
     Online(packs::Project, packs::Release),
     Batch(Vec<Arc<install_cart::Pick>>),
 }
-pub(super) struct Center {
-    pub(super) open: bool,
-    pub(super) rate: u32,
+/// 限速以 KiB/s 存储，设置页和队列读取时共用 1 GiB/s 的上限。
+pub(crate) const MAX_DOWNLOAD_RATE: u32 = 1_048_576;
+
+pub(super) struct Queue {
+    // 底栏只切换查看位置，不调整实际队列顺序，也不跨会话保存。
+    selected: usize,
     log: Log,
     fault: Option<String>,
     resolving: Option<Task<Resolved>>,
     total: u64,
 }
-impl Center {
+impl Queue {
     pub(super) fn open(root: &Path) -> Self {
         let path = root.join("downloads.json");
         let result = (|| -> Result<Log> {
@@ -138,7 +141,7 @@ impl Center {
             // 后台条目比当前前台条目更早开始。恢复时按派发顺序排在未开始条目之前。
             log.waiting.splice(0..0, std::mem::take(&mut log.parallel));
             ensure!(
-                log.waiting.len() <= 128 && log.history.len() <= 100 && log.rate <= 1048576,
+                log.waiting.len() <= 128 && log.history.len() <= 100 && log.rate <= MAX_DOWNLOAD_RATE,
                 "下载记录超出限制。"
             );
             // 上次退出可能发生在提交成功与写日志之间。不可静默再次创建同名实例。
@@ -155,8 +158,7 @@ impl Center {
             ),
         };
         Self {
-            open: false,
-            rate: log.rate,
+            selected: 0,
             log,
             fault,
             resolving: None,
@@ -167,17 +169,28 @@ impl Center {
         if let Some(msg) = &self.fault {
             anyhow::bail!("{msg}");
         }
-        self.log.rate = self.rate;
         io::write_json(
             &root.join("downloads.json"),
             &serde_json::to_value(&self.log)?,
         )
     }
+    // 只在用户确认数值后写一次。写入失败时恢复原值，避免实际带宽与界面不同步。
+    fn set_rate(&mut self, root: &Path, rate: u32) -> Result<()> {
+        ensure!(rate <= MAX_DOWNLOAD_RATE, "下载限速超出范围。");
+        if self.log.rate == rate {
+            return Ok(());
+        }
+        let old = std::mem::replace(&mut self.log.rate, rate);
+        if let Err(error) = self.save(root) {
+            self.log.rate = old;
+            return Err(error.context("无法保存下载限速。"));
+        }
+        Ok(())
+    }
+
+    // 等待确认的预览由原有弹窗接管，底栏仅为可查看或可操作的任务留位。
     pub(super) fn pending(&self) -> bool {
-        self.parallel()
-            || self.log.active.is_some()
-            || !self.log.waiting.is_empty()
-            || self.fault.is_some()
+        self.parallel() || self.resolver().is_some() || !self.log.waiting.is_empty()
     }
     pub(super) fn parallel(&self) -> bool {
         !self.log.parallel.is_empty()
@@ -250,6 +263,18 @@ impl Center {
     }
 }
 impl Launcher {
+    // 设置页与正在执行的任务始终读取同一份队列配置，零代表不限速。
+    pub(crate) fn download_rate(&self) -> u32 {
+        self.downloads.log.rate
+    }
+
+    pub(crate) fn set_download_rate(&mut self, rate: u32) -> Result<()> {
+        self.downloads.set_rate(&self.lib.root, rate)?;
+        // 触发下一帧重新分配每个运行中任务的带宽，无需重新启动下载。
+        self.ctx.request_repaint();
+        Ok(())
+    }
+
     pub(crate) fn downloads_busy(&self) -> bool {
         self.transfer.is_some()
             || self.preview.is_some()
@@ -267,9 +292,8 @@ impl Launcher {
     fn submit(&mut self, title: String, request: Request) -> Result<bool> {
         let later = self.downloads_busy();
         self.downloads.enqueue(&self.lib.root, title, request)?;
-        if later {
-            self.downloads.open = true;
-        } else {
+        // 忙碌时保留排队顺序，由底栏显示进度，不打断当前页面。
+        if !later {
             self.downloads.log.active = self.downloads.log.waiting.pop();
             self.save_downloads();
         }
@@ -455,7 +479,7 @@ impl Launcher {
             self.downloads.total = std::mem::take(&mut entry.received);
             self.downloads.log.active = Some(entry);
         }
-        // 下载中心限速为所有传输共享，暂停的任务让出带宽。关窗通知每个任务安全结束。
+        // 下载限速为所有传输共享，暂停的任务让出带宽。关窗通知每个任务安全结束。
         let foreground = self
             .transfer
             .as_ref()
@@ -466,9 +490,20 @@ impl Launcher {
             .running()
             .map(Transfer::job)
             .chain(foreground);
-        let count = jobs.clone().filter(|job| !job.paused()).count().max(1);
+        // 首次启动时补全资源也会下载文件，设置变更后与安装任务一起实时分配带宽。
+        // 游戏进程的关停仍由运行管理负责，不能把取消安装的操作传给游戏。
+        let preparing = self.runs.values().filter_map(|play| play.preparing());
+        let count = jobs
+            .clone()
+            .chain(preparing.clone())
+            .filter(|job| !job.paused())
+            .count()
+            .max(1);
+        for job in preparing {
+            job.share_rate(self.download_rate(), count);
+        }
         for job in jobs {
-            job.share_rate(self.downloads.rate, count);
+            job.share_rate(self.download_rate(), count);
             job.traffic();
             if self.closing {
                 job.cancel();
@@ -630,7 +665,7 @@ fn queue_reopens_in_order_and_requires_confirmation() -> Result<()> {
     // 只写入临时日志，模拟程序中断时有一份在途和两份排队任务。
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
-    let mut queue = Center::open(root);
+    let mut queue = Queue::open(root);
     let game = |mc: &str| Request::Game {
         mc: mc.into(),
         name: String::new(),
@@ -641,10 +676,11 @@ fn queue_reopens_in_order_and_requires_confirmation() -> Result<()> {
     }
     queue.log.active = Some(queue.log.waiting.remove(0));
     queue.log.waiting.swap(0, 1);
-    queue.rate = 512;
-    queue.save(root)?;
-    let mut loaded = Center::open(root);
-    assert_eq!(loaded.rate, 512);
+    queue.set_rate(root, 512)?;
+    assert!(queue.set_rate(root, MAX_DOWNLOAD_RATE + 1).is_err());
+    assert_eq!(queue.log.rate, 512);
+    let mut loaded = Queue::open(root);
+    assert_eq!(loaded.log.rate, 512);
     assert!(loaded.log.active.is_none() && loaded.log.waiting.iter().all(|v| v.held));
     assert_eq!(
         loaded
@@ -660,10 +696,12 @@ fn queue_reopens_in_order_and_requires_confirmation() -> Result<()> {
     let failed = loaded.log.waiting.remove(0);
     loaded.completed(failed, Outcome::Failed, 2048);
     loaded.save(root)?;
-    assert!(Center::open(root).log.history[0].retry.is_some());
+    assert!(Queue::open(root).log.history[0].retry.is_some());
     let path = root.join("downloads.json");
     std::fs::write(&path, b"broken")?;
-    assert!(Center::open(root).save(root).is_err());
+    let mut damaged = Queue::open(root);
+    assert!(damaged.set_rate(root, 256).is_err());
+    assert_eq!(damaged.log.rate, 0);
     assert_eq!(std::fs::read(path)?, b"broken");
     Ok(())
 }

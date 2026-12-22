@@ -50,8 +50,31 @@ fn is_mask(image: &ColorImage) -> bool {
     image.pixels.iter().all(|p| p.to_array() == [p.a(); 4])
 }
 
+/// 字形栅格化时适当拉开笔画和空隙的对比，保持边缘抗锯齿及透明、实心两端不变。
+/// 编译时生成查找表。仅在接收字体图集时转换一次，不给每一帧的像素采样增加工作量。
+const FONT_COVERAGE: [u8; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < table.len() {
+        let a = i as f32 / 255.;
+        let contrast = a + 1.55 * a * (1. - a) * (a - 0.5);
+        table[i] = (contrast * 255. + 0.5) as u8;
+        i += 1;
+    }
+    table
+};
+
+/// 字体图集使用 egui 保留的纹理编号。图标、封面等独立纹理保留原始透明度。
+fn coverage(id: TextureId, pixel: Color32) -> u8 {
+    if id == TextureId::Managed(0) {
+        FONT_COVERAGE[pixel.a() as usize]
+    } else {
+        pixel.a()
+    }
+}
+
 impl Texture {
-    fn update(&mut self, x: usize, y: usize, patch: &ColorImage) -> Result<()> {
+    fn update(&mut self, id: TextureId, x: usize, y: usize, patch: &ColorImage) -> Result<()> {
         let [stride, height] = self.size;
         let [w, h] = patch.size;
         ensure!(
@@ -65,7 +88,8 @@ impl Texture {
                     let start = (y + row) * stride + x;
                     let source = &patch.pixels[row * w..(row + 1) * w];
                     for (dst, src) in mask[start..start + w].iter_mut().zip(source) {
-                        *dst = src.a();
+                        // 新出现的汉字与首帧字形使用同一覆盖度，切页或滚动时字重保持一致。
+                        *dst = coverage(id, *src);
                     }
                 }
                 return Ok(());
@@ -252,7 +276,7 @@ impl Painter {
                 let entry = self.textures.get_mut(&id).context("找不到待更新的纹理。")?;
                 entry.linear = linear;
                 entry.revision = entry.revision.wrapping_add(1);
-                entry.update(x, y, &image)?;
+                entry.update(id, x, y, &image)?;
             } else {
                 // 整张替换和局部追加都参与脏区判断，防止尺寸相同的两帧动画被当成静止图片。
                 let revision = self
@@ -264,7 +288,7 @@ impl Painter {
                 // 逐像素确认四通道完全相同。大图需独占并且完全不透明才去掉 Alpha，避免产生持久副本。
                 let small = size[0] <= 128 && size[1] <= 128;
                 let pixels = if (id == TextureId::Managed(0) || small) && is_mask(&image) {
-                    Pixels::Mask(image.pixels.iter().map(|p| p.a()).collect())
+                    Pixels::Mask(image.pixels.iter().map(|&p| coverage(id, p)).collect())
                 } else if image.pixels.len() >= 256 * 1024
                     && Arc::strong_count(&image) == 1
                     && image.pixels.iter().all(|p| p.a() == 255)
