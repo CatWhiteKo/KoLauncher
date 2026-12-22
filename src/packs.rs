@@ -15,6 +15,7 @@ mod curse;
 pub mod description;
 pub use description::pack_cover;
 mod fabric_range;
+pub(crate) mod favorites;
 mod files;
 pub(crate) mod storage;
 pub mod filters;

@@ -8,6 +8,8 @@ mod running;
 mod dialogs;
 mod export;
 mod home;
+mod palette;
+mod quick_menu;
 mod pack_check;
 mod history;
 mod install_cart;
@@ -90,6 +92,10 @@ pub struct Launcher {
     covers: cover::Covers,
     catalog: Catalog,
     sources: HashMap<Source, Browser>,
+    // 收藏跨来源共享，搜索和快速启动各自持有短生命周期的只读查询。
+    favorites: packs::favorites::Shelf,
+    palette: Option<palette::Palette>,
+    quick_menu: quick_menu::Menu,
     // 选择框独占本轮版本查询。关闭时直接丢弃，不能影响已开始的下载任务。
     loader_picker: Option<loaders::Picker>,
     login: Option<Login>,
@@ -167,6 +173,9 @@ impl Launcher {
             covers: cover::Covers::default(),
             catalog: Catalog::default(),
             sources: HashMap::new(),
+            favorites: Default::default(),
+            palette: None,
+            quick_menu: Default::default(),
             loader_picker: None,
             login,
             player: None,
@@ -352,6 +361,7 @@ impl Launcher {
     }
 
     fn instances_changed(&mut self) {
+        self.quick_menu = Default::default();
         // 保留仍然有效的选择和搜索。只剩一个实例时清空旧条件，确保唯一的实例可见。
         if self.lib.instances.len() <= 1 {
             self.filter.clear();
@@ -601,6 +611,10 @@ impl Launcher {
         CentralPanel::default()
             .frame(Frame::NONE.fill(BG))
             .show(ctx, |ui| {
+                // 在各页面处理键盘之前接管全局快捷键。已有弹层始终优先。
+                if accepts_shortcuts(ui) && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
+                    self.open_palette();
+                }
                 let screen = ui.max_rect();
                 let mut body = screen;
                 if self
@@ -729,6 +743,7 @@ impl Launcher {
         if self.login.is_none() && !self.closing {
             self.show_console(ctx);
         }
+        self.show_palette(ctx);
         self.dialogs(ctx);
         if self.closing
             || self.authorizing.is_some()

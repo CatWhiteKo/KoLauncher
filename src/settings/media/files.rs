@@ -198,6 +198,8 @@ pub(super) fn scan(item: &Instance, kind: Kind, job: &Job) -> Result<Inventory> 
     ensure!(dir(&game)?, "找不到此实例的游戏目录。");
     let folder = game.join(kind.folder());
     let mut rows = Vec::new();
+    // 仅截图需要本地日期，单批扫描复用系统时区，避免每帧重复换算。
+    let zone = (kind == Kind::Photo).then(jiff::tz::TimeZone::system);
     if dir(&folder)? {
         for result in fs::read_dir(folder)? {
             job.check()?;
@@ -224,7 +226,15 @@ pub(super) fn scan(item: &Instance, kind: Kind, job: &Job) -> Result<Inventory> 
             } else if !stamp.folder && ext != "zip" {
                 continue;
             }
-            let info = description(&path, kind, stamp.folder);
+            // 原版文件名保留拍摄时的当地日期；重命名图片则按文件修改日期归类。
+            let info = if let Some(zone) = &zone {
+                let day = name.get(..10).and_then(|s| s.parse::<jiff::civil::Date>().ok())
+                    .or_else(|| stamp.modified.and_then(|date| jiff::Timestamp::try_from(date).ok())
+                        .map(|stamp| zone.to_datetime(stamp).date()));
+                Ok(day.map(|d| d.to_string()).unwrap_or_default())
+            } else {
+                description(&path, kind, stamp.folder)
+            };
             rows.push(Entry {
                 name,
                 stamp,

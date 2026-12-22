@@ -9,7 +9,8 @@ pub(super) struct Panel {
     image: Option<TextureHandle>,
     load: Option<Task<Option<(PathBuf, ColorImage)>>>,
     month: Option<Date>,
-    selected: String,
+    pub(super) selected: String,
+    pub(super) reveal_performance: bool,
     zoom: Option<i16>,
     dim: Option<u8>,
 }
@@ -401,6 +402,11 @@ impl Panel {
                 hint(ui, summary(record));
             });
         }
+        // 仅在命令面板直达时滚到性能区域，日常选择实例时保留月历的滚动位置。
+        if std::mem::take(&mut self.reveal_performance) {
+            ui.scroll_to_cursor(Some(Align::Min));
+        }
+        launches::show(ui, lib, &self.selected);
         Ok(())
     }
 }

@@ -35,8 +35,14 @@ const INSTANCE: &[&[Page]] = &[
     GAME,
 ];
 
+/// 命令面板沿用真实侧栏顺序与译名，新增设置只需要注册一次。
+pub(crate) fn pages(instance: bool) -> impl Iterator<Item = Page> {
+    let groups = if instance { INSTANCE } else { GLOBAL };
+    groups.iter().flat_map(|group| group.iter().copied())
+}
+
 impl Page {
-    fn item(self) -> (&'static str, &'static str) {
+    pub(crate) fn item(self) -> (&'static str, &'static str) {
         let en = crate::locale::english();
         let (icon, name) = match self {
             Self::Behavior => ("settings", if en { "Instances" } else { "实例管理" }),

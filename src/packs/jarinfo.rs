@@ -292,6 +292,11 @@ fn open_jar(path: &Path) -> Option<ZipArchive<IndexedJar<std::fs::File>>> {
     Some(jar)
 }
 
+/// 搜索只读模组声明，跳过缩略图解码，损坏或无声明时由调用者显示文件名。
+pub(super) fn title(path: &Path, loader: &str) -> Option<String> {
+    metadata(&mut open_jar(path)?, loader).map(|info| info.name).filter(|name| !name.is_empty())
+}
+
 /// 手动导入兼容未声明现代模组清单的旧版 JAR，但同样要求中央目录可读且非空。
 pub(super) fn valid(path: &Path) -> bool {
     open_jar(path).is_some_and(|jar| !jar.is_empty())

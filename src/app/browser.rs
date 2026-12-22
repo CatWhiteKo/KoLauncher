@@ -81,6 +81,9 @@ impl Request {
 
 pub(crate) struct Browser {
     query: packs::Query,
+    // 收藏页独立筛选，返回时恢复进入前的在线目录条件及页码。
+    online_query: Option<packs::Query>,
+    favorite_revision: u64,
     // 嵌入实例窗口时，目标和类别由打开此目录的侧栏页固定，不能跟随主画布上的其他实例。
     embedded: bool,
     filters: filters::Panel,
@@ -194,6 +197,8 @@ impl Browser {
         let query = packs::Query::packs(source);
         Self {
             query,
+            online_query: None,
+            favorite_revision: 0,
             embedded: false,
             filters: Default::default(),
             target: String::new(),
@@ -344,6 +349,10 @@ impl Browser {
             && query.mc.is_empty()
         {
             self.error = "请填写要筛选的游戏版本。".into();
+            return;
+        }
+        // 收藏页的搜索词只做本地匹配，只有进入具体项目才发起版本请求。
+        if self.online_query.is_some() && project.is_none() {
             return;
         }
         // 版本页的筛选从空白开始，避免用项目标题误筛选具体发布版本。
@@ -704,6 +713,51 @@ impl Browser {
         (edit.changed(), submit)
     }
 
+    /// 列表和详情使用同一个星标入口。项目行的勾选、收藏和打开详情拥有独立点击区。
+    fn favorite_button(ui: &mut Ui, app: &mut Launcher, bounds: Rect, item: &packs::Project, enabled: bool) {
+        let saved = app.favorites.contains(item);
+        let (icon, tip) = if saved {
+            ("favorited", tr("取消收藏"))
+        } else {
+            ("favorite", tr("收藏到本机"))
+        };
+        let mut controls = ui.new_child(UiBuilder::new().max_rect(bounds).id_salt(("favorite", &item.id)));
+        if !enabled || !app.favorites.ready() {
+            controls.disable();
+        }
+        if btn(&controls, bounds, icon, "", tip, if saved { Tone::Active } else { Tone::Tab }).clicked() {
+            app.favorites.toggle(&app.ctx, &app.lib.root, item);
+        }
+    }
+
+    /// 返回只切换目录模式，不改变实例、平台和待安装列表；收藏内不展示无法离线执行的在线筛选。
+    fn favorite_toolbar(&mut self, ui: &mut Ui, area: Rect, app: &mut Launcher) -> f32 {
+        let (x, y, right) = (area.left(), area.top(), area.right());
+        let back = btn(ui, rect(x, y, 36., 36.), "back", "", tr("返回项目列表"), Tone::Tab);
+        let english = crate::locale::english();
+        let title = if english { "Favorites" } else { "收藏夹" };
+        let title_width = ui.painter().layout_no_wrap(title.into(), face(19., true), TEXT).size().x.ceil();
+        line(ui, rect(x + 46., y, title_width, 36.), title, 19., true, TEXT, Align::Min);
+        let start = x + 62. + title_width;
+        let hint = if english { "Search by title, author or ID" } else { "搜索名称、作者或编号" };
+        let (edited, submitted) = self.keyword(ui, rect(start, y, right - start - 46., 36.), "favorite-search", hint);
+        let refresh = btn(ui, rect(right - 36., y, 36., 36.), "refresh", "", tr("刷新列表"), Tone::Tab);
+        if back.clicked() || (accepts_shortcuts(ui) && !ui.ctx().wants_keyboard_input()
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)))
+        {
+            self.query = self.online_query.take().expect("已保留在线目录条件");
+            self.composition = None;
+            self.fetch(&app.ctx, &app.lib);
+            ui.ctx().request_discard("返回在线资源目录");
+        } else if refresh.clicked() {
+            app.favorites.reload(&app.ctx, &app.lib.root);
+        } else if edited || submitted {
+            self.query.offset = 0;
+            self.fetch(&app.ctx, &app.lib);
+        }
+        y + 50.
+    }
+
     fn toolbar(&mut self, ui: &mut Ui, area: Rect, divider: f32, app: &mut Launcher) -> f32 {
         let (x, y, right) = (area.left(), area.top(), area.right());
         let source = self.query.source;
@@ -729,11 +783,19 @@ impl Browser {
                             && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))))))
         {
             self.back();
+            // 避免详情的返回按键在同一帧同时命中收藏夹的返回入口。
+            if self.online_query.is_some() {
+                ui.ctx().request_discard("从项目详情返回收藏夹");
+                return next_y;
+            }
+        }
+        if self.project.is_none() && self.online_query.is_some() {
+            return self.favorite_toolbar(ui, area, app);
         }
         // 目录页将「官网查看」和刷新并排放置。筛选控件统一按操作区左沿留白，
         // 详情页已有项目主页入口，保留完整的版本栏宽度。
         let show_site = cf && self.project.is_none();
-        let actions = right - if show_site { 92. } else { 46. };
+        let actions = right - if show_site { 138. } else { 92. };
         // 列表或版本请求失败时突出当前页面的官网入口，不自动跳转或丢弃筛选。
         let site_tone = if cf && !self.error.is_empty() {
             Tone::Active
@@ -761,6 +823,11 @@ impl Browser {
             }
             if project.kind == Kind::Pack {
                 text_end = self.reader.translation_button(ui, text_end, y) - 9.;
+            }
+            // 收窄到无法同时容纳标题时，保留列表星标，避免挤占正文和翻译控件。
+            if text_end - start >= 126. {
+                Self::favorite_button(ui, app, rect(text_end - 38., y, 38., 39.), project, true);
+                text_end -= 47.;
             }
             let available = (text_end - start).max(1.);
             let downloads = project.downloads().map(downloads).unwrap_or_default();
@@ -885,17 +952,21 @@ impl Browser {
             } else {
                 tr("光影包")
             };
+            // 窄窗口优先留足输入和排序空间，兼容版本仍由实例上下文提供。
+            let compact = actions - x < 420.;
             (edited, refresh) = self.keyword(
                 ui,
-                rect(x, y, actions - x - 257., 36.),
+                rect(x, y, actions - x - if compact { 121. } else { 257. }, 36.),
                 "media-search",
                 &format!("{} {kind}", tr("搜索")),
             );
-            let version = rect(actions - 247., y, 126., 36.);
-            let text = format!("Minecraft {}", self.query.mc);
-            line(ui, version, &text, 14., false, MUTED, Align::Center);
-            ui.interact(version, ui.id().with("media-version"), Sense::hover())
-                .on_hover_text(text);
+            if !compact {
+                let version = rect(actions - 247., y, 126., 36.);
+                let text = format!("Minecraft {}", self.query.mc);
+                line(ui, version, &text, 14., false, MUTED, Align::Center);
+                ui.interact(version, ui.id().with("media-version"), Sense::hover())
+                    .on_hover_text(text);
+            }
             if self.sort_menu(ui, rect(actions - 111., y, 111., 36.)) {
                 self.query.offset = 0;
                 refresh = true;
@@ -913,6 +984,21 @@ impl Browser {
         // 目录工具与游戏版本页使用相同的标题基线和无底色图标。
         let refresh_y = if pack_list { y + 1. } else { y };
         let tool = if pack_list { Tone::Tab } else { Tone::Plain };
+        if self.project.is_none() {
+            let tip = if crate::locale::english() { "Favorites in this catalog" } else { "当前目录的收藏夹" };
+            if btn(ui, rect(actions + 10., refresh_y, 36., 36.), "favorite", "", tip, tool).clicked() {
+                // 保留当前的游戏兼容范围；收藏内重新选版本，不带入在线关键词、页码或高级筛选。
+                self.online_query = Some(self.query.clone());
+                self.query.offset = 0;
+                self.query.term.clear();
+                self.query.filters = Default::default();
+                self.composition = None;
+                self.filters = Default::default();
+                self.fetch(&app.ctx, &app.lib);
+                ui.ctx().request_discard("进入资源收藏夹");
+                return next_y;
+            }
+        }
         // 搜索和回车始终留在启动器内，只有主动点击官网图标才打开浏览器。
         if show_site
             && btn(
@@ -989,6 +1075,9 @@ impl Browser {
     }
 
     pub(crate) fn page(&mut self, app: &mut Launcher, ui: &mut Ui, area: Rect) {
+        if let Err(error) = app.favorites.poll(&app.ctx, &app.lib.root) {
+            app.warn(error);
+        }
         // 加载器可能在此页隐藏时安装完成。目标消失或版本变化后，旧查询和版本行均不可复用。
         if self.query.kind != Kind::Pack {
             let target = app.lib.instance(&self.target);
@@ -1010,7 +1099,7 @@ impl Browser {
         self.poll(&app.ctx, &app.lib);
         // 进入项目、返回目录或收展版本栏时整体过渡，异步补全封面和介绍不改变页面身份。
         let project_id = self.project.as_ref().map(|p| &p.id);
-        liquid::page(ui, "browser-project", (project_id, self.versions_folded));
+        liquid::page(ui, "browser-project", (project_id, self.versions_folded, self.online_query.is_some()));
         // 主窗口中的四个添加来源共用外框。嵌入的资源和模组窗口继续由调用方安排外边距。
         let pack = !self.embedded && self.query.kind == Kind::Pack;
         let pack_list = pack && self.project.is_none();
@@ -1056,6 +1145,18 @@ impl Browser {
             }
         }
         let version = self.project.is_some();
+        let favorites = self.online_query.is_some() && !version;
+        // 只构造当前页所需的展示对象。详情返回、跨窗口取消收藏和本地翻页均从共享集合更新。
+        if favorites && self.error.is_empty()
+            && (self.projects.is_none() || self.favorite_revision != app.favorites.revision)
+        {
+            self.cursor = None;
+            self.stop_prefetch();
+            self.favorite_revision = app.favorites.revision;
+            let page = app.favorites.page(&mut self.query);
+            self.icons.retain_page(&page.items);
+            self.projects = Some(page);
+        }
         // 两个来源共享勾选。模组需要明确加载器，资源包和光影包只按目标游戏版本匹配。
         let key = (self.target.clone(), self.query.kind);
         let multi = app.lib.instance(&self.target).is_some_and(|item| {
@@ -1170,6 +1271,7 @@ impl Browser {
             "browser",
             self.query.source,
             version,
+            favorites,
         )));
         // 展开时从右侧露出列表，正文和筛选栏的尺寸在整段过渡中不变。
         let visible = list.with_min_x(list.right() - list.width() * opening);
@@ -1211,6 +1313,12 @@ impl Browser {
                 &self.error
             } else if pending {
                 tr("正在获取目录…")
+            } else if favorites && self.query.term.trim().is_empty() {
+                if crate::locale::english() {
+                    "No favorites here yet. Select the star next to a project to save it."
+                } else {
+                    "当前目录暂无收藏，点击项目旁的星标即可收藏。"
+                }
             } else {
                 tr("没有匹配的结果")
             };
@@ -1245,7 +1353,9 @@ impl Browser {
                     // 勾选框和正文分别命中，勾选时不会打开项目或启动单文件安装。
                     let (_, area) = ui.allocate_space(vec2(ui.available_width(), height));
                     let inset = if multi { 36. } else { 0. };
-                    let body = Rect::from_min_max(area.min + vec2(inset, 0.), area.max);
+                    // 版本行整行可下载。项目行右侧独立留给星标，不会同时打开详情。
+                    let action = if version { 0. } else { 48. };
+                    let body = Rect::from_min_max(area.min + vec2(inset, 0.), area.max - vec2(action, 0.));
                     let r = ui.interact(body, ui.id().with(("catalog-row", index)), Sense::click());
                     let area = area.shrink2(vec2(3., 2.));
                     // egui 会额外分配边界外的一行。只对真正进入视口的项目测量文字、加载图标。
@@ -1486,19 +1596,10 @@ impl Browser {
                     if !version && !pending && r.hovered() {
                         hovered = Some(index);
                     }
-                    let key = if preview {
-                        "clock"
-                    } else if version {
-                        "download"
-                    } else {
-                        "forward"
-                    };
-                    // 目录中重复的前进箭头仅在鼠标或键盘定位时显示，具体文件的下载入口常驻。
-                    let heat = liquid::ease(ui.ctx(), r.id.with("catalog-action"), active);
-                    if !pack_list || heat > 0. {
-                        let color = if pack_list {
-                            MINT.gamma_multiply(heat)
-                        } else if preview || (pack && !active) {
+                    if version {
+                        let key = if preview { "clock" } else { "download" };
+                        let heat = liquid::ease(ui.ctx(), r.id.with("catalog-action"), active);
+                        let color = if preview || (pack && !active) {
                             MUTED
                         } else if !pack && active {
                             AMBER
@@ -1511,6 +1612,9 @@ impl Browser {
                             centered(area.right_center() - vec2(25. - 3. * heat, 0.), 20.),
                             color,
                         );
+                    } else {
+                        let item = &self.projects.as_ref().expect("项目列表").items[index];
+                        Self::favorite_button(ui, app, centered(area.right_center() - vec2(25., 0.), 36.), item, !pending);
                     }
                     if pending {
                         continue;

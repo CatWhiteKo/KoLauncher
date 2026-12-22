@@ -7,8 +7,11 @@ use walkdir::WalkDir;
 mod doctor;
 mod recovery;
 pub(crate) mod upgrade;
-pub(crate) use doctor::duplicate_test;
+pub(crate) use doctor::{StableTest, duplicate_stable, duplicate_test};
 pub(super) use recovery::recover;
+
+// 仅自动退出快照可匹配本次正常退出记录。手动快照可能已包含退出后添加的文件。
+pub(crate) const GOOD_RUN: &str = "last-good-run.json";
 
 // 目录以空字符串记入清单，普通文件保存 SHA-256，确保空目录也能恢复。
 type Tree = BTreeMap<String, String>;
@@ -29,6 +32,7 @@ pub(crate) struct Entry {
     pub label: String,
     pub id: String,
     pub uuid: Option<String>,
+    pub good_run: Option<String>,
     fingerprint: Vec<u8>,
 }
 
@@ -75,6 +79,9 @@ fn read_entry(path: &Path) -> Result<(Entry, Manifest)> {
                 .unwrap_or(&manifest.id)
                 .to_owned(),
             uuid: manifest.uuid.clone(),
+            good_run: (manifest.reason == "游戏退出后")
+                .then(|| manifest.tree.get(GOOD_RUN).cloned())
+                .flatten(),
             fingerprint: Sha256::digest(bytes).to_vec(),
         },
         manifest,
@@ -128,10 +135,21 @@ pub(crate) fn list_all(root: &Path, job: &Job) -> Result<Vec<Entry>> {
 
 // 在同一个已验证句柄上计算摘要和复制，拒绝链接与设备文件，绝不截断目标。
 fn stream(source: &Path, destination: Option<&Path>, job: &Job) -> Result<String> {
+    stream_checked(source, destination, None, job)
+}
+
+// 创建测试副本时顺带校验启动扫描保存的 JAR 摘要，防止扫描后同名文件被替换。
+fn stream_checked(
+    source: &Path,
+    destination: Option<&Path>,
+    expected_jar: Option<&str>,
+    job: &Job,
+) -> Result<String> {
     let mut input = packs::open_local(source)?;
     let meta = input.metadata()?;
     let mut output = destination.map(File::create_new).transpose()?;
     let mut hash = Sha256::new();
+    let mut jar = expected_jar.map(|_| sha1::Sha1::new());
     let mut buffer = vec![0u8; 128 * 1024];
     let mut size = 0;
     loop {
@@ -141,6 +159,9 @@ fn stream(source: &Path, destination: Option<&Path>, job: &Job) -> Result<String
             break;
         }
         hash.update(&buffer[..count]);
+        if let Some(jar) = &mut jar {
+            jar.update(&buffer[..count]);
+        }
         if let Some(file) = &mut output {
             file.write_all(&buffer[..count])?;
         }
@@ -152,6 +173,12 @@ fn stream(source: &Path, destination: Option<&Path>, job: &Job) -> Result<String
     );
     if let Some(file) = output {
         file.set_modified(meta.modified()?)?;
+    }
+    if let (Some(expected), Some(actual)) = (expected_jar, jar) {
+        ensure!(
+            hex::encode(actual.finalize()) == expected,
+            "测试模组已发生变化，请重新检查。"
+        );
     }
     Ok(hex::encode(hash.finalize()))
 }

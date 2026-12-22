@@ -1807,7 +1807,30 @@ impl Launcher {
         if !self.allowed(item, Action::Launch) {
             child.disable();
         }
-        if btn(&child, launch, key, text, tip, Tone::Primary)
+        // 仅空闲且清单支持快速进入的实例分出箭头。为窄屏保留启动文字的最小宽度。
+        let mut main = launch;
+        if key == "play" && self.quick_menu.available(ui.ctx(), item) {
+            let arrow = launch.with_min_x(launch.right() - 34.);
+            main.max.x = arrow.left() - 4.;
+            if let Some(target) = self.quick_menu.show(&mut child, arrow, item) {
+                let result = self.start_target(item.clone(), target);
+                self.report(result);
+                return;
+            }
+        }
+        // 英文离线文案较宽，优先保留完整动作名，再决定是否能同时显示播放图标。
+        let mut main_key = key;
+        let mut main_text = text;
+        if key == "play" {
+            let font = if main.height() >= 52. && main.width() >= 154. {19.} else {16.};
+            let measured = ui.painter().layout_no_wrap(text.into(), face(font, true), TEXT).size().x;
+            if measured + 37. > main.width() { main_key = ""; }
+            if measured + 8. > main.width() && crate::locale::english() {
+                main_key = "play";
+                main_text = "Play";
+            }
+        }
+        if btn(&child, main, main_key, main_text, tip, Tone::Primary)
             .on_disabled_hover_text(tr("实例或相关任务正在使用中"))
             .clicked()
         {
@@ -1963,8 +1986,10 @@ impl Launcher {
             let pos = panel.min + vec2((n % cols) as f32 * size.x, (n / cols) as f32 * size.y);
             let zone = Rect::from_min_size(pos, size).shrink(3.);
             let path = inst.game_dir().join(dir);
-            let tip = format!("{title}
-{}", path.display());
+            let tip = if dir == "screenshots" {
+                if crate::locale::english() { "Gallery · Right-click to open folder" } else { "截图画廊 · 右键打开目录" }.to_owned()
+            } else { format!("{title}
+{}", path.display()) };
             let r = hit(ui, zone, ("shortcut", key), &tip);
             let active = r.hovered() || r.has_focus();
             let heat = liquid::ease(ui.ctx(), r.id.with("shortcut"), active);
@@ -1988,7 +2013,9 @@ impl Launcher {
                 };
                 line(ui, title_area, title, 14., false, liquid::mix(TEXT, MINT, heat), align);
             }
-            if r.clicked() {
+            if dir == "screenshots" && r.clicked() {
+                self.open_settings(&inst.id, Some(crate::settings::Page::Screenshots));
+            } else if r.clicked() || (dir == "screenshots" && r.secondary_clicked()) {
                 self.folder(&path);
             }
         }
@@ -2013,6 +2040,48 @@ mod tests {
         let ctx = Context::default();
         configure(&ctx);
         Ok(Launcher::new(ctx, lib, None))
+    }
+
+    #[test]
+    fn palette_and_quick_play_use_selected_instance() -> Result<()> {
+        // 离线临时实例同时验证命令面板焦点、按键导航、世界排序和真实快速启动参数。
+        let tmp = tempfile::tempdir()?;
+        let mut app = sidebar_fixture(tmp.path())?;
+        let version = tmp.path().join("instances/模组测试/version.json");
+        crate::io::write_json(&version, &json!({"id":"1.21.1", "arguments":{"game":[
+            {"value":["--quickPlaySingleplayer","${quickPlaySingleplayer}"]}
+        ]}}))?;
+        app.lib.scan()?;
+        app.select_instance("模组测试");
+        let item = app.lib.instance(&app.current).unwrap().clone();
+        for (name,time) in [("A",123_i64),("B",456)] {
+            let dir = item.game_dir().join("saves").join(name);
+            std::fs::create_dir_all(&dir)?;
+            let mut raw = b"\x0a\0\0\x0a\0\x04Data\x04\0\x0aLastPlayed".to_vec();
+            raw.extend_from_slice(&time.to_be_bytes());
+            raw.extend([0,0]);
+            std::fs::write(dir.join("level.dat"), raw)?;
+        }
+        let ctx = app.ctx.clone();
+        let job = Job::new(&ctx,"检查快速启动");
+        let rows = crate::settings::saves::destinations(&item,&job)?;
+        assert!(rows[0].2 && rows[0].0 == "B");
+        assert_eq!(rows[0].1.clone().arguments(&item,&item.metadata()?)?[1],"B");
+        let key = |key, modifiers| Event::Key {
+            key, physical_key: None, pressed:true, repeat:false, modifiers,
+        };
+        let frame = |app: &mut Launcher, events| {
+            let input = RawInput { screen_rect: Some(rect(0.,0.,850.,580.)), events, ..Default::default() };
+            let _ = ctx.run(input, |ctx| app.frame(ctx));
+        };
+        frame(&mut app,vec![key(Key::K,Modifiers::COMMAND)]);
+        assert!(app.palette.is_some());
+        frame(&mut app,vec![]);
+        frame(&mut app,vec![key(Key::Enter,Modifiers::NONE)]);
+        assert!(app.palette.is_none());
+        assert_eq!(app.settings.page_scope(),Some(item.id.as_str()));
+        assert!(app.runs.is_empty());
+        Ok(())
     }
 
     #[test]

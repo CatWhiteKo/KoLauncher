@@ -8,9 +8,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone)]
 pub(crate) enum Quick {
     World(PathBuf, crate::library::DirectoryId),
     Server(usize, String),
+}
+
+// 首页可见性与启动时的最终校验共用参数模板，不按版本号推测。
+pub(super) fn supports(metadata: &Value, flag: &str) -> bool {
+    metadata["arguments"]["game"].as_array().is_some_and(|rows| {
+        rows.iter().any(|row| row["value"].as_array()
+            .is_some_and(|values| values.first().and_then(Value::as_str) == Some(flag)))
+    })
 }
 
 // 独立核验游戏存档和服务器清单，不接受外部快捷方式传来的路径或地址。
@@ -51,11 +60,7 @@ impl Quick {
         };
         // 直接看本次启动用的原版模板，不按版本名猜测支持范围。旧客户端不能静默落回主菜单。
         ensure!(
-            metadata["arguments"]["game"]
-                .as_array()
-                .is_some_and(|rows| rows.iter().any(|row| row["value"]
-                    .as_array()
-                    .is_some_and(|values| values.first().and_then(Value::as_str) == Some(flag)))),
+            supports(metadata, flag),
             tr("该版本不支持快速进入，请从游戏内打开。")
         );
         Ok([flag.to_owned(), value])

@@ -144,6 +144,8 @@ enum StopState {
 }
 
 pub(super) struct Play {
+    // 点击启动时取单调时间，跨登录窗口和下载任务传递；暂停统计时不采集。
+    requested: Option<Instant>,
     pub item: Instance,
     // 每个启动任务独占一次快速进入目标，取消或结束后随任务释放。
     quick: Option<crate::settings::saves::Quick>,
@@ -168,6 +170,7 @@ enum PlayResult {
         Duration,
         Box<game::Commands>,
         Option<diagnose::Findings>,
+        Option<library::activity::LaunchSample>,
     ),
     Cleaned,
 }
@@ -430,6 +433,7 @@ impl Launcher {
         options.validate_env()?;
         let selection = Selection::new(self, &item.id);
         self.authorizing = Some(Play {
+            requested: (options.record_time && !self.lib.activity().paused).then(Instant::now),
             quick,
             item,
             started: None,
@@ -478,6 +482,9 @@ impl Launcher {
         let quick=play.quick.take();
         // 每次启动都建立新的内存缓冲，旧实例的输出和退出通知不会被路由到当前选中的实例。
         let console = game::Console::configured(self.lib.behavior());
+        let requested = play.requested;
+        let authorized = Instant::now();
+        console.track_launch(requested.is_some());
         self.consoles.insert(id.clone(), console.clone());
         if options.show_console || self.log_view.as_ref().is_some_and(|v| v.id == id) {
             self.open_console(&id);
@@ -509,10 +516,12 @@ impl Launcher {
             };
             job.check()?;
             let metadata = item.metadata()?;
+            let prepared_at = Instant::now();
             let java = match prepared {
                 Some(runtime) => runtime,
                 None => selection.resolve(&metadata, job)?.0,
             };
+            let java_ready = Instant::now();
             let (choice, inventory) =
                 preflight::before_play(&root, &item, &jvm, &selection.hooks, detect_conflicts, job)?;
             match choice {
@@ -524,9 +533,10 @@ impl Launcher {
                 preflight::Choice::Cancel => anyhow::bail!("任务已取消。"),
             }
             // 记录启动前的日志边界，防止上一次运行留下的错误干扰本次分析。
-            let mut run = diagnose::Run::begin(&item, inventory);
+            let mut run = diagnose::Run::begin(&item, inventory, &java, &jvm);
             // 验证最新 servers.dat 或世界目录身份，登录、下载或准备期间发生变化则中止直达。
             let destination=quick.map(|q|q.arguments(&item,&metadata)).transpose()?;
+            let checked = Instant::now();
             let mut child = game::launch(
                 &root,
                 &game_dir,
@@ -549,10 +559,13 @@ impl Launcher {
                 .send(Prompt::Playing(job.clone(), started, stop));
             // 仅成功创建进程才推进模组清单。诊断附属文件不可用时不打断游戏。
             run.started(&item, &child, &console);
+            let mut window = None;
             let (status, stopped) = child
                 .wait(
                     requests,
                     || {
+                        // 记录首个匹配的游戏窗口，不推测主菜单、世界或模组载入是否完成。
+                        window = Some(started.elapsed().as_millis() as u64);
                         if options.hide_launcher {
                             selection.hooks.send(Prompt::WindowReady(job.clone()));
                         }
@@ -571,14 +584,26 @@ impl Launcher {
             // 用工作线程的单调时钟结算。即使主窗口暂时没有绘制，也不会把等待重绘的时间算进去。
             let elapsed = started.elapsed();
             // 磁盘读取、脱敏和分析留在本次启动线程内，且不计入游戏时长。
-            let findings = (!stopped && !status.success())
-                .then(|| run.analyze(&item, &child, &console, status));
+            // 保留实际等待耗时，首次安装或玩家响应预检提示也归入对应阶段。
+            let sample = requested.map(|start| {
+                let millis = |a: Instant, b: Instant| b.saturating_duration_since(a).as_millis() as u64;
+                library::activity::LaunchSample {
+                    version: item.version.clone(), java: java.major,
+                    stages: [
+                        millis(start,authorized), millis(authorized,prepared_at), millis(prepared_at,java_ready),
+                        millis(java_ready,checked), millis(checked,started),
+                    ],
+                    window, peak: console.peak(), crashed: !stopped && !status.success(),
+                }
+            });
+            let findings = run.finish(&item, &child, &console, status, stopped);
             Ok(PlayResult::Exited(
                 status,
                 stopped,
                 elapsed,
                 Box::new(commands),
                 findings,
+                sample,
             ))
         }));
         self.runs.insert(id, play);
@@ -762,6 +787,7 @@ impl Launcher {
         let id = item.id.clone();
         let title = tr(match &op {
             Operation::Duplicate(_) => "复制实例",
+            Operation::StableTest(_) => "创建隔离副本",
             Operation::Save(None) => "创建快照",
             Operation::Save(Some(_)) => "备份到…",
             Operation::Restore(_) => "恢复",
@@ -775,6 +801,7 @@ impl Launcher {
                     return Ok(Completed::Exported);
                 }
                 Operation::Duplicate(name) => archive::duplicate(&root, &item, &name, job)?,
+                Operation::StableTest(plan) => archive::duplicate_stable(&root, &item, &plan, job)?,
                 Operation::Restore(entry) => {
                     archive::restore(&root, &item, &entry, job)?;
                     item.id
@@ -1131,6 +1158,31 @@ impl Launcher {
         transfer.target=id;
         transfer.follow=false;
         self.transfer=Some(transfer);
+        Ok(())
+    }
+
+    /// 方案的检查、所有改名与失败回退共用一次独占任务，结束后两个模组入口统一刷新。
+    pub(super) fn apply_mod_profile(
+        &mut self,
+        item: Instance,
+        plan: packs::managed::profiles::Preview,
+    ) -> Result<()> {
+        ensure!(
+            self.transfer.is_none() && self.preview.is_none()
+                && !self.instance_busy(&item) && self.lib.instance(&item.id) == Some(&item),
+            "实例已变化或正在使用，请稍后重新预览。"
+        );
+        let root = self.lib.root.clone();
+        let id = item.id.clone();
+        let title = format!("切换模组方案 · {}", item.label());
+        let task = Task::start(&self.ctx, "校验模组方案", move |job| {
+            packs::managed::profiles::apply(&root, &item, plan, job)?;
+            Ok(Completed::ModChanged)
+        });
+        let mut transfer = Transfer::new(title, task);
+        transfer.target = id;
+        transfer.follow = false;
+        self.transfer = Some(transfer);
         Ok(())
     }
 
@@ -1729,7 +1781,13 @@ impl Launcher {
                     self.settings
                         .request(&self.ctx, &self.lib, &id, major, reply, job);
                 }
-                Prompt::Prepared(id) => self.settings.refresh_version(&self.lib, &id),
+                Prompt::Prepared(id) => {
+                    // 首次下载会补齐版本清单，实例 UUID 不变也需要重新判断快速进入能力。
+                    if self.current == id {
+                        self.quick_menu = Default::default();
+                    }
+                    self.settings.refresh_version(&self.lib, &id);
+                }
                 Prompt::Playing(job, started, stop) => {
                     if let Some(play) = self
                         .runs
@@ -1853,7 +1911,7 @@ impl Launcher {
         let options = &play.options;
         let name = play.item.label();
         match result {
-            Ok(PlayResult::Exited(status, stopped, elapsed, commands, findings)) => {
+            Ok(PlayResult::Exited(status, stopped, elapsed, commands, findings, sample)) => {
                 // 强制结束或 JVM 响应退出信号时可能返回非零。仅在实际发出请求后按主动停止处理。
                 let crashed = !stopped && !status.success();
                 if crashed {
@@ -1873,7 +1931,7 @@ impl Launcher {
                 }
                 // 同时核对启动时与当前的偏好，游玩中关闭统计应立即生效。
                 if options.record_time && self.lib.game_options(&play.item.id).record_time {
-                    let saved = self.lib.record_session(&play.item, elapsed.as_secs(), crashed);
+                    let saved = self.lib.record_session(&play.item, elapsed.as_secs(), crashed, sample);
                     self.report(saved);
                 }
                 let message = if stopped {

@@ -23,6 +23,7 @@ mod mod_import;
 // 两个模组入口共用受目录身份校验保护的本地导入流程，内部暂存细节仍由设置模块私有。
 pub(crate) use mod_import::Import as ModImport;
 mod navigation;
+pub(crate) use navigation::pages;
 mod notes;
 mod source_table;
 mod portable;
@@ -344,6 +345,16 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// 命令面板跳转复用原设置页面及维护任务，避免新建第二份空间扫描。
+    pub(crate) fn open_storage(&mut self, ctx: &egui::Context, lib: &mut Library) -> Result<()> {
+        self.open(ctx, lib, "", Some(Page::Launcher))?;
+        if let Some(dialog) = self.dialogs.iter_mut().find(|d| d.request.is_none() && !d.closed && d.scope.is_empty()) {
+            dialog.launcher_tab = 1;
+            dialog.maintenance.open_storage();
+        }
+        Ok(())
+    }
+
     /// 空标识对应全局设置，非空标识锁定实例。启动时的 Java 补选不占用主页面。
     pub(crate) fn page_scope(&self) -> Option<&str> {
         self.dialogs
@@ -426,7 +437,7 @@ impl Settings {
     }
 
     /// 返回主界面或从诊断跳往另一实例时，先提交原页，写入失败就保留编辑器。
-    fn leave_page(&mut self, lib: &mut Library) -> Result<()> {
+    pub(crate) fn leave_page(&mut self, lib: &mut Library) -> Result<()> {
         if let Some(index) = self.dialogs.iter().position(|d| d.request.is_none()) {
             let dialog = &mut self.dialogs[index];
             if let Err(error) = dialog.flush_page(dialog.page, lib) {

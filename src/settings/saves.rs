@@ -163,3 +163,51 @@ impl Picture {
         }
     }
 }
+
+/// 首页与设置页共用真实客户端清单。分别识别单人和多人参数，支持只有其中一项的模板。
+pub(crate) fn supported(item: &Instance) -> Result<(bool, bool)> {
+    if item.needs_preparation()? {
+        return Ok((false, false));
+    }
+    let metadata = item.metadata()?;
+    Ok((
+        quick::supports(&metadata, "--quickPlaySingleplayer"),
+        quick::supports(&metadata, "--quickPlayMultiplayer"),
+    ))
+}
+
+/// 展开菜单时才读取世界与已保存服务器；一侧文件损坏时另一侧仍可用。这里不连接任何服务器。
+pub(crate) fn destinations(item: &Instance, job: &Job) -> Result<Vec<(String, Quick, bool)>> {
+    let _guard = guard(item)?;
+    let (single, multi) = supported(item)?;
+    let mut rows = Vec::new();
+    let mut error = None;
+    if single {
+        match worlds::recent(item, job) {
+            Ok(worlds) => rows = worlds,
+            Err(e) => error = Some(e),
+        }
+    }
+    job.check()?;
+    if multi {
+        match servers::read(item).and_then(|data| nbt::List::parse(data.as_deref())) {
+            Ok(list) => {
+                for (index, server) in list.entries.into_iter().enumerate() {
+                    if quick::endpoint(&server.address).is_err() {
+                        continue;
+                    }
+                    // 与游戏一致，隐藏地址的服务器只展示名称。
+                    let title = if server.hidden { server.name }
+                        else { format!("{} · {}", server.name, server.address) };
+                    rows.push((title, Quick::Server(index, server.address), false));
+                }
+            }
+            Err(e) => error = Some(e),
+        }
+    }
+    if let Some(e) = error {
+        if rows.is_empty() { return Err(e); }
+        eprintln!("部分快速进入目标不可用，{e:#}");
+    }
+    Ok(rows)
+}

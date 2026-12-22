@@ -590,9 +590,17 @@ fn studio_migration_isolated_and_activity_pause() -> Result<()> {
     let item = lib.instance(&id).unwrap().clone();
     assert!(!item.game_dir().join("launcher_accounts.json").exists());
     assert!(!item.path.join("version.json").exists());
-    lib.record_session(&item, 24, true)?;
+    // 暂停统计同时保护时长和性能历史，无窗口样本只算到创建进程。
+    let sample = library::activity::LaunchSample {
+        version: item.version.clone(), java: 21, stages: [1, 2, 3, 4, 5],
+        window: None, peak: None, crashed: true,
+    };
+    lib.record_session(&item, 24, true, Some(sample.clone()))?;
     lib.change_activity(|a| a.paused = true)?;
-    lib.record_session(&item, 99, false)?;
+    lib.record_session(&item, 99, false, Some(sample))?;
+    let history = &lib.activity().launches[&item.uuid];
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].total_ms(), 15);
     assert_eq!(lib.play_seconds(&id), 24);
     let stats = lib.activity().days.values().next().unwrap()[&item.uuid][&item.version];
     assert_eq!((stats.starts, stats.crashes), (1, 1));

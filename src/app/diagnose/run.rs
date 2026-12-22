@@ -1,5 +1,9 @@
 //! 每次启动在后台单独截取文件边界，进程结束后只把命中的脱敏证据交给界面。
-use super::{Cause, Inventory, classify, text};
+use super::{
+    Cause, Inventory, classify,
+    inventory::{Comparison, Session},
+    text,
+};
 use crate::{
     game::{Console, GameProcess},
     io,
@@ -66,14 +70,13 @@ pub(in crate::app) struct Run {
     // 首次运行允许游戏目录尚未创建，无法读取或目录类型不符时仍然禁止后续读取。
     first_run: bool,
     logs: [Option<Boundary>; 2],
-    inventory: Inventory,
-    changes: Vec<String>,
+    session: Option<Session>,
 }
 
 pub(in crate::app) struct Findings {
     pub(super) cause: Cause,
     pub(super) evidence: Option<(String, String)>,
-    pub(super) changes: Vec<String>,
+    pub(super) comparison: Comparison,
 }
 
 impl Findings {
@@ -96,7 +99,12 @@ impl Findings {
 }
 
 impl Run {
-    pub(in crate::app) fn begin(item: &Instance, inventory: Inventory) -> Self {
+    pub(in crate::app) fn begin(
+        item: &Instance,
+        inventory: Inventory,
+        java: &crate::java::Runtime,
+        jvm: &[String],
+    ) -> Self {
         let guard = item.cover_guard().ok();
         let game = item.game_dir();
         let first_run = guard.is_some()
@@ -113,15 +121,14 @@ impl Run {
             game_id: dir.map(|(_, id)| id),
             first_run,
             logs,
-            inventory,
-            changes: vec![],
+            session: inventory.session(item, java, jvm),
         }
     }
 
     pub(in crate::app) fn started(
         &mut self,
         item: &Instance,
-        child: &GameProcess<'_>,
+        _child: &GameProcess<'_>,
         console: &Console,
     ) {
         // Java 启动已创建工作目录，首次运行此时固定目录身份，退出时仍要复核。
@@ -130,22 +137,57 @@ impl Run {
         {
             self.game_id = identify_directory(&item.game_dir()).ok().map(|(_, id)| id);
         }
-        match std::mem::take(&mut self.inventory).advance(item, child) {
-            Ok(changes) => self.changes = changes,
-            Err(error) => {
-                eprintln!("无法更新实例模组启动清单，{error:#}");
-                console.push(
-                    text(
-                        "无法更新本次模组变更记录。",
-                        "Could not update the launch mod list.",
-                    ),
-                    true,
-                );
-            }
+        if let Some(session) = &mut self.session
+            && let Err(error) = session.started(item)
+        {
+            eprintln!("无法更新实例模组启动清单，{error:#}");
+            console.push(
+                text(
+                    "无法更新本次模组变更记录。",
+                    "Could not update the launch mod list.",
+                ),
+                true,
+            );
         }
     }
 
-    pub(in crate::app) fn analyze(
+    /// 主动结束不能证明启动环境可用。包装器返回成功也不能证实 Java 自身正常退出。
+    pub(in crate::app) fn finish(
+        self,
+        item: &Instance,
+        child: &GameProcess<'_>,
+        console: &Console,
+        status: ExitStatus,
+        stopped: bool,
+    ) -> Option<Findings> {
+        if stopped {
+            return None;
+        }
+        if !status.success() {
+            return Some(self.analyze(item, child, console, status));
+        }
+        // 只有仍指向本轮游戏目录时才能更新记录，失败不影响退出命令和备份。
+        if child.java_pid().is_some()
+            && let Some(session) = self.session
+            && let Err(error) = item.cover_guard().and_then(|_guard| {
+                let (_game, id) = identify_directory(&item.game_dir())?;
+                ensure!(self.game_id == Some(id), "运行期间游戏目录已变化。");
+                session.success(item)
+            })
+        {
+            eprintln!("无法更新正常退出记录，{error:#}");
+            console.push(
+                text(
+                    "未能保存正常退出记录。",
+                    "Could not save the successful run.",
+                ),
+                true,
+            );
+        }
+        None
+    }
+
+    fn analyze(
         self,
         item: &Instance,
         child: &GameProcess<'_>,
@@ -155,7 +197,7 @@ impl Run {
         let mut result = Findings {
             cause: Cause::Unknown,
             evidence: None,
-            changes: vec![],
+            comparison: Comparison::default(),
         };
         // 缺失日志、文件权限异常或实例被替换时，仍然保留本次进程的控制台与退出信息。
         if let Err(error) = self.disk(item, child, &mut result) {
@@ -166,7 +208,9 @@ impl Run {
         if result.cause == Cause::Unknown && child.java_pid().is_some() {
             result.cause = exit_cause(status);
         }
-        result.changes = self.changes;
+        if let Some(session) = self.session {
+            result.comparison = session.compare(item, child);
+        }
         result
     }
 

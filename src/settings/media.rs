@@ -202,6 +202,9 @@ struct Preview {
 #[derive(Default)]
 struct Panel {
     query: String,
+    // 截图页的日期和关键字取交集。翻页时沿用同一筛选结果。
+    day: String,
+    dates: Vec<String>,
     loaded: bool,
     inventory: Option<Inventory>,
     scan: Option<Task<Inventory>>,
@@ -245,6 +248,13 @@ impl Panel {
             let data = result?;
             if self.engine >= data.config.len() {
                 self.engine = 0;
+            }
+            if kind == Kind::Photo {
+                self.dates = data.rows.iter().filter(|row| !row.note.is_empty())
+                    .map(|row| row.note.clone()).collect();
+                self.dates.sort_unstable_by(|a,b| b.cmp(a));
+                self.dates.dedup();
+                if !self.dates.contains(&self.day) { self.day.clear(); }
             }
             self.inventory = Some(data);
         }
@@ -356,9 +366,9 @@ impl Panel {
                 .iter()
                 .enumerate()
                 .filter_map(|(i, row)| {
-                    (needle.is_empty()
+                    ((self.day.is_empty() || row.note == self.day) && (needle.is_empty()
                         || row.name.to_lowercase().contains(&needle)
-                        || row.note.to_lowercase().contains(&needle))
+                        || row.note.to_lowercase().contains(&needle)))
                     .then_some(i)
                 })
                 .collect();
@@ -493,12 +503,37 @@ impl Panel {
             }
             x -= 127.;
         }
+        if kind == Kind::Photo {
+            let all = if crate::locale::english() { "All dates" } else { "全部日期" };
+            let label = if self.day.is_empty() { all } else { self.day.as_str() };
+            let narrow = x - top.left() < 358.;
+            let width = if narrow { 34. } else { 132. };
+            let pick = design::btn(ui, rect(x - width - 21., top.top(), width, 34.), "clock",
+                if narrow { "" } else { label }, label, if self.day.is_empty() { Tone::Plain } else { Tone::Active });
+            Popup::menu(&pick).show(|ui| {
+                if ui.selectable_label(self.day.is_empty(), all).clicked() {
+                    self.day.clear();
+                    ui.close();
+                }
+                // 按天索引可能跨越多年，弹出时只排版可见日期。
+                ScrollArea::vertical().max_height(230.).show_rows(ui, 24., self.dates.len(), |ui, range| {
+                    for day in &self.dates[range] {
+                        if ui.add_sized([118.,24.], Button::selectable(self.day == *day, day)).clicked() {
+                            self.day.clone_from(day);
+                            ui.close();
+                        }
+                    }
+                });
+            });
+            x -= width + 6.;
+        }
         if let Some(data) = data {
             let count = rect(x - 81., top.top(), 59., top.height());
             line(
                 ui,
                 count,
-                &format!("{} 项", data.rows.len()),
+                &format!("{} {}", data.rows.iter().filter(|row| self.day.is_empty() || self.day == row.note).count(),
+                    if crate::locale::english() { "items" } else { "项" }),
                 13.,
                 false,
                 MUTED,
@@ -762,7 +797,7 @@ impl Panel {
                             ui,
                             tile,
                             ("screenshot", index),
-                            &format!("{}\n{}", entry.name, entry.size()),
+                            &format!("{}\n{}  ·  {}", entry.name, entry.note, entry.size()),
                         );
                         // 只过渡可见缩略图的底色，焦点变化时不用重新解码图片。
                         let heat = design::liquid::ease(

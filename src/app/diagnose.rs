@@ -35,7 +35,7 @@ pub(super) struct Report {
     status: String,
     cause: Cause,
     evidence: Option<(String, String)>,
-    changes: Vec<String>,
+    comparison: inventory::Comparison,
     // 只在确实使用了外部库时记住当时的选项，应用修复前与当前值再次核对。
     custom_glfw: Option<crate::global::NativeLib>,
 }
@@ -284,7 +284,7 @@ impl Launcher {
         let Findings {
             cause,
             evidence,
-            changes,
+            comparison,
         } = findings;
         let status = match status.code() {
             #[cfg(windows)]
@@ -301,7 +301,7 @@ impl Launcher {
             status,
             cause,
             evidence,
-            changes,
+            comparison,
             custom_glfw: (cause == Cause::Glfw && options.glfw.enabled)
                 .then(|| options.glfw.clone()),
         });
@@ -324,6 +324,14 @@ impl Launcher {
         let mut close = false;
         let mut log = false;
         let mut fix = false;
+        let mut recover = false;
+        let mut test = false;
+        let comparison = &report.comparison;
+        // 与实例历史入口保持相同的互斥规则，避免覆盖尚未处理的另一个弹窗。
+        let can_recover = current
+            && self.history.is_none()
+            && self.transfer.is_none()
+            && self.can_move_instance(item);
         let action = match report.cause {
             Cause::Heap | Cause::Reservation | Cause::NativeMemory | Cause::Jvm => {
                 Some(("memory", tr("内存与 JVM"), Some(SettingsPage::Jvm)))
@@ -337,7 +345,7 @@ impl Launcher {
             }
             Cause::Glfw => Some(("gear", tr("游戏"), Some(SettingsPage::Game))),
             Cause::Files => Some(("repair", tr("校验并修复"), None)),
-            Cause::Unknown if !report.changes.is_empty() => {
+            Cause::Unknown if comparison.mods_changed => {
                 Some(("mods", tr("模组管理"), Some(SettingsPage::Mods)))
             }
             Cause::Unknown | Cause::Native => {
@@ -346,7 +354,7 @@ impl Launcher {
             _ => None,
         };
         let dialog = dialogs::modal("game-diagnosis").show(ctx, |ui| {
-            ui.set_width(484f32.min((ctx.content_rect().width() - 52.).max(250.)));
+            ui.set_width(510f32.min((ctx.content_rect().width() - 52.).max(250.)));
             dialogs::heading(ui, "notice", title, AMBER);
             let info = format!("{}   ·   {}", item.label(), report.status);
             ui.add(Label::new(RichText::new(&info).color(MUTED)).truncate())
@@ -354,7 +362,10 @@ impl Launcher {
             ui.add_space(6.);
             ui.add(Label::new(advice).wrap());
             // 只展示本次命中的脱敏输出，不按行号查询之后可能已替换的控制台。
-            if report.evidence.is_some() || !report.changes.is_empty() {
+            if report.evidence.is_some()
+                || !comparison.changes.is_empty()
+                || comparison.stable.is_some()
+            {
                 ui.add_space(4.);
                 ScrollArea::vertical()
                     .id_salt(("evidence", &item.uuid))
@@ -368,16 +379,27 @@ impl Launcher {
                                     .selectable(true),
                             );
                         }
-                        if !report.changes.is_empty() {
+                        if !comparison.changes.is_empty() || comparison.stable.is_some() {
                             ui.add_space(4.);
-                            ui.label(
-                                RichText::new(text(
+                            let heading = if comparison.stable.is_some() {
+                                text("与上次正常退出时相比", "Since last successful exit")
+                            } else {
+                                text(
                                     "与上次启动相比 · 仅供排查",
                                     "Changes since last launch · possible leads",
-                                ))
-                                .strong(),
-                            );
-                            for change in &report.changes {
+                                )
+                            };
+                            ui.label(RichText::new(heading).strong());
+                            if comparison.changes.is_empty() {
+                                ui.colored_label(
+                                    MUTED,
+                                    text(
+                                        "未检测到运行版本、堆上限或启用模组变化。",
+                                        "No version, heap limit or active mod changes detected.",
+                                    ),
+                                );
+                            }
+                            for change in &comparison.changes {
                                 ui.add(Label::new(RichText::new(change).color(MUTED)).truncate())
                                     .on_hover_text(change);
                             }
@@ -385,6 +407,31 @@ impl Launcher {
                     });
             }
             ui.add_space(10.);
+            // 单独说明副本范围。这里只发布精简副本，玩家仍需自己选择账号并启动。
+            if let Some(plan) = &comparison.test
+                && current
+            {
+                let n = plan.excluded();
+                let summary = if english() {
+                    format!("A test copy skips {n} added mods and omits worlds and settings.")
+                } else {
+                    format!("测试副本将排除新增的 {n} 个模组，不复制存档和设置。")
+                };
+                ui.horizontal_wrapped(|ui| {
+                    test = ui
+                        .add_enabled_ui(can_recover, |ui| {
+                            button(ui, "copy", text("创建测试副本", "Create test copy"), false)
+                        })
+                        .inner
+                        .on_disabled_hover_text(text(
+                            "请先关闭实例设置并等待相关任务结束。",
+                            "Close instance settings and wait for pending tasks.",
+                        ))
+                        .clicked();
+                    ui.add(Label::new(RichText::new(summary).color(MUTED)).wrap());
+                });
+                ui.add_space(6.);
+            }
             ui.with_layout(
                 Layout::right_to_left(Align::Center).with_main_wrap(true),
                 |ui| {
@@ -397,6 +444,26 @@ impl Launcher {
                             fix = button(ui, icon, label, true).clicked()
                         });
                     }
+                    if current {
+                        ui.add_enabled_ui(can_recover, |ui| {
+                            recover = button(
+                                ui,
+                                "history",
+                                text("恢复快照…", "Restore snapshot…"),
+                                false,
+                            )
+                            .on_hover_text(text(
+                                "核对快照和存档后再确认恢复",
+                                "Review the snapshot and worlds before restoring",
+                            ))
+                            .clicked();
+                        })
+                        .response
+                        .on_disabled_hover_text(text(
+                            "请先关闭实例设置并等待相关任务结束。",
+                            "Close instance settings and wait for pending tasks.",
+                        ));
+                    }
                     if current && self.consoles.contains_key(&item.id) {
                         log = icon(ui, "terminal", tr("实时日志")).clicked();
                     }
@@ -404,11 +471,21 @@ impl Launcher {
                 },
             );
         });
-        if close || dialog.should_close() || log || fix {
+        if close || dialog.should_close() || log || fix || recover || test {
             let Some(report) = self.diagnoses.pop_front() else {
                 return;
             };
             let item = report.item;
+            if can_recover && (recover || test) {
+                self.leave_transfer();
+                if recover {
+                    self.open_recovery(&item, report.comparison.stable);
+                } else if let Some(plan) = report.comparison.test {
+                    let result =
+                        self.start_history(item.clone(), history::Operation::StableTest(plan));
+                    self.report(result);
+                }
+            }
             if log && current {
                 self.open_console(&item.id);
             }

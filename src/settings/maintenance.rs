@@ -16,15 +16,25 @@ pub(super) struct Panel {
     opened: Option<usize>,
     scanning: Option<Task<storage::Report>>,
     space: Option<storage::Report>,
+    // 空间页面只保留当前展开的一项。重新扫描后，不复用旧排名对应的目录。
+    storage_tab: usize,
+    expanded: Option<usize>,
+    scope: storage::Scope,
     confirm: bool,
     moved: Option<usize>,
     checking: Option<Task<Vec<health::Entry>>>,
     java: Option<Vec<health::Entry>>,
 }
 impl Panel {
+    // 命令面板直达维护页时，沿用展开行的只读扫描入口。
+    pub(super) fn open_storage(&mut self) {
+        self.opened = Some(0);
+    }
+
     // 批量回收后丢弃旧的授权快照，下次立即重新计算剩余缓存。
     pub(super) fn finished(&mut self, count: Option<usize>) {
         self.space = None;
+        self.expanded = None;
         self.confirm = false;
         self.moved = count;
         if count.is_none() && self.opened == Some(0) {
@@ -121,6 +131,201 @@ fn space_rows(ui: &mut Ui, report: &storage::Report) {
     }
 }
 
+/// 实例按占用量降序排列。展开栏直接打开对应目录，目录变化时返回错误而不重建目录。
+fn instance_rows(
+    ui: &mut Ui,
+    report: &storage::Report,
+    expanded: &mut Option<usize>,
+    app: &Launcher,
+) -> Result<()> {
+    let labels = [
+        t("模组", "Mods"),
+        t("存档", "Worlds"),
+        t("资源包", "Resource packs"),
+        t("光影包", "Shaders"),
+        t("截图", "Screenshots"),
+        t("游戏日志", "Game logs"),
+        t("崩溃报告", "Crash reports"),
+        t("配置", "Configuration"),
+        t("其他文件", "Other files"),
+    ];
+    let Some(largest) = report.instances.first() else {
+        ui.colored_label(MUTED, t("暂无可统计的实例", "No instances to measure"));
+        return Ok(());
+    };
+    for (index, usage) in report.instances.iter().enumerate() {
+        let row = widgets::slot(ui, 42.);
+        let item = &usage.item;
+        let response = hit(
+            ui,
+            row,
+            ("instance-space", &item.id),
+            &format!(
+                "{} · {}\n{}",
+                item.label(),
+                item.version,
+                item.path.display()
+            ),
+        );
+        if response.clicked() {
+            *expanded = (*expanded != Some(index)).then_some(index);
+            ui.ctx().request_repaint();
+        }
+        let open = *expanded == Some(index);
+        row_highlight(
+            ui,
+            response.id,
+            row,
+            response.hovered() || response.has_focus(),
+            HOVER,
+        );
+        glyph(
+            ui,
+            if open { "up" } else { "down" },
+            centered(row.left_center() + vec2(14., -2.), 16.),
+            MINT,
+        );
+        // 固定数值列，标题按可用宽度截断，进度轨道表示相对最大实例的占比。
+        let left = row.left() + 32.;
+        let width = (row.width() - 142.).max(1.);
+        line(
+            ui,
+            rect(left, row.top(), width, 34.),
+            item.label(),
+            15.,
+            true,
+            TEXT,
+            Align::Min,
+        );
+        line(
+            ui,
+            rect(row.right() - 106., row.top(), 100., 34.),
+            &size(usage.total),
+            14.,
+            true,
+            TEXT,
+            Align::Max,
+        );
+        let track = rect(left, row.bottom() - 6., (row.width() - 38.).max(1.), 3.);
+        ui.painter().rect_filled(track, CORNER_RADIUS, DIVIDER);
+        if usage.total > 0 {
+            let end = left + track.width() * usage.total as f32 / largest.total as f32;
+            ui.painter()
+                .rect_filled(track.with_max_x(end), CORNER_RADIUS, MINT);
+        }
+        if !open {
+            continue;
+        }
+        // 仅展开有内容的分类。“其他”对应整个实例的根目录，不根据显示名称拼接路径。
+        let mut parts = std::array::from_fn::<_, 9, _>(|i| i);
+        parts.sort_by_key(|&part| std::cmp::Reverse(usage.parts[part]));
+        for part in parts {
+            let bytes = usage.parts[part];
+            if bytes == 0 {
+                continue;
+            }
+            let row = widgets::slot(ui, 30.);
+            let area = row.with_min_x(row.left() + 24.);
+            let label = labels[part];
+            let tip = if part + 1 == labels.len() {
+                t("打开实例目录", "Open instance folder")
+            } else {
+                t("打开目录", "Open folder")
+            };
+            let link = hit(
+                ui,
+                area,
+                ("instance-folder", &item.id, part),
+                &format!("{label} · {bytes} B · {tip}"),
+            );
+            row_highlight(ui, link.id, area, link.hovered() || link.has_focus(), HOVER);
+            glyph(
+                ui,
+                "folder",
+                centered(area.left_center() + vec2(14., 0.), 16.),
+                if link.hovered() { MINT } else { MUTED },
+            );
+            line(
+                ui,
+                rect(
+                    area.left() + 30.,
+                    area.top(),
+                    (area.width() - 140.).max(1.),
+                    30.,
+                ),
+                label,
+                14.,
+                false,
+                TEXT,
+                Align::Min,
+            );
+            line(
+                ui,
+                rect(area.right() - 106., area.top(), 100., 30.),
+                &size(bytes),
+                14.,
+                false,
+                MUTED,
+                Align::Max,
+            );
+            if link.clicked() {
+                usage.open(&app.lib.root, part)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 预览严格引用后台核验过的同一批文件。列表按大小排列，文件名为内容摘要，悬停可查看完整编号。
+fn preview_rows(ui: &mut Ui, report: &storage::Report) {
+    ScrollArea::vertical()
+        .id_salt(("cache-preview", report.scope() as usize))
+        .max_height((ui.ctx().content_rect().height() * 0.28).clamp(64., 226.))
+        .show_rows(ui, 24., report.count(), |ui, range| {
+            for index in range {
+                let (name, bytes, days) = report.preview(index);
+                let row = widgets::slot(ui, 24.);
+                let age = days
+                    .map(|days| {
+                        if crate::locale::english() {
+                            format!("{days} d ago")
+                        } else {
+                            format!("{days} 天前")
+                        }
+                    })
+                    .unwrap_or_default();
+                let age_width = if row.width() >= 310. { 99. } else { 0. };
+                let name_area = row.with_max_x(row.right() - 104. - age_width);
+                widgets::path_line(ui, name_area, name, 13., MUTED);
+                if age_width > 0. {
+                    line(
+                        ui,
+                        rect(name_area.right(), row.top(), age_width, 24.),
+                        &age,
+                        13.,
+                        false,
+                        MUTED,
+                        Align::Max,
+                    );
+                }
+                line(
+                    ui,
+                    rect(row.right() - 100., row.top(), 100., 24.),
+                    &size(bytes),
+                    13.,
+                    false,
+                    TEXT,
+                    Align::Max,
+                );
+                ui.interact(row, ui.id().with(index), Sense::hover())
+                    .on_hover_text(format!(
+                        "{name}\n{}  {age}  ·  {bytes} B",
+                        t("修改时间", "Modified")
+                    ));
+            }
+        });
+}
+
 fn storage_ui(ui: &mut Ui, settings: &mut Settings, p: &mut Panel, app: &Launcher) -> Result<()> {
     if let Some(task) = &settings.cleaning {
         let s = task.job.snapshot();
@@ -133,11 +338,17 @@ fn storage_ui(ui: &mut Ui, settings: &mut Settings, p: &mut Panel, app: &Launche
         return Ok(());
     }
     if let Some(result) = Task::take(&mut p.scanning) {
-        p.space = Some(result?);
+        // 重新统计或回收结束后继续使用用户选择的范围，防止下一次操作意外扩大到全部文件。
+        let mut report = result?;
+        if report.scope() != p.scope {
+            report.select(p.scope);
+        }
+        p.space = Some(report);
     }
-    let Some(report) = &p.space else {
+    let Some(report) = &mut p.space else {
         if p.scanning.is_none() {
             let root = app.lib.root.clone();
+            let instances = app.lib.instances.clone();
             let mut java = crate::library::folders::active(&root).java;
             if java.as_os_str().is_empty() {
                 java = io::launcher_dir()?.join("java");
@@ -145,7 +356,7 @@ fn storage_ui(ui: &mut Ui, settings: &mut Settings, p: &mut Panel, app: &Launche
             p.scanning = Some(Task::start(
                 ui.ctx(),
                 "正在统计存储空间",
-                move |job| storage::scan(&root, &java, job),
+                move |job| storage::scan(&root, &java, instances, job),
             ));
         }
         return Ok(pending(
@@ -156,7 +367,52 @@ fn storage_ui(ui: &mut Ui, settings: &mut Settings, p: &mut Panel, app: &Launche
             ),
         ));
     };
-    space_rows(ui, report);
+    // 三个视图共享一次扫描，切换仅重排当前数据；小尺寸窗口允许筛选按钮自然换行。
+    let mut refresh = false;
+    ui.horizontal_wrapped(|ui| {
+        for (index, title) in [
+            t("概览", "Overview"),
+            t("实例明细", "Instances"),
+            t("缓存清理", "Cache cleanup"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            widgets::choice(ui, &mut p.storage_tab, index, title, None);
+        }
+        refresh = design::icon(ui, "refresh", t("重新统计", "Rescan")).clicked();
+    });
+    if refresh {
+        p.space = None;
+        p.expanded = None;
+        p.moved = None;
+        ui.ctx().request_repaint();
+        return Ok(());
+    }
+    match p.storage_tab {
+        0 => return Ok(space_rows(ui, report)),
+        1 => return instance_rows(ui, report, &mut p.expanded, app),
+        _ => {}
+    }
+
+    use storage::Scope;
+    let mut scope = report.scope();
+    let scopes = [
+        (Scope::All, t("全部", "All")),
+        (Scope::Large, t("至少 100 MiB", "100 MiB or more")),
+        (Scope::Month, t("30 天未修改", "Unchanged 30 days")),
+        (Scope::Quarter, t("90 天未修改", "Unchanged 90 days")),
+    ];
+    ui.horizontal_wrapped(|ui| {
+        for (value, title) in scopes {
+            widgets::choice(ui, &mut scope, value, title, None);
+        }
+    });
+    if scope != report.scope() {
+        report.select(scope);
+        p.scope = scope;
+        p.confirm = false;
+    }
     let busy = app.cache_busy();
     ui.horizontal_wrapped(|ui| {
         if let Some(count) = p.moved {
@@ -188,20 +444,30 @@ fn storage_ui(ui: &mut Ui, settings: &mut Settings, p: &mut Panel, app: &Launche
             p.confirm = true;
         }
     });
+    if report.count() > 0 {
+        preview_rows(ui, report);
+    }
     if p.confirm {
         // 遮罩、Esc 和取消均撤销授权。二次检查当前占用后才把原始快照交给后台。
         let mut accept = false;
         let mut cancel = false;
-        let result=Modal::new(Id::new("verified-cache-confirm")).frame(Frame::window(&ui.ctx().style()).fill(PANEL).inner_margin(20)).show(ui.ctx(),|ui|{
-            ui.set_width((ui.ctx().content_rect().width()-82.).clamp(210.,410.));
-            ui.heading(t("将已核验的下载缓存移到回收站？","Recycle verified downloads?"));
-            ui.label(format!("data/pack-cache  ·  {} {}  ·  {}",report.count(),t("项","files"),size(report.eligible)));
-            ui.colored_label(MUTED,t("再次安装可能需要重新下载或手动补齐。清空系统回收站后才会释放磁盘空间。","Reinstallation may require another download or manual import. Space is freed when the system bin is emptied."));
-            ui.horizontal_wrapped(|ui|{
-                cancel=design::button(ui,"",t("取消","Cancel"),false).clicked();
-                accept=ui.add_enabled_ui(!busy,|ui|design::button(ui,"trash",t("移到回收站","Recycle"),true)).inner.clicked();
+        let result = Modal::new(Id::new("verified-cache-confirm"))
+            .frame(Frame::window(&ui.ctx().style()).fill(PANEL).inner_margin(20))
+            .show(ui.ctx(), |ui| {
+                ui.set_width((ui.ctx().content_rect().width() - 82.).clamp(210., 410.));
+                ui.heading(t("将已核验的下载缓存移到回收站？", "Recycle verified downloads?"));
+                let label = scopes.iter().find(|(value, _)| *value == scope).expect("当前筛选项").1;
+                ui.label(format!("data/pack-cache  ·  {label}  ·  {} {}  ·  {}", report.count(), t("项", "files"), size(report.eligible)));
+                ui.colored_label(
+                    MUTED,
+                    t("再次安装可能需要重新下载或手动补齐。清空系统回收站后才会释放磁盘空间。",
+                      "Reinstallation may require another download or manual import. Space is freed when the system bin is emptied."),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    cancel = design::button(ui, "", t("取消", "Cancel"), false).clicked();
+                    accept = ui.add_enabled_ui(!busy, |ui| design::button(ui, "trash", t("移到回收站", "Recycle"), true)).inner.clicked();
+                });
             });
-        });
         if cancel || result.should_close() || busy {
             p.confirm = false;
         } else if accept {
@@ -463,8 +729,8 @@ pub(super) fn show(
             "folder",
             t("存储空间", "Storage"),
             t(
-                "统计各类文件并核验可回收缓存",
-                "Measure files and verify recyclable downloads",
+                "查看实例占用，筛选并回收已核验的下载缓存",
+                "Inspect instance sizes and recycle verified downloads",
             ),
         ),
         (

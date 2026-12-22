@@ -7,6 +7,8 @@ use jiff::civil::Date;
 pub(crate) struct Preferences {
     pub look: crate::design::theme::Look,
     pub paused: bool,
+    // 每个实例只保留最近十次运行的相对耗时，按退出顺序排列，不写启动时间戳。
+    pub launches: BTreeMap<String, Vec<LaunchSample>>,
     // 日期作为首层键，按月查询不需要遍历更早的历史。
     pub days: BTreeMap<String, BTreeMap<String, BTreeMap<String, Totals>>>,
 }
@@ -17,6 +19,28 @@ pub(crate) struct Totals {
     pub starts: u64,
     pub crashes: u64,
 }
+/// 本地性能记录。五个阶段对应身份、组件准备、Java、启动前检查以及进程创建。
+/// 窗口与内存采样可能不可用，空值不能当作零参与统计。
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct LaunchSample {
+    pub version: String,
+    pub java: u32,
+    pub stages: [u64; 5],
+    pub window: Option<u64>,
+    pub peak: Option<u64>,
+    pub crashed: bool,
+}
+
+impl LaunchSample {
+    pub fn process_ms(&self) -> u64 {
+        self.stages.iter().copied().fold(0, u64::saturating_add)
+    }
+    // 仅对相同的终点做比较，窗口不可见时仍可读出进程创建前的耗时。
+    pub fn total_ms(&self) -> u64 {
+        self.process_ms().saturating_add(self.window.unwrap_or_default())
+    }
+}
+
 impl Totals {
     // 磁盘数据也经过饱和运算，异常大计数不会绕回零。
     pub fn merge(&mut self, other: Self) {

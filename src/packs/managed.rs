@@ -2,6 +2,7 @@
 //! 启用、禁用、回收和更新都要重新校验扫描快照。真正的文件移动始终是最后一步，失败时还原安装记录。
 
 pub(crate) mod history;
+pub(crate) mod profiles;
 use super::{Source, Target, files, install, jarinfo, modrinth, numeric_id, text};
 use crate::{
     io,
@@ -69,10 +70,10 @@ fn locate(root: &Path, target: &Target) -> Result<Option<Location>> {
     let instances = crate::library::folders::parent(root, &target.path)?;
     ensure!(
         target
-                .path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(files::relative),
+            .path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(files::relative),
         "目标不属于此实例库。"
     );
     let game = target.game_dir();
@@ -103,6 +104,23 @@ fn locate(root: &Path, target: &Target) -> Result<Option<Location>> {
         mods,
         _guards: guards,
     }))
+}
+
+/// 命令面板只检索模组名和文件名，跳过摘要、依赖图和缩略图。实际操作重新按标准流程扫描。
+pub(crate) fn search_titles(root: &Path, target: &Target, job: &Job) -> Result<Vec<(String,String)>> {
+    let Some(location) = locate(root, target)? else { return Ok(Vec::new()); };
+    let mut rows = Vec::new();
+    for entry in fs::read_dir(&location.mods)? {
+        job.check()?;
+        let file = entry?;
+        let Some(name) = file.file_name().to_str().map(str::to_owned) else { continue };
+        let Some((base, _)) = jar_name(&name) else { continue };
+        if !fs::symlink_metadata(file.path()).is_ok_and(|meta| files::ordinary(&meta, false)) { continue; }
+        let title = jarinfo::title(&file.path(), &target.loader).unwrap_or_else(|| base[..base.len()-4].to_owned());
+        rows.push((title, name));
+    }
+    rows.sort_unstable();
+    Ok(rows)
 }
 
 /// 只接收单个文件名。忽略扩展名大小写，主动改名时保留原始文件名及 .jar 的拼写。
@@ -708,12 +726,10 @@ struct Change {
 
 fn prepare(
     records: &mut Records,
-    item: &Item,
-    enabled: Option<bool>,
+    updates: &[(&Item, Option<bool>)],
     staging: &Path,
     job: &Job,
 ) -> Result<Vec<Change>> {
-    let (base, _) = jar_name(&item.file).context("模组名称无效。")?;
     let mut changes = Vec::new();
     for (index, document) in records.documents.iter_mut().enumerate() {
         job.check()?;
@@ -722,24 +738,28 @@ fn prepare(
             .as_object_mut()
             .context("模组记录格式无效。")?;
         let mut changed = false;
-        for owner in item.snapshot.owners.iter().filter(|o| o.document == index) {
-            if let Some(enabled) = enabled {
-                // 安装记录保留标准 JAR 名，禁用状态单独保存。启用后恢复正常依赖解析所用的原始格式。
-                let row = entries
-                    .get_mut(&owner.project)
-                    .and_then(Value::as_object_mut)
-                    .context("模组记录已消失。")?;
-                row.insert("file".into(), Value::String(base.to_owned()));
-                if enabled {
-                    row.remove("disabled");
+        // 同一方案内所有启停先合并到内存，每个平台只暂存和替换一份完整文档。
+        for &(item, enabled) in updates {
+            let (base, _) = jar_name(&item.file).context("模组名称无效。")?;
+            for owner in item.snapshot.owners.iter().filter(|o| o.document == index) {
+                if let Some(enabled) = enabled {
+                    // 安装记录保留标准 JAR 名，禁用状态单独保存。启用后恢复正常依赖解析所用的原始格式。
+                    let row = entries
+                        .get_mut(&owner.project)
+                        .and_then(Value::as_object_mut)
+                        .context("模组记录已消失。")?;
+                    row.insert("file".into(), Value::String(base.to_owned()));
+                    if enabled {
+                        row.remove("disabled");
+                    } else {
+                        row.insert("disabled".into(), Value::Bool(true));
+                    }
                 } else {
-                    row.insert("disabled".into(), Value::Bool(true));
+                    // 只清理已通过文件摘要复核的项目，不尝试删除它的依赖或整合包中的其他文件。
+                    entries.remove(&owner.project).context("模组记录已消失。")?;
                 }
-            } else {
-                // 只清理已通过文件摘要复核的项目，不尝试删除它的依赖或整合包中的其他文件。
-                entries.remove(&owner.project).context("模组记录已消失。")?;
+                changed = true;
             }
-            changed = true;
         }
         if !changed {
             continue;
@@ -802,7 +822,7 @@ fn change(
         .transpose()
         .context("无法准备模组记录，请检查实例目录写入权限。")?;
     let changes = match &staging {
-        Some(dir) => prepare(records, item, enabled, dir.path(), job)?,
+        Some(dir) => prepare(records, &[(item, enabled)], dir.path(), job)?,
         None => Vec::new(),
     };
     check_location(root, target, &checked.location.key)?;

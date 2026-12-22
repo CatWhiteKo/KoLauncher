@@ -5,6 +5,7 @@ use super::{
     tasks::{Batch, ModChange},
 };
 use crate::locale::tr;
+mod profiles;
 mod timeline;
 use packs::{managed::Item, updates::Available};
 
@@ -33,6 +34,8 @@ pub(crate) struct List {
     results: Option<Receiver<(String, Result<bool, String>)>>,
     dialog: Option<Dialog>,
     timeline: Option<timeline::Panel>,
+    profiles: Option<profiles::Panel>,
+    pub(super) request_profiles: bool,
 }
 
 struct Dialog {
@@ -135,9 +138,14 @@ impl Selection {
         let select_all = keys && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A));
         let x = area.left();
         let y = area.top();
+        let select_width = if self.files.is_empty() {
+            (area.width() - 270.).clamp(92., 170.)
+        } else {
+            170.
+        };
         let control = hit(
             ui,
-            rect(x, y, 170., 36.),
+            rect(x, y, select_width, 36.),
             "select-visible",
             "全选当前结果 (Ctrl+A) · 清空选择 (Esc)",
         );
@@ -168,7 +176,7 @@ impl Selection {
         );
         line(
             ui,
-            rect(x + 42., y, 128., 36.),
+            rect(x + 42., y, select_width - 42., 36.),
             &label,
             14.,
             false,
@@ -237,7 +245,12 @@ impl Selection {
             );
         }
         // 窄窗把文件大小合并到副标题，排序仍可从表头访问，不能与全选区域重叠。
-        let size = rect((right - 356.).max(x + 174.), y, 100., 36.);
+        // 极窄的嵌入窗口在方案按钮左边收紧排序区，两个点击热区始终保持间距。
+        let size = if area.width() < 440. {
+            rect(right - 266., y, 98., 36.)
+        } else {
+            rect((right - 356.).max(x + 174.), y, 100., 36.)
+        };
         let sort = hit(
             ui,
             size,
@@ -285,6 +298,13 @@ impl Selection {
 }
 
 impl List {
+    /// 命令面板传入磁盘上的完整文件名，保留禁用后缀，清空分类后回到首行。
+    pub(super) fn focus_file(&mut self, file: String) {
+        self.filter = file;
+        self.reset = true;
+        self.tab = 0;
+    }
+
     pub(super) fn leave(&mut self) {
         // 离页取消只读操作，已开始的写入由 Launcher 持有直至提交或回退。
         self.selection = Selection::default();
@@ -293,6 +313,7 @@ impl List {
         self.results = None;
         self.dialog = None;
         self.timeline = None;
+        self.profiles = None;
     }
 
     pub(crate) fn reload(&mut self, ctx: &Context, root: &Path, instance: &Instance) {
@@ -400,6 +421,9 @@ impl List {
         instance: &Instance,
     ) {
         let tool = |n: f32| rect(body.right() - 36. - n * 40., body.top(), 36., 36.);
+        if self.scan.is_none() && self.error.is_empty() && !app.instance_busy(instance) {
+            profiles::entry(ui, tool(4.), instance, &self.items, &mut self.profiles);
+        }
         self.import_button(app, ui, tool(3.), instance);
         let history = if crate::locale::english() { "Mod history" } else { "模组变更历史" };
         if btn(ui, tool(2.), "history", "", history, Tone::Tab).clicked() {
@@ -501,12 +525,19 @@ impl List {
             self.after_change(ui.ctx(), &app.lib.root, instance);
         }
         self.poll(app);
+        let busy = app.transfer.is_some() || app.in_use(&instance.id) || self.scan.is_some();
+        // 从命令面板进入时，先等待本次真实列表扫描完成，失败时保留现有错误展示。
+        if self.request_profiles && self.scan.is_none() {
+            self.request_profiles = false;
+            if self.error.is_empty() && !busy {
+                self.profiles = Some(profiles::Panel::open(ui.ctx(), instance, &self.items));
+            }
+        }
         // 独立管理页有标题与来源栏。侧栏内直接从正文第一行开始，窄窗口将搜索移到下一行。
         let body = Self::body(area, embedded);
         let x = body.left();
         let top = body.top();
         let right = body.right();
-        let busy = app.transfer.is_some() || app.in_use(&instance.id) || self.scan.is_some();
         let total = self.items.len();
         if total == 0 {
             self.empty_view(app, ui, body, instance);
@@ -723,6 +754,12 @@ impl List {
             bar.disable();
         }
         let can_update = self.batch.is_none() && !instance.loader.is_empty() && locked < total;
+        // 方案处理整个实例，勾选时和“全部更新”一同隐藏，避免被理解成只保存选中的模组。
+        if self.selection.files.is_empty() {
+            let width = if strip.width() < 520. { 36. } else { 118. };
+            let area = rect(right - 124. - width, strip.top() + 2., width, 32.);
+            profiles::entry(&bar, area, instance, &self.items, &mut self.profiles);
+        }
         if let Some(action) =
             self.selection
                 .toolbar(&mut bar, strip, &found, can_update, &mut self.by_size)
@@ -1113,7 +1150,9 @@ impl Launcher {
     pub(super) fn mod_dialog_active(&self) -> bool {
         // 目标不可见时连同历史与确认弹层一起暂停，不为隐藏的模组列表处理额外输入。
         !self.sidebar.filtered_out && self.mods.as_ref().is_some_and(|w| {
-            w.installed.dialog.is_some() || w.installed.timeline.is_some()
+            w.installed.dialog.is_some()
+                || w.installed.timeline.is_some()
+                || w.installed.profiles.is_some()
         })
     }
 
@@ -1127,6 +1166,12 @@ impl Launcher {
 
     /// 操作确认与更新候选绑定最初点击时的列表，不能误写主窗口当前选中的另一实例。
     pub(crate) fn mod_dialog_for(&mut self, ctx: &Context, list: &mut List) {
+        if let Some(mut panel) = list.profiles.take() {
+            if !panel.show(ctx, self, &list.items) {
+                list.profiles = Some(panel);
+            }
+            return;
+        }
         if let Some(mut panel) = list.timeline.take() {
             if !panel.show(ctx, self) {
                 list.timeline = Some(panel);

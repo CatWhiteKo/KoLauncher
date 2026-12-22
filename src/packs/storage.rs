@@ -3,15 +3,63 @@ use super::{files, network};
 use crate::{
     io,
     job::Job,
-    library::{DirectoryId, identify_directory},
+    library::{DirectoryId, Instance, identify_directory},
 };
 use anyhow::{Context, Result, ensure};
-use std::{fs, path::Path};
+use std::{collections::HashMap, fs, path::Path, time::SystemTime};
+
+// 仅归类实例游戏目录的直接子目录。其余文件记入末项，存档深处的同名目录不会被重复统计。
+const FOLDERS: [&str; 8] = [
+    "mods",
+    "saves",
+    "resourcepacks",
+    "shaderpacks",
+    "screenshots",
+    "logs",
+    "crash-reports",
+    "config",
+];
+const OTHER: usize = FOLDERS.len();
+
+pub(crate) struct Usage {
+    pub item: Instance,
+    pub total: u64,
+    pub parts: [u64; OTHER + 1],
+}
+
+impl Usage {
+    /// 重新核对实例身份与游戏目录。目录入口只允许打开已知位置，统计结果不授予任何写权限。
+    pub fn open(&self, root: &Path, part: usize) -> Result<()> {
+        let current = self.item.read_target(root)?;
+        ensure!(
+            self.item.same_directory(&current) && self.item.game_dir() == current.game_dir(),
+            "实例目录已变化，请重新统计。"
+        );
+        let folder = if let Some(name) = FOLDERS.get(part) {
+            crate::game::checked_path(&current.game_dir(), name, true)?
+        } else {
+            current.path
+        };
+        let _guard = identify_directory(&folder)?;
+        open::that_detached(folder).context("无法打开实例目录。")
+    }
+}
+
+/// 时间依据文件修改时间，既不推测下载日期，也不把最近启动游戏当作缓存访问记录。
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Scope {
+    #[default]
+    All,
+    Large,
+    Month,
+    Quarter,
+}
 
 struct Candidate {
     name: String,
     size: u64,
     id: files::Identity,
+    days: Option<u64>,
 }
 #[derive(Default)]
 pub(crate) struct Report {
@@ -19,12 +67,43 @@ pub(crate) struct Report {
     pub free: u64,
     pub skipped: usize,
     pub eligible: u64,
+    pub instances: Vec<Usage>,
     folder: Option<DirectoryId>,
     candidates: Vec<Candidate>,
+    scope: Scope,
+    preview: Vec<usize>,
 }
 impl Report {
     pub fn count(&self) -> usize {
-        self.candidates.len()
+        self.preview.len()
+    }
+
+    pub fn scope(&self) -> Scope {
+        self.scope
+    }
+
+    /// 筛选、显示和最终回收引用同一份扫描快照，不把确认时新出现的文件加入计划。
+    pub fn select(&mut self, scope: Scope) {
+        self.scope = scope;
+        self.preview.clear();
+        self.eligible = 0;
+        for (index, file) in self.candidates.iter().enumerate() {
+            let selected = match scope {
+                Scope::All => true,
+                Scope::Large => file.size >= 100 * 1024 * 1024,
+                Scope::Month => file.days.is_some_and(|days| days >= 30),
+                Scope::Quarter => file.days.is_some_and(|days| days >= 90),
+            };
+            if selected {
+                self.preview.push(index);
+                self.eligible = self.eligible.saturating_add(file.size);
+            }
+        }
+    }
+
+    pub fn preview(&self, index: usize) -> (&str, u64, Option<u64>) {
+        let file = &self.candidates[self.preview[index]];
+        (&file.name, file.size, file.days)
     }
 }
 
@@ -36,6 +115,11 @@ fn inspect(path: &Path, size: u64, job: &Job) -> Result<Candidate> {
         .context("缓存文件名无效。")?;
     files::bits(name)?;
     let id = files::identity(path)?;
+    let days = fs::symlink_metadata(path)?
+        .modified()
+        .ok()
+        .and_then(|date| SystemTime::now().duration_since(date).ok())
+        .map(|age| age.as_secs() / 86_400);
     ensure!(
         files::matches(path, size, name, job)? && files::identity(path)? == id,
         "缓存内容或身份已变化。"
@@ -44,10 +128,16 @@ fn inspect(path: &Path, size: u64, job: &Job) -> Result<Candidate> {
         name: name.into(),
         size,
         id,
+        days,
     })
 }
 
-pub(crate) fn scan(root: &Path, java: &Path, job: &Job) -> Result<Report> {
+pub(crate) fn scan(
+    root: &Path,
+    java: &Path,
+    instances: Vec<Instance>,
+    job: &Job,
+) -> Result<Report> {
     let mut report = Report {
         free: io::space::available(root)?,
         ..Default::default()
@@ -57,6 +147,11 @@ pub(crate) fn scan(root: &Path, java: &Path, job: &Job) -> Result<Report> {
     if files::local_root(&cache).is_ok() {
         report.folder = identify_directory(&cache).ok().map(|v| v.1);
     }
+    // 只为启动器已登记的实例展示明细。扫描到的临时目录仍计入总体积，但不能从界面打开。
+    let mut known: HashMap<_, _> = instances
+        .into_iter()
+        .map(|item| (item.path.clone(), item))
+        .collect();
     // 统计登记的主库及附加库，回收权限仍只属于 pack-cache。
     let libraries = crate::library::folders::roots(root)
         .into_iter()
@@ -91,8 +186,9 @@ pub(crate) fn scan(root: &Path, java: &Path, job: &Job) -> Result<Report> {
             continue;
         }
         // 逐层检查再深入，包含联接点的分支不计入已扫描空间，也绝不作为回收候选。
-        let mut stack = vec![base.clone()];
-        while let Some(dir) = stack.pop() {
+        // 单次遍历传递实例和一级目录的归属，无需为实例明细再次读取文件树。
+        let mut stack = vec![(base.clone(), None::<usize>, OTHER)];
+        while let Some((dir, instance, part)) = stack.pop() {
             job.check()?;
             if !fs::symlink_metadata(&dir).is_ok_and(|m| files::ordinary(&m, true)) {
                 report.skipped += 1;
@@ -118,11 +214,41 @@ pub(crate) fn scan(root: &Path, java: &Path, job: &Job) -> Result<Report> {
                     continue;
                 }
                 if meta.is_dir() {
-                    stack.push(path);
+                    if category == 0
+                        && dir == base
+                        && let Some(item) = known.remove(&path)
+                    {
+                        let index = report.instances.len();
+                        report.instances.push(Usage {
+                            item,
+                            total: 0,
+                            parts: [0; OTHER + 1],
+                        });
+                        stack.push((path, Some(index), OTHER));
+                    } else {
+                        let section = if let Some(index) = instance
+                            && part == OTHER
+                            && dir.parent() == Some(report.instances[index].item.path.as_path())
+                            && dir == report.instances[index].item.game_dir()
+                        {
+                            path.file_name()
+                                .and_then(|name| name.to_str())
+                                .and_then(|name| FOLDERS.iter().position(|folder| *folder == name))
+                                .unwrap_or(OTHER)
+                        } else {
+                            part
+                        };
+                        stack.push((path, instance, section));
+                    }
                     continue;
                 }
                 if !meta.is_file() {
                     continue;
+                }
+                if let Some(index) = instance {
+                    let usage = &mut report.instances[index];
+                    usage.total = usage.total.saturating_add(meta.len());
+                    usage.parts[part] = usage.parts[part].saturating_add(meta.len());
                 }
                 // 实例日志独立列出，快照中的副本全部归入快照，避免重复计数。
                 let index = if category == 0
@@ -142,13 +268,19 @@ pub(crate) fn scan(root: &Path, java: &Path, job: &Job) -> Result<Report> {
                     && dir == cache
                     && let Ok(item) = inspect(&path, meta.len(), job)
                 {
-                    report.eligible += item.size;
                     report.candidates.push(item);
                 }
             }
         }
     }
     job.check()?;
+    report
+        .instances
+        .sort_by_key(|item| std::cmp::Reverse(item.total));
+    report
+        .candidates
+        .sort_by_key(|file| std::cmp::Reverse(file.size));
+    report.select(Scope::All);
     Ok(report)
 }
 
@@ -161,7 +293,8 @@ pub(crate) fn recycle(root: &Path, report: Report, job: &Job) -> Result<usize> {
     ensure!(report.folder == Some(key), "缓存目录已变化，请重新扫描。");
     let total = report.count();
     job.commit()?;
-    for (index, entry) in report.candidates.into_iter().enumerate() {
+    for (index, position) in report.preview.into_iter().enumerate() {
+        let entry = &report.candidates[position];
         job.progress("正在复核并回收缓存", index, total);
         let path = folder.join(&entry.name);
         // 共用下载器的单文件占用锁，外部修改则立即停下并报告已完成的数量。
@@ -187,21 +320,37 @@ fn storage_only_verifies_top_level_hashes() -> Result<()> {
     fs::write(cache.join(hash), b"abc")?;
     fs::write(cache.join("other").join(hash), b"abc")?;
     fs::write(cache.join("0".repeat(40)), b"abc")?;
-    let logs = root.join("instances/a/.minecraft/logs");
+    let instance = root.join("instances/a");
+    let logs = instance.join(".minecraft/logs");
     fs::create_dir_all(&logs)?;
     fs::write(logs.join("latest.log"), b"test")?;
+    // 同名嵌套目录归入上层存档；即使文件名是有效摘要，也不属于缓存回收候选。
+    let nested = instance.join(".minecraft/saves/demo/mods");
+    fs::create_dir_all(&nested)?;
+    fs::write(nested.join(hash), b"abc")?;
+    // 与已安装实例一致，先写入本机版本清单，再发布组件索引。
+    io::write_json(&instance.join("version.json"), &serde_json::json!({"id":"1.21.1"}))?;
+    crate::library::stage_instance(&instance, "空间统计", "1.21.1")?;
+    let item = Instance::load(instance)?;
     let job = Job::new(&egui::Context::default(), "核验缓存");
-    let report = scan(root, &root.join("java"), &job)?;
+    let mut report = scan(root, &root.join("java"), vec![item], &job)?;
+    let usage = &report.instances[0];
+    assert_eq!(&usage.parts[..8], &[0, 3, 0, 0, 0, 4, 0, 0]);
+    assert_eq!(usage.total, report.bytes[0] + report.bytes[4]);
     assert_eq!(
         (
             report.count(),
             report.eligible,
             report.bytes[3],
-            report.bytes[4],
-            report.bytes[0]
+            report.bytes[4]
         ),
-        (1, 3, 9, 4, 0)
+        (1, 3, 9, 4)
     );
+    // 切换筛选不能让任何摘要不匹配的文件重新进入回收清单。
+    report.select(Scope::Large);
+    assert_eq!((report.count(), report.eligible), (0, 0));
+    report.select(Scope::All);
+    assert_eq!(report.preview(0).0, hash);
     fs::write(cache.join(hash), b"xyz")?;
     assert!(inspect(&cache.join(hash), 3, &job).is_err());
     Ok(())

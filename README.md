@@ -4,6 +4,11 @@
 
 **[下载最新版](https://github.com/CatWhiteKo/KoLauncher/releases/latest)** · [使用指南](docs/guide.md) · [构建与发布](docs/build.md) · [隐私说明](PRIVACY.md) · [第三方许可](THIRD_PARTY.md)
 
+<picture>
+  <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/library-light.png">
+  <img src="docs/screenshots/library-dark.png" alt="KoLauncher 实例库，左侧切换游戏实例，右侧查看运行配置并启动游戏" width="100%">
+</picture>
+
 ## 快速上手
 
 | 系统 | 安装版 | 便携版（解压到可写目录） |
@@ -15,6 +20,10 @@
 1. 登录微软账号，或创建离线角色。微软账号每次启动游戏都需联网验证许可。
 2. 在「添加实例」选择游戏版本和加载器，或导入[整合包](docs/guide.md#整合包与模组)。
 3. 双击实例启动，按提示选择或下载 Java。再次双击可查看日志。
+
+| 创建实例 | 角色衣柜 |
+| :---: | :---: |
+| [![选择 Minecraft 版本和模组加载器](docs/screenshots/create-instance.png)](docs/screenshots/create-instance.png) | [![在角色衣柜中试穿山谷信使皮肤](docs/screenshots/wardrobe.png)](docs/screenshots/wardrobe.png) |
 
 ## 常用入口
 

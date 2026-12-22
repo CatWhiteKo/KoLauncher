@@ -64,7 +64,15 @@ impl Launcher {
                 }
             }
         } else {
-            glyph(ui, "ko", rect(x + 19., y + 12., 28., 28.), TEXT);
+            let logo = rect(x + 19., y + 12., 28., 28.);
+            if self.login.is_none() {
+                let tip = if crate::locale::english() { "Command palette" } else { "命令面板" };
+                let key = if cfg!(target_os = "macos") { "⌘ K" } else { "Ctrl + K" };
+                let r = hit(ui, logo.expand(5.), "commands", &format!("{tip}  {key}"));
+                row_highlight(ui, r.id, r.rect, r.hovered(), HOVER);
+                if r.clicked() { self.open_palette(); }
+            }
+            glyph(ui, "ko", logo, TEXT);
         }
         // 标题按实际语言测宽，实例名使用剩余空间，始终避开右侧的窗口控制按钮。
         let title = match settings {

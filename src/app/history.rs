@@ -13,11 +13,14 @@ pub(super) struct Dialog {
     picking: Option<Task<Option<archive::Entry>>>,
     copy_name: Option<String>,
     restore: Option<archive::Entry>,
+    // 崩溃入口只预选与上次正常退出记录匹配的自动快照，不默认选取最新备份。
+    good_run: Option<String>,
     error: String,
 }
 
 pub(super) enum Operation {
     Duplicate(String),
+    StableTest(archive::StableTest),
     Save(Option<PathBuf>),
     Restore(archive::Entry),
     Upgrade(archive::upgrade::Plan),
@@ -26,6 +29,13 @@ pub(super) enum Operation {
 impl Launcher {
     pub(super) fn open_history(&mut self, item: &Instance) {
         self.open_archive(Some(item.clone()));
+    }
+
+    pub(super) fn open_recovery(&mut self, item: &Instance, good_run: Option<String>) {
+        self.open_history(item);
+        if let Some(d) = &mut self.history {
+            d.good_run = good_run;
+        }
     }
 
     pub(crate) fn open_backup_center(&mut self) {
@@ -50,6 +60,7 @@ impl Launcher {
             picking: None,
             copy_name: None,
             restore: None,
+            good_run: None,
             error: String::new(),
         });
     }
@@ -61,7 +72,19 @@ impl Launcher {
         };
         if let Some(result) = Task::take(&mut d.loading) {
             match result {
-                Ok(entries) => d.entries = entries,
+                Ok(entries) => {
+                    // 若同一记录意外出现在多份退出备份中，也交由用户选择，避免误判。
+                    if d.restore.is_none() && d.copy_name.is_none() && d.picking.is_none()
+                        && let Some(run) = &d.good_run
+                    {
+                        let mut matches = entries.iter()
+                            .filter(|entry| entry.good_run.as_ref() == Some(run));
+                        if let Some(entry) = matches.next() && matches.next().is_none() {
+                            d.restore = Some(entry.clone());
+                        }
+                    }
+                    d.entries = entries;
+                }
                 Err(e) => d.error = format!("{e:#}"),
             }
         }
@@ -83,6 +106,9 @@ impl Launcher {
             ui.set_width((ctx.content_rect().width()-80.).clamp(280.,590.));
             dialogs::heading(ui,"history",&title,MINT);
             if let Some(entry)=&d.restore {
+                if d.good_run.is_some() && entry.good_run == d.good_run {
+                    ui.colored_label(MINT, if english(){"Matches the last successful exit"}else{"与上次正常退出记录匹配"});
+                }
                 ui.add(Label::new(format!("{}   ·   {}",entry.id,entry.label)).wrap());
                 if d.item.is_none() {
                     // 全局入口只可新建，绝不根据旧目录名覆盖碰巧同名的实例。
@@ -97,9 +123,18 @@ impl Launcher {
                     });
                     return;
                 }
-                ui.colored_label(AMBER,if english(){"Restore the entire instance, including worlds? The current state will be kept as a snapshot. Only use trusted backups."}else{"将替换整个实例，包括存档。当前版本会自动保留为快照。请仅恢复可信来源的备份。"});
-                ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
-                    if button(ui,"reset",tr("恢复"),true).clicked(){action=Some(Operation::Restore(entry.clone()));}
+                ui.colored_label(AMBER,if english(){"Replacing the instance will also replace its worlds. A snapshot will preserve the current state. Only use trusted backups."}else{"替换原实例会同时替换存档。当前版本会自动保留为快照。请仅恢复可信来源的备份。"});
+                ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true),|ui|{
+                    // 单独恢复时沿用受信任的本机实例名，目录冲突由发布流程避让。原实例保留原样。
+                    if let Some(item) = &d.item
+                        && button(ui,"copy",if english(){"Restore as new"}else{"恢复为新实例"},true).clicked() {
+                        let prefix = if english() { "Restored" } else { "已恢复" };
+                        let name = format!("{prefix} · {}", item.name.chars().take(26).collect::<String>());
+                        create = Some((entry.clone(), name));
+                    }
+                    if button(ui,"reset",if english(){"Replace original"}else{"替换原实例"},false).clicked(){
+                        action=Some(Operation::Restore(entry.clone()));
+                    }
                     if button(ui,"",tr("取消"),false).clicked(){close=true;}
                 });
             }else if let (Some(name),Some(item))=(&mut d.copy_name,&d.item) {
@@ -126,6 +161,9 @@ impl Launcher {
                 });
                 ui.separator();
                 if d.loading.is_some()||d.picking.is_some(){ui.spinner();}
+                else if d.good_run.is_some() && !d.entries.iter().any(|e|e.good_run == d.good_run) {
+                    ui.colored_label(MUTED,if english(){"No matching exit snapshot. Choose a trusted backup."}else{"没有与上次正常退出匹配的快照，可手动选择可信备份。"});
+                }
                 else if d.entries.is_empty(){ui.colored_label(MUTED,if english(){"No snapshots yet"}else{"暂无快照"});}
                 // 按可见行绘制，历史数量不影响窗口高度。
                 ScrollArea::vertical().max_height((ctx.content_rect().height()-290.).clamp(92.,320.)).show_rows(ui,40.,d.entries.len(),|ui,range|{

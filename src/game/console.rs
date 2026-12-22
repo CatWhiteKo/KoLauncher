@@ -34,6 +34,9 @@ struct History {
     sequence: u64,
     // 每次启动独享采样快照，界面只读数值，无须重新打开进程。
     usage: Option<(Option<f64>, u64)>,
+    // 只保留一项驻留内存峰值，复用实时监控采样，不增加系统调用。
+    peak: Option<u64>,
+    measure_launch: bool,
 }
 
 /// 仅同一次启动的前台与后台持有同一缓冲区。下一次启动由调用方创建新实例。
@@ -46,6 +49,14 @@ impl Console {
             limits: Some((settings.console_lines, settings.stop_at_limit)),
             ..History::default()
         })))
+    }
+
+    pub(crate) fn track_launch(&self, enabled: bool) {
+        self.0.lock().expect("日志缓冲区锁异常").measure_launch = enabled;
+    }
+
+    pub(crate) fn peak(&self) -> Option<u64> {
+        self.0.lock().expect("日志缓冲区锁异常").peak
     }
 
     pub(crate) fn usage(&self) -> Option<(Option<f64>, u64)> {
@@ -356,6 +367,7 @@ pub struct GameProcess<'a> {
     pub(crate) spawned_at: SystemTime,
     wrapped: bool,
     window: Option<GameWindow>,
+    measure_only: bool,
     streams: [Stream; 2],
     console: Console,
     secrets: Vec<&'a str>,
@@ -428,9 +440,11 @@ impl<'a> GameProcess<'a> {
                 "无法运行包装器，请检查全局设置中的包装器命令。"
             },
         )?;
-        // 未启用窗口操作时完全跳过系统窗口枚举。包装器的子进程只在显式配置后才需要追踪。
+        // 仅统计时不追踪包装器的后代窗口；无窗口或无权限时最多观察两分钟。
+        let control = options.maximize || options.hide_launcher || legacy_size.is_some();
+        let measure = console.0.lock().expect("日志缓冲区锁异常").measure_launch && options.wrapper.trim().is_empty();
         let window =
-            (options.maximize || options.hide_launcher || legacy_size.is_some()).then(|| {
+            (control || measure).then(|| {
                 GameWindow::new(
                     child.id(),
                     options.maximize,
@@ -443,6 +457,7 @@ impl<'a> GameProcess<'a> {
             spawned_at,
             wrapped: !options.wrapper.trim().is_empty(),
             window,
+            measure_only: !control,
             streams: [stdout, stderr],
             console: console.clone(),
             secrets,
@@ -463,6 +478,7 @@ impl<'a> GameProcess<'a> {
         let mut retry = None;
         // 与管道共用等待线程，只有直属 Java 才能可靠地归属到当前实例。
         let mut monitor = super::performance::Monitor::default();
+        let observed = Instant::now();
         let mut stopped = false;
         loop {
             // 先确认子进程还在运行。即使两条日志管道已关闭，也不能阻塞在 Child::wait 上漏掉停止请求。
@@ -476,10 +492,17 @@ impl<'a> GameProcess<'a> {
             }
             if exited.is_none() {
                 let now = Instant::now();
+                if self.measure_only && self.window.is_some() && observed.elapsed() > Duration::from_secs(120) {
+                    self.window = None;
+                }
                 if !self.wrapped
                     && let Some(usage) = monitor.tick(&self.child, now)
                 {
-                    self.console.0.lock().expect("日志缓冲区锁异常").usage = usage;
+                    let mut history = self.console.0.lock().expect("日志缓冲区锁异常");
+                    if history.measure_launch {
+                        history.peak = history.peak.max(usage.map(|(_,bytes)| bytes));
+                    }
+                    history.usage = usage;
                 }
                 match requests.try_recv() {
                     Ok(Stop::Close) => {

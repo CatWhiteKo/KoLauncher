@@ -1,5 +1,6 @@
 //! 全局工具台。文件任务和服务端由 Launcher 持有；关窗后照常收尾，界面只展示快照。
 mod appearance;
+mod launches;
 mod migration;
 mod server;
 mod sync;
@@ -85,6 +86,13 @@ pub(crate) struct Studio {
     server: server::Panel,
 }
 impl Studio {
+    // 从命令面板直达对应实例的趋势，不改变实例库选择。
+    pub(crate) fn open_activity(&mut self, uuid: &str) {
+        self.tab = 0;
+        self.appearance.selected = uuid.to_owned();
+        self.appearance.reveal_performance = true;
+    }
+
     pub(crate) fn new(ctx: &Context, lib: &Library) -> Self {
         Self {
             appearance: appearance::Panel::new(ctx, lib),

@@ -1,11 +1,17 @@
-//! 只记录实例上次启动时实际启用的 JAR。文件名和摘要仅用于显示差异，绝不从清单构造操作路径。
+//! 分开保存上次启动和最近正常退出的记录。连续崩溃只推进启动记录，不会冲掉可供排查的基线。
 use super::text;
-use crate::{game::Console, io, library::Instance, packs};
+use crate::{
+    game::{Console, GameProcess},
+    io, java,
+    library::{Instance, history},
+    packs,
+};
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, io::Read};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, fs, io::Read, path::Path};
 
-// None 表示本次未取得完整清单，不能把它当成用户停用了所有模组。
+// 未完成扫描和扫描到零个模组语义不同。前者不能覆盖任何一份清单。
 #[derive(Default)]
 pub(in crate::app) struct Inventory(Option<BTreeMap<String, String>>);
 
@@ -15,8 +21,51 @@ struct Record {
     enabled: BTreeMap<String, String>,
 }
 
+// 仅存可比较的版本信息和数值。绝不记录 Java 路径、自由填写的 JVM 参数、账号或服务器地址。
+#[derive(Serialize, Deserialize)]
+pub(super) struct Session {
+    mods: Record,
+    game: String,
+    loader: String,
+    java: String,
+    heap_mib: Option<u32>,
+    // 即使配置完全相同，每次正常退出也有不同标识，用于准确匹配那一次自动快照。
+    run_id: String,
+    #[serde(skip)]
+    previous: Option<Record>,
+}
+
+#[derive(Default)]
+pub(super) struct Comparison {
+    pub changes: Vec<String>,
+    pub mods_changed: bool,
+    pub stable: Option<String>,
+    pub test: Option<history::StableTest>,
+}
+
+// 限制文件类型与实际读取长度，无法解析的同名文件一律保留，不拿空清单覆盖。
+fn read<T: DeserializeOwned>(path: &Path) -> Result<Option<(T, Vec<u8>)>> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+        Ok(meta) => ensure!(meta.len() <= io::MAX_CONFIG, "诊断清单过大。"),
+    }
+    let mut bytes = Vec::new();
+    packs::open_local(path)?
+        .take(io::MAX_CONFIG + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= io::MAX_CONFIG, "诊断清单过大。");
+    Ok(Some((serde_json::from_slice(&bytes)?, bytes)))
+}
+
+fn save(path: &Path, value: &impl Serialize) -> Result<()> {
+    let bytes = serde_json::to_vec(value)?;
+    ensure!(bytes.len() as u64 <= io::MAX_CONFIG, "诊断清单过大。");
+    io::write_atomic(path, &bytes)
+}
+
 impl Inventory {
-    /// 复用启动检查已核验的摘要，避免再打开整套 JAR。启用与停用分别反映在活动集合的增减中。
+    /// 复用启动检查已核验的摘要，避免再打开整套 JAR。
     pub(in crate::app) fn from_items(items: &[packs::managed::Item]) -> Self {
         Self(Some(
             items
@@ -27,62 +76,138 @@ impl Inventory {
         ))
     }
 
-    /// 在实际启动后推进一次本地记录。同名实例被替换、导入副本或 UUID 改变均重新建立基线。
-    pub(super) fn advance(
+    /// 固定本次实际启动的组件，游玩期间改过的设置不能算到这次游戏上。
+    pub(super) fn session(
         self,
         item: &Instance,
-        child: &crate::game::GameProcess<'_>,
-    ) -> Result<Vec<String>> {
-        let Some(enabled) = self.0 else {
-            return Ok(vec![]);
-        };
+        java: &java::Runtime,
+        jvm: &[String],
+    ) -> Option<Session> {
+        let mut loader = format!("{} {}", item.loader, item.loader_version)
+            .trim()
+            .to_owned();
+        if let Some(extra) = &item.extra_lite {
+            loader.push_str(&format!(" + LiteLoader {extra}"));
+        }
+        // 只取启动器已生成的最大堆数值，保留最后一个有效值。
+        let heap_mib = jvm
+            .iter()
+            .rev()
+            .find_map(|arg| arg.strip_prefix("-Xmx")?.strip_suffix('M')?.parse().ok());
+        Some(Session {
+            mods: Record {
+                uuid: item.uuid.clone(),
+                enabled: self.0?,
+            },
+            game: item.version.clone(),
+            loader,
+            java: java.version.clone(),
+            heap_mib,
+            run_id: uuid::Uuid::new_v4().simple().to_string(),
+            previous: None,
+        })
+    }
+}
+
+impl Session {
+    /// 启动记录仅在还没有正常退出记录时作为对照。相同清单不重复写盘。
+    pub(super) fn started(&mut self, item: &Instance) -> Result<()> {
         let _guard = item.cover_guard()?;
         let path = item.path.join("last-run-mods.json");
-        let current = Record {
-            uuid: item.uuid.clone(),
-            enabled,
-        };
-        let mut changes = Vec::new();
-        match fs::symlink_metadata(&path) {
-            Ok(meta) => {
-                // 不覆盖其他用途的同名文件。读取和反序列化均受配置大小上限约束。
-                ensure!(meta.len() <= io::MAX_CONFIG, "模组清单过大。");
-                let mut bytes = Vec::new();
-                packs::open_local(&path)?
-                    .take(io::MAX_CONFIG + 1)
-                    .read_to_end(&mut bytes)?;
-                ensure!(bytes.len() as u64 <= io::MAX_CONFIG, "模组清单过大。");
-                let last: Record = serde_json::from_slice(&bytes)?;
-                if last.uuid == current.uuid {
-                    if last.enabled == current.enabled {
-                        return Ok(vec![]);
-                    }
-                    // 清单是本地可编辑文件，被篡改的文件名也必须经过过滤再交给界面。
-                    let filtered = Console::default();
-                    for (label, name) in current.changes(&last).take(16) {
-                        if packs::safe_relative(name)
-                            && !name.contains('/')
-                            && name.to_ascii_lowercase().ends_with(".jar")
-                        {
-                            child.diagnostic_line(&filtered, &format!("{label}   {name}"));
+        self.previous = read::<Record>(&path)?
+            .map(|(record, _)| record)
+            .filter(|record| record.uuid == self.mods.uuid);
+        if self
+            .previous
+            .as_ref()
+            .is_some_and(|record| record.enabled == self.mods.enabled)
+        {
+            return Ok(());
+        }
+        save(&path, &self.mods)
+    }
+
+    /// 正常退出后才提交，退出备份会连同本记录一起校验和保存。
+    pub(super) fn success(&self, item: &Instance) -> Result<()> {
+        let _guard = item.cover_guard()?;
+        let path = item.path.join(history::GOOD_RUN);
+        read::<Self>(&path)?;
+        save(&path, self)
+    }
+
+    pub(super) fn compare(self, item: &Instance, child: &GameProcess<'_>) -> Comparison {
+        // 只在崩溃后读取正常退出记录，损坏或缺失时仍可展示与上次启动的差异。
+        let stable = item
+            .cover_guard()
+            .and_then(|_guard| read::<Self>(&item.path.join(history::GOOD_RUN)))
+            .unwrap_or_else(|e| {
+                eprintln!("读取正常退出记录失败，{e:#}");
+                None
+            })
+            .filter(|(session, _)| session.mods.uuid == self.mods.uuid);
+        let mut result = Comparison::default();
+        let filtered = Console::default();
+        let reference = if let Some((session, bytes)) = stable {
+            result.stable = Some(hex::encode(Sha256::digest(bytes)));
+            // 配置同样来自本地可编辑文件。进入 UI 前限制长度、移除控制符并沿用控制台脱敏。
+            let difference = |name: &str, old: &str, now: &str| {
+                if old != now {
+                    let display = |v: &str| {
+                        if v.is_empty() {
+                            "—".to_string()
+                        } else {
+                            v.chars().filter(|c| !c.is_control()).take(80).collect()
                         }
-                    }
-                    changes.extend(
-                        filtered
-                            .lines()
-                            .into_iter()
-                            .map(|(_, _, line)| line.to_string()),
+                    };
+                    child.diagnostic_line(
+                        &filtered,
+                        &format!("{name}   {} → {}", display(old), display(now)),
                     );
                 }
+            };
+            difference("Minecraft", &session.game, &self.game);
+            difference(text("加载器", "Loader"), &session.loader, &self.loader);
+            difference("Java", &session.java, &self.java);
+            let heap = |value: Option<u32>| value.map(|m| format!("{m} MiB")).unwrap_or_default();
+            difference(
+                text("最大堆", "Heap cap"),
+                &heap(session.heap_mib),
+                &heap(self.heap_mib),
+            );
+            // 只在版本与加载器未改变时提供精简副本。缺失和替换过的旧文件只能从快照恢复。
+            if self.game == session.game && self.loader == session.loader {
+                result.test = history::StableTest::new(&session.mods.enabled, &self.mods.enabled);
             }
-            // 空清单也是有效基线，确保下一轮首次启用模组能被准确识别。
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+            session.mods
+        } else if let Some(last) = self.previous {
+            last
+        } else {
+            return result;
+        };
+        // 只有环境变化时，不把没有明确错误特征的崩溃引导到模组管理。
+        result.mods_changed = self.mods.enabled != reference.enabled;
+        // 只显示受约束的文件名，超出首批变化时告知实际剩余数量。
+        let mut changes = self.mods.changes(&reference).filter(|(_, name)| {
+            packs::safe_relative(name)
+                && !name.contains('/')
+                && name.to_ascii_lowercase().ends_with(".jar")
+        });
+        for (label, name) in changes.by_ref().take(16) {
+            child.diagnostic_line(&filtered, &format!("{label}   {name}"));
         }
-        let bytes = serde_json::to_vec(&current)?;
-        ensure!(bytes.len() as u64 <= io::MAX_CONFIG, "模组清单过大。");
-        io::write_atomic(&path, &bytes)?;
-        Ok(changes)
+        result.changes = filtered
+            .lines()
+            .into_iter()
+            .map(|(_, _, line)| line.to_string())
+            .collect();
+        let more = changes.count();
+        if more > 0 {
+            result.changes.push(format!(
+                "+ {more}   {}",
+                text("其他模组变化", "other mod changes")
+            ));
+        }
+        result
     }
 }
 

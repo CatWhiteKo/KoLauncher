@@ -206,6 +206,15 @@ fn world_format_uses_client_and_nbt() -> Result<()> {
     Ok(())
 }
 
+// 首页只取有真实游玩时间的有效存档，避免把第一个空白目录当作上次游戏。
+pub(super) fn recent(item: &Instance, job: &Job) -> Result<Vec<(String, Quick, bool)>> {
+    Ok(scan(item, job)?.into_iter().filter(|w| w.error.is_none()).map(|w| {
+        let name = w.dir.file_name().unwrap_or_default().to_string_lossy();
+        let title = if w.title == name { w.title } else { format!("{} · {name}", w.title) };
+        (title, Quick::World(w.dir, w.identity), w.info.time.is_some())
+    }).collect())
+}
+
 fn scan(item: &Instance, job: &Job) -> Result<Vec<World>> {
     let _guard = guard(item)?;
     let saves = item.game_dir().join("saves");

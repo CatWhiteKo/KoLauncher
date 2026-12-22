@@ -1092,10 +1092,10 @@ impl Library {
     /// 只在真正启动过的游戏进程结束时提交一次，不能让被外部换入的同名目录继承本次时长。
     #[cfg(test)]
     pub fn record_play(&mut self, item: &Instance, seconds: u64) -> Result<()> {
-        self.record_session(item, seconds, false)
+        self.record_session(item, seconds, false, None)
     }
 
-    pub(crate) fn record_session(&mut self, item: &Instance, seconds: u64, crashed: bool) -> Result<()> {
+    pub(crate) fn record_session(&mut self, item: &Instance, seconds: u64, crashed: bool, sample: Option<activity::LaunchSample>) -> Result<()> {
         if self.config.activity.paused {
             return Ok(());
         }
@@ -1110,6 +1110,12 @@ impl Library {
         let date = activity::today()?.to_string();
         self.edit(|config| {
             config.activity.add(item, date, seconds, crashed);
+            // 和游戏时长原子写入，同一轮退出不会留下半条记录。
+            if let Some(sample) = sample {
+                let history = config.activity.launches.entry(item.uuid.clone()).or_default();
+                history.push(sample);
+                history.drain(..history.len().saturating_sub(10));
+            }
             let total = config.play_seconds.entry(id).or_default();
             *total = total.saturating_add(seconds);
         })
