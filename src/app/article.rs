@@ -206,7 +206,7 @@ fn paint_picture(ui: &Ui, texture: &TextureHandle, area: Rect, cover: bool) -> R
     );
     Image::new((texture.id(), clipped.size()))
         .uv(uv)
-        .corner_radius(10)
+        .corner_radius(CORNER_RADIUS)
         .paint_at(ui, clipped);
     clipped
 }
@@ -232,14 +232,14 @@ fn tag_button(ui: &Ui, area: Rect, key: &str, tip: &str) -> bool {
     );
     ui.painter().rect_filled(
         area,
-        8,
+        CORNER_RADIUS,
         Color32::from_rgba_unmultiplied(6, 18, 24, (168. + 62. * heat) as u8),
     );
     glyph(
         ui,
         key,
         centered(area.center(), 18. + 2. * heat),
-        liquid::mix(TEXT, MINT, heat),
+        Color32::WHITE,
     );
     response.clicked()
 }
@@ -344,12 +344,12 @@ fn paragraph(ui: &mut Ui, p: &Paragraph, app: &mut Launcher, height: &mut f32) {
     if p.quote {
         ui.painter().rect_filled(
             rect(block.left() + 1., block.top(), 3., block.height()),
-            2,
+            CORNER_RADIUS,
             OUTLINE,
         );
     }
     if p.pre {
-        ui.painter().rect_filled(block, 8, PANEL);
+        ui.painter().rect_filled(block, CORNER_RADIUS, PANEL);
     }
     let origin = block.left_top() + vec2(inset, above);
     if let Some(index) = p.bullet {
@@ -663,7 +663,7 @@ impl Reader {
                         vec2(width, width.max(height).min(560.)),
                         false,
                     );
-                    ui.painter().rect_filled(frame, 10, PANEL);
+                    ui.painter().rect_filled(frame, CORNER_RADIUS, PANEL);
                     if let Some(image) = img {
                         // 图片单独淡入，翻页键、页码与下方图文保持清晰。
                         let opacity = ui.opacity();
@@ -696,14 +696,14 @@ impl Reader {
                     if count > 1 && !self.media.failed(picture) {
                         let badge = rect(frame.right() - 66., frame.bottom() - 34., 56., 24.);
                         ui.painter()
-                            .rect_filled(badge, 8, Color32::from_black_alpha(153));
+                            .rect_filled(badge, CORNER_RADIUS, Color32::from_black_alpha(153));
                         line(
                             ui,
                             badge,
                             &format!("{} / {count}", self.selected + 1),
                             12.,
                             true,
-                            TEXT,
+                            Color32::WHITE,
                             Align::Center,
                         );
                     }
@@ -844,7 +844,7 @@ impl Reader {
                             } else {
                                 let (_, frame) = ui.allocate_space(row);
                                 let frame = Rect::from_center_size(frame.center(), placeholder);
-                                ui.painter().rect_filled(frame, 10, PANEL);
+                                ui.painter().rect_filled(frame, CORNER_RADIUS, PANEL);
                                 if frame.size().min_elem() >= 24. {
                                     glyph(ui, "photo", centered(frame.center(), 24.), MUTED);
                                 }
@@ -915,7 +915,7 @@ impl Reader {
         self.enlarged.poll(ctx);
         let mut close = false;
         let dialog = Modal::new(Id::new("project-lightbox"))
-            .frame(Frame::NONE.inner_margin(8.).fill(BG).corner_radius(14))
+            .frame(Frame::NONE.inner_margin(8.).fill(BG).corner_radius(CORNER_RADIUS))
             .show(ctx, |ui| {
                 // 放大浏览时只过渡图片，新纹理替换同一张缩略图时延续当前进度。
                 let opacity = ui.opacity();

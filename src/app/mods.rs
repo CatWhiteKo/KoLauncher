@@ -21,6 +21,11 @@ pub(crate) struct ModCatalog {
 
 impl Launcher {
     pub(super) fn open_mods(&mut self, item: &Instance) {
+        // 从游戏日志进入时，侧栏可能已经换到别的实例。先校准选择，避免显示或操作错误目录。
+        if self.current != item.id {
+            self.select_instance(&item.id);
+            self.sidebar.reveal = true;
+        }
         self.mods = Some(Workspace {
             id: item.id.clone(),
             installed: installed::List::default(),
@@ -62,11 +67,19 @@ impl Launcher {
         let Some(item) = self.lib.instance(&work.id) else {
             return;
         };
+        // 筛选结果不包含目标时，详情区只绘制统一占位，来源、换加载器和点击区也同步隐藏。
+        if self.sidebar.filtered_out {
+            if self.library_keys(ui) && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.clear_instance_filters();
+            }
+            return;
+        }
         // 工具栏始终贴在标题栏下方，目标实例与实际兼容版本分别固定在两端。
-        let x = area.left() + 22.;
+        let pad = if area.width() < 700. { 14. } else { 22. };
+        let x = area.left() + pad;
         let y = area.top() + 52.;
         let center = area.center().x;
-        let right = area.right() - 22.;
+        let right = area.right() - pad;
         let strip = rect(area.left(), y, area.width(), 48.);
         ui.painter().rect_filled(strip, 0, SURFACE);
         ui.painter().hline(
@@ -100,14 +113,19 @@ impl Launcher {
             return;
         }
         // 两侧按剩余宽度截断，长实例名、快照版号和加载器都不能挤占居中的来源栏。
-        let name = rect(x + 40., y, center - x - 229., 48.);
+        // 空目录将来源移入页面中央；窄窗口只保留来源标志，为实例名称和兼容版本让位。
+        let empty = source.is_none() && work.installed.empty();
+        // 宽度不足时优先保留实例名称首尾和兼容版本，将来源按钮收为带悬停提示的图标。
+        let width = ModCatalog::source_width(area.width());
+        let gap = if empty { 10. } else { width * 0.5 + 10. };
+        let name = rect(x + 40., y, center - x - gap - 40., 48.);
         // 默认名称中的版本号已经显示在右侧，窄窗口也保留完整标题。
         let title = if item.label() == format!("Minecraft {}", item.version) {
             "Minecraft"
         } else {
             item.label()
         };
-        line(ui, name, title, 15., true, TEXT, Align::Min);
+        middle_line(ui, name, title, 15., true, TEXT);
         ui.interact(name, ui.id().with("mod-instance"), Sense::hover())
             .on_hover_text(format!(
                 "{}
@@ -115,36 +133,21 @@ impl Launcher {
                 item.label(),
                 item.path.display()
             ));
-        let details = rect(center + 189., y + 5., right - center - 189., 38.);
+        let details = rect(center + gap, y + 5., right - center - gap, 38.);
         if work.catalog.details(ui, details, self, item, source) {
             self.mods.as_mut().expect("已打开实例模组页").catalog.loader.clear();
             self.load_mod_source(source);
             return;
         }
-        // 来源切换只移动一枚底色胶囊，三项的文字和图标统一绘制在上层。
-        let sources = [
-            (None, "mods", tr("已安装")),
-            (Some(Source::Modrinth), "mountain", "Modrinth"),
-            (Some(Source::CurseForge), "package", "CurseForge"),
-        ];
-        let slot = |i: usize| rect(center - 176. + 118. * i as f32, y + 8., 116., 32.);
-        if let Some(i) = sources.iter().position(|(src, _, _)| *src == source) {
-            liquid::selection(
-                ui,
-                ui.id().with(("mod-sources", &work.id)),
-                slot(i),
-                ACCENT_FILL,
-            );
+        if empty {
+            return;
         }
-        for (i, (src, key, name)) in sources.into_iter().enumerate() {
-            let tone = if source == src {
-                Tone::Selected
-            } else {
-                Tone::Tab
-            };
-            if btn(ui, slot(i), key, name, "", tone).clicked() {
-                self.switch(Page::Mods(src));
-            }
+        // 设置页与独立工作区共用同一条来源选择器，来源只在本地导入完成后才允许改变。
+        let track = rect(center - width * 0.5, y + 5., width, 38.);
+        let enabled = source.is_some() || (!work.installed.importing() && !self.instance_busy(item));
+        let next = ModCatalog::sources(ui, track, source, enabled);
+        if next != source {
+            self.switch(Page::Mods(next));
         }
     }
 
@@ -169,11 +172,59 @@ impl Launcher {
             }
             work.installed.show(self, ui, area, &item, false);
         }
+        // 来源切换同步初始化目录；先放回工作区，避免切页时查不到实际安装目标。
+        let chosen = if source.is_none() {
+            work.installed.offer_sources(ui, area, false, !self.instance_busy(&item))
+        } else {
+            None
+        };
         self.mods = Some(work);
+        if let Some(source) = chosen {
+            self.switch(Page::Mods(Some(source)));
+        }
     }
 }
 
 impl ModCatalog {
+    /// 来源栏按可用宽度折叠，两个入口都保留列表、Modrinth 与 CurseForge 三个目标。
+    pub(crate) fn source_width(width: f32) -> f32 {
+        if width < 700. { 150. } else { 360. }
+    }
+
+    /// 所有来源使用固定点击面。切换时仅移动选中底板，文字、图标和键盘焦点保持稳定。
+    pub(crate) fn sources(
+        ui: &mut Ui,
+        track: Rect,
+        selected: Option<Source>,
+        enabled: bool,
+    ) -> Option<Source> {
+        let mut group = ui.new_child(UiBuilder::new().max_rect(track).id_salt("mod-sources"));
+        if !enabled {
+            group.disable();
+        }
+        let ui = &group;
+        ui.painter().rect_filled(track, CORNER_RADIUS, BG);
+        let entries = [
+            (None, "mods", tr("已安装")),
+            (Some(Source::Modrinth), "mountain", "Modrinth"),
+            (Some(Source::CurseForge), "package", "CurseForge"),
+        ];
+        let step = (track.width() - 6.) / 3.;
+        let slot = |i: usize| rect(track.left() + 3. + step * i as f32, track.top() + 3., step, 32.);
+        if let Some(i) = entries.iter().position(|(source, ..)| *source == selected) {
+            liquid::selection(ui, ui.id().with("active"), slot(i), ACCENT_FILL);
+        }
+        for (i, (source, key, name)) in entries.into_iter().enumerate() {
+            let tone = if source == selected { Tone::Selected } else { Tone::Tab };
+            let (label, tip) = if step < 100. { ("", name) } else { (name, "") };
+            if btn(ui, slot(i), key, label, tip, tone).clicked() && source != selected {
+                ui.ctx().request_repaint();
+                return source;
+            }
+        }
+        selected
+    }
+
     pub(crate) fn new(item: &Instance, embedded: bool) -> Self {
         Self {
             embedded,

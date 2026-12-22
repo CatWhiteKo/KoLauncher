@@ -20,6 +20,8 @@ mod logs;
 mod media;
 pub(crate) use media::MediaBatch;
 mod mod_import;
+// 两个模组入口共用受目录身份校验保护的本地导入流程，内部暂存细节仍由设置模块私有。
+pub(crate) use mod_import::Import as ModImport;
 mod navigation;
 mod notes;
 mod source_table;

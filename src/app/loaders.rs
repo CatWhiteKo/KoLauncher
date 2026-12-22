@@ -151,41 +151,32 @@ impl Picker {
         for channel in &mut self.channels {
             channel.poll(&self.mc);
         }
-        // 与版本目录共享左右内边距。矮窗口将插画收为标题，避免截断飞艇或遮挡操作。
+        // 与实例库共用圆角封面和照片遮罩。给下半部安装表单保留完整行高，宽窗放大插画。
         let short = area.height() < 468.;
         let pad = create::INSET.x;
         let top = area.top() + create::INSET.y;
-        let h = if short {
-            38.
-        } else {
-            (area.height() - 418.).clamp(56., 126.)
-        };
-        let banner = rect(area.left() + pad, top, area.width() - pad * 2., h);
-        if !short {
-            scene(ui, "sky", banner);
-        }
         let game = format!("Minecraft {}", self.mc);
-        let title = if short {
-            banner
-        } else {
-            banner.shrink2(vec2(pad, 0.))
-        };
-        if line(
-            ui,
-            title,
-            &game,
-            if short { 22. } else { 24. },
-            true,
-            TEXT,
-            Align::Min,
-        ) >= title.width() - 16.
-        {
-            ui.interact(title, ui.id().with("mc-version"), Sense::hover())
-                .on_hover_text(&game);
-        }
-        // 按游戏版本分配交互标识，避免版本改变后继承旧按钮的按下状态。
         let mut bounds = area.shrink2(vec2(pad, 0.));
-        bounds.min.y = banner.bottom() + if short { 8. } else { 10. };
+        if short && narrow {
+            // 矮窗的版本号已经显示在返回栏里，缩短编辑区顶部留白。
+            bounds.min.y = area.top() + 5.;
+        } else {
+            let h = if short { 38. } else { (area.height() - 430.).clamp(76., 202.) };
+            let banner = rect(bounds.left(), top, bounds.width(), h);
+            let (title, size, color) = if short {
+                (banner, 22., TEXT)
+            } else {
+                postcard(ui, "sky", banner, None);
+                // 标题固定在左下角暗部，保留右上角飞艇的轮廓。
+                let inset = (h * 0.13).clamp(12., 22.);
+                (banner.shrink(inset).with_min_y(banner.bottom() - inset - 38.), 33., Color32::WHITE)
+            };
+            if middle_line(ui, title, &game, size, true, color) {
+                ui.interact(title, ui.id().with("mc-version"), Sense::hover())
+                    .on_hover_text(&game);
+            }
+            bounds.min.y = banner.bottom() + if short { 8. } else { 14. };
+        }
         bounds.max.y -= create::INSET.y;
         let mut pane = ui.new_child(
             UiBuilder::new()
@@ -272,14 +263,18 @@ impl Picker {
         let h = if short { 38. } else { 46. };
         let action = rect(bounds.left(), bounds.bottom() - h, bounds.width(), h);
         let available = action.top() - bounds.top() - if short { 8. } else { 14. };
-        let row_height = ((available - 82.) / 5.).clamp(42., if narrow { 52. } else { 56. });
+        // 根据当前可见空间等分五行；最低行高仍给版本下拉框两侧留出点击间隙。
+        let compact = available < 290.;
+        let heading = if compact { 28. } else { 40. };
+        let preamble = 36. + heading;
+        let row_height = ((available - preamble - 2.) / 5.).clamp(36., if narrow { 52. } else { 56. });
         let (valid, pending) = ScrollArea::vertical()
             .id_salt("loader-options")
             .max_height(available)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 // 仅在确实需要滚动时给滚动条留白，常规高度使名称、列表和安装按钮同宽。
-                let reserve = if available < 76. + row_height * 5. {
+                let reserve = if available < preamble + row_height * 5. {
                     6.
                 } else {
                     0.
@@ -287,9 +282,8 @@ impl Picker {
                 ui.set_width((ui.available_width() - reserve).max(1.));
                 let w = ui.available_width();
                 let valid = dialogs::instance_name_field(ui, &mut self.instance_name, game);
-                ui.add_space(8.);
-                let (_, caption) = ui.allocate_space(vec2(w, 32.));
-                line(ui, caption, tr("模组加载器"), 15., true, MUTED, Align::Min);
+                let (_, caption) = ui.allocate_space(vec2(w, heading));
+                line(ui, caption, tr("模组加载器"), 14., true, MUTED, Align::Min);
                 // 每行只选择一种安装方式，固定位置的安装按钮统一提交名称与版本。
                 let (_, first) = ui.allocate_space(vec2(w, row_height));
                 let vanilla = hit(ui, first, "vanilla", tr("不安装模组加载器"));
@@ -408,7 +402,11 @@ impl Picker {
                     hit(ui, area, &build.version, &label)
                 };
                 let active = !blocked && (response.hovered() || response.has_focus());
-                row_highlight(ui, area, active, SELECTED);
+                // 浏览构建时保留当前版本的蓝色侧标，悬停其他版本仅给出轻微底色反馈。
+                let checked = self.selected.as_ref().is_some_and(|l| {
+                    l.kind == channel.kind && l.version == build.version
+                });
+                create::list_row(ui, response.id, area, checked, active, response.has_focus());
                 line(
                     ui,
                     rect(
@@ -420,7 +418,7 @@ impl Picker {
                     &build.version,
                     16.,
                     true,
-                    if blocked { MUTED } else { TEXT },
+                    if blocked { MUTED } else if checked { MINT } else { TEXT },
                     Align::Min,
                 );
                 if build.recommended || build.preview {
@@ -440,10 +438,6 @@ impl Picker {
                 }
                 if !blocked {
                     // 进入全部构建时仍可辨认当前已选版本。
-                    let checked = self
-                        .selected
-                        .as_ref()
-                        .is_some_and(|l| l.kind == channel.kind && l.version == build.version);
                     select_icon(ui, area, checked);
                     if response.clicked() {
                         selected = Some(channel.choose(build));
@@ -477,6 +471,7 @@ fn paint_row(
     // 选择使用与版本、整合包相同的底色，鼠标停留仅表示可点击。
     create::list_row(
         ui,
+        ui.id().with(("loader", image, title)),
         row.shrink2(vec2(0., 2.)),
         selected,
         enabled && hover,
@@ -605,7 +600,8 @@ impl Channel {
         // 名称和右端单选圈选择当前构建。版本选择区独立命中，查看其他构建不会改变草稿。
         // 保留图标、加载器名称和单选圈，中间宽度按面板动态分配。
         let width = (row.width() - 184.).clamp(146., 218.);
-        let selector = rect(row.right() - width - 49., row.center().y - 17., width, 34.);
+        let h = (row.height() - 6.).min(34.);
+        let selector = rect(row.right() - width - 49., row.center().y - h * 0.5, width, h);
         let left = Rect::from_min_max(row.min, pos2(selector.left() - 3., row.bottom()));
         let tail = Rect::from_min_max(pos2(selector.right() + 3., row.top()), row.max);
         let badge = if build.recommended {
@@ -631,16 +627,18 @@ impl Channel {
         // 推荐构建与版本下拉各自响应焦点，不改变两者的命中边界。
         let open = more.hovered() || more.has_focus();
         paint_row(ui, row, logo, title, active, true, selected.is_some());
-        // 仅在操作构建号时强调下拉区，让版本信息和不可用状态保持同一视觉层级。
-        if open {
-            ui.painter().rect(
-                selector,
-                7,
-                BG,
-                Stroke::new(1_f32, MINT),
-                StrokeKind::Inside,
-            );
-        }
+        // 推荐状态和版本号放进同一块选择区域，避免把推荐构建误读为推荐某种加载器。
+        // 控件保持原有命中范围，悬停只加强底色，键盘焦点有额外描边。
+        let heat = liquid::ease(ui.ctx(), more.id.with("build-hover"), open);
+        // 默认收起下拉框底色，只在悬停和聚焦时显示，箭头始终指出可展开的区域。
+        let surface = liquid::mix(Color32::TRANSPARENT, PANEL, heat);
+        ui.painter().rect(
+            selector,
+            CORNER_RADIUS,
+            surface,
+            if more.has_focus() { Stroke::new(1_f32, MINT) } else { Stroke::NONE },
+            StrokeKind::Inside,
+        );
         // 推荐词在英文界面较宽。只在标签和版本都放得下时并排显示，避免截断构建号。
         let measure = |text: &str, bold: bool| {
             ui.painter()
@@ -663,7 +661,7 @@ impl Channel {
                 badge,
                 13.,
                 true,
-                if build.preview { AMBER } else { MINT },
+                if build.preview { AMBER } else { MUTED },
                 Align::Min,
             );
             badge_width
@@ -687,8 +685,8 @@ impl Channel {
         glyph(
             ui,
             "down",
-            centered(selector.right_center() + vec2(-16., 0.), 16.),
-            if open { MINT } else { MUTED },
+            centered(selector.right_center() + vec2(-16., heat * 2.), 16.),
+            liquid::mix(MUTED, MINT, heat),
         );
         select_icon(ui, row, selected.is_some());
         if more.clicked() {
@@ -705,11 +703,14 @@ impl Channel {
 // 此处只决定目录筛选，不在浏览期间改写实例或创建新实例。
 impl Picker {
     pub(super) fn mod_filter(&mut self, ui: &mut Ui, area: Rect) -> Option<String> {
-        let x = area.center().x - 216.;
-        let y = area.center().y - 126.;
+        // 独立页面和设置面板共享此处。按可用宽高压缩行距，适配放大界面和底栏任务。
+        let width = (area.width() - 16.).min(432.);
+        let step = ((area.height() - 48.) / self.channels.len() as f32).clamp(38., 51.);
+        let x = area.center().x - width * 0.5;
+        let y = area.center().y - (44. + self.channels.len() as f32 * step) * 0.5;
         line(
             ui,
-            rect(x, y, 432., 38.),
+            rect(x, y, width, 38.),
             tr("选择模组加载器"),
             20.,
             true,
@@ -718,7 +719,7 @@ impl Picker {
         );
         for (i, channel) in self.channels.iter_mut().enumerate() {
             channel.poll(&self.mc);
-            let row = rect(x, y + 44. + i as f32 * 51., 432., 50.);
+            let row = rect(x, y + 44. + i as f32 * step, width, step - 1.);
             let kind = channel.kind;
             let ready = !channel.builds.is_empty();
             let retry = channel.error.is_some();

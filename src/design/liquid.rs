@@ -4,16 +4,21 @@ use std::collections::HashMap;
 
 mod motion;
 mod overlays;
+// 悬停先有反馈，开关的位移略长。标题、侧栏和原生封面交叠共用同一段节拍。
 pub(super) const OPEN_TIME: f32 = 0.18;
-pub use motion::{content, page, rail, rail_item};
+pub(super) const INSTANCE_TIME: f32 = 0.23;
+#[cfg(windows)]
+pub(crate) use motion::{Transition, begin_frame, take_transition};
+pub use motion::{blending_instance, content, page, rail, rail_item};
 
 // 导航留出完整的伸长、挤压和回弹时间。
-const SLIDE_TIME: f64 = 0.56;
+const SLIDE_TIME: f64 = 0.32;
 
-/// 每次动画只保存起点、目标和绝对时间。跨过慢帧时直接采样现在的位置，不补算丢掉的帧。
+/// 每次动画保存起点、起始速度、目标和绝对时间。跨过慢帧时直接采样当前位置，不补算丢掉的帧。
 #[derive(Clone, Copy)]
 struct Tween {
     from: f32,
+    speed: f32,
     to: f32,
     start: f64,
     last: u64,
@@ -29,8 +34,15 @@ struct State {
     waiting: bool,
     slow: u8,
     values: HashMap<Id, Tween>,
+    // 任务进度独立保存，用户切换减少动态效果时仍然从当前显示值继续推进。
+    levels: HashMap<Id, Tween>,
+    pressures: HashMap<Id, Pressure>,
     slides: HashMap<Id, Slide>,
     pages: HashMap<Id, motion::Page>,
+    // 只有原生绘制器能提供上一帧时才接管整页过渡。其他平台和测试继续使用图元动画。
+    composite: bool,
+    #[cfg(windows)]
+    pending: Option<Transition>,
 }
 
 fn state<T>(ctx: &Context, f: impl FnOnce(&mut State) -> T) -> T {
@@ -42,13 +54,16 @@ pub(super) fn install(ctx: &Context) {
     ctx.on_begin_pass(
         "动效时钟",
         Arc::new(|ctx| {
-            let still = ctx.data(|d| d.get_temp::<bool>(Id::new("ko-still"))).unwrap_or(false);
+            let still = ctx
+                .data(|d| d.get_temp::<bool>(Id::new("ko-still")))
+                .unwrap_or(false);
             let frame = ctx.cumulative_frame_nr();
             let (now, dt) = ctx.input(|i| (i.time, i.stable_dt));
             state(ctx, |s| {
-                // 减少动态效果时立即结束旧过渡，重新启用也不会从半程继续播放。
+                // 切换偏好时仅重置界面动效，保留下载、安装等任务的进度轨迹。
                 if still != s.still {
                     s.values.clear();
+                    s.pressures.clear();
                     s.slides.clear();
                     s.pages.clear();
                     s.still = still;
@@ -68,7 +83,9 @@ pub(super) fn install(ctx: &Context) {
                     // 回收滚出可见区域的条目。数千条版本列表只跟踪当前视口及刚离开的控件。
                     // 翻页可能等待网络响应，页面身份比可见控件多保留一段时间。
                     s.pages.retain(|_, v| frame.saturating_sub(v.last) <= 600);
+                    s.pressures.retain(|_, v| frame.saturating_sub(v.last) <= 2);
                     s.values.retain(|_, v| frame.saturating_sub(v.last) <= 2);
+                    s.levels.retain(|_, v| frame.saturating_sub(v.last) <= 2);
                     s.slides.retain(|_, v| frame.saturating_sub(v.last) <= 2);
                 }
                 s.now = now;
@@ -84,55 +101,84 @@ fn smooth(t: f32) -> f32 {
 }
 
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
-    a.lerp_to_gamma(b, t.clamp(0., 1.))
+    // 先解析当前主题，再混合两个端点。否则初雪的白色面板悬停时会短暂闪成深色。
+    theme::resolve(a).lerp_to_gamma(theme::resolve(b), t.clamp(0., 1.))
 }
 
-enum Timing {
-    Ease(f64),
-    Press,
-}
-
-/// 数值只在变更时重定向，快速移入再移出可从当前位置返回，不跳到关键帧。
-fn value(ctx: &Context, id: Id, target: f32, timing: Timing) -> f32 {
-    state(ctx, |s| {
-        if s.still { return target; }
-        let v = s.values.entry(id).or_insert(Tween {
+impl Tween {
+    // 初见控件直接使用真实状态，避免滚动大列表时每一行都从零开始播放。
+    fn resting(target: f32, frame: u64) -> Self {
+        Self {
             from: target,
+            speed: 0.,
             to: target,
-            start: s.now,
-            last: s.frame,
-        });
+            start: f64::NEG_INFINITY,
+            last: frame,
+        }
+    }
+
+    // 三次 Hermite 曲线允许指定起始速度，末端速度始终为零。
+    // 直接解析求导，方向反转时不需要从相邻帧的像素差估算速度。
+    fn sample(&self, now: f64, duration: f64) -> (f32, f32) {
+        let t = ((now - self.start) / duration).clamp(0., 1.) as f32;
+        if t >= 1. {
+            return (self.to, 0.);
+        }
+        let u = 1. - t;
+        let delta = self.from - self.to;
+        let offset = (delta * (1. + 2. * t) + self.speed * duration as f32 * t) * u * u;
+        let speed = u * (self.speed * (1. - 3. * t) - 6. * delta * t / duration as f32);
+        (self.to + offset, speed)
+    }
+}
+
+// 控件过渡和任务进度复用同一条速度曲线，只有控件过渡受减少动态效果控制。
+enum Track {
+    Control,
+    Progress,
+}
+
+fn value(ctx: &Context, id: Id, target: f32, duration: f64) -> f32 {
+    interpolate(ctx, id, target, duration, Track::Control)
+}
+
+/// 目标改变时先采样旧轨迹，随后沿用当前位置。静止起步迅速，连续拖动和折返时平顺减速。
+fn interpolate(ctx: &Context, id: Id, target: f32, duration: f64, track: Track) -> f32 {
+    state(ctx, |s| {
+        let tracks = match track {
+            Track::Control if s.still => return target,
+            Track::Control => &mut s.values,
+            Track::Progress => &mut s.levels,
+        };
+        let v = tracks
+            .entry(id)
+            .or_insert_with(|| Tween::resting(target, s.frame));
         v.last = s.frame;
         if v.from == v.to && v.to == target {
             return target;
         }
-        // 先用上一次运动的方向采样，再改变目标。短按松开时也不会切错时间尺度。
-        let seconds = match timing {
-            Timing::Ease(seconds) => seconds,
-            Timing::Press if v.to > 0. => 0.115,
-            Timing::Press => 0.44,
-        };
-        let t = ((s.now - v.start) / seconds).clamp(0., 1.) as f32;
-        let u = 1. - t;
-        // 按钮释放后略微超过原尺寸再收回。颜色与下载进度仍单调靠近目标。
-        let fraction = if matches!(timing, Timing::Press) && v.to == 0. {
-            // 与导航共用阻尼模型，短按松开时幅度由实际按下深度决定。
-            let release = Spring {
-                offset: 1.,
-                speed: 0.,
-            }
-            .at(t * seconds as f32, 11., 20.);
-            1. - release.offset * (1. - smooth(((t - 0.8) / 0.2).clamp(0., 1.)))
-        } else {
-            1. - u * u
-        };
-        let current = v.from + (v.to - v.from) * fraction;
+        let (current, speed) = v.sample(s.now, duration);
         if v.to != target {
+            // 同向时保留速度并限制在单调区间。反向时仅保留很短的惯性，
+            // 让轨迹不穿过上个端点，避免颜色越界、侧栏越过展开宽度。
+            let delta = target - current;
+            let velocity = delta / duration as f32;
+            let limit = if speed * delta < 0. {
+                ((v.to - current).abs() * 4. / duration as f32).min(velocity.abs() * 0.45)
+            } else {
+                velocity.abs() * 3.
+            };
+            v.speed = if s.now - v.start >= duration {
+                velocity * 1.65
+            } else {
+                speed.clamp(-limit, limit)
+            };
             v.from = current;
             v.to = target;
             v.start = s.now;
-        } else if t >= 1. {
+        } else if s.now - v.start >= duration {
             v.from = v.to;
+            v.speed = 0.;
         }
         s.moving |= v.from != v.to;
         current
@@ -140,7 +186,36 @@ fn value(ctx: &Context, id: Id, target: f32, timing: Timing) -> f32 {
 }
 
 pub fn ease(ctx: &Context, id: Id, on: bool) -> f32 {
-    value(ctx, id, if on { 1. } else { 0. }, Timing::Ease(0.22))
+    value(ctx, id, if on { 1. } else { 0. }, 0.145).clamp(0., 1.)
+}
+
+/// 开关比悬停多保留一小段滑行，开关反向时延续轨道当前位置。
+pub(super) fn switch_progress(ctx: &Context, id: Id, on: bool) -> f32 {
+    value(ctx, id, if on { 1. } else { 0. }, 0.17).clamp(0., 1.)
+}
+
+/// 实例列表共用一块选中底色。沿行号插值，滚动改变坐标原点时仍然跟随列表内容。
+pub fn instance_cursor(ui: &Ui, item: Id, index: usize, sorting: bool) -> f32 {
+    let key = ui.id().with("instance-cursor");
+    let target = index as f32;
+    let previous = ui.ctx().data_mut(|data| {
+        let previous = data.get_temp::<Id>(key);
+        data.insert_temp(key, item);
+        previous
+    });
+    // 筛选、重排只改变同一实例所在的行，不应触发一次跨行选择。远距离跳转也不扫过整份目录。
+    state(ui.ctx(), |s| {
+        if let Some(tween) = s.values.get(&key)
+            && (sorting
+                || tween.last + 1 < s.frame
+                || (tween.to != target && previous == Some(item))
+                || (tween.to - target).abs() > 6.)
+        {
+            s.values.remove(&key);
+        }
+    });
+    // 复用可折返的速度曲线，连按方向键时从当前显示位置继续。
+    value(ui.ctx(), key, target, INSTANCE_TIME as f64)
 }
 
 /// 拖动排序只对让位行建立动画。用列表中的绝对行号插值，松手后排序写入，
@@ -154,15 +229,15 @@ pub fn reorder_row(ctx: &Context, id: Id, home: usize, target: usize) -> f32 {
         }
         // 初次跨过此行，从它所在的位置出发。未参与拖动的行不为筛选和刷新播放动画。
         if home != target {
-            s.values.entry(key).or_insert(Tween {
-                from: home,
-                to: home,
-                start: s.now,
-                last: s.frame,
-            });
+            s.values
+                .entry(key)
+                .or_insert_with(|| Tween::resting(home, s.frame));
             return true;
         }
-        if s.values.get(&key).is_some_and(|v| v.from != v.to || v.to != home) {
+        if s.values
+            .get(&key)
+            .is_some_and(|v| v.from != v.to || v.to != home)
+        {
             return true;
         }
         s.values.remove(&key);
@@ -170,13 +245,13 @@ pub fn reorder_row(ctx: &Context, id: Id, home: usize, target: usize) -> f32 {
     });
     if moving {
         // 沿用统一的动画时钟和减少动效设置。方向改变时从当前画面继续，避免跳回起点。
-        value(ctx, key, target, Timing::Ease(0.16))
+        value(ctx, key, target, 0.16)
     } else {
         target
     }
 }
 
-/// 导航与快捷入口的悬停底色从中心展开，列表行使用独立的静态绘制。
+/// 导航与快捷入口的悬停底色从中心展开，完整命中区始终固定。
 pub fn hover(ui: &Ui, id: Id, area: Rect, active: bool, color: Color32) {
     if !ui.is_rect_visible(area) {
         return;
@@ -188,8 +263,8 @@ pub fn hover(ui: &Ui, id: Id, area: Rect, active: bool, color: Color32) {
     );
     if t > 0. {
         ui.painter().rect_filled(
-            area.shrink2(vec2(7., 2.) * (1. - t)),
-            10,
+            area.shrink2(vec2(3., 1.) * (1. - t)),
+            CORNER_RADIUS,
             color.gamma_multiply(t),
         );
     }
@@ -249,13 +324,15 @@ impl Slide {
                 Spring::default(),
             );
         }
-        let t = elapsed as f32;
-        let position = self.position.at(t, 12., 12.);
-        let width = self.width.at(t, 14., 10.);
-        let stretch = self.stretch.at(t, 7.4, 17.);
+        // 将同一条弹簧曲线完整压缩至 320 毫秒，并换算速度，保证切换中途折返时位置连续。
+        let rate = 0.48 / SLIDE_TIME as f32;
+        let t = elapsed as f32 * rate;
+        let position = self.position.at(t, 15., 10.);
+        let width = self.width.at(t, 17., 11.);
+        let mut stretch = self.stretch.at(t, 8.4, 17.);
         // 平动先落定，形变稍后回弹。横向拉开时降低高度，压缩时略微增高。
         // 去掉最后几帧的小数像素残差，让静止后的边缘精确贴合目标。
-        let fade = 1. - smooth(((t - 0.41) / (SLIDE_TIME as f32 - 0.41)).clamp(0., 1.));
+        let fade = 1. - smooth(((t - 0.34) / (0.48 - 0.34)).clamp(0., 1.));
         let base = (self.to.width() + width.offset * fade).max(1.);
         let strain = (stretch.offset * fade / base).clamp(-0.18, 0.52);
         let w = (base * (1. + strain)).min(self.bounds.width());
@@ -267,6 +344,9 @@ impl Slide {
             .max(self.bounds.left())
             .min(self.bounds.right() - w);
         let body = rect(left, self.to.center().y - height * 0.5, w, height);
+        // 返回屏幕上实际可见的形变，包含限幅和收尾。快速反向时高度也能从原轮廓接续。
+        stretch.offset = strain * w / (1. + strain);
+        stretch.speed *= fade;
         (body, position, width, stretch)
     }
 
@@ -275,10 +355,8 @@ impl Slide {
         let distance = area.center().x - body.center().x;
         // 保留上一段的速度和轮廓，快速横跨多个标签时限制惯性，防止突然放大。
         let span = area.width().min(body.width()).max(1.);
-        let impulse = (distance.abs() * 10.5 + position.speed.abs() * 0.22).min(span * 13.5);
-        let extra = stretch
-            .offset
-            .clamp(-body.width() * 0.16, body.width() * 0.34);
+        let impulse = (distance.abs() * 7. + position.speed.abs() * 0.16).min(span * 12.5);
+        let extra = stretch.offset;
         self.position = Spring {
             offset: -distance,
             speed: position.speed.clamp(-span * 5., span * 5.),
@@ -303,7 +381,9 @@ pub fn selection(ui: &Ui, id: Id, area: Rect, color: Color32) {
         return;
     }
     let body = state(ui.ctx(), |s| {
-        if s.still { return area; }
+        if s.still {
+            return area;
+        }
         let step = s
             .slides
             .entry(id)
@@ -324,7 +404,7 @@ pub fn selection(ui: &Ui, id: Id, area: Rect, color: Color32) {
         s.moving |= s.now - step.start < SLIDE_TIME;
         step.sample(s.now).0
     });
-    ui.painter().rect_filled(body, body.height() * 0.5, color);
+    ui.painter().rect_filled(body, CORNER_RADIUS, color);
 }
 
 /// 同一条进度轨道既支持可测量的下载，也支持无总量的等待。只有等待状态持续刷新。
@@ -334,18 +414,12 @@ pub fn progress(ui: &Ui, id: Id, area: Rect, ratio: Option<f32>, color: Color32)
     }
     // 确定进度只向真实数值靠近，避免回弹时显示超出实际下载量的进度。
     let (left, span) = if let Some(f) = ratio {
-        (
-            0.,
-            value(
-                ui.ctx(),
-                id.with("level"),
-                f.clamp(0., 1.),
-                Timing::Ease(0.22),
-            ),
-        )
+        let level = interpolate(ui.ctx(), id, f.clamp(0., 1.), 0.18, Track::Progress);
+        (0., level)
     } else {
         // 等待状态沿轨道往返。中途顺着速度伸展，换向时压缩并回弹，始终保持连续的圆角轮廓。
         let phase = state(ui.ctx(), |s| {
+            // 未知总量时必须持续反馈任务仍在运行。由帧末统一调度，避免每条进度重复唤醒。
             s.waiting = true;
             (s.now * 2.55).rem_euclid(std::f64::consts::TAU) as f32
         });
@@ -367,7 +441,7 @@ pub fn progress(ui: &Ui, id: Id, area: Rect, ratio: Option<f32>, color: Color32)
             span * area.width(),
             area.height(),
         );
-        ui.painter().rect_filled(body, area.height() * 0.5, color);
+        ui.painter().rect_filled(body, CORNER_RADIUS, color);
     }
 }
 
@@ -383,24 +457,101 @@ pub fn waiting(ui: &mut Ui) {
     );
 }
 
-/// 按压比悬停更快收缩，松手后再柔和地展开。
-pub(super) fn press(ctx: &Context, id: Id, pressed: bool) -> f32 {
-    value(
-        ctx,
-        id.with("pressure"),
-        if pressed { 1. } else { 0. },
-        Timing::Press,
-    )
+/// 按下与松手共用同一个弹簧。只为正在交互的按钮保留记录，普通列表行无需分配。
+#[derive(Clone, Copy)]
+struct Pressure {
+    spring: Spring,
+    down: bool,
+    start: f64,
+    last: u64,
 }
 
-/// 输入框仅通过边框颜色显示焦点。
+impl Pressure {
+    // 按下时快速贴近表面，松手时允许轻微回弹。低帧率也能直接得到正确的深度和速度。
+    fn sample(&self, now: f64) -> Spring {
+        let t = (now - self.start).max(0.) as f32;
+        let mut point = if self.down {
+            self.spring.at(t, 58., 15.)
+        } else {
+            // 让第一次轻微回弹在约 100 毫秒处结束，之后只收敛残余位移。
+            self.spring.at(t, 32., 31.)
+        };
+        if self.down {
+            point.offset += 1.;
+        }
+        point
+    }
+}
+
+/// 共用点击反馈。即使按下和松手都落在同一帧，或由键盘触发，也有完整的短按过程。
+pub fn feedback(ui: &Ui, response: &Response) -> f32 {
+    let down = response.is_pointer_button_down_on() && response.enabled();
+    let clicked = response.clicked();
+    state(ui.ctx(), |s| {
+        if s.still {
+            return 0.;
+        }
+        // 一次点击最少保留 42 毫秒的下压行程，仅延长画面，事件当帧照常执行。
+        let id = response.id;
+        if !down && !clicked && !s.pressures.contains_key(&id) {
+            return 0.;
+        }
+        let press = s.pressures.entry(id).or_insert(Pressure {
+            spring: Spring {
+                offset: -1.,
+                speed: 0.,
+            },
+            down: true,
+            start: s.now,
+            last: s.frame,
+        });
+        press.last = s.frame;
+        let elapsed = s.now - press.start;
+        // egui 可能在同一帧重新排版，已经处理过的松手不能再次触发一次按压。
+        let next = down
+            || if press.down {
+                elapsed < 0.042
+            } else {
+                clicked && elapsed > 0.
+            };
+        if next != press.down {
+            // 新的按压也可以在回弹途中开始，保留残余速度并限制冲量，防止快速连击使图标跳动。
+            let mut sample = press.sample(s.now);
+            if next {
+                sample.offset -= 1.;
+            }
+            sample.speed = sample.speed.clamp(-8., 8.);
+            press.spring = sample;
+            press.down = next;
+            press.start = s.now;
+        }
+        // 长按停在端点时不再请求帧，松手后重新启用动画。复位后回收对应记录。
+        let duration = if press.down { 0.13 } else { 0.16 };
+        if s.now - press.start >= duration {
+            if press.down {
+                return 1.;
+            }
+            s.pressures.remove(&id);
+            return 0.;
+        }
+        s.moving = true;
+        press.sample(s.now).offset.clamp(-0.14, 1.)
+    })
+}
+
+/// 悬停提升输入框明度，获得焦点后再加深描边，边框向内扩展不影响编辑区域。
 pub fn field(ui: &Ui, id: Id, area: Rect, focused: bool) -> f32 {
     let t = ease(ui.ctx(), id.with("field-focus"), focused);
+    let heat = ease(
+        ui.ctx(),
+        id.with("field-hover"),
+        ui.is_enabled() && ui.rect_contains_pointer(area),
+    );
     ui.painter().rect(
         area,
-        7,
-        BG,
-        Stroke::new(1.0_f32, mix(OUTLINE, MINT, t)),
+        CORNER_RADIUS,
+        mix(BG, PANEL, 0.28 * heat.max(t)),
+        Stroke::new(1.0_f32 + 0.5 * t, mix(OUTLINE, MINT, t.max(0.32 * heat))),
         StrokeKind::Inside,
     );
     t
@@ -429,6 +580,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn progress_ignores_reduced_motion() {
+        // 同一时钟下对比普通模式和任务中途切换偏好的画面，覆盖等待和已知总量两种进度。
+        let run = |toggle: bool| {
+            let ctx = Context::default();
+            install(&ctx);
+            let frame = |time, level| {
+                let output = ctx.run(RawInput { time: Some(time), ..Default::default() }, |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        let track = rect(20., 30., 400., 4.);
+                        progress(ui, Id::new("download"), track, Some(level), MINT);
+                        progress(ui, Id::new("search"), track.translate(vec2(0., 20.)), None, MINT);
+                    });
+                });
+                output.shapes.into_iter().filter_map(|item| match item.shape {
+                    Shape::Rect(bar) if bar.fill == MINT => Some(bar.rect),
+                    _ => None,
+                }).collect::<Vec<_>>()
+            };
+            // 下载从四分之一推进到四分之三，插值期间切换开关不能让进度突然跳到终点。
+            frame(0., 0.25);
+            frame(0.1, 0.75);
+            if toggle {
+                theme::Look { still: true, ..Default::default() }.apply(&ctx, None);
+            }
+            let middle = frame(0.15, 0.75);
+            assert_eq!(middle.len(), 2);
+            assert!(middle[0].width() > 100. && middle[0].width() < 300.);
+            let end = frame(0.35, 0.75);
+            assert_eq!(end[0].width(), 300.);
+            assert_ne!(middle[1], end[1]);
+            (middle, end)
+        };
+        assert_eq!(run(false), run(true));
+    }
+
+    #[test]
     fn liquid_motion_settles_after_slow_frames() {
         // 在真实 egui 帧循环中模拟按下、松开和连续慢帧，不依赖显示器和实际墙钟。
         let ctx = Context::default();
@@ -454,10 +641,10 @@ mod tests {
                 CentralPanel::default().show(ctx, |ui| {
                     let track = rect(16., 16., 40., 20.);
                     let response = ui.interact(track, Id::new("toggle"), Sense::click());
-                    // 开关状态立即生效，单独切换时不得启动动画时钟。
-                    paint_switch(ui, track, on, true);
+                    // 开关状态立即生效，滑块的过渡由同一时钟驱动。
+                    paint_switch(ui, response.id, track, on, true);
                     if response.clicked() {
-                        assert!(on && !state(ctx, |s| s.moving));
+                        assert!(on && state(ctx, |s| s.moving));
                     }
                     let x = if on { 290. } else { 12. };
                     selection(ui, group, rect(x, 60., 90., 32.), MINT);
@@ -488,9 +675,9 @@ mod tests {
         let slide = state(&ctx, |s| s.slides[&group]);
         // 位置与宽度分开收敛。拉伸、压缩和小幅回弹均不得越过两端。
         let sample = |elapsed| slide.sample(slide.start + elapsed).0;
-        let extended = sample(0.07);
-        let squeezed = sample(0.25);
-        let bounced = sample(0.43);
+        let extended = sample(0.047);
+        let squeezed = sample(0.17);
+        let bounced = sample(0.286);
         assert!(extended.width() > slide.to.width() * 1.3 && extended.height() < slide.to.height());
         assert!(
             squeezed.width() < slide.to.width() * 0.95 && squeezed.height() > slide.to.height()

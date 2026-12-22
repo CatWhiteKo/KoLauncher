@@ -10,8 +10,8 @@ use self::{
 use super::widgets;
 use crate::{
     design::{
-        self, AMBER, BG, ERROR, HOVER, MINT, MUTED, PANEL, TEXT, Tone, btn, centered, glyph, hit,
-        line, rect,
+        self, AMBER, BG, CORNER_RADIUS, ERROR, HOVER, MINT, MUTED, PANEL, TEXT, Tone, btn,
+        centered, glyph, hit, line, rect,
     },
     io,
     job::{Job, Task},
@@ -533,12 +533,11 @@ impl Panel {
         if let Some(Some(image)) = self.thumbnails.get(&i) {
             let size = image.size_vec2();
             let ratio = (area.width() / size.x).min(area.height() / size.y);
-            ui.painter().image(
-                image.id(),
-                Rect::from_center_size(area.center(), size * ratio),
-                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-                Color32::WHITE,
-            );
+            // 缩略图和占位底板使用相同圆角，图片加载完成后不盖住卡片四角。
+            let bounds = Rect::from_center_size(area.center(), size * ratio);
+            Image::new((image.id(), bounds.size()))
+                .corner_radius(CORNER_RADIUS)
+                .paint_at(ui, bounds);
             return;
         }
         glyph(ui, kind.icon(), centered(area.center(), 26.), MUTED);
@@ -659,6 +658,7 @@ impl Panel {
                     );
                     design::paint_switch(
                         ui,
+                        response.id,
                         Rect::from_center_size(switch.center(), vec2(33., 18.)),
                         active,
                         writable,
@@ -764,18 +764,21 @@ impl Panel {
                             ("screenshot", index),
                             &format!("{}\n{}", entry.name, entry.size()),
                         );
-                        ui.painter().rect_filled(
-                            tile,
-                            8,
-                            if button.hovered() { HOVER } else { PANEL },
+                        // 只过渡可见缩略图的底色，焦点变化时不用重新解码图片。
+                        let heat = design::liquid::ease(
+                            ui.ctx(),
+                            button.id.with("heat"),
+                            button.hovered() || button.has_focus(),
                         );
+                        ui.painter()
+                            .rect_filled(tile, CORNER_RADIUS, design::liquid::mix(PANEL, HOVER, heat));
                         let image = rect(
                             tile.left() + 2.,
                             tile.top() + 2.,
                             tile.width() - 4.,
                             tile.height() - 32.,
                         );
-                        ui.painter().rect_filled(image, 5, BG);
+                        ui.painter().rect_filled(image, CORNER_RADIUS, BG);
                         self.thumbnail(ui, item, Kind::Photo, index, entry, image);
                         // 原版截图文件名以日期时间命名。截去扩展名，悬浮显示完整文件名和大小。
                         let title = entry
@@ -933,18 +936,16 @@ impl Panel {
         }
         let mut frame = area;
         frame.max.y -= 35.;
-        ui.painter().rect_filled(frame, 9, BG);
+        ui.painter().rect_filled(frame, CORNER_RADIUS, BG);
         let mut message = format!("{} / {}    ·    {}", pos + 1, ids.len(), current.size());
         if let Some((image, [width, height])) = &preview.texture {
             let sz = vec2(*width as f32, *height as f32);
             let scale = (frame.width() / sz.x).min(frame.height() / sz.y).min(1.);
             let bounds = Rect::from_center_size(frame.center(), sz * scale);
-            ui.painter().image(
-                image.id(),
-                bounds,
-                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-                Color32::WHITE,
-            );
+            // 沿用缩略图的裁切轮廓，预览图仍按原始宽高比居中显示。
+            Image::new((image.id(), bounds.size()))
+                .corner_radius(CORNER_RADIUS)
+                .paint_at(ui, bounds);
             message.push_str(&format!("    ·    {width} × {height} px"));
         } else if let Some(problem) = &preview.error {
             placeholder(ui, frame, "notice", problem);

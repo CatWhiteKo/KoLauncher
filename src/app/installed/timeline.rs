@@ -220,7 +220,7 @@ pub(super) fn graph(ui: &mut Ui, item: &Item, items: &[Item]) {
             let central = node(0, 1, 1);
             let draw = |r: Rect, text: &str, highlight: bool| {
                 ui.painter()
-                    .rect_filled(r, 6, if highlight { ACCENT_FILL } else { PANEL });
+                    .rect_filled(r, CORNER_RADIUS, if highlight { ACCENT_FILL } else { PANEL });
                 line(
                     ui,
                     r.shrink2(vec2(5., 0.)),

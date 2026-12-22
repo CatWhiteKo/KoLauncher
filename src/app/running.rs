@@ -27,7 +27,7 @@ impl Launcher {
                             let width = (row.width() - 94.).max(1.);
                             let name = play.item.label();
                             let title = rect(row.left() + 5., row.top() + 4., width, 25.);
-                            line(ui, title, name, 16., true, TEXT, Align::Min);
+                            middle_line(ui, title, name, 16., true, TEXT);
                             ui.interact(title, ui.id().with("name"), Sense::hover())
                                 .on_hover_text(name);
                             // 游戏时间从 Java 进程就绪起算，不计入准备和退出命令。

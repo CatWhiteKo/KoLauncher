@@ -107,9 +107,9 @@ pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
         .unwrap_or_else(|| (next.mode, next.endpoint.clone()));
     ui.horizontal_wrapped(|ui| {
         ui.strong(t("代理服务器", "Proxy"));
-        ui.selectable_value(&mut mode, Mode::System, t("跟随系统", "System"));
-        ui.selectable_value(&mut mode, Mode::Direct, t("不使用代理", "Direct"));
-        ui.selectable_value(&mut mode, Mode::Manual, t("手动设置", "Manual"));
+        widgets::choice(ui, &mut mode, Mode::System, t("跟随系统", "System"), None);
+        widgets::choice(ui, &mut mode, Mode::Direct, t("不使用代理", "Direct"), None);
+        widgets::choice(ui, &mut mode, Mode::Manual, t("手动设置", "Manual"), None);
     });
     if mode == Mode::Manual {
         let response = ui.add(

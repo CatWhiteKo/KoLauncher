@@ -372,7 +372,7 @@ impl Panel {
             .iter()
             .enumerate()
             {
-                if ui.selectable_value(&mut self.source, i, *name).changed() {
+                if widgets::choice(ui, &mut self.source, i, name, None).changed() {
                     self.candidates.clear();
                     self.plan = None;
                     self.created.clear();
@@ -439,7 +439,7 @@ impl Panel {
             for (i, item) in self.candidates.iter().enumerate() {
                 let area = widgets::slot(ui, 52.);
                 let hit = hit(ui, area, i, &item.path.display().to_string());
-                row_highlight(ui, area, hit.hovered(), HOVER);
+                row_highlight(ui, hit.id, area, hit.hovered(), HOVER);
                 line(
                     ui,
                     rect(area.left() + 8., area.top(), area.width() - 52., 24.),

@@ -197,7 +197,7 @@ impl Launcher {
         if cart.items.is_empty() {
             return;
         }
-        ui.painter().rect_filled(bar, 7, SURFACE);
+        ui.painter().rect_filled(bar, CORNER_RADIUS, SURFACE);
         let y = bar.top() + 4.;
         let left = bar.left() + 4.;
         let width = (bar.width() - 158.).clamp(80., 114.);

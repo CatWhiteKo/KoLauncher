@@ -125,12 +125,12 @@ fn picker(ui: &Ui, area: Rect, icon: &str, field: &str, value: &str, active: boo
         response.hovered() || response.has_focus(),
     );
     let color = liquid::mix(TEXT, MINT, selected);
-    // 筛选器采用轻量描边，已选条件与未选默认值可通过底色和边框同时区分。
+    // 目录上的筛选条件默认使用浅底，聚焦和选中时才出现强调轮廓，避免与主搜索框抢层级。
     ui.painter().rect(
         area,
-        7,
-        liquid::mix(liquid::mix(BG, HOVER, hover), SELECTED, selected),
-        Stroke::new(1.0_f32, liquid::mix(OUTLINE, MINT, selected.max(hover))),
+        CORNER_RADIUS,
+        liquid::mix(liquid::mix(SURFACE, HOVER, hover), SELECTED, selected),
+        Stroke::new(1.0_f32, liquid::mix(DIVIDER, MINT, selected.max(hover))),
         StrokeKind::Inside,
     );
     let space = rect(

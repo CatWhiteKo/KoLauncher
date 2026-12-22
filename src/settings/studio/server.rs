@@ -364,7 +364,7 @@ impl Panel {
         if !lines.is_empty() || self.process.is_some() {
             Frame::new()
                 .fill(BG)
-                .corner_radius(8)
+                .corner_radius(CORNER_RADIUS)
                 .inner_margin(8)
                 .show(ui, |ui| {
                     ScrollArea::vertical()

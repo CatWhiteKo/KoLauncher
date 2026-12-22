@@ -1,6 +1,8 @@
 //! 实例封面。优先读取用户选定的图片，仅在需要时请求整合包项目图。
 //! 自动缓存与个人图片分开保存，恢复自动时无需重新下载，也不会修改用户选择的原文件。
 use super::*;
+mod icons;
+pub(super) use icons::{custom_icon, instance_icon};
 use crate::io;
 use crate::locale::tr;
 use sha2::{Digest, Sha256};
@@ -19,95 +21,26 @@ enum Origin {
 
 type Picture = (ColorImage, Origin);
 
+// 图标和封面共用写入互斥与退出等待，结果分别交给自己的纹理缓存。
+enum Saved {
+    Cover(Option<Picture>),
+    Icon(Option<ColorImage>),
+}
+
 /// 只为当前实例持有显存。异步保存与浏览分开，切走不会丢失用户刚选的图片。
 #[derive(Default)]
 pub(super) struct Covers {
     selected: Option<Instance>,
     loading: Option<Task<Option<Picture>>>,
     texture: Option<(TextureHandle, Origin)>,
-    saving: Option<Task<Option<Picture>>>,
+    // 记录本轮切换的起点和独立淡入的起点，不将旧实例的图片用作新实例的占位。
+    switching: Option<f64>,
+    uploaded: Option<f64>,
+    saving: Option<Task<Saved>>,
     target: Option<Instance>,
+    // 保存图标时只在目标行反馈，避免封面出现无关的进度提示。
+    pub(super) saving_icon: bool,
     failed: bool,
-}
-
-/// 优先查找稳定 UUID，再尝试 MMC 指定的图标名和实际目录名，避免重名实例共用个人图标。
-fn read_icon(item: &Instance, dir: &Path) -> Result<Option<ColorImage>> {
-    crate::packs::check_local(dir)?;
-    let _guard = item.cover_guard()?;
-    let config = io::read_limited(&item.path.join("instance.cfg"), 256 * 1024)?;
-    let key = crate::mmc::instance_value(&config, "iconKey")?;
-    let leaf = item.path.file_name().and_then(|s| s.to_str());
-    for name in [Some(item.uuid.as_str()), key.as_deref(), leaf]
-        .into_iter()
-        .flatten()
-    {
-        // 外部 MMC 字段绝不能拼成任意路径，所有候选都限制为图标目录内的单张图片。
-        if name.is_empty() || name.contains(['/', '\\']) {
-            continue;
-        }
-        let Ok(path) = game::checked_path(dir, &format!("{name}.png"), false) else {
-            continue;
-        };
-        if !path.try_exists()? {
-            continue;
-        }
-        let bytes = io::read_limited(&path, 4 * 1024 * 1024)?;
-        let image = io::decode_image(&bytes, true)?
-            .thumbnail(96, 96)
-            .into_rgba8();
-        return Ok(Some(ColorImage::from_rgba_unmultiplied(
-            [image.width() as usize, image.height() as usize],
-            image.as_raw(),
-        )));
-    }
-    Ok(None)
-}
-
-/// 每个可见实例只排一次后台解码；换目录、修改 MMC 或刷新实例列表后，旧纹理不会串到新目标。
-pub(super) fn instance_icon(ui: &Ui, lib: &Library, item: &Instance) -> Option<TextureHandle> {
-    use std::sync::{Arc, Mutex};
-    #[derive(Default)]
-    struct Icon {
-        source: Option<Id>,
-        loading: Option<Task<Option<ColorImage>>>,
-        texture: Option<TextureHandle>,
-    }
-    // 同一实例最多一个后台任务和一张纹理。手动刷新时重新检查图标，替换缓存而不累积旧显存。
-    let dir = if lib.folders().icons.as_os_str().is_empty() {
-        lib.root.join("icons")
-    } else {
-        lib.folders().icons.clone()
-    };
-    let id = Id::new(("instance-icon", &item.uuid));
-    let source = Id::new((&dir, &item.path, lib.icon_revision()));
-    let state = ui
-        .ctx()
-        .data_mut(|data| data.get_temp_mut_or_default::<Arc<Mutex<Icon>>>(id).clone());
-    let mut icon = state.lock().expect("图标读取状态锁异常");
-    if icon.source != Some(source) {
-        icon.source = Some(source);
-        icon.texture = None;
-        icon.loading = dir.is_dir().then(|| {
-            let item = item.clone();
-            Task::start(ui.ctx(), "加载实例图标", move |_| {
-                read_icon(&item, &dir)
-            })
-        });
-    }
-    if let Some(result) = Task::take(&mut icon.loading) {
-        match result {
-            Ok(Some(image)) => {
-                icon.texture = Some(ui.ctx().load_texture(
-                    "实例图标",
-                    image,
-                    TextureOptions::LINEAR,
-                ));
-            }
-            Ok(None) => (),
-            Err(error) => eprintln!("无法读取实例图标，{error:#}"),
-        }
-    }
-    icon.texture.clone()
 }
 
 /// 缓存头为来源清单的摘要及一字节图片类型。清单被替换时不能沿用上个项目的图片。
@@ -217,6 +150,8 @@ impl Covers {
         // 旧任务的通道随句柄释放，晚到的自动配图不再有机会覆盖后来选择的照片。
         self.selected = None;
         self.texture = None;
+        self.switching = None;
+        self.uploaded = None;
         self.loading = None;
         self.failed = false;
     }
@@ -228,11 +163,16 @@ impl Covers {
         self.target = Some(item.clone());
         let instance = item.clone();
         self.saving = Some(Task::start(ctx, tr("更换实例封面"), move |job| {
-            save(&instance, path.as_deref(), job)
+            save(&instance, path.as_deref(), job).map(Saved::Cover)
         }));
     }
 
     fn upload(&mut self, ctx: &Context, (image, origin): Picture) {
+        // 本地图片若在交叠初段就绪，让原生画笔一次合成新旧封面，跳过中间的默认背景淡入。
+        // 晚到的网络图片或手动更换的图片仍从当前背景平滑显现。
+        let now = ctx.input(|i| i.time);
+        let early = self.switching.take().is_some_and(|start| now - start <= 0.050);
+        self.uploaded = (!early).then_some(now);
         self.texture = Some((
             ctx.load_texture("实例封面", image, TextureOptions::LINEAR),
             origin,
@@ -242,15 +182,20 @@ impl Covers {
     pub(super) fn poll(&mut self, ctx: &Context) -> Result<()> {
         // 只把用户操作失败作为弹窗。自动配图不可用时允许正常启动，保留重试入口。
         if let Some(result) = Task::take(&mut self.saving) {
-            let same = self.target.take() == self.selected;
-            let picture = result?;
-            if same {
-                self.loading = None;
-                self.failed = false;
-                match picture {
-                    Some(image) => self.upload(ctx, image),
-                    None => self.refresh(),
+            self.saving_icon = false;
+            let target = self.target.take().expect("保存图片时已绑定实例");
+            match result? {
+                // 切到其他实例后仍更新原行，绝不把图标写到当前选中的实例上。
+                Saved::Icon(image) => icons::publish(ctx, &target, image),
+                Saved::Cover(picture) if self.selected.as_ref() == Some(&target) => {
+                    self.loading = None;
+                    self.failed = false;
+                    match picture {
+                        Some(image) => self.upload(ctx, image),
+                        None => self.refresh(),
+                    }
                 }
+                Saved::Cover(_) => (),
             }
         }
         if let Some(result) = Task::take(&mut self.loading) {
@@ -266,14 +211,15 @@ impl Covers {
         Ok(())
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, area: Rect, item: &Instance) {
+    pub(super) fn show(&mut self, ui: &mut Ui, area: Rect, item: &Instance, launch: Rect) {
         if !ui.is_enabled() && self.selected.as_ref() != Some(item) {
             // 目录操作尚未完成时不展示其他实例的缓存，也不启动会回写图片的任务。
-            scene(ui, "valley", area);
+            postcard(ui, "starlight", area, None);
             return;
         }
         if self.selected.as_ref() != Some(item) {
             self.refresh();
+            self.switching = liquid::blending_instance(ui.ctx()).then(|| ui.input(|i| i.time));
             self.selected = Some(item.clone());
             let instance = item.clone();
             self.loading = Some(Task::start(ui.ctx(), "读取实例封面", move |job| {
@@ -281,33 +227,52 @@ impl Covers {
             }));
         }
         // 大图只调整 UV，窗口缩放不重新解码。方形徽标单独完整展示，不能横向拉伸或截掉文字。
+        // 异步图片可能晚于页面过渡到达，从内置场景逐渐显现，避免下载结束时整幅闪切。
+        let reveal = if let Some(uploaded) = self.uploaded && ui.style().animation_time > 0. {
+            let t = ((ui.input(|i| i.time) - uploaded) / 0.24).clamp(0., 1.) as f32;
+            if t < 1. {
+                ui.ctx().request_repaint();
+            }
+            1. - (1. - t).powi(3)
+        } else {
+            1.
+        };
         match &self.texture {
+            // 上方为账号和换图入口留出 58 像素，下方与启动按钮之间至少留 15 像素。
+            // 超矮窗口若连 32 像素的徽标也放不下，就只显示背景和侧栏中的实例图标。
+            Some((_, Origin::Icon)) if launch.top() - area.top() < 105. => {
+                postcard(ui, "starlight", area, None);
+            }
             Some((texture, Origin::Icon)) => {
-                scene(ui, "valley", area);
-                let side = (area.height() - 100.).clamp(54., 148.);
-                let center = pos2(
-                    area.left() + area.width() * 0.68,
-                    area.top() + area.height() * 0.39,
+                postcard(ui, "starlight", area, None);
+                let side = (launch.top() - area.top() - 73.).min(launch.width()).min(136.);
+                let center = pos2(launch.center().x, area.top() + 58. + side * 0.5);
+                let badge = centered(center, side * (0.92 + 0.08 * reveal));
+                ui.painter().rect_filled(
+                    badge.expand(5.),
+                    CORNER_RADIUS,
+                    Color32::from_black_alpha(112).gamma_multiply(reveal),
                 );
-                let badge = centered(center, side);
-                ui.painter()
-                    .rect_filled(badge.expand(5.), 14, Color32::from_black_alpha(112));
                 Image::new((texture.id(), badge.size()))
-                    .corner_radius(10)
+                    .tint(Color32::WHITE.gamma_multiply(reveal))
+                    .corner_radius(CORNER_RADIUS)
                     .paint_at(ui, badge);
             }
             Some((texture, _)) => {
                 let span = area.size() / texture.size_vec2();
                 let uv = Rect::from_center_size(pos2(0.5, 0.5), span / span.max_elem());
-                ui.painter().image(texture.id(), area, uv, Color32::WHITE);
-                panorama_shade(ui, area);
+                // 实例自定义封面与默认封面使用相同的圆角和文字保护层。
+                postcard(ui, "starlight", area, Some((texture, uv, reveal)));
             }
-            None => scene(ui, "valley", area),
+            None => postcard(ui, "starlight", area, None),
         }
 
         // 图标位置与左侧时长标签对齐。只有存在个人图片时才提供恢复操作。
         let photo = rect(area.right() - 46., area.top() + 13., 30., 30.);
-        if self.busy() {
+        if self.saving_icon {
+            // 只暂时禁用封面入口，避免保存图标时右上角的操作突然消失。
+            ui.disable();
+        } else if self.busy() {
             liquid::progress(
                 ui,
                 ui.id().with("save-cover"),

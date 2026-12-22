@@ -4,8 +4,8 @@ use crate::locale::tr;
 use super::{Dialog, Settings, rows, widgets};
 use crate::{
     design::{
-        self, ACCENT_FILL, BG, DIVIDER, ERROR, MINT, MUTED, OUTLINE, SELECTED, TEXT, Tone, btn,
-        centered, face, glyph, line, liquid, rect,
+        self, ACCENT_FILL, BG, CORNER_RADIUS, DIVIDER, ERROR, MINT, MUTED, OUTLINE, SELECTED, TEXT,
+        Tone, btn, centered, face, glyph, line, liquid, rect,
     },
     game, java,
     job::Task,
@@ -341,7 +341,7 @@ impl Settings {
                 .x
                 + 18.0;
             let badge = rect(left + used + 12.0, mid - 12.0, width.min(span), 24.0);
-            ui.painter().rect_filled(badge, 7, SELECTED);
+            ui.painter().rect_filled(badge, CORNER_RADIUS, SELECTED);
             line(
                 ui,
                 badge.shrink2(vec2(7.0, 0.0)),
@@ -366,7 +366,7 @@ impl Settings {
         let focus = liquid::ease(ui.ctx(), id.with("focus"), focused);
         ui.painter().rect(
             area,
-            10,
+            CORNER_RADIUS,
             BG,
             Stroke::new(1.0_f32, liquid::mix(OUTLINE, MINT, focus)),
             StrokeKind::Inside,
@@ -672,7 +672,7 @@ impl Settings {
             };
             let compact = tab_width < 70.0;
             let tabs = rect(start, area.top(), tab_width * count + padding, 40.0);
-            ui.painter().rect_filled(tabs, 10, BG);
+            ui.painter().rect_filled(tabs, CORNER_RADIUS, BG);
             // 先绘制整组唯一的滑动底色，再画所有标题，选中块经过相邻按钮时不会遮挡文字。
             let slot_at = |index: usize| {
                 rect(
@@ -811,4 +811,38 @@ impl Settings {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn java_search_moves_with_reduced_motion() {
+    // 用真实 egui 帧复现只打开减少动态效果、没有鼠标输入和新搜索结果的状态。
+    let ctx = egui::Context::default();
+    design::configure(&ctx);
+    design::theme::Look { still: true, ..Default::default() }.apply(&ctx, None);
+    let frame = |time: f64, searching: bool| {
+        let mut left = None;
+        let output = ctx.run(RawInput { time: Some(time), ..Default::default() }, |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                if searching {
+                    widgets::progress(ui, "java-scan", rect(20., 30., 400., 3.), None);
+                }
+            });
+        });
+        // 只读取搜索短条，排除固定的背景轨道。
+        for shape in output.shapes {
+            if let Shape::Rect(bar) = shape.shape && bar.fill == MINT {
+                left = Some(bar.rect.left());
+            }
+        }
+        (left, output.viewport_output[&ViewportId::ROOT].repaint_delay)
+    };
+    frame(0., true);
+    let (first, _) = frame(0.25, true);
+    let (next, delay) = frame(0.75, true);
+    // 等待条可以向任一方向移动，不能在没有输入时停住。
+    assert_ne!(next.unwrap(), first.unwrap());
+    assert!(delay <= std::time::Duration::from_millis(33));
+    // 扫描完成后撤掉短条，同时停止申请等待帧。
+    assert_eq!(frame(1., false), (None, std::time::Duration::MAX));
 }

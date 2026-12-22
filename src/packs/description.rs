@@ -148,12 +148,27 @@ fn gallery(source: Source, data: &Value, cover: bool) -> Vec<Picture> {
     gallery
 }
 
+/// 图标和封面共用平台身份校验。侧栏只请求项目标志，不下载横幅或将截图裁成图标。
+pub(crate) fn pack_icon(source: &str, project: &str, job: &Job) -> Result<Option<Vec<u8>>> {
+    pack_art(source, project, job, true, |bytes, _| Ok(bytes))
+}
+
 /// 按 modpack.json 的来源和项目编号读取展示图片。回调的布尔位表示回退到项目图标，
 /// 此时前台应完整显示图标，避免将方形标识铺满宽幅区域后裁掉主体。
 pub fn pack_cover<T>(
     source: &str,
     project: &str,
     job: &Job,
+    accept: impl Fn(Vec<u8>, bool) -> Result<T>,
+) -> Result<Option<T>> {
+    pack_art(source, project, job, false, accept)
+}
+
+fn pack_art<T>(
+    source: &str,
+    project: &str,
+    job: &Job,
+    icon_only: bool,
     accept: impl Fn(Vec<u8>, bool) -> Result<T>,
 ) -> Result<Option<T>> {
     job.check()?;
@@ -190,6 +205,10 @@ pub fn pack_cover<T>(
         icon: icon.unwrap_or_default(),
         data: Arc::new(data),
     };
+    // 在线安装时目录可能已拿到可信的图标地址，避免再次查询项目详情。
+    if icon_only && !pack.icon.is_empty() {
+        return accept(network::icon(&pack, job)?, true).map(Some);
+    }
     // 已通过目录和文件核验的图标允许在详情服务暂时不可用时继续展示。
     let data = match metadata(&pack, job) {
         Ok(data) => data,
@@ -201,7 +220,7 @@ pub fn pack_cover<T>(
     };
     // 仅尝试首选展示图及其缩略图，不因某张图失效而连续请求整套图库。
     let mut failed = None;
-    if let Some(pic) = gallery(source, &data, true).first() {
+    if !icon_only && let Some(pic) = gallery(source, &data, true).first() {
         for url in [&pic.url, &pic.preview]
             .into_iter()
             .filter(|url| !url.is_empty())

@@ -463,6 +463,8 @@ impl Launcher {
             return;
         };
         let id = play.item.id.clone();
+        // 启动已确认，取消此前浏览实例留下的延迟写入，防止覆盖本次启动目标。
+        self.sidebar.pending_selection = None;
         let last = self.lib.set_last(&id);
         self.report(last);
         let root = self.lib.root.clone();
@@ -1788,7 +1790,20 @@ impl Launcher {
             }
         }
         self.manual.retain(|request| !request.closed());
-        if let Some(result) = Task::take(&mut self.catalog.request) {
+        // 先检查最终结果，再取快照。若网络已失败，本地结果此时一定已完成发送，仍能离线浏览。
+        let versions = Task::take(&mut self.catalog.request);
+        if let Some(snapshot) = &self.catalog.snapshot
+            && let Ok(items) = snapshot.try_recv()
+        {
+            self.catalog.snapshot = None;
+            // 两份清单在同一帧到达时只发布网络成功结果，避免重复构建列表或回退到旧版本。
+            if !matches!(versions, Some(Ok(_))) && self.catalog.items.is_empty() {
+                self.catalog.items = items;
+                self.catalog.cached = None;
+            }
+        }
+        if let Some(result) = versions {
+            self.catalog.snapshot = None;
             match result {
                 Ok(items) if items != self.catalog.items => {
                     // 数据变化时只更新列表，保持用户的滚动位置、关键词和已选版本。

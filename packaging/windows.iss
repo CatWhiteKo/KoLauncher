@@ -19,14 +19,19 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 DefaultDirName={localappdata}\Programs\KoLauncher
+; 目录页承担全部安装选项，更新安装也明确显示原目录，沿用原有任务和路径校验。
+DisableWelcomePage=yes
+DisableDirPage=no
 DisableProgramGroupPage=yes
+DisableReadyPage=yes
+DisableFinishedPage=no
 UninstallDisplayIcon={app}\KoLauncher.exe
 
 ; 输出与脚本同级，避免安装程序本身成为下一轮的安装内容。
 OutputDir=.
 OutputBaseFilename=KoLauncher-{#KoVersion}-Windows-x86_64-Setup
 SetupIconFile=ko.ico
-WizardStyle=modern
+WizardStyle=classic
 Compression=lzma2
 SolidCompression=yes
 
@@ -35,6 +40,9 @@ SolidCompression=yes
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
+; 仅图形安装时解压到安装器的私有临时目录，静默安装无需加载图形资源。
+Source: "starlight.png"; Flags: dontcopy
+Source: "ko.ico"; Flags: dontcopy
 ; 只安装快照的顶层文件。卸载按安装日志逐项移除程序文件，保留游戏数据、配置和 Java。
 Source: "KoLauncher\*"; DestDir: "{app}"; Flags: ignoreversion
 
@@ -45,3 +53,6 @@ Name: "{userdesktop}\KoLauncher"; Filename: "{app}\KoLauncher.exe"; WorkingDir: 
 [Run]
 ; 正常安装完成后可直接打开启动器，静默安装时不拉起图形窗口。
 Filename: "{app}\KoLauncher.exe"; Description: "{cm:LaunchProgram,KoLauncher}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+#include "wizard.iss"

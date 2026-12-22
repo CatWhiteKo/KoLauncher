@@ -3,7 +3,8 @@ use crate::locale::tr;
 use super::widgets;
 use crate::{
     design::{
-        AMBER, BG, ERROR, MINT, MUTED, TEXT, Tone, btn, centered, face, glyph, line, rect, search,
+        AMBER, BG, CORNER_RADIUS, ERROR, MINT, MUTED, TEXT, Tone, btn, centered, face, glyph, line,
+        rect, search,
     },
     game::Console,
     io,
@@ -343,7 +344,7 @@ impl Archive {
             );
         }
         let text_area = Rect::from_min_max(pos2(x, y + 45.), pos2(right, area.bottom() - 30.));
-        ui.painter().rect_filled(text_area, 8, BG);
+        ui.painter().rect_filled(text_area, CORNER_RADIUS, BG);
         let mut pane = widgets::pane(ui, text_area.shrink(10.), "archive-preview");
         // 仅切换日志文件时让预览正文入场，刷新同一文件、搜索和错误筛选都保持视图稳定。
         if let Some(file) = self.files.get(self.chosen) {

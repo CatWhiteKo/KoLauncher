@@ -18,11 +18,19 @@ use winit::{
     application::ApplicationHandler,
     event::WindowEvent,
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    monitor::MonitorHandle,
     window::{Window, WindowId},
 };
 
-// 用上一帧的开始时间作为基准，耗时计入帧间隔。没有动画或任务时不设定周期性唤醒。
-const FRAME_TIME: Duration = Duration::from_nanos(1_000_000_000 / 60);
+// Windows 在虚拟显示器等环境下可能报告 0 或 1 Hz，无法取得有效刷新率时沿用原有节奏。
+fn frame_interval(monitor: Option<&MonitorHandle>) -> Duration {
+    let rate = monitor
+        .and_then(MonitorHandle::refresh_rate_millihertz)
+        .filter(|&rate| rate > 1_000)
+        .unwrap_or(60_000);
+    // 输入单位为毫赫兹，直接转纳秒以保留非整数刷新率。
+    Duration::from_nanos(1_000_000_000_000 / u64::from(rate))
+}
 
 pub(crate) fn run(library: Library, icon: IconData, profile: Option<Instant>) -> Result<()> {
     let event_loop = EventLoop::<Event>::with_user_event().build()?;
@@ -149,6 +157,9 @@ struct View {
     tray: Option<tray::Tray>,
     fallback_minimized: bool,
     window: Window,
+    // 移动窗口只检查显示器标识，跨屏时才重新查询显示模式。
+    monitor: Option<MonitorHandle>,
+    interval: Duration,
     input: State,
     painter: painter::Painter,
 }
@@ -197,7 +208,10 @@ impl View {
             &window,
             true,
         );
+        let monitor = window.current_monitor();
         Ok(Self {
+            interval: frame_interval(monitor.as_ref()),
+            monitor,
             video: video::Host::default(),
             tray: None,
             fallback_minimized: false,
@@ -236,9 +250,16 @@ impl View {
             false,
         );
         let mut raw = self.input.take_egui_input(&self.window);
+        // egui 在静置后的首帧及延迟重绘估算中也使用当前帧间隔，动画仍按真实时间推进。
+        raw.predicted_dt = self.interval.as_secs_f32();
         // WebView2 获得焦点后，普通按键不会再进入 winit。只把退出弹层的 Esc 交还给 egui。
         self.video.forward_escape(&mut raw);
         let closing = raw.viewport().close_requested();
+        // 页面动效在持有完整前帧时交给原生画笔。关闭动态效果、授权页或大画布走普通路径。
+        let retain = app.allow_transition()
+            && painter::Painter::can_retain(&self.window)
+            && ctx.style().animation_time > 0.;
+        design::liquid::begin_frame(ctx, retain);
         let mut output = ctx.run(raw, |ctx| {
             // 布局调整可能让 egui 在同一帧内重新计算多次，只使用最后一次的播放区域。
             video::begin(ctx);
@@ -315,21 +336,23 @@ impl View {
             // 原生子窗口移动或消失时，之前被子窗口裁掉的像素必须补画。
             self.painter.invalidate();
         }
-        if visible {
-            let shapes = ctx.tessellate(output.shapes, output.pixels_per_point);
-            self.painter.paint(
-                &self.window,
-                &shapes,
-                output.textures_delta,
-                output.pixels_per_point,
-            )?;
+        let shapes = if visible {
+            ctx.tessellate(output.shapes, output.pixels_per_point)
         } else {
-            self.painter.paint(
-                &self.window,
-                &[],
-                output.textures_delta,
-                output.pixels_per_point,
-            )?;
+            Vec::new()
+        };
+        // 切页时仅重绘目标页的脏区，随后在画笔里合成每个显示帧。结束后自动恢复按需刷新。
+        let retain = retain && app.allow_transition() && ctx.style().animation_time > 0.;
+        if self.painter.paint(
+            &self.window,
+            &shapes,
+            output.textures_delta,
+            output.pixels_per_point,
+            delay <= self.interval,
+            retain,
+            design::liquid::take_transition(ctx),
+        )? {
+            delay = Duration::ZERO;
         }
         Ok(Some(delay))
     }
@@ -347,7 +370,15 @@ impl Desktop {
         };
         let start = Instant::now();
         self.wake = None;
-        self.earliest = start + FRAME_TIME;
+        // 消息泵轻微晚醒时仍按原定时刻排下一帧，防止每帧累积延迟。
+        // 窗口系统强制重绘、明显掉帧或空闲恢复时重新起算，避免连续追赶过期帧。
+        let late = start.saturating_duration_since(self.earliest);
+        let base = if start >= self.earliest && late < view.interval / 4 {
+            self.earliest
+        } else {
+            start
+        };
+        self.earliest = base + view.interval;
         match view.frame(&self.ctx, &mut self.app) {
             Ok(Some(delay)) => {
                 // 等待主界面动画完全停止，并检查当前没有鼠标按下或键盘操作。
@@ -413,6 +444,18 @@ impl ApplicationHandler<Event> for Desktop {
             _ => {
                 if matches!(event, WindowEvent::Moved(_)) {
                     view.video.parent_moved();
+                }
+                // 跨屏移动、调整大小或切回窗口时响应显示模式变化，鼠标移动及动画帧不查询系统配置。
+                let refresh = matches!(
+                    event,
+                    WindowEvent::Focused(true) | WindowEvent::ScaleFactorChanged { .. }
+                );
+                if refresh || matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_)) {
+                    let monitor = view.window.current_monitor();
+                    if refresh || monitor != view.monitor {
+                        view.interval = frame_interval(monitor.as_ref());
+                        view.monitor = monitor;
+                    }
                 }
                 let response = view.input.on_window_event(&view.window, &event);
                 if matches!(

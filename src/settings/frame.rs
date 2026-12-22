@@ -57,14 +57,12 @@ impl Settings {
         let desired = vec2(552.0, height);
         let size = desired.min((bounds.size() - Vec2::splat(2.0)).max(Vec2::splat(1.0)));
         let offset = Vec2::splat((index % 5) as f32 * 20.0);
-        // 背景采用单层实色。标题栏只填充上侧圆角，保留一圈完整描边。
-        let radius = CornerRadius::same(12);
+        // 补选窗口直接沿用全局窗口圆角，保留一圈完整描边。
         let frame = Frame::window(&ctx.style())
             .fill(SURFACE)
             .inner_margin(0)
             .outer_margin(0)
-            .stroke(Stroke::new(1.0_f32, OUTLINE))
-            .corner_radius(radius);
+            .stroke(Stroke::new(1.0_f32, OUTLINE));
         Window::new(tr("Java 运行环境"))
             .id(dialog.id())
             .default_pos(bounds.center() - size / 2.0 + offset)
@@ -94,7 +92,8 @@ impl Settings {
         let request = dialog.request.is_some();
         if !request {
             super::navigation::sidebar(ui, &mut body, dialog);
-            let h = if body.height() < 500. { 52. } else { 62. };
+            // 矮窗先收紧标题区，保留游戏偏好的完整末行和工具栏按钮的交互高度。
+            let h = (body.height() * 0.10).clamp(48., 64.);
             let top = rect(body.left(), body.top(), body.width(), h);
             body.min.y = top.bottom();
             header(ui, top, &app.lib, dialog);
@@ -239,16 +238,23 @@ impl Settings {
 
 /// 标题和正文始终沿同一条基线起排，最窄窗口让出更多空间给输入框。
 fn padding(area: Rect) -> f32 {
-    if area.width() < 610. { 14. } else { 22. }
+    // 按右侧区域连续变化，避免在最小窗口附近突然改变标题和正文的左边距。
+    (area.width() * 0.028).clamp(14., 32.)
 }
 
 /// 返回由主标题栏统一处理，栏目右侧只保留目录和当前操作。
 fn header(ui: &Ui, area: Rect, lib: &Library, dialog: &mut Dialog) {
     let mid = area.center().y;
-    ui.painter()
-        .hline(area.x_range(), area.bottom(), Stroke::new(1_f32, DIVIDER));
+    // 自带二级导航的页面只保留下方一条分隔线，标题与标签自然组成同一导航区。
+    if !matches!(dialog.page, Page::Game | Page::Launcher | Page::Studio) {
+        ui.painter()
+            .hline(area.x_range(), area.bottom(), Stroke::new(1_f32, DIVIDER));
+    }
     let folder = centered(pos2(area.right() - 28., mid), 32.);
-    if let Err(error) = directory_action(ui, folder, lib, dialog) {
+    // 模组工具栏已提供对应 mods 目录，避免在相邻两行展示外观相同、目标不同的文件夹。
+    if dialog.page != Page::Mods
+        && let Err(error) = directory_action(ui, folder, lib, dialog)
+    {
         dialog.error = format!("{error:#}");
         ui.ctx().request_repaint();
     }
@@ -256,16 +262,8 @@ fn header(ui: &Ui, area: Rect, lib: &Library, dialog: &mut Dialog) {
     // 来源按钮会跟随窗口收缩，预留区与按钮使用同一计算，禁止长实例名覆盖操作区。
     let right = match dialog.page {
         Page::Resources | Page::Shaders => area.right() - 70. - super::instance::media_width(area),
-        // 模组下载时，标题旁为加载器与来源栏留出独立空间。
-        Page::Mods
-            if dialog
-                .tools
-                .as_ref()
-                .is_some_and(|tools| tools.mod_catalog.is_some()) =>
-        {
-            area.left() + 88.
-        }
-        Page::Mods => area.right() - 218.,
+        // 模组正文的来源栏独立测量，短标题两侧仍保留完整内边距。
+        Page::Mods => area.left() + 100.,
         _ => folder.left() - 12.,
     };
     let x = area.left() + padding(area);
@@ -496,31 +494,33 @@ fn launcher_page(
                         TEXT,
                         Align::Min,
                     );
+                    // 保持两种语言的命中区固定，选中底色按旧值只绘制一次，再沿同一轨道移动。
+                    let cell = |index: usize| {
+                        rect(
+                            row.right() - 194. + index as f32 * 94.,
+                            row.center().y - 17.,
+                            90.,
+                            34.,
+                        )
+                    };
+                    let selected = usize::from(language == Language::En);
+                    liquid::selection(
+                        ui,
+                        ui.id().with("interface-language"),
+                        cell(selected),
+                        design::ACCENT_FILL,
+                    );
                     for (i, (value, label)) in
                         [(Language::ZhCn, "简体中文"), (Language::En, "English")]
                             .into_iter()
                             .enumerate()
                     {
-                        let cell = rect(
-                            row.right() - 194. + i as f32 * 94.,
-                            row.center().y - 17.,
-                            90.,
-                            34.,
-                        );
-                        if btn(
-                            ui,
-                            cell,
-                            "",
-                            label,
-                            "",
-                            if language == value {
-                                Tone::Active
-                            } else {
-                                Tone::Tab
-                            },
-                        )
-                        .clicked()
-                        {
+                        let tone = if i == selected {
+                            Tone::Selected
+                        } else {
+                            Tone::Tab
+                        };
+                        if btn(ui, cell(i), "", label, "", tone).clicked() {
                             language = value;
                         }
                     }

@@ -2,7 +2,7 @@
 use super::*;
 use crate::locale::tr;
 
-// 各个来源沿用相同的中性色图标，薄荷色只用于当前来源。
+// 各个来源沿用相同的中性色图标，强调色只用于当前来源。
 const SOURCES: [(Page, &str, &str); 4] = [
     (Page::Vanilla, "游戏下载", "cube"),
     (Page::Packs(Source::CurseForge), "CurseForge", "package"),
@@ -73,7 +73,14 @@ impl Launcher {
             None if center => tr("账号中心"),
             None => "KoLauncher",
         };
-        let span = line(ui, rect(x + 56., y, 200., 52.), title, 18., true, TEXT, Align::Min);
+        // 先为右侧头像、设置和窗口控制留出固定空间。窄窗只隐藏品牌文字，保留标志和下载入口。
+        let main = self.login.is_none() && !center && settings.is_none();
+        let small = main && body.width() < 712.;
+        let span = if small {
+            0.
+        } else {
+            line(ui, rect(x + 56., y, 200., 52.), title, 18., true, TEXT, Align::Min)
+        };
         // 名称跟随绑定目录，右键编辑其他实例时不读取实例库的当前选择。
         if let Some(item) = settings.and_then(|id| self.lib.instance(id)) {
             let name = item.label();
@@ -81,7 +88,7 @@ impl Launcher {
             ui.painter().vline(divider, y + 17. ..=y + 35., Stroke::new(1_f32, OUTLINE));
             let left = divider + 16.;
             let label = rect(left, y, right - 126. - left, 52.);
-            if line(ui, label, name, 15., true, MINT, Align::Min) >= label.width() - 3. {
+            if middle_line(ui, label, name, 15., true, MINT) {
                 ui.interact(label, ui.id().with("instance-name"), Sense::hover())
                     .on_hover_text(name);
             }
@@ -120,10 +127,22 @@ impl Launcher {
             return;
         }
         // 下载中心始终可达，缩短标题预留区，运行入口在窄窗口仅保留图标。
+        // 两侧采用同样的安全距离。按实际可用宽度切换文字，不用裁剪后的按钮充当导航。
+        let download_x = x + if small { 56. } else { 162. };
+        let running_x = download_x + 38.;
+        let end = right - 167. - 6.;
+        let safe_left = running_x + 42.;
+        let safe_right = end - 40. - 12.;
+        let labels = safe_right - safe_left >= 218.;
+        let step = if labels { 108. } else { 56. };
+        // 可用空间足够时保留两项文字。若右边头像逼近，整组平移到最近的安全位置。
+        let half = step + 1.;
+        let center_x = bar.center().x.min(safe_right - half).max(safe_left + half);
+        let navigation = Rect::from_center_size(pos2(center_x, bar.center().y), vec2(half * 2., 40.));
         let active = self.downloads.pending() || self.transfer.is_some();
         if btn(
             ui,
-            rect(x + 162., y + 9., 34., 34.),
+            rect(download_x, y + 9., 34., 34.),
             "download",
             "",
             if crate::locale::english() {
@@ -142,11 +161,11 @@ impl Launcher {
         if self.runs.is_empty() {
             self.running_open = false;
         } else {
-            let space = body.center().x - 116. - (x + 200.);
+            let space = navigation.left() - running_x - 8.;
             let count = self.runs.len().to_string();
             if btn(
                 ui,
-                rect(x + 200., y + 9., space.clamp(34., 76.), 34.),
+                rect(running_x, y + 9., space.clamp(34., 76.), 34.),
                 "screen",
                 if space >= 64. { &count } else { "" },
                 tr("运行中的实例"),
@@ -184,32 +203,18 @@ impl Launcher {
             {
                 self.open_settings("", None);
             }
-            // 根据昵称实际宽度收紧账号区，窄屏可只展示头像。
-            let available = (gear.left() - body.center().x - 130.).min(200.);
-            let width = if available >= 75. {
-                available.min(
-                    56. + ui
-                        .painter()
-                        .layout_no_wrap(account.name.clone(), face(14., false), TEXT)
-                        .size()
-                        .x,
-                )
-            } else {
-                38.
-            };
-            self.account_entry(
-                ui,
-                rect(gear.left() - width - 6., y + 8., width, 36.),
-                &account,
-            );
+            // 账号入口与主导航等高，给设置按钮和导航右边缘各留一段独立间距。
+            let available = (end - navigation.right() - 12.).min(200.);
+            self.account_entry(ui, pos2(end, bar.center().y), available, &account);
             // 主导航仅含实例和添加两条路径，返回实例库不会重新扫描磁盘。
             let library = matches!(self.page, Page::Library | Page::Mods(_));
-            let start = body.center().x - 106.;
+            let start = navigation.left() + 3.;
+            // 顶部只保留一个选中底板，去掉双层边框；导航移动不改变两侧命中位置。
             liquid::selection(
                 ui,
                 ui.id().with("main-navigation"),
-                rect(start + if library { 13. } else { 121. }, y + 49., 78., 3.),
-                MINT,
+                rect(start + if library { 0. } else { step }, y + 8., step - 4., 36.),
+                SELECTED,
             );
             for (index, (page, key, title)) in [
                 (Page::Library, "grid", tr("实例库")),
@@ -218,13 +223,13 @@ impl Launcher {
             .into_iter()
             .enumerate()
             {
-                let target = rect(start + index as f32 * 108., y + 5., 104., 42.);
+                let target = rect(start + index as f32 * step, y + 8., step - 4., 36.);
                 if btn(
                     ui,
                     target,
                     key,
-                    title,
-                    "",
+                    if labels { title } else { "" },
+                    if labels { "" } else { title },
                     if (index == 0) == library {
                         Tone::NavOn
                     } else {
@@ -304,7 +309,11 @@ impl Launcher {
                 });
                 let hover = response.hovered() || response.has_focus();
                 liquid::hover(ui, response.id, area.shrink2(vec2(2., 6.)), hover, HOVER);
-                // 导航只移动下划线，切换平台时图文与点击区域始终对齐。
+                // 标记滑动时联动图标明暗与按压深度，字符基线始终对齐。
+                let amount = liquid::ease(ui.ctx(), response.id.with("source"), selected);
+                let heat = liquid::ease(ui.ctx(), response.id.with("heat"), hover);
+                let press = liquid::feedback(ui, &response);
+                let color = liquid::mix(liquid::mix(MUTED, TEXT, heat), MINT, amount);
                 let span = if compact { 18. } else { label + 26. };
                 let left = area.center().x - span * 0.5;
                 if selected {
@@ -318,14 +327,8 @@ impl Launcher {
                 glyph(
                     ui,
                     icon,
-                    centered(pos2(left + 9., area.center().y), 18.),
-                    if selected {
-                        MINT
-                    } else if hover {
-                        TEXT
-                    } else {
-                        MUTED
-                    },
+                    centered(pos2(left + 9., area.center().y), 18. + heat - press * 2.),
+                    color,
                 );
                 if !compact {
                     line(
@@ -334,13 +337,7 @@ impl Launcher {
                         title,
                         15.,
                         true,
-                        if selected {
-                            MINT
-                        } else if hover {
-                            TEXT
-                        } else {
-                            MUTED
-                        },
+                        color,
                         Align::Min,
                     );
                 }
@@ -353,34 +350,59 @@ impl Launcher {
         ui.set_clip_rect(original_clip);
     }
 
-    fn account_entry(&mut self, ui: &mut Ui, area: Rect, account: &Account) {
+    fn account_entry(&mut self, ui: &mut Ui, end: Pos2, available: f32, account: &Account) {
+        // 按实际绘制的粗体测量昵称。头像占 40 像素的方形区域，昵称右侧固定保留 12 像素。
+        const HEAD: f32 = 40.;
+        const PADDING: f32 = 12.;
+        let name_width = ui.painter()
+            .layout_no_wrap(account.name.clone(), face(14., true), TEXT)
+            .size()
+            .x
+            .ceil();
+        let room = available - HEAD - PADDING;
+        let show_name = room >= name_width.min(48.);
+        let width = if show_name {
+            HEAD + name_width.min(room) + PADDING
+        } else {
+            HEAD
+        };
+        let area = rect(end.x - width, end.y - HEAD * 0.5, width, HEAD);
+        // 整块背景共用同一个命中区域，截断或隐藏昵称时悬停仍然能查看全名。
         let response = hit(
             ui,
             area,
             "account",
             &format!("{} · {}", account.name, tr("账号中心与角色衣柜")),
         );
-        liquid::hover(
-            ui,
-            response.id,
-            area,
-            response.hovered(),
-            Color32::from_white_alpha(22),
+        // 常态也显示底色。悬停与键盘焦点渐变到主题强调色，按下只收缩外观，保持命中范围稳定。
+        let heat = liquid::ease(
+            ui.ctx(),
+            response.id.with("heat"),
+            response.hovered() || response.has_focus(),
         );
+        let down = liquid::feedback(ui, &response);
+        let edge = if response.has_focus() {
+            MINT
+        } else {
+            liquid::mix(DIVIDER, OUTLINE, heat)
+        };
+        ui.painter().rect(
+            area.shrink2(vec2(1.5, 1.) * down),
+            CORNER_RADIUS,
+            liquid::mix(PANEL, SELECTED, heat),
+            Stroke::new(1_f32, edge),
+            StrokeKind::Inside,
+        );
+        // 窄窗只保留居中的头像，展开后头像与昵称之间保持 8 像素间距。
         self.wardrobe.portrait(
             ui,
-            centered(area.left_center() + vec2(19., 0.), 24.),
+            centered(area.left_center() + vec2(HEAD * 0.5, 0.), 24. - 3. * down),
             &account.uuid,
         );
-        if area.width() > 60. {
+        if show_name {
             line(
                 ui,
-                rect(
-                    area.left() + 44.,
-                    area.top(),
-                    area.width() - 49.,
-                    area.height(),
-                ),
+                rect(area.left() + HEAD, area.top(), width - HEAD - PADDING, HEAD),
                 &account.name,
                 14.,
                 true,
@@ -549,7 +571,7 @@ impl Launcher {
                 6.,
             );
             ui.painter()
-                .rect_filled(bar, 3, Color32::from_white_alpha(55));
+                .rect_filled(bar, CORNER_RADIUS, OUTLINE);
             liquid::progress(ui, ui.id().with("transfer-progress"), bar, value, AMBER);
             if value.is_some() {
                 line(

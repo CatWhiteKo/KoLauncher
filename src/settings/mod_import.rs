@@ -11,7 +11,7 @@ use std::{collections::HashSet, fs, path::Path};
 use tempfile::TempDir;
 
 #[derive(Default)]
-pub(super) struct Import {
+pub(crate) struct Import {
     task: Option<Task<Option<Batch>>>,
 }
 
@@ -160,12 +160,12 @@ impl Batch {
 
 impl Import {
     /// 本地选择和发布在同一栏目完成，等待期间不能用在线目录替换导入控件。
-    pub(super) fn pending(&self) -> bool {
+    pub(crate) fn pending(&self) -> bool {
         self.task.is_some()
     }
 
     /// 只在提交成功时请求外层列表刷新。窗口关闭时丢弃后台任务和未发布的临时副本。
-    pub(super) fn show(
+    pub(crate) fn show(
         &mut self,
         ui: &Ui,
         area: Rect,

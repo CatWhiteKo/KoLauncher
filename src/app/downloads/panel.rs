@@ -24,7 +24,8 @@ fn row(ui: &mut Ui, title: &str, detail: &str, color: Color32, buttons: usize) -
     let (_, area) = ui.allocate_space(vec2(ui.available_width(), 54.));
     let width = (area.width() - 34. * buttons as f32 - 12.).max(1.);
     let top = rect(area.left() + 4., area.top() + 3., width, 23.);
-    line(ui, top, title, 15., true, TEXT, Align::Min);
+    // 文件和整合包的版本号常在末尾，保留首尾以区分同名任务。
+    middle_line(ui, top, title, 15., true, TEXT);
     line(
         ui,
         top.translate(vec2(0., 22.)),
@@ -45,29 +46,32 @@ fn row(ui: &mut Ui, title: &str, detail: &str, color: Color32, buttons: usize) -
 fn live(ui: &mut Ui, job: &Job, title: &str, controls: bool) {
     let p = job.snapshot();
     let (downloaded, speed) = job.traffic();
-    let phase = if job.paused() {
-        t("已暂停", "Paused")
+    // 阶段、速度和预计时间各有独立空间。暂停后不再用旧流量显示仍在下载的假象。
+    let paused = job.paused();
+    let phase = if paused { t("已暂停", "Paused") } else { &p.phase };
+    let volume = size(downloaded);
+    let mut traffic = if paused {
+        volume
     } else {
-        &p.phase
+        format!("{volume}   ·   {}/s", size(speed))
     };
-    let mut detail = format!(
-        "{phase}   ·   {} /s   ·   {}",
-        size(speed),
-        size(downloaded)
-    );
     if let Some((done, total)) = p.bytes
         && total > done
         && speed > 0
-        && !job.paused()
+        && !paused
     {
         let eta = (total - done).div_ceil(speed);
-        detail.push_str(&format!(
+        traffic.push_str(&format!(
             "   ·   {} {}:{:02}",
             t("剩余", "ETA"),
             eta / 60,
             eta % 60
         ));
     }
+    // 连接数、写入量等诊断信息保留在悬停详情，长文件名不会挤走关键指标。
+    let mut detail = format!("{title}
+{phase}
+{traffic}");
     if let Some(files) = job.install_details() {
         if let Some(slots) = job.game_slots() {
             detail.push_str(&format!("   ·   {} {slots}", t("并发上限", "Concurrency")));
@@ -97,18 +101,37 @@ fn live(ui: &mut Ui, job: &Job, title: &str, controls: bool) {
             size(files.written)
         ));
     }
-    let area = row(ui, title, &detail, MINT, 2);
-    if p.total > 0 {
-        let ratio = (p.done as f32 / p.total as f32).clamp(0., 1.);
-        let rail = rect(area.left(), area.bottom() - 3., area.width(), 3.);
-        ui.painter().rect_filled(rail, 2, DIVIDER);
-        ui.painter().rect_filled(
-            rect(rail.left(), rail.top(), ratio * rail.width(), 3.),
-            2,
-            MINT,
-        );
+    // 分离控制区和传输区。一个任务使用一条轨道，未知总量仅显示等待动画。
+    let actionable = controls && job.can_cancel();
+    let (_, area) = ui.allocate_space(vec2(ui.available_width(), 78.));
+    let content = area.with_max_x(area.right() - if actionable { 84. } else { 4. })
+        .with_min_x(area.left() + 4.);
+    let rail = rect(content.left(), content.top() + 36., content.width(), 6.);
+    let color = if paused { AMBER } else { MINT };
+    let ratio = (p.total > 0).then(|| (p.done as f32 / p.total as f32).clamp(0., 1.));
+    let title_box = rect(content.left(), area.top() + 2.,
+        content.width() - if ratio.is_some() { 58. } else { 0. }, 28.);
+    middle_line(ui, title_box, title, 16., true, TEXT);
+    if let Some(value) = ratio {
+        // 直到当前阶段的计数达到总量才显示 100%，不用四舍五入提前宣告完成。
+        let percent = if p.done >= p.total { 100 } else { ((value * 100.) as u32).min(99) };
+        line(ui, rect(content.right() - 52., title_box.top(), 52., 28.),
+            &format!("{percent}%"), 15., true, color, Align::Max);
     }
-    if controls && job.can_cancel() {
+    ui.painter().rect_filled(rail, CORNER_RADIUS, DIVIDER);
+    if !paused || ratio.is_some() {
+        liquid::progress(ui, ui.id().with(("transfer", title)), rail, ratio, color);
+    }
+    // 在窄窗口为速度和剩余时间保留右端，阶段名优先从中间折叠。
+    let stats = ui.painter().layout_no_wrap(traffic.clone(), face(13., false), MUTED)
+        .size().x.ceil().min((content.width() - 74.).max(1.));
+    let metrics = rect(content.right() - stats, rail.bottom() + 5., stats, 23.);
+    line(ui, metrics, &traffic, 13., false, MUTED, Align::Max);
+    middle_line(ui, rect(content.left(), metrics.top(), metrics.left() - content.left() - 12., 23.),
+        phase, 13., false, color);
+    ui.interact(content, ui.id().with(("transfer-detail", title)), Sense::hover())
+        .on_hover_text(detail);
+    if actionable {
         let (key, tip) = if job.paused() {
             ("play", t("继续", "Resume"))
         } else {
@@ -135,27 +158,53 @@ impl Launcher {
         let mut close = false;
         let mut rate = self.downloads.rate;
         let modal = dialogs::modal("downloads-center").show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width() - 90.).clamp(300., 630.));
-            dialogs::heading(ui, "download", t("下载任务中心", "Downloads"), MINT);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(t("下载限速", "Speed limit"));
-                ui.add(
-                    DragValue::new(&mut rate)
-                        .speed(64.)
-                        .range(0..=1048576)
-                        .custom_formatter(|n, _| {
-                            if n == 0. {
-                                t("不限速", "Unlimited").into()
-                            } else {
-                                format!("{n:.0} KiB/s")
-                            }
-                        }),
-                );
-            });
+            // 标题栏固定限速与关闭入口。列表按实际任务数扩展，空队列只占一小段居中空间。
+            let idle = self.transfer.is_none() && !self.downloads.pending()
+                && self.downloads.resolver().is_none();
+            let empty = idle && self.downloads.log.history.is_empty();
+            let max_width = if empty { 460. } else { 660. };
+            ui.set_width((ctx.content_rect().width() - 90.).clamp(300., max_width));
+            let (_, header) = ui.allocate_space(vec2(ui.available_width(), 36.));
+            let dismiss = centered(header.right_center() - vec2(17., 0.), 34.);
+            close = btn(ui, dismiss, "close", "", t("关闭", "Close"), Tone::Tab).clicked();
+            let field = rect(dismiss.left() - 154., header.top() + 2., 142., 32.);
+            let caption = t("下载限速", "Speed limit");
+            let label_width = if header.width() >= 418. { 86. } else { 0. };
+            let title = header.with_max_x(field.left() - label_width - 6.);
+            line(ui, title, t("下载任务中心", "Downloads"), 21., true, TEXT, Align::Min);
+            if label_width > 0. {
+                line(ui, rect(field.left() - label_width, header.top(), label_width - 8., 36.),
+                    caption, 13., false, MUTED, Align::Max);
+            }
+            // 数值控件沿用原有拖动及键入操作，点击输入时不需要手动删掉 KiB/s 后缀。
+            let mut speed = ui.new_child(UiBuilder::new().max_rect(field).id_salt("rate-limit"));
+            speed.spacing_mut().interact_size = field.size();
+            speed.put(field, DragValue::new(&mut rate)
+                .speed(64.)
+                .range(0..=1048576)
+                .custom_formatter(|n, _| {
+                    if n == 0. { t("不限速", "Unlimited").into() } else { format!("{n:.0} KiB/s") }
+                })
+                .custom_parser(|text| {
+                    let number = text.trim().trim_end_matches("KiB/s").trim();
+                    if number == t("不限速", "Unlimited") { Some(0.) } else { number.parse().ok() }
+                }))
+                .on_hover_text(caption);
             ui.separator();
+            if empty {
+                // 只在确实没有队列、错误和历史时显示空态，保留限速编辑和 Esc 关闭。
+                let (_, body) = ui.allocate_space(vec2(ui.available_width(), 132.));
+                let icon = centered(body.center() - vec2(0., 18.), 52.);
+                ui.painter().rect_filled(icon, CORNER_RADIUS, SELECTED);
+                glyph(ui, "download", icon.shrink(12.), MINT);
+                line(ui, body.with_min_y(icon.bottom() + 4.).with_max_y(icon.bottom() + 36.),
+                    t("暂无下载任务", "No downloads yet"), 15., false, MUTED, Align::Center);
+                return;
+            }
+            // 限制最长队列高度，短队列不占用多余空间；追加历史时不移动顶部控件。
             ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .max_height((ctx.content_rect().height() - 244.).clamp(90., 480.))
+                .auto_shrink([false, true])
+                .max_height((ctx.content_rect().height() - 166.).clamp(90., 510.))
                 .show(ui, |ui| {
                     ui.set_width((ui.available_width() - 10.).max(1.));
                     if let Some(err) = &self.downloads.fault {
@@ -175,8 +224,6 @@ impl Launcher {
                             &self.downloads.log.active.as_ref().unwrap().title,
                             true,
                         );
-                    } else if !self.downloads.pending() {
-                        ui.colored_label(MUTED, t("没有等待中的任务", "Queue is empty"));
                     }
                     // 每个后台任务独立显示速度、进度和暂停/取消操作，不复用前台控件编号。
                     for (index, task) in self.downloads.running().enumerate() {
@@ -223,7 +270,9 @@ impl Launcher {
                         });
                     }
                     if !self.downloads.log.history.is_empty() {
-                        ui.separator();
+                        if !idle {
+                            ui.separator();
+                        }
                         ui.strong(t("下载历史", "History"));
                     }
                     for (i, item) in self.downloads.log.history.iter().enumerate() {
@@ -275,9 +324,6 @@ impl Launcher {
                         });
                     }
                 });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                close = button(ui, "", t("关闭", "Close"), false).clicked();
-            });
         });
         if close || modal.should_close() {
             self.downloads.open = false;

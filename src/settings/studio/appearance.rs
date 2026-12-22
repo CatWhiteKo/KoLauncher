@@ -32,6 +32,32 @@ fn decode(path: PathBuf) -> Result<Option<(PathBuf, ColorImage)>> {
         ),
     )))
 }
+
+/// 主题、背景和滑块共用固定的左侧标题列，英文界面按最长标题留出空间。
+fn caption_width() -> f32 {
+    if english() { 178. } else { 112. }
+}
+
+fn caption(ui: &mut Ui, icon: &str, title: &str) {
+    let width = caption_width();
+    let (slot, _) = ui.allocate_exact_size(vec2(width, 34.), Sense::hover());
+    glyph(
+        ui,
+        icon,
+        centered(slot.left_center() + vec2(21., 0.), 20.),
+        MINT,
+    );
+    line(
+        ui,
+        slot.with_min_x(slot.left() + 46.),
+        title,
+        15.,
+        true,
+        TEXT,
+        Align::Min,
+    );
+}
+
 impl Panel {
     pub(super) fn new(ctx: &Context, lib: &Library) -> Self {
         let look = &lib.activity().look;
@@ -69,29 +95,47 @@ impl Panel {
     pub(super) fn look(&mut self, ui: &mut Ui, lib: &mut Library) -> Result<()> {
         let mut look = lib.activity().look.clone();
         // 预览直接调用首页同一构图函数，标题侧和顶部的明暗与实际应用一致。
-        let preview = widgets::slot(ui, 132.);
-        scene(ui, "valley", preview);
+        // 小窗口适当降低预览占比，让主题、背景和界面缩放都能尽量留在首屏。
+        let preview_height = (ui.clip_rect().height() * 0.24).clamp(86., 146.);
+        let preview = widgets::slot(ui, preview_height);
+        // 预览与添加实例共用同一张圆角横幅，图片和压暗遮罩始终沿同一边界裁切。
+        scene_banner(ui, "starlight", preview);
         line(
             ui,
             preview.shrink(20.),
             "KoLauncher",
             28.,
             true,
-            TEXT,
+            Color32::WHITE,
             Align::Min,
         );
-        ui.horizontal_wrapped(|ui| {
-            ui.label(t("主题", "Theme"));
-            for (i, name) in [
-                t("薄荷", "Mint"),
-                t("冰川", "Glacier"),
-                t("暮樱", "Blossom"),
-                t("深林", "Forest"),
-            ]
+        let names = [
+            t("星夜", "Starlight"),
+            t("冰川", "Glacier"),
+            t("暮樱", "Blossom"),
+            t("紫罗兰", "Violet"),
+            t("初雪", "Snow"),
+        ];
+        // 先按本机字体计算一整行色样、间距与还原入口的宽度，避免还原按钮单独掉到下一行。
+        let spacing = 4.;
+        let options = names
             .iter()
-            .enumerate()
-            {
-                ui.selectable_value(&mut look.palette, i as u8, *name);
+            .map(|name| widgets::choice_size(ui, name, true).0)
+            .sum::<f32>();
+        let title = t("主题", "Theme");
+        let stacked = ui.available_width() < caption_width() + options + 34. + 6. * spacing + 8.;
+        if stacked {
+            ui.horizontal(|ui| caption(ui, "brush", title));
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = spacing;
+            if !stacked {
+                caption(ui, "brush", title);
+            }
+            for (i, name) in names.iter().enumerate() {
+                // 色样和实际主题从同一份色板取值，选中后立刻预览。
+                let color = crate::design::theme::swatch(i as u8);
+                widgets::choice(ui, &mut look.palette, i as u8, name, Some(color));
             }
             if icon(ui, "reset", t("还原默认外观", "Reset appearance")).clicked() {
                 look = Default::default();
@@ -102,7 +146,7 @@ impl Panel {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label(t("背景", "Background"));
+            caption(ui, "mountain", t("背景", "Background"));
             for (n, label) in [
                 t("随页面", "Automatic"),
                 t("山谷", "Valley"),
@@ -111,10 +155,7 @@ impl Panel {
             .iter()
             .enumerate()
             {
-                if ui
-                    .selectable_value(&mut look.backdrop, n as u8, *label)
-                    .clicked()
-                {
+                if widgets::choice(ui, &mut look.backdrop, n as u8, label, None).clicked() {
                     self.load = None;
                     look.image = None;
                     self.image = None;
@@ -145,16 +186,49 @@ impl Panel {
         if let Some(task) = &self.load {
             working(ui, task);
         }
+        // 仅改动当前滑轨的视觉样式，保留原生拖动、键盘微调与点击数字编辑。
+        let rail = |ui: &mut Ui| {
+            let visuals = ui.visuals_mut();
+            visuals.widgets.inactive.bg_fill = OUTLINE;
+            visuals.widgets.inactive.fg_stroke = Stroke::new(2_f32, TEXT);
+            visuals.selection.bg_fill = MINT;
+            visuals.slider_trailing_fill = true;
+            visuals.handle_shape = egui::style::HandleShape::Circle;
+        };
+        // 让每个标题和滑块作为整体换行，避免在窄窗口里出现孤立的标题。
+        let half = (ui.available_width() - 24.) * 0.5;
+        let split = half >= if english() { 360. } else { 294. };
+        let area = widgets::slot(ui, if split { 34. } else { 76. });
+        let (left, right) = if split {
+            (
+                area.with_max_x(area.center().x - 8.),
+                area.with_min_x(area.center().x + 8.),
+            )
+        } else {
+            (
+                area.with_max_y(area.top() + 34.),
+                area.with_min_y(area.bottom() - 34.),
+            )
+        };
         // 缩放只在松开时改变实际布局，防止鼠标跟随滑块产生反复跳变。
-        ui.horizontal_wrapped(|ui| {
-            ui.label(t("界面缩放", "Scale"));
+        let mut scale = widgets::pane(ui, left, "interface-scale");
+        scale.horizontal_centered(|ui| {
+            caption(ui, "screen", t("界面缩放", "Scale"));
+            // 数字输入与百分号预留固定空间，两种语言的滑轨使用相同的剩余宽度。
+            ui.spacing_mut().slider_width = (ui.available_width() - 78.).clamp(64., 280.);
+            rail(ui);
             let mut percent = self.zoom.unwrap_or(look.zoom) + 100;
             let slider = ui.add(Slider::new(&mut percent, 80..=125).step_by(5.).suffix("%"));
             self.zoom = slider.dragged().then_some(percent - 100);
             if self.zoom.is_none() {
                 look.zoom = percent - 100;
             }
-            ui.label(t("背景压暗", "Dim background"));
+        });
+        let mut dim = widgets::pane(ui, right, "background-dim");
+        dim.horizontal_centered(|ui| {
+            caption(ui, "prism", t("背景压暗", "Dim background"));
+            ui.spacing_mut().slider_width = (ui.available_width() - 78.).clamp(64., 280.);
+            rail(ui);
             let mut value = self.dim.unwrap_or(look.dim);
             let slider = ui.add(Slider::new(&mut value, 0..=80).suffix("%"));
             self.dim = slider.dragged().then_some(value);
@@ -169,8 +243,8 @@ impl Panel {
             "pause",
             t("减少动态效果", "Reduce motion"),
             t(
-                "关闭切页、侧栏、弹窗和控件动画",
-                "Disable page, sidebar, popup and control animations",
+                "关闭界面过渡动画，保留进度条动画",
+                "Disable interface transitions and keep progress bars animated",
             ),
             Some(look.still),
             true,
@@ -296,18 +370,18 @@ impl Panel {
             } else {
                 liquid::mix(
                     SELECTED,
-                    Color32::from_rgb(41, 112, 91),
+                    liquid::mix(ACCENT_FILL, MINT, 0.27),
                     data.seconds as f32 / longest as f32,
                 )
             };
-            ui.painter().rect_filled(slot, 5, fill);
+            ui.painter().rect_filled(slot, CORNER_RADIUS, fill);
             if data.crashes > 0 {
                 ui.painter()
                     .circle_filled(slot.right_top() + vec2(-6., 6.), 2.5, ERROR);
             }
             if *month == today.first_of_month() && day == today.day() as usize {
                 ui.painter()
-                    .rect_stroke(slot, 5, Stroke::new(1.0_f32, MINT), StrokeKind::Inside);
+                    .rect_stroke(slot, CORNER_RADIUS, Stroke::new(1.0_f32, MINT), StrokeKind::Inside);
             }
             line(
                 ui,

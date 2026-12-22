@@ -42,12 +42,11 @@ impl Selection {
         pick.widget_info(|| {
             WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), checked, &entry.name)
         });
-        if checked || pick.hovered() {
-            ui.painter()
-                .rect_filled(area, 8, if checked { design::SELECTED } else { HOVER });
-        }
+        // 与侧栏复用选中和悬停过渡，按文件身份跟踪，筛选或排序后不会串行。
+        design::liquid::rail_item(ui, &pick, area, checked);
         checkbox(
             ui,
+            pick.id,
             area.left_center() + vec2(21., 0.),
             checked,
             false,
@@ -102,17 +101,16 @@ impl Selection {
         } else {
             format!("已选 {count} / {}", ids.len())
         };
+        // 只有从无选择到有选择或清空时才改变工具栏底色，连选时保持稳定。
+        let amount = design::liquid::ease(ui.ctx(), toggle.id.with("toolbar"), count > 0);
         ui.painter().rect_filled(
             area,
-            6,
-            if count == 0 {
-                design::SURFACE
-            } else {
-                design::SELECTED
-            },
+            CORNER_RADIUS,
+            design::liquid::mix(design::SURFACE, design::SELECTED, amount),
         );
         checkbox(
             ui,
+            toggle.id,
             pos2(x + 21., y),
             count > 0,
             count > 0 && !all,
@@ -124,7 +122,7 @@ impl Selection {
             &label,
             14.,
             false,
-            if count > 0 { MINT } else { MUTED },
+            design::liquid::mix(MUTED, MINT, amount),
             Align::Min,
         );
         toggle.widget_info(|| {

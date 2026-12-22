@@ -644,7 +644,7 @@ impl Browser {
         );
         ui.painter().rect_filled(
             Rect::from_center_size(pos2(x, track.center().y), vec2(4., 36.)),
-            2,
+            CORNER_RADIUS,
             if active { MINT } else { OUTLINE },
         );
         x
@@ -747,7 +747,7 @@ impl Browser {
             let art = rect(x + 50., y - 2., 44., 44.);
             if let Some(texture) = self.icons.texture(project) {
                 Image::new((texture.id(), art.size()))
-                    .corner_radius(9)
+                    .corner_radius(CORNER_RADIUS)
                     .paint_at(ui, art);
             } else {
                 glyph(ui, "world", art.shrink(4.), TEXT);
@@ -854,20 +854,25 @@ impl Browser {
                 );
             }
         } else if pack_list {
-            // 本地导入统一留在来源栏。整合包标题右侧只显示该来源支持的操作。
-            create::heading(ui, area, tr("整合包"));
+            // 来源栏已有平台名称，查询入口与目录标题共用一行，把首屏高度交给项目插画。
+            let title = tr("整合包");
+            let title_width = ui.painter()
+                .layout_no_wrap(title.into(), face(24., true), TEXT)
+                .size().x.ceil();
+            line(ui, rect(x, y, title_width, 38.), title, 24., true, TEXT, Align::Min);
+            let search_x = x + title_width + 20.;
             (edited, refresh) = self.keyword(
                 ui,
-                rect(x, y + create::SEARCH_Y, area.width(), 36.),
+                rect(search_x, y + 1., actions - search_x, 36.),
                 "catalog-search",
-                &format!("{} {} {}", tr("搜索"), source_name(source), tr("整合包")),
+                &format!("{} {} {}", tr("搜索"), source_name(source), title),
             );
             // FTB 只支持关键词查询，不给不支持的筛选项预留空行。
             if source == Source::Ftb {
-                next_y = y + create::FILTER_Y + 2.;
+                next_y = y + 54.;
             } else {
-                next_y = y + create::LIST_Y;
-                let filters = rect(x, y + create::FILTER_Y, area.width(), 36.);
+                next_y = y + 100.;
+                let filters = rect(x, y + 50., area.width(), 36.);
                 if self.filters.show(ui, app, filters, &mut self.query) {
                     self.query.offset = 0;
                     refresh = true;
@@ -1013,7 +1018,10 @@ impl Browser {
             area
         } else if pack {
             let panel = create::workspace(area, !pack_list);
-            ui.painter().rect_filled(panel, 12, SURFACE);
+            // 项目目录和本地版本清单都贴合画布；进入详情时再托起阅读区。
+            if !pack_list {
+                ui.painter().rect_filled(panel, CORNER_RADIUS, SURFACE);
+            }
             let inner = panel.shrink2(create::INSET);
             if self.versions_folded {
                 inner.shrink2(vec2(((inner.width() - 980.) * 0.5).max(0.), 0.))
@@ -1120,8 +1128,10 @@ impl Browser {
         }
         let mut list = rect(x, top, right - x, area.bottom() - top - footer);
         // 初始视口按整行分配高度，避免只露出下一行的文字边缘或半个下载图标。
-        let preferred = if version { 54. } else { 64. };
-        let minimum = if version { 50. } else { 58. };
+        // 矮窗口仍可完整展示多行，宽高充裕时放大整合包封面，来源浏览以项目为视觉主体。
+        let spacious = pack_list && list.height() >= 336.;
+        let preferred = if version { 54. } else if spacious { 82. } else { 64. };
+        let minimum = if version { 50. } else if spacious { 74. } else { 58. };
         // 在最小窗口中，下载进度条也会占据高度。先限制整行数量，再分配剩余空间。
         let available = (list.height() / minimum).floor().max(1.);
         let count = (list.height() / preferred).round().clamp(1., available);
@@ -1307,24 +1317,16 @@ impl Browser {
                     }
                     let active =
                         (r.hovered() || r.has_focus() || self.cursor == Some(index)) && !pending;
-                    // 整合包沿用版本行交互，避免每行描边与高亮叠加。多选目录仍保留原来的勾选提示。
-                    if pack {
-                        create::list_row(
-                            ui,
-                            area,
-                            self.cursor == Some(index) && !pending,
-                            active,
-                            r.has_focus(),
-                        );
-                    } else if active || checked || check_hover {
-                        ui.painter().rect(
-                            area,
-                            10,
-                            if checked { SELECTED } else { HOVER },
-                            Stroke::new(1.0_f32, OUTLINE),
-                            StrokeKind::Inside,
-                        );
-                    } else {
+                    // 同一个键盘焦点和选择动画覆盖整行，勾选区域保留单独的命中范围。
+                    create::list_row(
+                        ui,
+                        r.id,
+                        area,
+                        if pack { self.cursor == Some(index) && !pending } else { checked },
+                        active || check_hover,
+                        r.has_focus(),
+                    );
+                    if (!pack || pack_list) && !(active || checked || check_hover) {
                         ui.painter().hline(
                             area.left() + 12. ..=area.right() - 12.,
                             area.bottom(),
@@ -1334,13 +1336,14 @@ impl Browser {
                     if multi {
                         installed::checkbox(
                             ui,
+                            r.id,
                             area.left_center() + vec2(16.5, 0.),
                             checked,
                             false,
                             check_hover,
                         );
                     }
-                    let x = area.left() + inset + if version { 10. } else { 64. };
+                    let x = area.left() + inset + if version { 10. } else if spacious { 80. } else { 64. };
                     let width = area.right() - x - if version { 44. } else { 54. };
                     let (title, detail, caption, hint) = if version {
                         let item = &self.versions.as_ref().expect("版本页").items[index];
@@ -1390,10 +1393,12 @@ impl Browser {
                         (release_title(ui, &item.name, width), info, date, hint)
                     } else {
                         let project = &self.projects.as_ref().expect("项目页").items[index];
-                        let art = centered(area.left_center() + vec2(30. + inset, 0.), 41.);
+                        // 图标、标题和描述使用一致的左侧基线，图标不越过行间留白。
+                        let side = if spacious { 54. } else { 41. };
+                        let art = centered(area.left_center() + vec2(10. + side * 0.5 + inset, 0.), side);
                         if let Some(texture) = self.icons.texture(project) {
                             Image::new((texture.id(), art.size()))
-                                .corner_radius(8)
+                                .corner_radius(CORNER_RADIUS)
                                 .paint_at(ui, art);
                         } else {
                             glyph(ui, "world", art.shrink(6.), TEXT)
@@ -1455,9 +1460,9 @@ impl Browser {
                             24.,
                         ),
                         &title,
-                        if version { 15. } else { 16. },
+                        if version { 15. } else if spacious { 19. } else { 16. },
                         true,
-                        TEXT,
+                        if pack_list && active { MINT } else { TEXT },
                         Align::Min,
                     );
                     line(
@@ -1488,20 +1493,25 @@ impl Browser {
                     } else {
                         "forward"
                     };
-                    glyph(
-                        ui,
-                        key,
-                        centered(area.right_center() - vec2(25., 0.), 20.),
-                        if preview || (pack && !active) {
+                    // 目录中重复的前进箭头仅在鼠标或键盘定位时显示，具体文件的下载入口常驻。
+                    let heat = liquid::ease(ui.ctx(), r.id.with("catalog-action"), active);
+                    if !pack_list || heat > 0. {
+                        let color = if pack_list {
+                            MINT.gamma_multiply(heat)
+                        } else if preview || (pack && !active) {
                             MUTED
-                        } else if pack {
-                            MINT
-                        } else if active {
+                        } else if !pack && active {
                             AMBER
                         } else {
                             MINT
-                        },
-                    );
+                        };
+                        glyph(
+                            ui,
+                            key,
+                            centered(area.right_center() - vec2(25. - 3. * heat, 0.), 20.),
+                            color,
+                        );
+                    }
                     if pending {
                         continue;
                     }
@@ -1538,7 +1548,7 @@ impl Browser {
                 ui.painter()
                     .hline(footer.x_range(), footer.top(), Stroke::new(1_f32, DIVIDER));
             } else {
-                ui.painter().rect_filled(footer, 7, SURFACE);
+                ui.painter().rect_filled(footer, CORNER_RADIUS, SURFACE);
             }
             let index = self.query.offset / self.query.limit;
             let last = total.div_ceil(self.query.limit);

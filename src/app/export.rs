@@ -118,7 +118,7 @@ impl Draft {
             (ExportFormat::Modrinth, "mountain", "Modrinth"),
         ];
         let (_, track) = ui.allocate_space(vec2(ui.available_width(), 40.));
-        ui.painter().rect_filled(track, 20, BG);
+        ui.painter().rect_filled(track, CORNER_RADIUS, BG);
         let slot = |i: usize| {
             let width = (track.width() - 6.) / 3.;
             rect(

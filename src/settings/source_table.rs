@@ -2,8 +2,8 @@
 use super::{Dialog, widgets};
 use crate::{
     design::{
-        ACCENT_FILL, AMBER, DIVIDER, HOVER, MINT, MUTED, PANEL, TEXT, centered, glyph, hit, line,
-        liquid, rect,
+        ACCENT_FILL, AMBER, CORNER_RADIUS, DIVIDER, HOVER, MINT, MUTED, PANEL, TEXT, centered,
+        glyph, hit, line, liquid, rect,
     },
     game::{self, DownloadKind},
     job::Task,
@@ -26,7 +26,7 @@ fn benchmark_row(ui: &mut Ui, dialog: &mut Dialog) {
     liquid::hover(ui, response.id, row, !busy && response.hovered(), HOVER);
     if !busy && response.has_focus() {
         ui.painter()
-            .rect_stroke(row, 8, Stroke::new(1_f32, MINT), StrokeKind::Inside);
+            .rect_stroke(row, CORNER_RADIUS, Stroke::new(1_f32, MINT), StrokeKind::Inside);
     }
 
     // 标题和说明与上面的并发数对齐。右端信号图标表示发起测速，工作期间显示实际类别序号。
@@ -69,7 +69,7 @@ fn benchmark_row(ui: &mut Ui, dialog: &mut Dialog) {
             MUTED,
             Align::Min,
         );
-        ui.painter().rect_filled(end, 8, ACCENT_FILL);
+        ui.painter().rect_filled(end, CORNER_RADIUS, ACCENT_FILL);
         glyph(ui, "signal", centered(end.center(), 20.), MINT);
         if response.clicked() {
             dialog.speed_result = None;
@@ -100,11 +100,11 @@ fn source_cell(
             area.width() - 28.,
             3.,
         );
-        ui.painter().rect_filled(track, 2, DIVIDER);
+        ui.painter().rect_filled(track, CORNER_RADIUS, DIVIDER);
         let ratio = value as f32 / peak.max(1) as f32;
         ui.painter().rect_filled(
             track.with_max_x(track.left() + track.width() * ratio),
-            2,
+            CORNER_RADIUS,
             color,
         );
         let kib = value as f64 / 1024.;
@@ -171,7 +171,7 @@ pub(super) fn show(ui: &mut Ui, lib: &Library, dialog: &mut Dialog) {
             row.height(),
         )
     };
-    ui.painter().rect_filled(header, 6, PANEL);
+    ui.painter().rect_filled(header, CORNER_RADIUS, PANEL);
     line(ui, name(header), caption, 13., false, MUTED, Align::Min);
     for (index, title) in [tr("官方源"), "BMCLAPI"].into_iter().enumerate() {
         line(

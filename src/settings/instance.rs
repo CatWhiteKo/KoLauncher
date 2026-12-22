@@ -1,9 +1,9 @@
 //! 实例设置页独立管理功能侧栏、列表、筛选条件和后台任务，切换主界面实例不会改变操作目标。
-use super::{Command, Dialog, Page, components, logs, media, mod_import, notes, saves, widgets};
+use super::{Command, Dialog, Page, components, logs, media, notes, saves, widgets};
 use crate::locale::tr;
 use crate::{
     app::{Browser, Launcher, LogView, ModCatalog, ModList},
-    design::{ACCENT_FILL, BG, Tone, btn, centered, liquid, rect},
+    design::{ACCENT_FILL, BG, CORNER_RADIUS, MUTED, Tone, btn, line, liquid, rect},
     library::Instance,
     packs::{Kind, Source},
 };
@@ -12,10 +12,9 @@ use egui::*;
 
 pub(super) struct Tools {
     target: Instance,
-    import: mod_import::Import,
     pub components: components::Components,
     pub mods: Option<ModList>,
-    // 模组下载只接管 Mod 栏目的正文，主窗口的模组管理页与当前选择保持原样。
+    // 模组下载只接管当前栏目的正文，主窗口的模组管理页与当前选择保持原样。
     pub mod_catalog: Option<(Source, ModCatalog)>,
     live: Option<LogView>,
     history: logs::Archive,
@@ -31,7 +30,6 @@ impl Tools {
     pub(super) fn new(item: &Instance) -> Self {
         Self {
             target: item.clone(),
-            import: Default::default(),
             components: Default::default(),
             mods: None,
             mod_catalog: None,
@@ -52,7 +50,7 @@ impl Tools {
 impl Tools {
     pub(super) fn enter(&mut self, next: Page) {
         self.catalog = None;
-        // 离开 Mod 栏目释放未完成的目录查询，已提交的安装任务仍由主窗口负责。
+        // 离开模组栏目释放未完成的目录查询，已提交的安装任务仍由主窗口负责。
         if next != Page::Mods {
             self.mod_catalog = None;
         }
@@ -68,11 +66,11 @@ pub(super) fn media_width(top: Rect) -> f32 {
     if top.width() < 650. { 138. } else { 348. }
 }
 
-/// 三类内容共享来源栏，返回已安装列表和切换平台均由当前栏目处理。
+/// 资源包与光影包共享来源栏，返回已安装列表和切换平台均由当前栏目处理。
 fn sources(ui: &Ui, top: Rect, selected: Option<Source>) -> Option<Source> {
     let width = media_width(top);
     let track = rect(top.right() - 58. - width, top.center().y - 19., width, 38.);
-    ui.painter().rect_filled(track, 19, BG);
+    ui.painter().rect_filled(track, CORNER_RADIUS, BG);
     let slot = |i: usize| {
         let w = (track.width() - 6.) / 3.;
         rect(track.left() + 3. + w * i as f32, track.top() + 3., w, 32.)
@@ -115,9 +113,19 @@ fn sources(ui: &Ui, top: Rect, selected: Option<Source>) -> Option<Source> {
     selected
 }
 
+/// 设置中的模组来源始终绑定当前对话框实例，不会改写独立模组页的来源和选中项。
+fn browse_mods(ctx: &Context, tools: &mut Tools, app: &Launcher, item: &Instance, source: Source) {
+    let (current, catalog) = tools.mod_catalog.get_or_insert_with(|| {
+        (source, ModCatalog::new(item, true))
+    });
+    *current = source;
+    catalog.select(ctx, &app.lib, item, source);
+    ctx.request_repaint();
+}
+
 /// 本地文件管理与在线目录共用游戏目标，切换回已安装页即可继续管理本地内容。
 pub(super) fn header_action(
-    ui: &Ui,
+    ui: &mut Ui,
     top: Rect,
     app: &mut Launcher,
     dialog: &mut Dialog,
@@ -146,62 +154,40 @@ pub(super) fn header_action(
         }
         return;
     }
-    if let Some((current, catalog)) = &mut tools.mod_catalog {
-        // 在线模式下，来源栏替换导入与下载按钮。版本信息使用标题与来源栏之间的可用空间。
-        let Some(source) = sources(ui, top, Some(*current)) else {
-            tools.mod_catalog = None;
-            return;
-        };
-        if source != *current {
-            *current = source;
-            catalog.select(ui.ctx(), &app.lib, &item, source);
-        }
-        let left = top.left() + 92.;
-        let end = top.right() - 70. - media_width(top);
-        let details = rect(left, top.center().y - 19., end - left, 38.);
-        if catalog.details(ui, details, app, &item, Some(source)) {
-            catalog.change_loader(app, &item, source);
-        }
-        return;
-    }
-    let busy = app.instance_busy(&item);
-    let area = rect(top.right() - 168., top.center().y - 17., 116., 34.);
-    {
-        let icon = centered(area.left_center() - vec2(24., 0.), 34.);
-        match tools.import.show(ui, icon, &item, &app.lib.root, busy) {
-            Ok(true) => {
-                // 从模组管理页进入设置时，导入成功后也刷新原来的列表。
+    // 空目录的两个来源放在内容区中央，避免在标题栏重复提供同一操作。
+    let current = tools.mod_catalog.as_ref().map(|(source, _)| *source);
+    let empty = current.is_none() && tools.mods.as_ref().is_none_or(ModList::empty);
+    let width = ModCatalog::source_width(top.width());
+    let right = top.right() - 16.;
+    let track = rect(right - width, top.center().y - 19., width, 38.);
+    if !empty {
+        let enabled = current.is_some()
+            || (!app.instance_busy(&item) && !tools.mods.as_ref().is_some_and(ModList::importing));
+        let next = ModCatalog::sources(ui, track, current, enabled);
+        if next != current {
+            if let Some(source) = next {
+                browse_mods(ui.ctx(), tools, app, &item, source);
+            } else {
+                // 回到本地清单时重扫原目录，保留滚动位置、搜索与分类。
+                tools.mod_catalog = None;
                 if let Some(list) = &mut tools.mods {
-                    list.after_change(ui.ctx(), &app.lib.root, &item);
+                    list.reload(ui.ctx(), &app.lib.root, &item);
                 }
-                app.refresh_installed(&item);
-                dialog.error.clear();
             }
-            Ok(false) => (),
-            Err(error) => {
-                dialog.error = format!("{error:#}");
-                eprintln!("本地模组导入失败，{}", dialog.error);
-                ui.ctx().request_repaint();
-            }
+            return;
         }
     }
-    if !busy && !tools.import.pending()
-        && btn(
-            ui,
-            area,
-            "download",
-            tr("下载模组"),
-            tr("浏览可下载的项目"),
-            Tone::Active,
-        )
-        .clicked()
-    {
-        // 沿用下载入口原有的 Modrinth 来源，原版实例先在此处选择加载器。
-        let source = Source::Modrinth;
-        let mut catalog = ModCatalog::new(&item, true);
-        catalog.select(ui.ctx(), &app.lib, &item, source);
-        tools.mod_catalog = Some((source, catalog));
-        ui.ctx().request_repaint();
+    // 设置顶栏已显示实例名，在此显示兼容版本。在线模式复用更换加载器的校验与交互。
+    let left = top.left() + 100.;
+    let end = if empty { right } else { track.left() - 14. };
+    let details = rect(left, top.center().y - 19., end - left, 38.);
+    if let Some((source, catalog)) = &mut tools.mod_catalog {
+        if catalog.details(ui, details, app, &item, Some(*source)) {
+            catalog.change_loader(app, &item, *source);
+        }
+    } else {
+        let version = format!("Minecraft {}", item.version);
+        line(ui, details, &version, 14., false, MUTED, Align::Max);
     }
 }
 
@@ -263,6 +249,10 @@ pub(super) fn show(
             });
             list.show(app, ui, area, &item, true);
             app.mod_dialog_for(ui.ctx(), list);
+            // 空列表也可直达任一平台。仍由设置容器接管安装与返回，不改变主页面。
+            if let Some(source) = list.offer_sources(ui, area, true, !busy) {
+                browse_mods(ui.ctx(), tools, app, &item, source);
+            }
         }
         Page::Resources | Page::Shaders if tools.catalog.is_some() => {
             let catalog = tools.catalog.as_mut().expect("正在显示在线目录");

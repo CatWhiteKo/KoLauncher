@@ -127,7 +127,7 @@ fn panel(
             };
             // 当前步骤放在首位，历史只表示发生过的阶段，不能把换源或等待误标成下载成功。
             let current = i == 0;
-            row_highlight(ui, row, current, PANEL);
+            row_highlight(ui, ui.id().with(("step", start)), row, current, PANEL);
             let color = if current { AMBER } else { MUTED };
             let dot = row.left_center() + vec2(16., 0.);
             ui.painter()
@@ -390,7 +390,7 @@ fn file_row(
         (FileAction::Extract, false) => ("check", t("已解压", "Extracted")),
     };
     let hover = ui.interact(row, ui.id().with(index), Sense::hover());
-    row_highlight(ui, row, hover.hovered(), HOVER);
+    row_highlight(ui, hover.id, row, hover.hovered(), HOVER);
     glyph(
         ui,
         icon,
@@ -466,10 +466,10 @@ fn file_row(
     let mut tip = Vec::new();
     if downloading && file.size > 0 {
         let bar = rect(left, row.bottom() - 3., width, 2.);
-        ui.painter().rect_filled(bar, 1, OUTLINE);
+        ui.painter().rect_filled(bar, CORNER_RADIUS, OUTLINE);
         let ratio = (file.received as f32 / file.size as f32).clamp(0., 1.);
         ui.painter()
-            .rect_filled(bar.with_max_x(left + width * ratio), 1, AMBER);
+            .rect_filled(bar.with_max_x(left + width * ratio), CORNER_RADIUS, AMBER);
     }
     if file.path.as_ref() != visible {
         tip.push(file.path.to_string());

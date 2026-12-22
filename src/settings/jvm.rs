@@ -4,8 +4,8 @@ use crate::locale::tr;
 use super::{Dialog, widgets};
 use crate::{
     design::{
-        AMBER, BG, DIVIDER, ERROR, MINT, MUTED, OUTLINE, PANEL, TEXT, Tone, btn, centered, face,
-        glyph, line, liquid, rect,
+        AMBER, BG, CORNER_RADIUS, DIVIDER, ERROR, MINT, MUTED, OUTLINE, PANEL, TEXT, Tone, btn,
+        centered, face, glyph, line, liquid, rect,
     },
     java::{self, Jvm, Memory},
     library::Library,
@@ -17,6 +17,9 @@ use std::time::{Duration, Instant};
 pub(super) struct Draft {
     // 滑块和精确输入共用这一个草稿，留空即为自动分配。
     allocation: String,
+    // 单位属于当前编辑器，磁盘和运行时统一以 MiB 记录。切换显示单位不能改写现有设置。
+    use_mib: bool,
+    arguments_open: bool,
     arguments: String,
     argument_error: String,
     physical: u32,
@@ -36,7 +39,10 @@ impl Draft {
         let arguments = effective.arguments.clone().unwrap_or_default();
         let argument_error = argument_error(&arguments);
         Self {
-            allocation: amount(memory.mib),
+            allocation: amount(memory.mib, false),
+            use_mib: false,
+            // 已有启动参数时直接展示，未配置的玩家先看到容量和折叠入口。
+            arguments_open: !arguments.is_empty(),
             arguments,
             argument_error,
             physical: java::physical_mib(),
@@ -46,7 +52,7 @@ impl Draft {
     }
 
     fn set_memory(&mut self, memory: Memory) {
-        self.allocation = amount(memory.mib);
+        self.allocation = amount(memory.mib, self.use_mib);
     }
 
     fn set_arguments(&mut self, text: &str) {
@@ -57,18 +63,26 @@ impl Draft {
     }
 
     fn memory(&self) -> Result<Memory> {
-        // 允许输入过程中出现临时无效文本，只有合法的 MiB 数值才能进入保存快照。
+        // 接受小数 GiB 或整数 MiB。排除符号、非有限值、科学计数法和第二个小数点。
         if self.allocation.is_empty() {
             return Ok(Memory::default());
         }
-        ensure!(
-            self.allocation.bytes().all(|b| b.is_ascii_digit()),
-            "内存必须是非负整数，留空即可自动分配。"
-        );
-        let mib = self
-            .allocation
-            .parse::<u32>()
-            .context("内存数值超出支持范围。")?;
+        let text = self.allocation.as_str();
+        let mib = if self.use_mib {
+            ensure!(text.bytes().all(|b| b.is_ascii_digit()), "MiB 必须是非负整数。");
+            text.parse::<u32>().context("内存数值超出支持范围。")?
+        } else {
+            ensure!(
+                text.bytes().all(|b| b.is_ascii_digit() || b == b'.'),
+                "请输入 GiB 数值，例如 4 或 4.5。"
+            );
+            // 对齐 JVM 的整数 MiB 精度。拒绝会意外归零的微小数值，避免切成自动分配。
+            let size = text.parse::<f64>().context("请输入有效的 GiB 数值。")?;
+            let rounded = (size * 1024.).round();
+            ensure!(size == 0. || rounded >= 1., "内存至少为 1 MiB。");
+            ensure!(rounded <= i32::MAX as f64, "内存数值超出支持范围。");
+            rounded as u32
+        };
         let memory = Memory { mib };
         memory.validate()?;
         Ok(memory)
@@ -103,16 +117,22 @@ fn argument_error(text: &str) -> String {
 }
 
 /// 自动分配用留空表示，避免把 0 MiB 误当作禁止分配内存。
-fn amount(value: u32) -> String {
+fn amount(value: u32, use_mib: bool) -> String {
     if value == 0 {
         String::new()
-    } else {
+    } else if use_mib {
         value.to_string()
+    } else {
+        // GiB 保留四位小数已足以往返到单个 MiB，去除末尾零后常规整档只显示整数。
+        format!("{:.4}", value as f64 / 1024.)
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_owned()
     }
 }
 
 /// 先为继承状态预留宽度。按钮显示当前状态，悬浮说明提供点击后的行为。
-fn heading(ui: &mut Ui, symbol: &str, title: &str, global: bool, follows: bool) -> bool {
+fn heading(ui: &mut Ui, symbol: &str, title: &str, global: bool, follows: bool, expand: Option<&mut bool>) -> bool {
     let row = widgets::slot(ui, 34.0);
     glyph(
         ui,
@@ -129,9 +149,23 @@ fn heading(ui: &mut Ui, symbol: &str, title: &str, global: bool, follows: bool) 
         118.0
     };
     let x = row.left() + 33.0;
+    // 展开与继承分开命中。点击文字、图标或空白均可展开，避免用户为查看参数误改继承。
+    let mut label_end = row.right() - mode_width - 9.;
+    if let Some(open) = expand {
+        let target = row.with_max_x(label_end);
+        let r = crate::design::hit(ui, target, "jvm-disclosure", title);
+        let heat = liquid::ease(ui.ctx(), r.id.with("hover"), r.hovered() || r.has_focus());
+        if r.clicked() {
+            *open = !*open;
+        }
+        glyph(ui, if *open { "up" } else { "down" },
+            centered(target.right_center() - vec2(14., 0.), 16. + heat),
+            liquid::mix(MUTED, MINT, heat));
+        label_end -= 30.;
+    }
     line(
         ui,
-        rect(x, row.top(), row.right() - x - mode_width - 9.0, 34.0),
+        rect(x, row.top(), label_end - x, 34.0),
         title,
         18.0,
         true,
@@ -168,13 +202,12 @@ fn heading(ui: &mut Ui, symbol: &str, title: &str, global: bool, follows: bool) 
     .clicked()
 }
 
-/// 只在编辑或显示具体容量时为单位留出空间，超长数值在输入框内滚动。
+/// 固定单位切换区，超长数值在输入框内滚动，自动档可以先选择输入单位。
 fn amount_field(
     ui: &mut Ui,
     field: Rect,
-    value: &mut String,
+    draft: &mut Draft,
     follows: bool,
-    has_track: bool,
 ) -> Response {
     let id = ui.id().with("heap-amount");
     let focused = ui.memory(|memory| memory.has_focus(id));
@@ -183,26 +216,35 @@ fn amount_field(
     let edge = liquid::mix(OUTLINE, MINT, focus);
     ui.painter().rect(
         field,
-        7,
+        CORNER_RADIUS,
         if follows { PANEL } else { BG },
         Stroke::new(1.0_f32, edge),
         StrokeKind::Inside,
     );
-    // 自动档下没有固定的数值，单位只在填写容量时出现，避免显示成“自动 MiB”。
-    let show_unit = !value.is_empty() || focused;
-    if show_unit {
-        let unit = rect(field.right() - 48.0, field.top(), 35.0, field.height());
-        line(ui, unit, "MiB", 13.0, false, MUTED, Align::Max);
+    // 单位直接显示在输入框尾部。切换前先校验草稿，输入有误时保留文本和单位，供用户修正。
+    let unit = rect(field.right() - 58., field.top() + 3., 55., field.height() - 6.);
+    let label = if draft.use_mib { "MiB" } else { "GiB" };
+    let tip = match (crate::locale::english(), draft.use_mib) {
+        (true, true) => "Show GiB",
+        (true, false) => "Show exact MiB",
+        (false, true) => "以 GiB 显示",
+        (false, false) => "切换到精确的 MiB",
+    };
+    if btn(ui, unit, "", label, tip, Tone::Link).clicked()
+        && let Ok(memory) = draft.memory()
+    {
+        draft.use_mib = !draft.use_mib;
+        draft.set_memory(memory);
     }
     let edit = rect(
         field.left() + 13.0,
         field.top() + 3.0,
-        field.width() - if show_unit { 64.0 } else { 26.0 },
+        field.width() - 75.,
         field.height() - 6.0,
     );
     let response = ui.place(
         edit,
-        TextEdit::singleline(value)
+        TextEdit::singleline(&mut draft.allocation)
             .id(id)
             .interactive(!follows)
             .frame(false)
@@ -211,22 +253,18 @@ fn amount_field(
             .margin(Margin::ZERO)
             .vertical_align(Align::Center)
             .desired_width(edit.width())
-            .hint_text(if focused {
-                ""
-            } else if has_track && !follows {
-                tr("输入 MiB")
-            } else {
-                tr("自动")
-            }),
+            .hint_text(if focused { "" } else { tr("自动") }),
     );
     response.widget_info(|| WidgetInfo::labeled(WidgetType::TextEdit, !follows, tr("内存分配")));
-    let response = response.on_hover_text(tr("留空由 JVM 自动分配"));
-    if !follows
-        && response.lost_focus()
-        && value.bytes().all(|b| b.is_ascii_digit())
-        && let Ok(number) = value.parse::<u32>()
-    {
-        *value = amount(number);
+    // 非整数 GiB 通过提示给出真实换算值，保持单一输入来源。
+    let response = if !draft.use_mib && let Ok(memory) = draft.memory() && memory.mib > 0 {
+        response.on_hover_text(format!("{} MiB", memory.mib))
+    } else {
+        response.on_hover_text(tr("留空由 JVM 自动分配"))
+    };
+    if !follows && response.lost_focus() && let Ok(memory) = draft.memory() {
+        // 输入结束时与刚提交的整 MiB 值对齐，拖动和键盘微调继续使用同一数值。
+        draft.set_memory(memory);
     }
     response
 }
@@ -294,7 +332,7 @@ fn memory_slider(ui: &mut Ui, area: Rect, draft: &mut Draft, follows: bool) -> R
     }
     let id = rail.id().with("allocation");
     let mut response = rail.interact(area, id, Sense::drag());
-    let mut value = draft.allocation.parse::<u32>().unwrap_or(0);
+    let mut value = draft.memory().map_or(0, |memory| memory.mib);
     let mut next = None;
     let last = scale.stops.len() - 1;
     let stride = (64.0 / scale.span).ceil().max(1.0) as usize;
@@ -366,7 +404,7 @@ fn memory_slider(ui: &mut Ui, area: Rect, draft: &mut Draft, follows: bool) -> R
         && (mib != value || draft.memory().is_err())
     {
         value = mib;
-        draft.allocation = amount(mib);
+        draft.set_memory(Memory { mib });
         response.mark_changed();
         ui.ctx().request_repaint();
     }
@@ -379,11 +417,11 @@ fn memory_slider(ui: &mut Ui, area: Rect, draft: &mut Draft, follows: bool) -> R
     let accent = if value >= capacity { AMBER } else { MINT };
     painter.rect_filled(
         rect(scale.left, mid - 3.0, right - scale.left, 6.0),
-        3,
+        CORNER_RADIUS,
         OUTLINE,
     );
     if x > scale.left {
-        painter.rect_filled(rect(scale.left, mid - 3.0, x - scale.left, 6.0), 3, accent);
+        painter.rect_filled(rect(scale.left, mid - 3.0, x - scale.left, 6.0), CORNER_RADIUS, accent);
     }
     // 大刻度标记容量分段，细刻度只在有足够间距时出现，避免高容量段挤成一条线。
     let hover = response.hover_pos().and_then(label_at);
@@ -409,7 +447,7 @@ fn memory_slider(ui: &mut Ui, area: Rect, draft: &mut Draft, follows: bool) -> R
         };
         painter.rect_filled(
             rect(tick - 1.0, mid - 5.0, 2.0, 10.0),
-            1,
+            CORNER_RADIUS,
             if mib <= value { accent } else { MUTED },
         );
         if labeled(i) {
@@ -478,7 +516,7 @@ fn memory_row(ui: &mut Ui, draft: &mut Draft, follows: bool) -> (bool, bool) {
         let area = if stacked {
             rect(row.left(), row.bottom() - 51.0, row.width(), 51.0)
         } else {
-            field.min.x = row.right() - 144.0;
+            field.min.x = row.right() - 164.0;
             rect(
                 row.left(),
                 row.top() + 3.0,
@@ -491,7 +529,7 @@ fn memory_row(ui: &mut Ui, draft: &mut Draft, follows: bool) -> (bool, bool) {
         flush_now = slider.drag_stopped();
     }
     // 滑轨先处理交互，右侧数值同帧更新。输入失焦和鼠标松开仍沿用原有保存流程。
-    let input = amount_field(ui, field, &mut draft.allocation, follows, has_track);
+    let input = amount_field(ui, field, draft, follows);
     (
         !follows && (changed || input.changed()),
         !follows && (flush_now || input.lost_focus()),
@@ -549,7 +587,7 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.add_space(12.0);
             let mut follow_memory = !global && local.memory.is_none();
-            if heading(ui, "memory", tr("内存分配"), global, follow_memory) {
+            if heading(ui, "memory", tr("内存分配"), global, follow_memory, None) {
                 // 解除继承时从当前生效值开始，恢复继承只移除当前这一项。
                 edited = true;
                 flush_now = true;
@@ -594,7 +632,8 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
             ui.painter().rect_filled(rule, 0, DIVIDER);
             ui.add_space(12.0);
             let mut follow_arguments = !global && local.arguments.is_none();
-            if heading(ui, "terminal", tr("JVM 参数"), global, follow_arguments) {
+            if heading(ui, "terminal", tr("JVM 参数"), global, follow_arguments, Some(&mut draft.arguments_open)) {
+                draft.arguments_open = true;
                 edited = true;
                 flush_now = true;
                 local.arguments = if follow_arguments {
@@ -608,15 +647,31 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
             if follow_arguments {
                 draft.set_arguments(global_config.arguments.as_deref().unwrap_or_default());
             }
+            // 折叠只改变可见性，保留未完成的草稿与原有的合并保存时钟。
+            let open = draft.arguments_open || !draft.argument_error.is_empty();
+            let reveal = liquid::ease(ui.ctx(), ui.id().with("jvm-advanced"), open);
+            if reveal <= 0. {
+                return;
+            }
             ui.add_space(9.0);
             // 用内容坐标计算剩余高度，避免向下滚动时把偏移量反复加到输入框高度上。
             let offset = ui.next_widget_position().y - ui.max_rect().top();
             let available = (content.height() - offset - 14.0).max(100.0);
             let width = (ui.available_width() - 8.0).max(1.0);
+            // 编辑器始终按目标宽度排版，折叠时只改变可见边界，文本不反复断行。
             let id = ui.id().with("extra-jvm-arguments");
+            let top = ui.next_widget_position();
+            let bounds = Rect::from_min_size(top, vec2(width, available));
+            let mut editor_ui = widgets::pane(ui, bounds, "advanced-arguments");
+            editor_ui.shrink_clip_rect(bounds.with_max_y(top.y + available * reveal));
+            if !open {
+                editor_ui.disable();
+            }
+            editor_ui.multiply_opacity(reveal);
+            ui.add_space(available * reveal);
             // TextEdit 的最小尺寸包含边距，期望字宽只含正文。把二者分开以对齐上方内存字段。
             let mut editor = |text: &mut dyn TextBuffer| {
-                ui.add(
+                editor_ui.add(
                     TextEdit::multiline(text)
                         .id(id)
                         .font(face(14.0, false))

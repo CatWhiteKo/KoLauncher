@@ -1,14 +1,24 @@
-# 由 archlinux.sh 代入本次 Cargo 版本与输入归档的实际校验值。
+# 由 archlinux.sh 代入本次 Cargo 版本、打包修订号和输入归档的实际校验值。
 pkgname=kolauncher
 pkgver=@VERSION@
-pkgrel=1
+pkgrel=@PKGREL@
 pkgdesc='Minecraft Java Edition launcher and instance manager'
 arch=('x86_64')
 url='https://github.com/CatWhiteKo/KoLauncher'
+# Vulkan 加载器本身不提供渲染设备。即使已安装硬件驱动，WSLg 也可能找不到可用适配器。
+# 由 pacman 安装 Mesa 软件驱动作为后备，不修改用户的 Vulkan 配置或强制选择软件渲染。
+# 中文首页需要 Noto CJK 字形，精简安装的 Arch 通常没有预装字体。
 depends=('glibc' 'gcc-libs' 'dbus' 'libxkbcommon' 'vulkan-icd-loader' 'ca-certificates'
-         'libx11' 'libxkbcommon-x11' 'wayland' 'xdg-utils')
-optdepends=('noto-fonts-cjk: Chinese, Japanese and Korean text'
-            'xdg-desktop-portal: desktop file dialogs'
+         'libx11' 'libxkbcommon-x11' 'wayland' 'xdg-utils' 'vulkan-swrast' 'noto-fonts-cjk')
+# 游戏使用独立于启动器的 OpenGL 渲染路径。GLFW 需要 GLX 分发库和 Mesa 驱动，
+# 否则 NeoForge 会在创建加载窗口时依次尝试所有版本，最终报 Failed to load GLX。
+depends+=('mesa' 'libglvnd' 'libxrandr' 'libxcursor' 'libxinerama' 'libxxf86vm')
+# 启动器管理的 Java 不会经过 pacman 安装，显式补齐 AWT、字体和声音所需的系统库。
+depends+=('libxext' 'libxrender' 'libxtst' 'libxi' 'fontconfig' 'alsa-lib' 'libpulse' 'flite')
+# pulseaudio-alsa 会改变整个系统的默认音频输出。仅在 WSLg 等需要桥接的环境选装，
+# 避免覆盖已使用其他音频后端的 Arch 桌面配置。
+optdepends=('xdg-desktop-portal: desktop file dialogs'
+            'pulseaudio-alsa: route ALSA game audio to the WSLg PulseAudio server'
             'gnome-keyring: Microsoft account storage')
 # 保留已核验的 Linux 程序原始字节，禁止 makepkg 再次剥离或拆出调试包。
 options=('!strip' '!debug')

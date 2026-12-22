@@ -355,7 +355,7 @@ impl Picker {
                     };
                     let row = widgets::slot(ui, 41.);
                     let r = hit(ui, row, ("build", self.select_game, &build.id), &build.id);
-                    design::row_highlight(ui, row, r.hovered() || r.has_focus(), HOVER);
+                    design::row_highlight(ui, r.id, row, r.hovered() || r.has_focus(), HOVER);
                     let title = rect(row.left() + 12., row.top(), row.width() - 194., 41.);
                     line(
                         ui,
@@ -435,7 +435,7 @@ impl Picker {
         ] {
             let row = widgets::slot(ui, 54.);
             ui.painter()
-                .rect_filled(row.shrink2(vec2(0., 2.)), 8, PANEL);
+                .rect_filled(row.shrink2(vec2(0., 2.)), CORNER_RADIUS, PANEL);
             line(
                 ui,
                 rect(row.left() + 13., row.top(), 111., 54.),

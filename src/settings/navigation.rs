@@ -2,7 +2,8 @@
 use super::{Dialog, Page, widgets};
 use crate::{
     design::{
-        self, BG, DIVIDER, MINT, MUTED, SELECTED, TEXT, centered, face, glyph, line, liquid, rect,
+        self, BG, CORNER_RADIUS, DIVIDER, MINT, MUTED, SELECTED, TEXT, centered, face, glyph, line,
+        liquid, rect,
     },
     locale::tr,
 };
@@ -45,7 +46,7 @@ impl Page {
                 if en {
                     "Mods & packs"
                 } else {
-                    "Mod 与整合包"
+                    "模组与整合包"
                 },
             ),
             Self::Services => ("server", if en { "Services" } else { "服务" }),
@@ -66,7 +67,7 @@ impl Page {
             Self::About => ("shield", "关于"),
             Self::Live => ("terminal", "Minecraft 日志"),
             Self::Version => ("release", "版本"),
-            Self::Mods => ("mods", "Mod"),
+            Self::Mods => ("mods", "模组"),
             Self::Resources => ("brush", "资源包"),
             Self::Shaders => ("prism", "光影包"),
             Self::Notes => ("notes", "备注"),
@@ -94,8 +95,9 @@ impl Page {
 
 /// 在底部空白中绘制阶梯状山脊和松林。所有颜色跟随主题，独立于首页的全景图缓存。
 fn valley(ui: &Ui, rail: Rect, free: f32) {
-    let unit = (rail.width() / 42.).floor();
-    if unit < 3. || free < unit * 25. {
+    // 只使用末项之后的空白。随高度按整像素缩放，常规窗口也能看到山脊，矮窗优先保留导航。
+    let unit = (rail.width() / 42.).min(free / 25.).floor();
+    if unit < 3. {
         return;
     }
     // 采用整格坐标，左右各留一格以上，避免任何色块越过窗口圆角。
@@ -153,38 +155,34 @@ fn entry(ui: &Ui, row: Rect, page: Page, current: Page, compact: bool) -> bool {
         let mark =
             Rect::from_center_size(row.left_center() + vec2(1.5, 0.), vec2(3., 16. * amount));
         ui.painter()
-            .rect_filled(mark, 2, MINT.gamma_multiply(amount));
+            .rect_filled(mark, CORNER_RADIUS, MINT.gamma_multiply(amount));
     }
     if response.has_focus() {
         ui.painter()
-            .rect_stroke(row, 8, Stroke::new(1_f32, MINT), StrokeKind::Inside);
+            .rect_stroke(row, CORNER_RADIUS, Stroke::new(1_f32, MINT), StrokeKind::Inside);
     }
     let center = if compact {
         row.center()
     } else {
         row.left_center() + vec2(22., 0.)
     };
+    // 图标随底色轻微放大。标签左对齐，选中时加粗不移动起点或相邻行。
+    let heat = liquid::ease(ui.ctx(), response.id.with("icon-heat"), hover);
     glyph(
         ui,
         icon,
-        centered(center, 18.),
-        if selected {
-            MINT
-        } else if hover {
-            TEXT
-        } else {
-            MUTED
-        },
+        centered(center, 18. + 1.5 * heat),
+        liquid::mix(liquid::mix(MUTED, TEXT, heat), MINT, amount),
     );
     if !compact {
-        let text = rect(row.left() + 41., row.top(), row.width() - 46., row.height());
+        let text = rect(row.left() + 40., row.top(), row.width() - 46., row.height());
         line(
             ui,
             text,
             label,
             15.,
             selected,
-            if selected { MINT } else { TEXT },
+            liquid::mix(liquid::mix(MUTED, TEXT, heat), MINT, amount),
             Align::Min,
         );
         if response.hovered()
@@ -205,7 +203,7 @@ fn entry(ui: &Ui, row: Rect, page: Page, current: Page, compact: bool) -> bool {
 pub(super) fn sidebar(ui: &mut Ui, body: &mut Rect, dialog: &mut Dialog) {
     let compact = body.width() < 790.;
     // 以目标宽度布局，图标和文字按滑动边界裁剪。不同设置窗口各自保持进度。
-    let width = (body.width() * 0.198).clamp(174., 192.);
+    let width = (body.width() * 0.198).clamp(174., 204.);
     let wide = rect(body.left(), body.top(), width, body.height());
     let visible = liquid::rail(ui, "settings-rail", wide, compact);
     let rail = if compact {
@@ -226,14 +224,22 @@ pub(super) fn sidebar(ui: &mut Ui, body: &mut Rect, dialog: &mut Dialog) {
     ui.shrink_clip_rect(visible.intersect(rail));
     let groups = if global { GLOBAL } else { INSTANCE };
     // 每组共用相同的行距。仅当总高度超过视口时才需要滚动条。
-    let mut list = rail.shrink2(vec2(7., 6.));
-    list.min.y = rail.top() + 10.;
-    let gap = if rail.height() < 540. { 10. } else { 18. };
+    // 上下外边距对称。窄栏留出两边的图标热区，各组间的留白大于组内行距。
+    let short = rail.height() < 450.;
+    let side = if compact { 7. } else { 9. };
+    let list = rail.shrink2(vec2(side, if short { 7. } else { 12. }));
+    let gap = if short {
+        10.
+    } else if rail.height() < 540. {
+        14.
+    } else {
+        18.
+    };
     let count = groups.iter().map(|group| group.len()).sum::<usize>() as f32;
     let space = gap * (groups.len() - 1) as f32;
     // 窄屏的图标行可以更紧凑，在 125% 缩放的最小窗口也能直接看到 Java 和内存入口。
-    let minimum = if compact && !global { 26. } else { 32. };
-    let step = ((list.height() - space) / count).clamp(minimum, if global { 48. } else { 42. });
+    let minimum = if compact { 27. } else { 32. };
+    let step = ((list.height() - space) / count).clamp(minimum, 43.);
     let free = list.height() - count * step - space;
     if global {
         valley(ui, rail, free);
@@ -264,7 +270,9 @@ pub(super) fn sidebar(ui: &mut Ui, body: &mut Rect, dialog: &mut Dialog) {
                 for &page in *group {
                     let (r, _) =
                         ui.allocate_exact_size(vec2(ui.available_width(), step), Sense::hover());
-                    if entry(ui, r.shrink2(vec2(2., 2.)), page, dialog.page, compact) {
+                    // 在小尺寸下尽量利用整行，给键盘焦点和鼠标点击保留连续的命中区。
+                    let inset = if step < 34. { 1. } else { 2. };
+                    if entry(ui, r.shrink2(vec2(2., inset)), page, dialog.page, compact) {
                         next = Some(page);
                     }
                     if reveal && free < 0. && page == dialog.page {

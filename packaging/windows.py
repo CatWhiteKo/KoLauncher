@@ -130,7 +130,10 @@ with tempfile.TemporaryDirectory(dir=target.parent) as stage:
 
     # 通过参数列表传入已验证的三段数字版本。所有路径均相对于临时脚本，避免拼接命令。
     shutil.copyfile(root / "packaging/windows.iss", Path(stage) / "windows.iss")
-    shutil.copyfile(root / "assets/ko.ico", Path(stage) / "ko.ico")
+    # 向导专用脚本和图片只参与安装界面的编译，不写入程序目录或便携包。
+    shutil.copyfile(root / "packaging/wizard.iss", Path(stage) / "wizard.iss")
+    for asset in ("ko.ico", "starlight.png"):
+        shutil.copyfile(root / "assets" / asset, Path(stage) / asset)
     subprocess.run([iscc, f"/DKoVersion={version}", "windows.iss"], cwd=stage, check=True)
     pending_setup = Path(stage) / installer.name
     if not pending_setup.is_file() or not pending_setup.stat().st_size:

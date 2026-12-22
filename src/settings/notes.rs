@@ -2,7 +2,10 @@
 use crate::locale::tr;
 use super::{Dialog, widgets};
 use crate::{
-    design::{BG, DIVIDER, MINT, MUTED, TEXT, Tone, btn, centered, face, glyph, line, rect},
+    design::{
+        BG, CORNER_RADIUS, DIVIDER, MINT, MUTED, TEXT, Tone, btn, centered, face, glyph, line,
+        rect,
+    },
     io,
     library::{Instance, Library},
 };
@@ -135,7 +138,7 @@ pub(super) fn show(ui: &mut Ui, area: Rect, dialog: &mut Dialog, lib: &Library) 
     }
     let body = Rect::from_min_max(area.min + vec2(0., 46.), area.max - vec2(0., 30.));
     ui.painter()
-        .rect(body, 9, BG, Stroke::new(1_f32, DIVIDER), StrokeKind::Inside);
+        .rect(body, CORNER_RADIUS, BG, Stroke::new(1_f32, DIVIDER), StrokeKind::Inside);
     let mut pane = widgets::pane(ui, body.shrink(14.), "note-body");
     // 显式使用多行编辑器的撤销、选择、复制和滚动，失焦与关窗都提交相同的最新草稿。
     let changed = ScrollArea::vertical()

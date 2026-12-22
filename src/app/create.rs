@@ -18,33 +18,33 @@ pub(super) fn workspace(area: Rect, detail: bool) -> Rect {
     body.shrink2(vec2(((body.width() - limit) * 0.5).max(0.), 0.))
 }
 
-/// 四个目录共享外框、标题、搜索框与筛选栏基线。滚动条只占用内容区右侧留白。
+/// 来源页与版本页共享标题基线和工作区留白。左栏保持画布本色，编辑区单独抬高一层。
 pub(super) const INSET: Vec2 = vec2(16., 12.);
-pub(super) const SEARCH_Y: f32 = 46.;
-pub(super) const FILTER_Y: f32 = SEARCH_Y + 44.;
-pub(super) const LIST_Y: f32 = FILTER_Y + 46.;
+const SEARCH_Y: f32 = 46.;
+const FILTER_Y: f32 = SEARCH_Y + 44.;
+const LIST_Y: f32 = FILTER_Y + 46.;
 
-pub(super) fn heading(ui: &Ui, area: Rect, title: &str) {
+fn heading(ui: &Ui, area: Rect, title: &str) {
     line(
         ui,
         rect(area.left(), area.top(), area.width() - 160., 38.),
         title,
-        22.,
+        24.,
         true,
         TEXT,
         Align::Min,
     );
 }
 
-/// 勾选与键盘定位分开绘制。只有已确认的选择使用薄荷色，悬停不会改变当前选择。
-pub(super) fn list_row(ui: &Ui, row: Rect, selected: bool, hover: bool, focused: bool) {
-    if selected || hover || focused {
-        ui.painter()
-            .rect_filled(row, 8, if selected { SELECTED } else { HOVER });
-    }
+/// 勾选与键盘定位分开绘制。只有已确认的选择使用强调色，悬停不会改变当前选择。
+pub(super) fn list_row(ui: &Ui, id: Id, row: Rect, selected: bool, hover: bool, focused: bool) {
+    // 两层共用同一行的身份，但分别计时，鼠标离开后仍保留键盘选中态。
+    row_highlight(ui, id, row, hover || focused, HOVER);
+    row_highlight(ui, id.with("chosen"), row, selected, SELECTED);
+    // 选择使用一块完整底色，版本行、加载器和复选框不再叠加侧边色条。
     if focused {
         ui.painter()
-            .rect_stroke(row, 8, Stroke::new(1_f32, MINT), StrokeKind::Inside);
+            .rect_stroke(row, CORNER_RADIUS, Stroke::new(1_f32, MINT), StrokeKind::Inside);
     }
 }
 
@@ -181,7 +181,7 @@ impl Launcher {
             self.catalog.reset_scroll = true;
         }
         let tabs = rect(area.left(), area.top() + FILTER_Y, area.width(), 36.);
-        ui.painter().rect_filled(tabs, 8, BG);
+        // 版本类型是列表筛选条件。仅当前项有滑动底色，和窗口顶部的主导航区分开。
         let span = (tabs.width() - 6.) / 4.;
         let tab = |i: usize| {
             rect(
@@ -195,7 +195,7 @@ impl Launcher {
             ui,
             ui.id().with("channels"),
             tab(self.catalog.channel),
-            ACCENT_FILL,
+            SELECTED,
         );
         for (index, (_, name)) in CHANNELS.into_iter().enumerate() {
             let selected = index == self.catalog.channel;
@@ -345,29 +345,26 @@ impl Launcher {
         let narrow = area.width() < 800.;
         // 单栏布局才需要在版本列表和配置页之间切换，双栏布局由各栏单独处理。
         liquid::page(ui, "create-step", narrow && self.catalog.editing);
-        // 整个工作区用一块底板，两栏分别滚动。背景、外边距在切换整合包来源时保持一致。
+        // 版本清单贴合画布，安装草稿独立占据右侧主面板。窄窗只显示当前步骤。
         let body = workspace(area, false);
-        ui.painter().rect_filled(body, 12, SURFACE);
         let mut editor = body;
         let mut ready = true;
         if !narrow || !self.catalog.editing {
             let list = if narrow {
                 body
             } else {
-                let divider = body.left() + (body.width() * 0.45).round().min(body.width() - 398.);
-                ui.painter().vline(
-                    divider,
-                    body.shrink(12.).y_range(),
-                    Stroke::new(1_f32, DIVIDER),
-                );
-                editor.min.x = divider;
-                body.with_max_x(divider)
+                // 按最小可读宽度分别给搜索框和加载器分配空间，超宽窗口不继续拉长版本行。
+                let width = (body.width() * 0.42).round().clamp(344., 448.);
+                editor.min.x = body.left() + width + 10.;
+                ui.painter().rect_filled(editor, CORNER_RADIUS, SURFACE);
+                body.with_max_x(body.left() + width)
             };
             ready = self.version_list(ui, list, narrow);
             if narrow {
                 return;
             }
         } else {
+            ui.painter().rect_filled(body, CORNER_RADIUS, SURFACE);
             let back = rect(body.left() + 10., body.top() + 5., 36., 34.);
             let clicked = btn(ui, back, "back", "", tr("返回游戏版本列表"), Tone::Tab).clicked();
             let browsing = self
@@ -383,19 +380,26 @@ impl Launcher {
                 ui.ctx().request_repaint();
                 return;
             }
-            line(
-                ui,
-                rect(back.right() + 6., back.top(), body.width() - 60., 34.),
-                tr("创建实例"),
-                19.,
-                true,
-                TEXT,
-                Align::Min,
-            );
+            // 低矮窗口直接将返回栏当作版本标题，腾出整行给加载器。
+            let compact = body.height() - 40. < 468.;
+            let title = if compact {
+                format!("Minecraft {}", self.catalog.selected)
+            } else {
+                tr("创建实例").to_owned()
+            };
+            let heading = rect(back.right() + 6., back.top(), body.width() - 68., 34.);
+            if middle_line(ui, heading, &title, 21., true, TEXT) {
+                ui.interact(heading, ui.id().with("create-title"), Sense::hover())
+                    .on_hover_text(title);
+            }
             editor.min.y += 40.;
         }
         if !ready {
-            // 筛选后原目标不可见时不允许误装旧版本；清单未加载完成时无需再次显示相同状态。
+            // 首次加载时左侧已有等待提示，避免右侧「请选择」占位图在本地快照到达前闪现。
+            if self.catalog.items.is_empty() && self.catalog.request.is_some() {
+                return;
+            }
+            // 筛选后原目标不可见时不允许误装旧版本。
             let center = editor.center();
             glyph(ui, "world", centered(center - vec2(0., 22.), 56.), TEXT);
             line(
@@ -443,11 +447,16 @@ fn version_row(
     let hover = response.hovered() || response.has_focus();
     list_row(
         ui,
+        response.id,
         row,
         selected,
-        hover || (cursor && narrow),
+        // 搜索导致原目标暂时不可见时，宽窗也要指明回车将打开哪一行。
+        hover || (cursor && !selected),
         response.has_focus(),
     );
+    // 搜索和键盘定位的行优先显示完整版本号。日期右对齐，单栏为进入箭头预留空间。
+    let heat = liquid::ease(ui.ctx(), response.id.with("version-heat"), hover);
+    let down = liquid::feedback(ui, &response);
     let center = row.center().y;
     glyph(
         ui,
@@ -456,10 +465,10 @@ fn version_row(
         } else {
             "release"
         },
-        centered(row.left_center() + vec2(24., 0.), 26.),
+        centered(row.left_center() + vec2(24., -heat), 23. + 2. * heat - 3. * down),
         TEXT,
     );
-    let end = row.right() - 38.;
+    let end = row.right() - if narrow { 38. } else { 14. };
     let date = rect(end - 92., row.top(), 92., row.height());
     let start = row.left() + 47.;
     let tag = if version.latest {
@@ -478,26 +487,27 @@ fn version_row(
         title,
         &version.id,
         16.,
-        true,
+        selected || version.latest,
         if selected { MINT } else { TEXT },
         Align::Min,
     );
     if version.latest {
         let badge = rect(start + span + 8., center - 10., tag, 20.);
-        ui.painter().rect_filled(badge, 5, ACCENT_FILL);
-        line(ui, badge, tr("最新"), 12., false, MINT, Align::Center);
+        // 最新版本只留简短文本，避免左标、底板、勾选和角标同时抢占注意力。
+        line(ui, badge, tr("最新"), 12., false, if selected { MINT } else { MUTED }, Align::Min);
     }
-    line(ui, date, &version.detail, 14., false, MUTED, Align::Max);
-    if selected || narrow || hover {
+    line(ui, date, &version.detail, 13., false, MUTED, Align::Max);
+    // 单栏下不为每项重复绘制箭头，仅在键盘定位或悬停时显现进入配置的方向。
+    if narrow && (selected || cursor || heat > 0.) {
         glyph(
             ui,
-            if selected && !narrow {
-                "check"
+            "forward",
+            centered(row.right_center() - vec2(20. - 3. * heat, 0.), 16.),
+            if selected || cursor {
+                MINT
             } else {
-                "forward"
+                liquid::mix(Color32::TRANSPARENT, MINT, heat)
             },
-            centered(row.right_center() - vec2(18., 0.), 16.),
-            if selected || hover { MINT } else { MUTED },
         );
     }
     if span >= title.width() - 12. {

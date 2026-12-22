@@ -423,7 +423,7 @@ impl Worlds {
                         .clone()
                         .unwrap_or_else(|| world.dir.display().to_string());
                     let r = hit(ui, target, "folder", &tooltip);
-                    row_highlight(ui, row, r.hovered(), HOVER);
+                    row_highlight(ui, r.id, row, r.hovered(), HOVER);
                     self.images[index].show(
                         ui,
                         centered(row.left_center() + vec2(28., 0.), 42.),

@@ -1,14 +1,21 @@
 //! 窗口、确认框和菜单统一在绘制完成后处理。关闭只回放最后一帧图元，不再执行窗口逻辑。
 use super::*;
 use egui::{
+    emath::GuiRounding,
     epaint::{ClippedShape, textures::TextureManager},
     layers::ShapeIdx,
 };
+
+// 缩短菜单进入和离开的位移，靠近窗口底边的最后一项不会长时间滑出可见区。
+const TRAVEL: f32 = 6.;
 
 /// 每层至多保留一帧。纹理仍由业务持有，回放时重新确认纹理是否可用。
 struct Overlay {
     opened: f64,
     closed: Option<f64>,
+    // 入场起点与缓存图元已经偏移的距离分开保存，浮层半途关闭又打开时使用上帧的实际位置。
+    distance: f32,
+    shift: f32,
     last: Vec<ClippedShape>,
 }
 
@@ -91,6 +98,8 @@ impl Overlays {
                     Overlay {
                         opened: now,
                         closed: None,
+                        distance: TRAVEL,
+                        shift: 0.,
                         last: Vec::new(),
                     }
                 });
@@ -102,7 +111,9 @@ impl Overlays {
                     layer.opened = f64::NEG_INFINITY;
                 }
                 let remaining = (1. - (now - layer.opened) / OPEN_TIME as f64).clamp(0., 1.) as f32;
-                let dy = (8. * remaining.powi(3)).round();
+                // 位移与 egui 自身的二次淡入共享节奏，避免文字先停住再等待背景完全显现。
+                let dy = (layer.distance * remaining.powi(2)).round_to_pixels(viewport.1);
+                layer.shift = dy;
                 if dy > 0. {
                     moving = true;
                     for i in 0..list.next_idx().0 {
@@ -133,11 +144,16 @@ impl Overlays {
                 if t >= 1. {
                     return false;
                 }
+                // 缓存中的位置可能仍在入场途中，只走完剩余距离。若下一帧重新打开，
+                // 从当前物理像素继续返回，避免先跳回完整入场高度再落下。
+                let travel = smooth(t);
+                let dy = ((TRAVEL - layer.shift) * travel).round_to_pixels(viewport.1);
+                layer.distance = layer.shift + dy;
                 let list = graphics.entry(*id);
                 let textures = manager.read();
                 for mut item in layer.last.iter().cloned() {
-                    fade(&mut item.shape, (1. - t).powi(2), &textures);
-                    offset(&mut item, (5. * t).round(), screen);
+                    fade(&mut item.shape, 1. - travel, &textures);
+                    offset(&mut item, dy, screen);
                     list.add(item.clip_rect, item.shape);
                 }
                 moving = true;

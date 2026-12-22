@@ -1,5 +1,5 @@
 //! 实例操作、创建时机与下次启动时使用的日志策略。
-use super::widgets::{slot, toggle};
+use super::widgets::{choice, slot, toggle};
 use crate::{
     design::{TEXT, face, line, rect},
     library::{Library, preferences::RenameMode},
@@ -33,7 +33,7 @@ pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
                 t("仅修改显示名称", "Display name only"),
             ),
         ] {
-            ui.selectable_value(&mut value.rename, mode, label);
+            choice(ui, &mut value.rename, mode, label, None);
         }
     });
     toggle(

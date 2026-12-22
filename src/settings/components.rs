@@ -6,8 +6,8 @@ mod picker;
 use super::widgets;
 use crate::{
     design::{
-        self, AMBER, DIVIDER, ERROR, HOVER, MINT, MUTED, PANEL, TEXT, Tone, btn, centered, glyph,
-        hit, line, rect,
+        self, AMBER, CORNER_RADIUS, DIVIDER, ERROR, HOVER, MINT, MUTED, PANEL, TEXT, Tone, btn,
+        centered, glyph, hit, line, rect,
     },
     game::{self, LoaderSelection, ModLoader},
     io,
@@ -335,10 +335,12 @@ impl Components {
             let hover = response
                 .as_ref()
                 .is_some_and(|r| r.hovered() || r.has_focus());
+            // 组件检查结束后就地启用入口，沿用同一动画身份，避免底色瞬间跳变。
+            let heat = design::liquid::ease(body.ctx(), body.id().with(("heat", index)), hover);
             body.painter().rect_filled(
                 row.shrink2(vec2(0., 2.)),
-                7,
-                if hover { HOVER } else { PANEL },
+                CORNER_RADIUS,
+                design::liquid::mix(PANEL, HOVER, heat),
             );
             glyph(
                 &body,
@@ -493,7 +495,7 @@ fn dependencies(ui: &mut Ui, item: &Instance, report: &Report, filter: &mut Stri
                 ("copy-coordinate", &jar.path),
                 &format!("复制相对路径\n{}", jar.path),
             );
-            design::row_highlight(ui, field, r.hovered() || r.has_focus(), HOVER);
+            design::row_highlight(ui, r.id, field, r.hovered() || r.has_focus(), HOVER);
             if r.clicked() {
                 ui.ctx().copy_text(jar.path.clone());
             }

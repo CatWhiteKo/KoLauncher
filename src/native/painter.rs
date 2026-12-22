@@ -2,7 +2,10 @@
 //! 不需要常驻显卡设备、交换链、上传缓冲及每张纹理的额外副本。
 mod damage;
 mod raster;
+mod transition;
+use crate::design::liquid::Transition;
 use damage::{Damage, Region};
+use transition::Blend;
 
 use anyhow::{Context, Result, ensure};
 use egui::{
@@ -19,6 +22,11 @@ use winit::{
     raw_window_handle::{HasWindowHandle, RawWindowHandle},
     window::Window,
 };
+
+// 静止时维持原有的小分段内存预算。连续动画允许一次提交常见尺寸的整帧，
+// 大于预算的高分屏仍逐段绘制，不随窗口尺寸无限扩充位图。
+const IDLE_BYTES: usize = 512 * 1024;
+const MOTION_BYTES: usize = 16 * 1024 * 1024;
 
 /// 根据实际内容无损精简像素，保留透明度的彩色图片与 egui 共享原始数据。
 enum Pixels {
@@ -168,7 +176,7 @@ impl Surface {
         unsafe { std::slice::from_raw_parts_mut(self.pixels.as_ptr(), self.width * self.height) }
     }
 
-    fn present(&self, hwnd: HWND, band: Region) -> Result<()> {
+    fn present(&self, hwnd: HWND, band: Region, full: bool) -> Result<()> {
         // SAFETY: HWND 来自本帧仍存活的 winit 窗口。只借用客户区 DC，同一线程取得并归还。
         // GdiFlush 保证下一帧写入 DIB 之前，异步位块复制已经读完本帧内容。
         unsafe {
@@ -181,8 +189,8 @@ impl Surface {
                 band.width as i32,
                 band.height as i32,
                 self.dc,
-                0,
-                0,
+                if full { band.x as i32 } else { 0 },
+                if full { band.y as i32 } else { 0 },
                 SRCCOPY,
             );
             let flushed = GdiFlush();
@@ -207,6 +215,9 @@ impl Drop for Surface {
 #[derive(Default)]
 pub(super) struct Painter {
     surface: Option<Surface>,
+    // 显示缓冲和正在切换的画面归同一窗口所有，尺寸变化或最小化立即终止旧过渡。
+    retained: bool,
+    blend: Option<Blend>,
     damage: Damage,
     textures: HashMap<TextureId, Texture>,
 }
@@ -216,6 +227,12 @@ impl Painter {
         self.damage.invalidate();
     }
 
+    /// 将显示缓冲限制在 4K 级别。更大画布保留分段绘制，不为转场分配无界内存。
+    pub(super) fn can_retain(window: &Window) -> bool {
+        let size = window.inner_size();
+        u64::from(size.width) * u64::from(size.height) <= 4096 * 2160
+    }
+
     /// 按 egui 的顺序先更新再绘制，最后释放。截图、模组图标等直接共享原始像素。
     pub(super) fn paint(
         &mut self,
@@ -223,7 +240,10 @@ impl Painter {
         primitives: &[ClippedPrimitive],
         textures: TexturesDelta,
         scale: f32,
-    ) -> Result<()> {
+        continuous: bool,
+        retain: bool,
+        transition: Option<Transition>,
+    ) -> Result<bool> {
         for (id, delta) in textures.set {
             let ImageData::Color(image) = delta.image;
             let linear = delta.options.magnification == TextureFilter::Linear;
@@ -266,27 +286,97 @@ impl Painter {
         }
         let size = window.inner_size();
         let (width, height) = (size.width as usize, size.height as usize);
-        if primitives.is_empty() || width == 0 || height == 0 {
+        // 保留模式下 DIB 同时充当上一帧，不另外缓存 UI 图元。关闭动效后回到小块绘制。
+        let visible = !primitives.is_empty() && width != 0 && height != 0;
+        let retain = visible && retain;
+        // 分段模式允许在空闲时归还大位图。缓存不存在本身不代表屏幕已失效。
+        let changed = retain != self.retained
+            || (retain
+                && self
+                    .surface
+                    .as_ref()
+                    .is_none_or(|s| s.width != width || s.height != height));
+        if changed {
+            self.blend = None;
+            self.surface = None;
+            self.retained = retain;
+            self.invalidate();
+        }
+        if !visible {
             // 隐藏和最小化期间释放窗口位图，保留下一次恢复所需的字形和纹理。
             self.surface = None;
             self.invalidate();
+        } else if retain {
+            let RawWindowHandle::Win32(raw) = window.window_handle()?.as_raw() else {
+                anyhow::bail!("未取得 Win32 窗口。");
+            };
+            let hwnd = raw.hwnd.get() as HWND;
+            if self.surface.is_none() {
+                self.surface = Some(Surface::new(width, height)?);
+            }
+            let surface = self.surface.as_mut().expect("窗口位图初始化成功");
+            let frame = surface.frame();
+            // 先从实际显示的像素提取起点，再把新页面的变化写入目标，不把半透明中间帧写回目标。
+            if !changed && let Some(plan) = transition {
+                self.blend = Blend::begin(self.blend.take(), frame, width, scale, plan);
+            }
+            let dirty = self
+                .damage
+                .update(width, height, scale, primitives, &self.textures);
+            for &band in &self.damage.patches {
+                let target = match self.blend.as_mut() {
+                    Some(blend) => &mut blend.target[..],
+                    None => &mut *frame,
+                };
+                // 栅格器接受以脏区左上角为起点的切片，行距仍然等于整张位图宽度。
+                let origin = band.y * width + band.x;
+                draw_region(
+                    &mut target[origin..],
+                    width,
+                    band,
+                    &self.damage,
+                    primitives,
+                    scale,
+                    &self.textures,
+                )?;
+            }
+            // 即使新页面没有任何图元变化，合成时钟仍需推进。最后一帧逐像素落到目标。
+            let mut present = dirty;
+            if let Some(blend) = &mut self.blend {
+                present = Some(dirty.map_or(blend.area, |r| r.union(blend.area)));
+                if !blend.draw(frame, width, dirty) {
+                    self.blend = None;
+                }
+            }
+            if let Some(region) = present {
+                surface.present(hwnd, region, true)?;
+            }
         } else if let Some(region) =
             self.damage
                 .update(width, height, scale, primitives, &self.textures)
         {
-            // 窗口各分段复用同一张 32 位位图，按字节限制在 512 KiB 左右。
-            // 分段只改变目标位置，不降低渲染分辨率或重采样已经画好的文字。
-            const BAND_BYTES: usize = 512 * 1024;
-            let rows = height.min((BAND_BYTES / size_of::<u32>() / width).max(1));
+            // 小范围悬停仍可放入原位图。大范围转场才扩展一次，以减少逐段扫描网格和
+            // BitBlt、GdiFlush 的往返，也降低相邻分段在不同刷新周期显示的机会。
+            let fit = |bytes: usize| height.min((bytes / size_of::<u32>() / width).max(1));
+            let small = fit(IDLE_BYTES);
+            let rows = if continuous && region.height > small {
+                // 以小位图为单位倍增，跨两块的按钮不必分配整个窗口，拖动时也不用逐行扩容。
+                let blocks = region.height.div_ceil(small).next_power_of_two();
+                (small * blocks).min(fit(MOTION_BYTES))
+            } else {
+                small
+            };
+            // 动画期间即使脏区变小也复用现有位图，最后一帧仍在大缓冲中一次提交。
             if self
                 .surface
                 .as_ref()
-                .is_none_or(|s| s.width != width || s.height != rows)
+                .is_none_or(|s| s.width != width || s.height < rows)
             {
                 self.surface = None;
                 self.surface = Some(Surface::new(width, rows)?);
             }
             let surface = self.surface.as_mut().expect("窗口位图初始化成功");
+            let rows = surface.height;
             let RawWindowHandle::Win32(raw) = window.window_handle()?.as_raw() else {
                 anyhow::bail!("未取得 Win32 窗口。");
             };
@@ -298,37 +388,67 @@ impl Painter {
                     ..region
                 };
                 let frame = surface.frame();
-                for row in frame.chunks_exact_mut(width).take(band.height) {
-                    row[..band.width].fill(raster::bgra(crate::design::BG));
-                }
-                for (index, primitive) in primitives.iter().enumerate() {
-                    // 使用本帧计算脏区时顺带取得的覆盖范围，跳过当前分段之外的控件。
-                    if !self.damage.intersects(index, band) {
-                        continue;
-                    }
-                    let Primitive::Mesh(mesh) = &primitive.primitive else {
-                        anyhow::bail!("窗口绘制不支持外部图形回调。");
-                    };
-                    let texture = self
-                        .textures
-                        .get(&mesh.texture_id)
-                        .context("找不到绘制纹理。")?;
-                    raster::draw(
-                        frame,
-                        width,
-                        band,
-                        primitive.clip_rect,
-                        scale,
-                        texture,
-                        mesh,
-                    );
-                }
-                surface.present(hwnd, band)?;
+                draw_region(
+                    frame,
+                    width,
+                    band,
+                    &self.damage,
+                    primitives,
+                    scale,
+                    &self.textures,
+                )?;
+                surface.present(hwnd, band, false)?;
             }
+        }
+        // 结束动画的最后一次调用可能没有任何脏区，仍要归还临时大位图。
+        // GDI 已保留窗口内容，下一次小范围重绘再按需创建，无需强制刷新整页。
+        if !retain
+            && !continuous
+            && self
+                .surface
+                .as_ref()
+                .is_some_and(|s| s.width * s.height > IDLE_BYTES / size_of::<u32>())
+        {
+            self.surface = None;
         }
         for id in textures.free {
             self.textures.remove(&id);
         }
-        Ok(())
+        Ok(self.blend.is_some())
     }
+}
+
+/// 整帧缓存和分段提交共用同一条绘制路径，只绘制脏区内可见的三角形。
+fn draw_region(
+    frame: &mut [u32],
+    width: usize,
+    band: Region,
+    damage: &Damage,
+    primitives: &[ClippedPrimitive],
+    scale: f32,
+    textures: &HashMap<TextureId, Texture>,
+) -> Result<()> {
+    for row in frame.chunks_mut(width).take(band.height) {
+        row[..band.width].fill(raster::bgra(crate::design::BG));
+    }
+    for (index, primitive) in primitives.iter().enumerate() {
+        // 使用本帧计算脏区时顺带取得的覆盖范围，跳过当前分段之外的控件。
+        if !damage.intersects(index, band) {
+            continue;
+        }
+        let Primitive::Mesh(mesh) = &primitive.primitive else {
+            anyhow::bail!("窗口绘制不支持外部图形回调。");
+        };
+        let texture = textures.get(&mesh.texture_id).context("找不到绘制纹理。")?;
+        raster::draw(
+            frame,
+            width,
+            band,
+            primitive.clip_rect,
+            scale,
+            texture,
+            mesh,
+        );
+    }
+    Ok(())
 }

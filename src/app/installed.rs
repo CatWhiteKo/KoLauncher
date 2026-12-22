@@ -10,6 +10,8 @@ use packs::{managed::Item, updates::Available};
 
 #[derive(Default)]
 pub(crate) struct List {
+    // 导入跟随当前实例的本地列表，不跨工作区发布后台选择的文件。
+    import: crate::settings::ModImport,
     items: Vec<Item>,
     // 设置可能在主模组页隐藏时改变，回来后只重新计算受影响的检查结果。
     hide_conflicts: bool,
@@ -63,20 +65,26 @@ struct Selection {
 }
 
 // 未选、部分选中和全部选中使用统一尺寸。点击区域由外层行提供，方便点选文字。
-pub(crate) fn checkbox(ui: &Ui, center: Pos2, checked: bool, partial: bool, hover: bool) {
-    let area = centered(center, 18.);
-    if checked {
-        ui.painter().rect_filled(area, 5, MINT);
+pub(crate) fn checkbox(ui: &Ui, id: Id, center: Pos2, checked: bool, partial: bool, hover: bool) {
+    // 选框随文件标识移动。部分选中与全选的切换只替换符号，不触发整行重排。
+    let fill = liquid::ease(ui.ctx(), id.with("check-fill"), checked);
+    let heat = liquid::ease(ui.ctx(), id.with("check-hover"), hover);
+    let area = centered(center, 18. - 6. * fill * (1. - fill));
+    let edge = liquid::mix(MUTED, MINT, heat.max(fill));
+    ui.painter().rect(
+        area,
+        CORNER_RADIUS,
+        MINT.gamma_multiply(fill),
+        Stroke::new(1.4_f32, edge),
+        StrokeKind::Inside,
+    );
+    if fill > 0. {
         glyph(
             ui,
             if partial { "minimize" } else { "check" },
-            area.shrink(1.),
-            BG,
+            centered(center, 10. + 6. * fill),
+            BG.gamma_multiply(fill),
         );
-    } else {
-        let color = if hover { MINT } else { MUTED };
-        ui.painter()
-            .rect_stroke(area, 5, Stroke::new(1.4_f32, color), StrokeKind::Inside);
     }
 }
 
@@ -152,6 +160,7 @@ impl Selection {
         };
         checkbox(
             ui,
+            control.id,
             pos2(x + 21., y + 18.),
             count > 0,
             count > 0 && !all,
@@ -227,7 +236,8 @@ impl Selection {
                 Align::Min,
             );
         }
-        let size = rect(right - 356., y, 100., 36.);
+        // 窄窗把文件大小合并到副标题，排序仍可从表头访问，不能与全选区域重叠。
+        let size = rect((right - 356.).max(x + 174.), y, 100., 36.);
         let sort = hit(
             ui,
             size,
@@ -350,6 +360,126 @@ impl List {
         }));
     }
 
+    /// 只有无内容的工作区才收起筛选和批量操作。筛选结果为空时仍可直接修改搜索词。
+    pub(crate) fn empty(&self) -> bool {
+        self.items.is_empty() && self.error.is_empty()
+    }
+
+    /// 导入结果只在原列表可见且实例仍空闲时提交，两个来源切换入口都遵循同一互斥条件。
+    pub(crate) fn importing(&self) -> bool {
+        self.import.pending()
+    }
+
+    /// 两种布局均在历史图标之前提供本地导入，已有实例的名称冲突、路径校验沿用同一流程。
+    fn import_button(&mut self, app: &mut Launcher, ui: &Ui, area: Rect, instance: &Instance) {
+        let busy = app.instance_busy(instance);
+        let result = self.import.show(ui, area, instance, &app.lib.root, busy);
+        if app.report(result) == Some(true) {
+            self.after_change(ui.ctx(), &app.lib.root, instance);
+            // 在设置中导入成功时，同时通知后台保留的同实例独立列表更新。
+            app.refresh_installed(instance);
+        }
+    }
+
+    /// 本地清单与在线来源共用一个正文边界，标题栏和底部任务栏变化时同步移动。
+    fn body(area: Rect, embedded: bool) -> Rect {
+        let pad = if embedded { 0. } else if area.width() < 700. { 14. } else { 22. };
+        Rect::from_min_max(
+            area.min + vec2(pad, if embedded { 0. } else { 114. }),
+            area.max - vec2(pad, 12.),
+        )
+    }
+
+    /// 空目录保留历史、目录和刷新。扫描或读取失败时使用同一个居中区域，
+    /// 避免把权限错误误报成未安装，也不让加载器选择先于本地扫描结果出现。
+    fn empty_view(
+        &mut self,
+        app: &mut Launcher,
+        ui: &mut Ui,
+        body: Rect,
+        instance: &Instance,
+    ) {
+        let tool = |n: f32| rect(body.right() - 36. - n * 40., body.top(), 36., 36.);
+        self.import_button(app, ui, tool(3.), instance);
+        let history = if crate::locale::english() { "Mod history" } else { "模组变更历史" };
+        if btn(ui, tool(2.), "history", "", history, Tone::Tab).clicked() {
+            self.timeline = Some(timeline::Panel::new(app, instance));
+        }
+        if btn(ui, tool(1.), "folder", "", tr("打开 mods 目录"), Tone::Tab).clicked() {
+            app.folder(&instance.game_dir().join("mods"));
+        }
+        if self.scan.is_some() {
+            liquid::progress(
+                ui,
+                ui.id().with("mod-scan"),
+                Rect::from_center_size(tool(0.).center(), vec2(26., 5.)),
+                None,
+                MINT,
+            );
+        } else if btn(ui, tool(0.), "refresh", "", tr("刷新本地模组"), Tone::Tab).clicked() {
+            self.reload(&app.ctx, &app.lib.root, instance);
+        }
+
+        // 独立页面下方需留出来源按钮，实例设置已经提供导入和下载，不重复放置入口。
+        let available = body.with_min_y(body.top() + 38.);
+        let mut pane = ui.new_child(UiBuilder::new().max_rect(available).id_salt("empty-mods"));
+        pane.shrink_clip_rect(available);
+        let (hint, color) = if self.scan.is_some() {
+            (tr("正在读取模组…"), MUTED)
+        } else if !self.error.is_empty() {
+            (self.error.as_str(), ERROR)
+        } else {
+            // 空目录不保留旧筛选条件，以免下一次首次安装的模组被隐藏。
+            self.filter.clear();
+            self.tab = 0;
+            self.reset = true;
+            (tr("此实例尚未安装模组"), TEXT)
+        };
+        // 为下方来源入口留出独立的纵向空间，使图标、标题与操作整体居中。
+        let center = available.center() - vec2(0., 34.);
+        if !self.error.is_empty() {
+            // 多行错误可以滚动并选中复制，不覆盖下载来源或列表工具栏。
+            ScrollArea::vertical().show(&mut pane, |ui| {
+                ui.add(Label::new(RichText::new(hint).color(color).size(14.)).wrap().selectable(true));
+            });
+            return;
+        }
+        let icon = centered(center - vec2(0., 18.), 60.);
+        pane.painter().rect_filled(icon, CORNER_RADIUS, SELECTED);
+        glyph(&pane, "mods", icon.shrink(13.), MINT);
+        line(&pane, rect(body.left(), center.y + 22., body.width(), 30.), hint, 18., true, color, Align::Center);
+    }
+
+    /// 统一空目录的安装途径。这里只返回用户的意图，页面跳转和查询仍由对应工作区执行。
+    pub(crate) fn offer_sources(
+        &self,
+        ui: &mut Ui,
+        area: Rect,
+        embedded: bool,
+        enabled: bool,
+    ) -> Option<Source> {
+        if !self.empty() || self.scan.is_some() {
+            return None;
+        }
+        let body = Self::body(area, embedded);
+        let center = body.with_min_y(body.top() + 38.).center() + vec2(0., 52.);
+        let mut group = ui.new_child(UiBuilder::new().max_rect(body).id_salt("empty-sources"));
+        if self.importing() || !enabled {
+            group.disable();
+        }
+        let ui = &group;
+        for (side, source, icon, label) in [
+            (-1., Source::Modrinth, "mountain", "Modrinth"),
+            (1., Source::CurseForge, "package", "CurseForge"),
+        ] {
+            let slot = Rect::from_center_size(center + vec2(side * 74., 0.), vec2(138., 40.));
+            if btn(ui, slot, icon, label, tr("浏览兼容模组"), Tone::Active).clicked() {
+                return Some(source);
+            }
+        }
+        None
+    }
+
     pub(crate) fn show(
         &mut self,
         app: &mut Launcher,
@@ -372,12 +502,16 @@ impl List {
         }
         self.poll(app);
         // 独立管理页有标题与来源栏。侧栏内直接从正文第一行开始，窄窗口将搜索移到下一行。
-        let pad = if embedded { 0. } else { 22. };
-        let x = area.left() + pad;
-        let top = area.top() + if embedded { 0. } else { 114. };
-        let right = area.right() - pad;
+        let body = Self::body(area, embedded);
+        let x = body.left();
+        let top = body.top();
+        let right = body.right();
         let busy = app.transfer.is_some() || app.in_use(&instance.id) || self.scan.is_some();
         let total = self.items.len();
+        if total == 0 {
+            self.empty_view(app, ui, body, instance);
+            return;
+        }
         let active = self.items.iter().filter(|i| i.enabled).count();
         let issues = self.items.iter().filter(|i| i.issues > 0).count();
         let locked = self.items.iter().filter(|i| i.locked).count();
@@ -389,16 +523,16 @@ impl List {
         // 顶栏固定宽度，异步返回的计数不会推动搜索框或工具按钮。
         let show_updates = newer > 0 || self.tab == 5 || self.batch.is_some();
         let tabs = if show_updates { 6 } else { 5 };
-        let split = right - x < tabs as f32 * 82. + 475.;
+        let split = right - x < tabs as f32 * 82. + 519.;
         let y = top + if split { 43. } else { 0. };
         let width = if split {
             ((right - x - 8.) / tabs as f32).min(125.)
         } else {
-            ((right - x - 490.) / tabs as f32).clamp(82., 106.)
+            ((right - x - 534.) / tabs as f32).clamp(82., 106.)
         };
         let end = x + tabs as f32 * width + 8.;
         ui.painter()
-            .rect_filled(rect(x, top, end - x, 36.), 9, PANEL);
+            .rect_filled(rect(x, top, end - x, 36.), CORNER_RADIUS, PANEL);
         // 先画整组共用的液态底色，再画各项文字，跨项滑动时不会盖住计数。
         let tab_area = |i: usize| rect(x + 4. + i as f32 * width, top + 3., width - 1., 30.);
         liquid::selection(
@@ -424,7 +558,11 @@ impl List {
             } else {
                 Tone::Tab
             };
-            if btn(ui, tab_area(i), "", &format!("{label}  {count}"), "", tone).clicked() {
+            // 英文标签与大型整合包的计数可能同时变长，空间不足时将计数移到提示中。
+            let full = format!("{label}  {count}");
+            let fits = ui.painter().layout_no_wrap(full.clone(), face(14., false), TEXT).size().x <= width - 9.;
+            let (text, tip) = if fits { (full.as_str(), "") } else { (label, full.as_str()) };
+            if btn(ui, tab_area(i), "", text, tip, tone).clicked() {
                 self.tab = i;
                 self.reset = true;
             }
@@ -432,13 +570,14 @@ impl List {
         let search_left = if split { x } else { end + 10. };
         self.reset |= search(
             ui,
-            rect(search_left, y, (right - search_left - 292.).max(36.), 36.),
+            rect(search_left, y, (right - search_left - 336.).max(36.), 36.),
             "local-mods",
             &mut self.filter,
             tr("模组、文件名或版本"),
         )
         .changed();
         // 共用一个扳手入口，补齐依赖或在单独副本二分排错，窄窗口跟随搜索栏换行。
+        self.import_button(app, ui, rect(right - 326., y, 36., 36.), instance);
         let history = rect(right - 282., y, 36., 36.);
         if btn(
             ui,
@@ -535,7 +674,7 @@ impl List {
                 None,
                 MINT,
             );
-        } else if btn(ui, refresh, "refresh", "", "刷新本地模组", Tone::Plain).clicked() {
+        } else if btn(ui, refresh, "refresh", "", tr("刷新本地模组"), Tone::Plain).clicked() {
             self.reload(&app.ctx, &app.lib.root, instance);
             return;
         }
@@ -571,7 +710,7 @@ impl List {
         let strip = rect(x, y + 46., right - x, 36.);
         ui.painter().rect_filled(
             strip,
-            6,
+            CORNER_RADIUS,
             if self.selection.files.is_empty() {
                 SURFACE
             } else {
@@ -580,7 +719,7 @@ impl List {
         );
         let order = self.by_size;
         let mut bar = ui.new_child(UiBuilder::new().max_rect(strip));
-        if busy || total == 0 {
+        if busy {
             bar.disable();
         }
         let can_update = self.batch.is_none() && !instance.loader.is_empty() && locked < total;
@@ -635,10 +774,6 @@ impl List {
         if found.is_empty() {
             let (hint, color) = if self.scan.is_some() {
                 ("正在读取模组…", MUTED)
-            } else if !self.error.is_empty() {
-                (self.error.as_str(), ERROR)
-            } else if total == 0 {
-                ("此实例尚未安装模组", MUTED)
             } else if self.tab == 3 && query.is_empty() {
                 ("在已识别的清单中未发现问题", MUTED)
             } else if self.tab == 4 && query.is_empty() {
@@ -758,10 +893,9 @@ impl List {
         let x = row.left();
         let right = row.right();
         let hovered = ui.is_enabled() && ui.rect_contains_pointer(row);
-        if selected || hovered {
-            ui.painter()
-                .rect_filled(row, 10, if selected { SELECTED } else { HOVER });
-        } else {
+        // 复用版本目录的高亮过渡，按文件名区分筛选后占用同一位置的条目。
+        super::create::list_row(ui, ui.id().with(&item.file), row, selected, hovered, false);
+        if !selected && !hovered {
             ui.painter().hline(
                 x + 84. ..=right - 12.,
                 row.bottom(),
@@ -780,7 +914,7 @@ impl List {
             "select",
             "选择模组 · Shift 连选",
         );
-        checkbox(ui, pos2(x + 20., y), selected, false, pick.hovered());
+        checkbox(ui, pick.id, pos2(x + 20., y), selected, false, pick.hovered());
         pick.widget_info(|| {
             WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), selected, &item.name)
         });
@@ -791,7 +925,7 @@ impl List {
             let scale = tile.width() / size.x.max(size.y);
             let art = Rect::from_center_size(tile.center(), size * scale);
             Image::new((texture.id(), art.size()))
-                .corner_radius(6)
+                .corner_radius(CORNER_RADIUS)
                 .tint(Color32::from_white_alpha(if item.enabled {
                     255
                 } else {
@@ -802,7 +936,7 @@ impl List {
             // 未声明图标或图片损坏时沿用来源标志，悬停始终显示平台名称。
             ui.painter().rect_filled(
                 tile,
-                10,
+                CORNER_RADIUS,
                 if item.enabled {
                     color.gamma_multiply(0.13)
                 } else {
@@ -821,7 +955,9 @@ impl List {
 
         // 名称、文件、版本独立截断。顶栏和列表共享右侧坐标，短名称也能垂直比较版本。
         let narrow = row.width() < 738.;
-        let width = row.width() - if narrow { 452. } else { 572. };
+        let compact = row.width() < 604.;
+        let reserved = if compact { 342. } else if narrow { 452. } else { 572. };
+        let width = (row.width() - reserved).max(1.);
         let tint = if item.enabled { TEXT } else { MUTED };
         line(
             ui,
@@ -832,7 +968,16 @@ impl List {
             tint,
             Align::Min,
         );
-        let subtitle = if narrow && !item.version.is_empty() {
+        // 小窗口优先保留名称，版本和体积共用第二行；文件名始终能从整行提示中查看。
+        let size = if item.size < 1024 {
+            format!("{} B", item.size)
+        } else {
+            bytes_text(item.size)
+        };
+        let subtitle = if compact {
+            let detail = if item.version.is_empty() { &item.file } else { &item.version };
+            format!("{size}   ·   {detail}")
+        } else if narrow && !item.version.is_empty() {
             format!("{}   ·   {}", item.version, item.file)
         } else {
             item.file.clone()
@@ -852,7 +997,7 @@ impl List {
         }
         let title_click = hit(
             ui,
-            rect(x + 79., row.top(), row.width() - 439., row.height()),
+            rect(x + 79., row.top(), if narrow { width + 10. } else { width + 130. }, row.height()),
             "details",
             "",
         )
@@ -864,19 +1009,9 @@ impl List {
         if pick.clicked() || title_click.clicked() {
             return Some(Click::Select);
         }
-        line(
-            ui,
-            rect(right - 355., y - 16., 99., 32.),
-            &if item.size < 1024 {
-                format!("{} B", item.size)
-            } else {
-                bytes_text(item.size)
-            },
-            13.,
-            false,
-            MUTED,
-            Align::Max,
-        );
+        if !compact {
+            line(ui, rect(right - 355., y - 16., 99., 32.), &size, 13., false, MUTED, Align::Max);
+        }
 
         // 图标状态来自同一份后台快照。提示只展示首个问题，点击查看完整依赖和被依赖项。
         let detail = item
@@ -969,16 +1104,17 @@ impl List {
             )
         });
         // 直接显示重扫确认后的启用状态，避免文件操作失败时误报切换成功。
-        paint_switch(ui, track, item.enabled, ui.is_enabled());
+        paint_switch(ui, toggle.id, track, item.enabled, ui.is_enabled());
         toggle.clicked().then_some(Click::Toggle)
     }
 }
 
 impl Launcher {
     pub(super) fn mod_dialog_active(&self) -> bool {
-        self.mods
-            .as_ref()
-            .is_some_and(|w| w.installed.dialog.is_some() || w.installed.timeline.is_some())
+        // 目标不可见时连同历史与确认弹层一起暂停，不为隐藏的模组列表处理额外输入。
+        !self.sidebar.filtered_out && self.mods.as_ref().is_some_and(|w| {
+            w.installed.dialog.is_some() || w.installed.timeline.is_some()
+        })
     }
 
     pub(super) fn mod_dialog(&mut self, ctx: &Context) {
@@ -1165,6 +1301,7 @@ impl Launcher {
                                 // 更新候选行也响应键盘聚焦，切换时只绘制可见区域。
                                 row_highlight(
                                     ui,
+                                    button.id,
                                     row.shrink(1.),
                                     button.hovered() || button.has_focus(),
                                     SELECTED,

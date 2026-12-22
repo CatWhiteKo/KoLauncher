@@ -16,6 +16,8 @@ pub(super) struct Region {
 
 #[derive(Default)]
 pub(super) struct Damage {
+    // 相距较远的控件同步变化时，记录少量互不相交的矩形，跳过中间未变的整幅封面。
+    pub(super) patches: Vec<Region>,
     previous: Vec<u64>,
     next: Vec<u64>,
     dimensions: (usize, usize, f32),
@@ -52,12 +54,14 @@ impl Damage {
             width,
             height,
         };
+        self.patches.clear();
         self.next.clear();
         self.next.resize(cols * rows, 0);
         self.spans.clear();
         for primitive in primitives {
             // egui 每次可以合并不同数量的形状，逐个三角形标记能让光标闪烁只更新输入框附近。
             let Primitive::Mesh(mesh) = &primitive.primitive else {
+                self.patches.push(full);
                 return Some(full);
             };
             let clip = primitive.clip_rect;
@@ -105,28 +109,51 @@ impl Damage {
         std::mem::swap(&mut self.next, &mut self.previous);
         if self.dimensions != (width, height, scale) || self.next.len() != self.previous.len() {
             self.dimensions = (width, height, scale);
+            self.patches.push(full);
             return Some(full);
         }
-        let (mut x0, mut y0, mut x1, mut y1) = (width, height, 0, 0);
-        for (i, (old, new)) in self.next.iter().zip(&self.previous).enumerate() {
-            if old == new {
-                continue;
+        let mut bounds: Option<Region> = None;
+        let mut changed_pixels = 0;
+        // 沿行收集连续变化的块，将上下等宽的条带直接合并，避免逐块遍历所有图元。
+        for row in 0..rows {
+            let base = row * cols;
+            let changed = |x: usize| self.next[base + x] != self.previous[base + x];
+            let mut col = 0;
+            while col < cols {
+                if !changed(col) {
+                    col += 1;
+                    continue;
+                }
+                let x = col * TILE;
+                while col < cols && changed(col) {
+                    col += 1;
+                }
+                let patch = Region {
+                    x,
+                    y: row * TILE,
+                    width: (col * TILE).min(width) - x,
+                    height: TILE.min(height - row * TILE),
+                };
+                changed_pixels += patch.width * patch.height;
+                bounds = Some(bounds.map_or(patch, |r| r.union(patch)));
+                // 最多尝试八个分区，碎片过多时只需继续计算总边界。
+                if self.patches.len() <= 8 {
+                    if let Some(above) = self.patches.iter_mut().rev().find(|r| {
+                        r.x == patch.x && r.width == patch.width && r.y + r.height == patch.y
+                    }) {
+                        above.height += patch.height;
+                    } else {
+                        self.patches.push(patch);
+                    }
+                }
             }
-            let x = (i % cols) * TILE;
-            let y = (i / cols) * TILE;
-            x0 = x0.min(x);
-            y0 = y0.min(y);
-            x1 = x1.max(x + TILE);
-            y1 = y1.max(y + TILE);
         }
-        if x0 >= x1 || y0 >= y1 {
-            return None;
+        // 全页切换或密集更新时，一次遍历网格更划算。提交给系统仍然只用一次位块复制。
+        let bounds = bounds?;
+        if self.patches.len() > 8 || changed_pixels * 2 >= bounds.width * bounds.height {
+            self.patches.clear();
+            self.patches.push(bounds);
         }
-        Some(Region {
-            x: x0,
-            y: y0,
-            width: x1.min(width) - x0,
-            height: y1.min(height) - y0,
-        })
+        Some(bounds)
     }
 }

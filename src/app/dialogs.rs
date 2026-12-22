@@ -7,9 +7,13 @@ pub(super) fn modal(key: &str) -> Modal {
     Modal::new(Id::new(key)).frame(
         Frame::new()
             .fill(SURFACE)
+            // 浮层只用向下的柔和阴影与工作区分层，常驻控件不重复投影。
+            .shadow(egui::epaint::Shadow {
+                offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(50),
+            })
             .inner_margin(Margin::same(18))
             .stroke(Stroke::new(1.0_f32, OUTLINE))
-            .corner_radius(11),
+            .corner_radius(CORNER_RADIUS),
     )
 }
 
@@ -23,7 +27,7 @@ pub(super) fn heading(ui: &mut Ui, key: &str, title: &str, tint: Color32) {
         tint,
     );
     let area = rect(row.left() + 31., row.top(), row.width() - 31., row.height());
-    if line(ui, area, title, 19., true, TEXT, Align::Min) >= area.width() - 3. {
+    if middle_line(ui, area, title, 20., true, TEXT) {
         ui.interact(area, ui.id().with(("heading", key)), Sense::hover())
             .on_hover_text(title);
     }
@@ -233,8 +237,8 @@ impl Launcher {
             let painter = ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("drop")));
             painter.rect(
                 area,
-                14,
-                Color32::from_rgba_unmultiplied(12, 35, 41, 224),
+                CORNER_RADIUS,
+                BG.gamma_multiply(0.90),
                 Stroke::new(2.0_f32, MINT),
                 StrokeKind::Inside,
             );
@@ -451,7 +455,7 @@ impl Launcher {
             {
                 // 安装现有实例内容时，以高对比目标栏标出实际接收文件的实例。
                 let (_, area) = ui.allocate_space(vec2(ui.available_width(), 34.));
-                ui.painter().rect_filled(area, 7, PANEL);
+                ui.painter().rect_filled(area, CORNER_RADIUS, PANEL);
                 glyph(
                     ui,
                     "cube",
@@ -638,7 +642,7 @@ impl Launcher {
             );
             // 已匹配文件数量变化时平滑移动，不为静止的人工下载列表持续重绘。
             let (id, track) = ui.allocate_space(vec2(ui.available_width(), 4.));
-            ui.painter().rect_filled(track, 2, OUTLINE);
+            ui.painter().rect_filled(track, CORNER_RADIUS, OUTLINE);
             liquid::progress(
                 ui,
                 id,
@@ -660,7 +664,7 @@ impl Launcher {
                         let found = matched.contains(&item.sha1);
                         let (area, r) =
                             ui.allocate_exact_size(vec2(ui.available_width(), 43.), Sense::click());
-                        row_highlight(ui, area, r.hovered(), HOVER);
+                        row_highlight(ui, r.id, area, r.hovered(), HOVER);
                         glyph(
                             ui,
                             if found { "check" } else { "package" },
@@ -699,7 +703,7 @@ impl Launcher {
                     ui.allocate_exact_size(vec2(ui.available_width() - 52., 48.), Sense::click());
                 ui.painter().rect(
                     area,
-                    10,
+                    CORNER_RADIUS,
                     SELECTED,
                     Stroke::new(
                         1.0_f32,

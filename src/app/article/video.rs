@@ -16,7 +16,7 @@ pub(super) struct Player {
 /// 沿用文章配图的圆角。无封面时绘制低对比度底色，有封面时只压暗底部以衬托标题。
 fn gradient(ui: &Ui, frame: Rect, top: Color32, bottom: Color32) {
     let mut outline = Vec::new();
-    egui::epaint::tessellator::path::rounded_rectangle(&mut outline, frame, 10.0_f32.into());
+    egui::epaint::tessellator::path::rounded_rectangle(&mut outline, frame, CORNER_RADIUS.into());
     let mut mesh = Mesh::default();
     for point in outline {
         let y = (point.y - frame.top()) / frame.height();
@@ -48,6 +48,8 @@ impl Player {
             .poster
             .as_ref()
             .and_then(|picture| media.texture(ui.ctx(), source, picture, frame.size(), false));
+        // 图片上的暗色渐变与浅色主题独立，缺图时文字跟随面板主题。
+        let caption_color = if poster.is_some() { Color32::WHITE } else { TEXT };
         if let Some(texture) = poster {
             paint_picture(ui, &texture, frame, true);
             gradient(
@@ -80,13 +82,13 @@ impl Player {
         );
         if play.has_focus() {
             ui.painter()
-                .rect_stroke(frame, 10, Stroke::new(1.5_f32, MINT), StrokeKind::Inside);
+                .rect_stroke(frame, CORNER_RADIUS, Stroke::new(1.5_f32, MINT), StrokeKind::Inside);
         }
 
         // 平台和外链各占一侧。每个视频使用段落独立 ID，同一文章放多段视频时仍可逐个操作。
         let provider =
             ui.painter()
-                .layout_no_wrap(video.provider.to_owned(), face(14., true), TEXT);
+                .layout_no_wrap(video.provider.to_owned(), face(14., true), Color32::WHITE);
         let label = rect(
             frame.left() + 10.,
             frame.top() + 10.,
@@ -94,9 +96,9 @@ impl Player {
             28.,
         );
         ui.painter()
-            .rect_filled(label, 7, Color32::from_black_alpha(148));
+            .rect_filled(label, CORNER_RADIUS, Color32::from_black_alpha(148));
         ui.painter()
-            .galley(label.center() - provider.size() * 0.5, provider, TEXT);
+            .galley(label.center() - provider.size() * 0.5, provider, Color32::WHITE);
         let overlay = ui.new_child(UiBuilder::new().id_salt(id).max_rect(frame));
         let external = tag_button(
             &overlay,
@@ -110,7 +112,7 @@ impl Player {
         let caption = rect(frame.left() + 14., frame.bottom() - 38., width - 28., 28.);
         let clipped = !title.is_empty()
             && title != video.provider
-            && line(ui, caption, title, 15., true, TEXT, Align::Min) >= caption.width() - 14.;
+            && line(ui, caption, title, 15., true, caption_color, Align::Min) >= caption.width() - 14.;
         let clicked = play.clicked();
         play.on_hover_text(if clipped {
             title
@@ -155,7 +157,7 @@ impl Player {
         let dialog = Modal::new(id)
             .area(area)
             .backdrop_color(Color32::from_black_alpha(182))
-            .frame(Frame::NONE.inner_margin(8.).fill(SURFACE).corner_radius(14))
+            .frame(Frame::NONE.inner_margin(8.).fill(SURFACE).corner_radius(CORNER_RADIUS))
             .show(ctx, |ui| {
                 let (_, bounds) = ui.allocate_space(size);
                 let player = Rect::from_min_max(bounds.min + vec2(0., HEADER), bounds.max);
@@ -199,7 +201,7 @@ impl Player {
                     width - 32.,
                     30.,
                 );
-                if line(ui, row, message, 15., false, MUTED, Align::Center) >= row.width() - 14. {
+                if line(ui, row, message, 15., false, COVER_MUTED, Align::Center) >= row.width() - 14. {
                     ui.interact(row, id.with("message"), Sense::hover())
                         .on_hover_text(message);
                 }

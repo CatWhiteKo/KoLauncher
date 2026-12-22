@@ -11,8 +11,8 @@ pub(crate) use worlds::downgrade_risks;
 use super::widgets;
 use crate::{
     design::{
-        AMBER, DIVIDER, ERROR, HOVER, MINT, MUTED, TEXT, Tone, btn, centered, glyph, hit, line,
-        rect, row_highlight, search,
+        AMBER, CORNER_RADIUS, DIVIDER, ERROR, HOVER, MINT, MUTED, TEXT, Tone, btn, centered, glyph,
+        hit, line, rect, row_highlight, search,
     },
     io,
     job::{Job, Task},
@@ -154,12 +154,10 @@ impl Picture {
             }
         }
         if let Some(handle) = &self.texture {
-            ui.painter().image(
-                handle.id(),
-                area,
-                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-                Color32::WHITE,
-            );
+            // 世界与服务器图标沿用实例列表的裁切尺寸，保留原纹理的像素采样方式。
+            Image::new((handle.id(), area.size()))
+                .corner_radius(CORNER_RADIUS)
+                .paint_at(ui, area);
         } else {
             glyph(ui, fallback, area, MINT);
         }

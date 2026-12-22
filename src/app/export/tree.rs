@@ -206,6 +206,7 @@ impl Tree {
         });
         checkbox(
             ui,
+            r.id,
             toggle.left_center() + vec2(17., 0.),
             count > 0,
             count > 0 && count < total,
@@ -296,11 +297,11 @@ impl Tree {
             expand = open.clicked();
             hovered |= open.hovered() || open.has_focus();
         }
-        row_highlight(ui, area, hovered, HOVER);
+        row_highlight(ui, pick.id, area, hovered, HOVER);
         pick.widget_info(|| {
             WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), full, name)
         });
-        checkbox(ui, pos2(x + 17., y), count > 0, partial, hovered);
+        checkbox(ui, pick.id, pos2(x + 17., y), count > 0, partial, hovered);
         let mut left = split;
         if node.folder {
             glyph(
@@ -382,7 +383,7 @@ impl Tree {
         let head = rect(panel.left(), panel.top(), panel.width(), 34.);
         self.toolbar(ui, head);
         let body = Rect::from_min_max(pos2(panel.left(), head.bottom() + 6.), panel.max);
-        ui.painter().rect_filled(body, 8, BG);
+        ui.painter().rect_filled(body, CORNER_RADIUS, BG);
         if self.visible.is_empty() {
             let caption = if self.files.is_empty() {
                 "此实例没有可分享的游戏文件"

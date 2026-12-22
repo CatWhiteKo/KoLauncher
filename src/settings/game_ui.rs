@@ -3,8 +3,8 @@ use super::{Dialog, widgets};
 use crate::locale::tr;
 use crate::{
     design::{
-        AMBER, DIVIDER, HOVER, MINT, MUTED, TEXT, Tone, btn, centered, face, glyph, hit, line,
-        paint_switch, rect, row_highlight,
+        AMBER, CORNER_RADIUS, DIVIDER, HOVER, MINT, MUTED, PANEL, TEXT, Tone, btn, centered, face, glyph,
+        hit, line, liquid, paint_switch, rect, row_highlight,
     },
     global::{Global, NativeLib, NativeOverride, Overrides, Variable, VariableSource},
     job::Task,
@@ -151,7 +151,7 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
     let original = editor.draft.clone();
     let previous = editor.section;
     // 四个子页共享固定标签栏，滚动只发生在下面的编辑区。实例继承状态一直留在右端。
-    let bar = rect(area.left(), area.top(), area.width(), 44.);
+    let bar = rect(area.left(), area.top(), area.width(), 42.);
     ui.painter()
         .hline(bar.x_range(), bar.bottom(), Stroke::new(1_f32, DIVIDER));
     let available = if matches!(editor.draft, Draft::Instance(_)) {
@@ -165,23 +165,15 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
         (Section::Commands, "terminal", tr("自定义命令")),
         (Section::Environment, "variable", tr("环境变量")),
     ];
-    // 按加粗标题预留宽度，选中状态变化时其余标签不会移位。先压缩留白，再整体切换为图标。
-    let widths = sections.map(|(_, _, title)| label_width(ui, title, 15.) + 42.);
-    let spare = (available - widths.iter().sum::<f32>()) / sections.len() as f32;
-    let compact = spare < 0.;
-    let mut left = bar.left();
-    for ((section, icon, title), width) in sections.into_iter().zip(widths) {
-        let span = if compact {
-            (available / sections.len() as f32).min(68.)
-        } else {
-            width + spare.min(24.)
-        };
-        let tab = rect(left, bar.top(), span, bar.height());
-        if widgets::tab(ui, tab, icon, title, previous == section, compact) && previous != section {
-            editor.section = section;
-            ui.ctx().request_repaint();
-        }
-        left += span;
+    // 标签区和右侧继承状态独立分配宽度。按实际标题宽度排列，缩放后仍保留可读的栏目名。
+    let tabs = sections.map(|(_, icon, title)| (icon, title));
+    let index = sections
+        .iter()
+        .position(|(id, _, _)| *id == previous)
+        .expect("当前分区在导航中");
+    let strip = bar.with_max_x(bar.left() + available);
+    if let Some(next) = widgets::tab_strip(ui, strip, &tabs, index) {
+        editor.section = sections[next].0;
     }
     if let Draft::Instance(local) = &mut editor.draft {
         let mode = rect(bar.right() - 117., bar.center().y - 17., 117., 34.);
@@ -307,16 +299,14 @@ fn source_icon(ui: &Ui, area: Rect, title: &str, independent: bool) -> bool {
     let r = hit(ui, area, ("game-source", title), &tip);
     r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, tip.as_str()));
     let hover = r.hovered() || r.has_focus();
-    row_highlight(ui, area, hover, HOVER);
-    let color = if independent || hover {
-        MINT
-    } else {
-        MUTED.gamma_multiply(0.72)
-    };
+    row_highlight(ui, r.id, area, hover, HOVER);
+    // 固定图标的命中区域，只缩放内部图形，恢复继承时也能连续过渡。
+    let amount = liquid::ease(ui.ctx(), r.id.with("override"), independent || hover);
+    let color = liquid::mix(MUTED.gamma_multiply(0.72), MINT, amount);
     glyph(
         ui,
         icon,
-        centered(area.center(), if independent { 18. } else { 16. }),
+        centered(area.center(), 16. + 2. * amount),
         color,
     );
     r.clicked()
@@ -436,6 +426,7 @@ fn switch(
     }
     row_highlight(
         ui,
+        response.id,
         row.shrink2(vec2(0., 1.)),
         enabled && (response.hovered() || response.has_focus()),
         HOVER,
@@ -457,13 +448,15 @@ fn switch(
         );
     }
     let track = Rect::from_center_size(row.right_center() - vec2(27., 0.), vec2(35., 19.));
-    paint_switch(ui, track, *on, enabled);
+    paint_switch(ui, response.id, track, *on, enabled);
 }
 
 /// 使用数值控件原有的拖动微调与点击输入，受约束的整数直接进入本机窗口参数。
 fn dimension(ui: &mut Ui, field: Rect, value: Field<'_, u16>, name: &str) {
     value.edit(ui, field, name, |ui, area, number| {
         let mut pane = widgets::pane(ui, area, name);
+        // 数字控件自带文字内边距。按 28 像素行框收紧上下留白，保留完整的圆角描边。
+        pane.spacing_mut().button_padding.y = 2.;
         pane.spacing_mut().interact_size = area.size();
         pane.put(area, DragValue::new(number).range(1..=u16::MAX).speed(1.0))
             .on_hover_text(format!("{name}，点击输入或左右拖动"));
@@ -479,30 +472,48 @@ fn general(ui: &mut Ui, value: &mut Global, mut local: Option<&mut Overrides>, h
         .into_iter()
         .fold(132., f32::max);
     let needed = 243. + 2. * extra + label_width(ui, tr("窗口大小"), 15.) + 16.;
-    let stacked = ui.available_width() < column + needed;
+    // 扣除右侧滚动条的预留空间后决定是否分栏，与实际的设置行宽度保持一致。
+    let usable = ui.available_width() - 8.;
+    let column = column.max((usable * 0.22).min(190.));
+    let stacked = usable < column + needed;
     // 窄窗口把三个组名放到各自的设置行上方，输入框保持可完整编辑五位数的宽度。
     let heading = if stacked { 31. } else { 0. };
-    let gap = if height < 432. { 12. } else { 20. };
-    let h = ((height - 2. * gap - 3. * heading - 20.) / 11.).clamp(34., 42.);
+    // 三组开关在矮窗口中压缩组间留白，保证输入框和继承图标始终有独立高度。
+    let short = height < 460.;
+    let inset = if short { 3. } else { 6. };
+    let gap = if short { 9. } else { 14. };
+    let overhead = 2. * gap + 3. * (heading + inset * 2.) + 12.;
+    let h = ((height - overhead) / 11.).clamp(32., 44.).floor();
     let body = |mut row: Rect| {
         if !stacked {
             row.min.x += column;
         }
         row
     };
-    // 宽屏首行与组名共用一条基线。窄屏额外分配标题高度，同组后续行与首行保持左对齐。
-    let first_row = |ui: &mut Ui, icon: &str, title: &str| {
-        let row = widgets::slot(ui, if stacked { heading } else { h });
+    // 仅在可交互的字段列绘制连续底板，组名保留在左侧。空间不足时标题换到该组上方。
+    let first_row = |ui: &mut Ui, icon: &str, title: &str, count: usize| {
         if stacked {
-            group(ui, row, icon, title);
-            widgets::slot(ui, h)
-        } else {
-            group(ui, rect(row.left(), row.top(), column - 8., h), icon, title);
-            body(row)
+            let title_row = widgets::slot(ui, heading);
+            group(ui, title_row, icon, title);
         }
+        ui.add_space(inset);
+        let row = widgets::slot(ui, h);
+        if !stacked {
+            group(ui, rect(row.left(), row.top(), column - 8., h), icon, title);
+        }
+        // 底板与字段使用同一组坐标，滚动时依靠视口统一裁剪。
+        let field = body(row);
+        let panel = rect(
+            field.left(),
+            field.top() - inset,
+            field.width(),
+            h * count as f32 + 2. * inset,
+        );
+        ui.painter().rect_filled(panel, CORNER_RADIUS, PANEL);
+        field
     };
-    ui.add_space(10.);
-    let field = first_row(ui, "screen", tr("游戏窗口"));
+    ui.add_space(8.);
+    let field = first_row(ui, "screen", tr("游戏窗口"), 4);
     line(
         ui,
         rect(
@@ -590,8 +601,8 @@ fn general(ui: &mut Ui, value: &mut Global, mut local: Option<&mut Overrides>, h
         true,
         tr("最后一个游戏正常结束并完成退出后命令后自动退出，崩溃时保留诊断"),
     );
-    divider(ui, gap);
-    let row = first_row(ui, "terminal", tr("控制台"));
+    ui.add_space(inset + gap);
+    let row = first_row(ui, "terminal", tr("控制台"), 3);
     let title = tr("游戏启动时显示控制台");
     field!(value, local, show_console).edit(ui, row, title, |ui, area, on| {
         switch(
@@ -620,8 +631,8 @@ fn general(ui: &mut Ui, value: &mut Global, mut local: Option<&mut Overrides>, h
         true,
         tr("只关闭对应实例的日志窗口"),
     );
-    divider(ui, gap);
-    let row = first_row(ui, "clock", tr("游戏时长"));
+    ui.add_space(inset + gap);
+    let row = first_row(ui, "clock", tr("游戏时长"), 4);
     let title = if instance {
         tr("显示此实例的游戏时长")
     } else {
@@ -662,7 +673,7 @@ fn general(ui: &mut Ui, value: &mut Global, mut local: Option<&mut Overrides>, h
         value.show_time || value.show_total,
         tr("小时数保留两位小数"),
     );
-    ui.add_space(8.);
+    ui.add_space(inset + 4.);
 }
 
 /// 单行输入使用稳定的局部标识，路径和命令过长时在文本框内横向滚动。
@@ -938,7 +949,7 @@ fn commands(
             response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, name));
             // 图标始终预留位置，悬停或键盘选择时不会挤动说明文字。
             if response.hovered() || response.has_focus() {
-                ui.painter().rect_filled(slot, 7, HOVER);
+                ui.painter().rect_filled(slot, CORNER_RADIUS, HOVER);
                 glyph(
                     ui,
                     "copy",

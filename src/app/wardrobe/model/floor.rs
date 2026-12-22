@@ -46,12 +46,12 @@ impl Projection {
             (RADIUS, CORNER),
         ];
         let layers = [
-            (THICKNESS, Color32::from_rgb(15, 27, 37)),
-            (1.07, Color32::from_rgb(42, 63, 75)),
-            (0.91, Color32::from_rgb(86, 128, 134)),
-            (0.74, Color32::from_rgb(32, 50, 61)),
-            (0.32, Color32::from_rgb(55, 77, 87)),
-            (0.14, Color32::from_rgb(109, 139, 141)),
+            (THICKNESS, Color32::from_rgb(21, 22, 41)),
+            (1.07, Color32::from_rgb(51, 56, 88)),
+            (0.91, Color32::from_rgb(105, 117, 172)),
+            (0.74, Color32::from_rgb(41, 44, 72)),
+            (0.32, Color32::from_rgb(66, 71, 110)),
+            (0.14, Color32::from_rgb(131, 140, 186)),
         ];
         // 从底至顶按前缘画实心条带，上层覆盖相邻边的羽化区，避免抗锯齿缝中透出背景。
         for (edge, endpoints) in front.windows(2).enumerate() {
@@ -74,7 +74,7 @@ impl Projection {
         // 黄铜嵌件固定在正面，随侧壁一起压扁。接近垂直俯视时不再留下悬空的方块。
         for x in [-4.72, 4.72] {
             for (half, top, bottom, tint) in [
-                (0.32, 0.27, 1.05, Color32::from_rgb(24, 40, 49)),
+                (0.32, 0.27, 1.05, Color32::from_rgb(31, 34, 55)),
                 (0.235, 0.34, 0.92, Color32::from_rgb(217, 151, 77)),
                 (0.235, 0.34, 0.62, Color32::from_rgb(255, 210, 136)),
             ] {
@@ -170,9 +170,9 @@ pub(super) fn draw(ui: &Ui, camera: Camera, rect: Rect, feet: [V; 2]) {
     if 2. * RADIUS * floor.depth * ui.pixels_per_point() > 0.5 {
         // 外圈浅色切边与深色嵌槽沿同一平面向内收。投影后近处和远处厚度一致。
         let inner = RADIUS - 0.4;
-        floor.lid(painter, RADIUS, Color32::from_rgb(108, 138, 142));
-        floor.lid(painter, RADIUS - 0.16, Color32::from_rgb(45, 68, 77));
-        floor.lid(painter, inner, Color32::from_rgb(76, 101, 110));
+        floor.lid(painter, RADIUS, Color32::from_rgb(126, 135, 183));
+        floor.lid(painter, RADIUS - 0.16, Color32::from_rgb(54, 59, 94));
+        floor.lid(painter, inner, Color32::from_rgb(87, 92, 138));
         // 步态模块给出的是转向前的世界坐标。先转到台面方位，再以脚底高度决定柔化程度。
         floor.shadow(
             painter,

@@ -230,7 +230,7 @@ impl Servers {
                             "复制服务器地址"
                         },
                     );
-                    row_highlight(ui, row, r.hovered(), HOVER);
+                    row_highlight(ui, r.id, row, r.hovered(), HOVER);
                     self.pictures[index].show(
                         ui,
                         centered(row.left_center() + vec2(27., 0.), 38.),

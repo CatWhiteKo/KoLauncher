@@ -95,14 +95,14 @@ fn space_rows(ui: &mut Ui, report: &storage::Report) {
             4.,
         );
         if track.width() > 8. {
-            ui.painter().rect_filled(track, 2, DIVIDER);
+            ui.painter().rect_filled(track, CORNER_RADIUS, DIVIDER);
             if n > 0 {
                 ui.painter().rect_filled(
                     Rect::from_min_size(
                         track.min,
                         vec2((track.width() * n as f32 / total as f32).max(1.), 4.),
                     ),
-                    2,
+                    CORNER_RADIUS,
                     MINT,
                 );
             }

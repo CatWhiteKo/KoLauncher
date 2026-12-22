@@ -1,4 +1,4 @@
-//! 山谷试衣台。背景、地台和交互控件不参与角色旋转，脚下投影随视角和缩放移动。
+//! 星夜试衣台。背景、地台和交互控件不参与角色旋转，脚下投影随视角和缩放移动。
 use crate::locale::tr;
 use super::*;
 use model::Pace;
@@ -34,15 +34,15 @@ fn scenery_backdrop(ui: &Ui, area: Rect, plain: bool) {
         );
         return;
     }
-    let valley = scenery(ui, "valley");
-    let size = valley.size_vec2();
+    let night = scenery(ui, "starlight");
+    let size = night.size_vec2();
     let span = area.size() / (area.width() / size.x).max(area.height() / size.y) / size;
-    // 方形夕阳落在角色肩侧，窄窗口不把光源放在脸部的正后方。
-    let x = (0.427 - span.x * 0.83).clamp(0., (1. - span.x).max(0.));
+    // 方形月亮落在角色肩侧，窄窗口不把光源放在脸部的正后方。
+    let x = (0.461 - span.x * 0.83).clamp(0., (1. - span.x).max(0.));
     let crop = rect(x, (1. - span.y) * 0.48, span.x, span.y);
     ui.painter()
-        .image(valley.id(), area, crop, Color32::from_rgb(197, 213, 226));
-    let shade = |a| Color32::from_rgba_unmultiplied(11, 27, 40, a);
+        .image(night.id(), area, crop, Color32::from_rgb(197, 213, 226));
+    let shade = |a| Color32::from_rgba_unmultiplied(16, 17, 27, a);
     let split = area.top() + area.height() * 0.38;
     light(
         ui,
@@ -90,16 +90,16 @@ impl Stage {
         // 旋转和缩放直接在角色上完成，工具条只放需要单击切换的动作与视角。
         scene.painter().rect(
             controls,
-            11,
-            Color32::from_rgba_unmultiplied(17, 28, 38, 232),
-            Stroke::new(1.0_f32, Color32::from_white_alpha(42)),
+            CORNER_RADIUS,
+            PANEL.gamma_multiply(0.94),
+            Stroke::new(1.0_f32, OUTLINE),
             StrokeKind::Inside,
         );
         // 左半区选择动作和暂停，右半区调整镜头与背景。中间留出分隔线，窄视口等距收拢。
         let center = controls.center();
         scene.painter().line_segment(
             [center - vec2(0., 9.), center + vec2(0., 9.)],
-            Stroke::new(1.0_f32, Color32::from_white_alpha(43)),
+            Stroke::new(1.0_f32, OUTLINE),
         );
         let spacing = ((controls.width() - 16.) / 6.).max(0.);
         let walking = self.pace == Pace::Walk;

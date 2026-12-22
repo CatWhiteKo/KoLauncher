@@ -494,14 +494,19 @@ impl Panel {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .selectable_value(&mut self.dav, false, t("同步文件夹", "Sync folder"))
-                .clicked()
+            if widgets::choice(
+                ui,
+                &mut self.dav,
+                false,
+                t("同步文件夹", "Sync folder"),
+                None,
+            )
+            .clicked()
             {
                 self.password.clear();
                 self.user.clear();
             }
-            ui.selectable_value(&mut self.dav, true, "WebDAV");
+            widgets::choice(ui, &mut self.dav, true, "WebDAV", None);
             if !self.dav {
                 if icon(ui, "folder", t("选择存放 ZIP 的目录", "Choose ZIP folder")).clicked()
                     && let Some(path) = rfd::FileDialog::new().pick_folder()

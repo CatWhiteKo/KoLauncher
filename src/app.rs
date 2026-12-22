@@ -65,6 +65,8 @@ enum Page {
 struct Catalog {
     items: Vec<Value>,
     cached: Option<create::VersionRows>,
+    // 与本轮刷新绑定的本地快照。切换下载源时连同旧请求一起替换，避免迟到的结果串入新目录。
+    snapshot: Option<Receiver<Vec<Value>>>,
     request: Option<Task<Vec<Value>>>,
     // 仅用于键盘定位，安装目标始终由创建面板持有。
     selected: String,
@@ -288,28 +290,64 @@ impl Launcher {
     }
 
     fn fetch(&mut self) {
-        let (root, mirror) = (self.lib.root.clone(), self.lib.download_sources().mirror(game::DownloadKind::Manifest));
+        let root = self.lib.root.clone();
+        let mirror = self.lib.download_sources().mirror(game::DownloadKind::Manifest);
         self.catalog.error.clear();
-        // 第一次打开即展示已验证的本地清单。切页不再取消共享目录，刷新也不清空正在浏览的内容。
-        if self.catalog.items.is_empty() {
-            match game::local_versions(&root) {
-                Ok(items) => {
-                    self.catalog.items = items;
-                    self.catalog.cached = None;
-                }
-                Err(error) => eprintln!("无法读取本地游戏目录，{error:#}"),
-            }
-        }
+        // 首次进入时将读盘、解压内置目录和解析 JSON 一起移出切页帧。已有清单时原地刷新。
+        let (send, receive) = mpsc::channel();
+        let first = self.catalog.items.is_empty();
+        let prepare_editor = self.page == Page::Vanilla;
+        self.catalog.snapshot = first.then_some(receive);
+        let wake = self.ctx.clone();
         self.catalog.request = Some(Task::start(&self.ctx, "获取版本列表", move |job| {
+            if first {
+                job.check()?;
+                match game::local_versions(&root) {
+                    Ok(items) => {
+                        // 宽屏首行会自动打开加载器面板。让后台等待共享索引就绪，避免界面线程卡在首次解压锁上。
+                        if prepare_editor {
+                            game::catalog::revision();
+                        }
+                        // 立即唤醒界面，离线浏览不必等待网络超时。接收端已换源时停止旧任务。
+                        ensure!(send.send(items).is_ok(), "已切换游戏版本目录。");
+                        wake.request_repaint();
+                    }
+                    // 本地快照不可用时仍可通过所选下载源恢复版本清单。
+                    Err(error) => eprintln!("无法读取本地游戏目录，{error:#}"),
+                }
+            }
+            job.check()?;
             game::versions(&root, mirror, job)
         }));
     }
 
     fn select_instance(&mut self, id: &str) {
+        // 创建、重命名和启动等操作产生的新目标优先于尚未写入的列表选择。
+        self.sidebar.pending_selection = None;
         self.current = id.to_owned();
         // 只有明确选择时才记住实例，单纯输入筛选文字不会改变默认启动目标。
         let result = self.lib.set_last(id);
         self.report(result);
+    }
+
+    /// 浏览实例时合并短时间内的多次选择，避免原子写入和磁盘同步阻塞切换首帧。
+    fn flush_selection(&mut self, ctx: &Context) -> Result<()> {
+        let Some((id, due)) = &self.sidebar.pending_selection else {
+            return Ok(());
+        };
+        // 退出前必须完成最后一次选择。等待期间即使没有其他动画也会按时唤醒。
+        let remaining = due.saturating_duration_since(Instant::now());
+        if !remaining.is_zero() && !ctx.input(|i| i.viewport().close_requested()) {
+            ctx.request_repaint_after(remaining);
+            return Ok(());
+        }
+        // 实例已移除、重命名或由其他动作接管时，不把过时标识写回配置。
+        let save = *id == self.current && self.lib.instance(id).is_some() && id != self.lib.last();
+        self.sidebar.pending_selection = None;
+        if save {
+            self.lib.set_last(&self.current)?;
+        }
+        Ok(())
     }
 
     fn instances_changed(&mut self) {
@@ -502,6 +540,12 @@ impl Launcher {
         }
     }
 
+    // 授权页可能显示短码，切入切出均不将其作为上一页参与合成。
+    #[cfg(windows)]
+    pub(crate) fn allow_transition(&self) -> bool {
+        self.login.is_none() && !self.closing
+    }
+
     pub(crate) fn frame(&mut self, ctx: &Context) {
         self.poll_tasks();
         self.tick_downloads();
@@ -537,7 +581,15 @@ impl Launcher {
             self.report(result);
         }
         self.poll_wardrobe();
-        self.close_request(ctx);
+        // 关闭事件交给原有退出流程前，先提交列表中最后选中的实例。
+        if let Err(error) = self.flush_selection(ctx) {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            }
+            self.warn(error);
+        } else {
+            self.close_request(ctx);
+        }
         if !self.closing {
             self.dropped(ctx)
         }
@@ -554,9 +606,11 @@ impl Launcher {
                 {
                     self.notice = None
                 }
-                if self.has_status_bar() {
-                    body.max.y -= 56.;
-                }
+                // 底栏出现和收起时工作区跟随可见高度让位，保持文字基线落在物理像素上。
+                let status = self.has_status_bar();
+                let reveal = liquid::ease(ctx, ui.id().with("status-bar"), status);
+                let scale = ctx.pixels_per_point();
+                body.max.y -= (56. * reveal * scale).round() / scale;
                 if self.closing {
                     ui.disable();
                 }
@@ -565,19 +619,55 @@ impl Launcher {
                     .filter(|_| self.login.is_none())
                     .map(str::to_owned);
                 let show_library = self.login.is_none() && !self.wardrobe.open && scope.is_none();
+                // 日志复制、快捷启动等入口可能在模组页外切换当前实例。保留新选择，
+                // 同时退出旧工作区，绝不将原本选中的批量操作或安装候选移交给另一个实例。
+                if show_library && matches!(self.page, Page::Mods(_))
+                    && self.mods.as_ref().is_some_and(|work| work.id != self.current)
+                {
+                    self.switch(Page::Library);
+                }
                 let (workspace, visible_left) = if show_library {
                     self.library_layout(ui, body)
                 } else {
                     (body, body.left())
                 };
-                // 实例选择只影响实例库和模组页。登录、衣柜和各个下载来源有独立的页面身份。
-                let target = matches!(self.page, Page::Library | Page::Mods(_))
-                    .then_some(&self.current);
+                // 实例库内部切换由详情区接管，避免整页再次上浮。模组页随实例更换整个目录。
+                // 搜索隐藏目标时同时撤掉模组正文与来源栏，仍保留原目录及浏览进度供清除筛选后恢复。
+                let target = matches!(self.page, Page::Mods(_))
+                    .then_some((&self.current, self.sidebar.filtered_out));
                 let page = match &scope {
                     Some(id) => Id::new(("settings", id)),
                     None => Id::new((self.page, target, self.login.is_some(), self.wardrobe.open)),
                 };
-                liquid::content(ui, "workspace", page, body, |ui| {
+                // 比较前后两页共用的导航。切换实例时保留列表，切换下载来源时也保留来源栏。
+                // 侧栏宽度或页面类型发生变化时，两种布局连同侧栏一起过渡，不露出空白。
+                let canvas = body.with_min_y(body.top() + 52.);
+                let shared = show_library.then(|| match self.page {
+                    Page::Library => "library",
+                    Page::Vanilla | Page::Packs(_) => "downloads",
+                    Page::Mods(_) if self.sidebar.filtered_out => "mods-filtered",
+                    Page::Mods(_) => "mods",
+                });
+                let layout = (shared, workspace.left());
+                let previous = ui.ctx().data_mut(|data| {
+                    let id = Id::new("workspace-navigation");
+                    let previous = data.get_temp::<(Option<&'static str>, f32)>(id);
+                    data.insert_temp(id, layout);
+                    previous
+                });
+                // 退出全屏设置、衣柜，或由二级工作区回到实例库时，让正文从上方轻落。
+                // 同层筛选、切换来源或仅调整窗口尺寸不改变转场方向。
+                let returning = show_library && previous.is_some_and(|(from, _)| {
+                    from.is_none() || (self.page == Page::Library && from != shared)
+                });
+                let canvas_bounds = if previous == Some(layout) && show_library {
+                    let top = if self.page == Page::Library { 52. } else { 100. };
+                    workspace.with_min_y(body.top() + top)
+                } else {
+                    canvas
+                };
+                let motion = if returning { "workspace-back" } else { "workspace" };
+                liquid::content(ui, motion, page, canvas_bounds, |ui| {
                     if self.login.is_some() {
                         self.login_view(ui, body);
                     } else if self.wardrobe.open && scope.is_none() {
@@ -590,9 +680,19 @@ impl Launcher {
                         // 正文从第一帧就按最终宽度排版，侧栏经过的部分暂不参与绘制或点击。
                         content.shrink_clip_rect(workspace.with_min_x(visible_left.max(workspace.left())));
                         match self.page {
-                            Page::Library => self.home(&mut content, workspace),
+                            Page::Library => {
+                                // 只交接右侧实例内容，常驻按钮和相同封面保持在原像素位置。
+                                // 仅在详情和筛选占位之间交接一次，继续输入相同状态的查询不重播动画。
+                                let id = Id::new((&self.current, self.sidebar.filtered_out));
+                                let details = workspace.with_min_y(canvas.top());
+                                liquid::content(&mut content, "instance-detail", id, details, |ui| {
+                                    self.home(ui, workspace);
+                                });
+                            }
                             Page::Vanilla => self.versions(&mut content, workspace),
                             Page::Packs(source) => self.pack_page(&mut content, workspace, source),
+                            // 与实例库共用筛选占位，禁止进入不可见实例的本地列表、安装器和在线详情。
+                            Page::Mods(_) if self.sidebar.filtered_out => self.home(&mut content, workspace),
                             Page::Mods(source) => self.mods_page(&mut content, workspace, source),
                         }
                     }
@@ -610,10 +710,9 @@ impl Launcher {
                 });
                 self.mast(ui, body, workspace, visible_left, scope.as_deref());
                 if body.bottom() < screen.bottom() {
-                    self.status_bar(
-                        ui,
-                        Rect::from_min_max(body.left_bottom(), screen.right_bottom()),
-                    );
+                    // 底栏始终按完整高度绘制，屏幕边界裁去尚未进入的部分，避免控件被纵向压扁。
+                    let bar = Rect::from_min_size(body.left_bottom(), vec2(screen.width(), 56.));
+                    self.status_bar(ui, bar);
                 }
                 self.resize_handles(ui, screen);
             });

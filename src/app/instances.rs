@@ -233,7 +233,7 @@ impl Launcher {
             dialogs::heading(ui, "trash", tr("删除实例"), ERROR);
             // 名称与目录用于辨认对象，悬停可核对完整路径，同名目录显示实际编号。
             let (_, row) = ui.allocate_space(vec2(ui.available_width(), 54.));
-            ui.painter().rect_filled(row, 8, PANEL);
+            ui.painter().rect_filled(row, CORNER_RADIUS, PANEL);
             glyph(
                 ui,
                 "release",
@@ -297,20 +297,18 @@ impl Launcher {
                 let (area, r) = ui.allocate_exact_size(vec2(width, 36.), Sense::click());
                 let r = r.on_hover_cursor(CursorIcon::PointingHand);
                 r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, true, label));
+                let hover = liquid::ease(ui.ctx(), r.id.with("warning"), r.hovered() || r.has_focus());
+                let down = liquid::feedback(ui, &r);
                 ui.painter().rect_filled(
-                    area,
-                    8,
-                    if r.hovered() || r.has_focus() {
-                        Color32::from_rgb(178, 62, 61)
-                    } else {
-                        Color32::from_rgb(148, 48, 50)
-                    },
+                    area.shrink(1.5 * down),
+                    CORNER_RADIUS,
+                    liquid::mix(Color32::from_rgb(148, 48, 50), Color32::from_rgb(178, 62, 61), hover),
                 );
                 glyph(
                     ui,
                     "trash",
                     centered(area.left_center() + vec2(22., 0.), 17.),
-                    TEXT,
+                    Color32::WHITE,
                 );
                 line(
                     ui,
@@ -318,7 +316,7 @@ impl Launcher {
                     label,
                     14.,
                     true,
-                    TEXT,
+                    Color32::WHITE,
                     Align::Center,
                 );
                 accept = r.clicked();
@@ -621,7 +619,7 @@ impl Launcher {
         );
         Frame::new()
             .fill(BG)
-            .corner_radius(8)
+            .corner_radius(CORNER_RADIUS)
             .inner_margin(10)
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());

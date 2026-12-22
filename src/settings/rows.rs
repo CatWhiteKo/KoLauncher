@@ -4,8 +4,8 @@ use crate::locale::tr;
 use super::{Choice, widgets};
 use crate::{
     design::{
-        ACCENT_FILL, AMBER, DIVIDER, ERROR, HOVER, MINT, MUTED, OUTLINE, SELECTED, TEXT, centered,
-        face, glyph, hit, line, rect, row_highlight,
+        ACCENT_FILL, AMBER, CORNER_RADIUS, DIVIDER, ERROR, HOVER, MINT, MUTED, OUTLINE, SELECTED,
+        TEXT, centered, face, glyph, hit, line, liquid, rect, row_highlight,
     },
     java::{MIN_MAJOR, Release},
 };
@@ -136,39 +136,40 @@ impl<'a> Local<'a> {
         let response = response.on_hover_text(self.tooltip());
         let active = response.has_focus() || (response.hovered() && self.enabled);
         let painter = ui.painter();
-        // 直接按本帧状态着色，焦点轮廓与选中标记相互独立。
-        if self.checked || active {
+        // 选中和悬停独立推进。键盘切换时，选中行的底色、图标和勾选圆点保持同一节奏。
+        let amount = liquid::ease(ui.ctx(), response.id.with("java-selection"), self.checked);
+        let heat = liquid::ease(ui.ctx(), response.id.with("java-hover"), active);
+        let opacity = amount.max(heat);
+        if opacity > 0. {
             let outline = if response.has_focus() {
                 MINT
-            } else if self.checked {
-                MINT.gamma_multiply(0.46)
             } else {
-                OUTLINE
+                liquid::mix(OUTLINE, MINT.gamma_multiply(0.46), amount)
             };
             painter.rect(
-                area.shrink2(vec2(1.0, 1.0)),
-                8,
-                if self.checked { SELECTED } else { HOVER },
-                Stroke::new(1.0_f32, outline),
+                area.shrink(1.),
+                CORNER_RADIUS,
+                liquid::mix(HOVER, SELECTED, amount).gamma_multiply(opacity),
+                Stroke::new(1.0_f32, outline.gamma_multiply(opacity)),
                 StrokeKind::Inside,
             );
-        } else {
-            painter.hline(
-                area.left() + 48.0..=area.right() - 13.0,
-                area.bottom() - 1.0,
-                Stroke::new(1.0_f32, DIVIDER),
-            );
         }
+        painter.hline(
+            area.left() + 48.0..=area.right() - 13.0,
+            area.bottom() - 1.0,
+            Stroke::new(1.0_f32, DIVIDER.gamma_multiply(1. - opacity)),
+        );
 
-        // 最右侧始终保留唯一的选择状态。已移除或不可用的运行时只能显示提示。
+        // 警告色始终优先于选中状态，不可用的运行时只显示提示。
         let tint = if self.symbol == "notice" {
             AMBER
-        } else if self.checked {
-            MINT
-        } else if self.enabled {
-            MUTED
         } else {
-            Color32::from_rgb(120, 147, 162)
+            let idle = if self.enabled {
+                MUTED
+            } else {
+                MUTED.gamma_multiply(0.7)
+            };
+            liquid::mix(idle, MINT, amount)
         };
         glyph(
             ui,
@@ -181,19 +182,18 @@ impl<'a> Local<'a> {
         } else if !self.enabled && !self.checked {
             glyph(ui, "notice", centered(circle, 18.0), AMBER);
         } else {
-            let edge = if self.checked {
-                MINT
-            } else {
-                Color32::from_rgb(113, 148, 163)
-            };
+            // 右侧标记始终占用相同空间，勾选图标只在实心圆足够大后显现。
+            let edge = liquid::mix(MUTED.gamma_multiply(0.75), MINT, amount);
             painter.circle_stroke(circle, 8.5, Stroke::new(1.5_f32, edge));
-            if self.checked {
-                painter.circle_filled(circle, 8.5, MINT);
+            if amount > 0. {
+                painter.circle_filled(circle, 8.5 * amount, MINT);
+            }
+            if amount > 0.5 {
                 glyph(
                     ui,
                     "check",
-                    centered(circle, 14.0),
-                    Color32::from_rgb(16, 58, 60),
+                    centered(circle, 14. * amount),
+                    crate::design::BG.gamma_multiply(amount * 2. - 1.),
                 );
             }
         }
@@ -213,18 +213,14 @@ impl<'a> Local<'a> {
                     + 14.0;
                 right -= width;
                 let badge = rect(right, mid - 11.0, width, 22.0);
-                painter.rect_filled(badge, 6, if self.checked { ACCENT_FILL } else { SELECTED });
+                painter.rect_filled(badge, CORNER_RADIUS, liquid::mix(SELECTED, ACCENT_FILL, amount));
                 line(
                     ui,
                     badge.shrink2(vec2(5.0, 0.0)),
                     &item.runtime.arch,
                     12.0,
                     false,
-                    if self.checked {
-                        Color32::from_rgb(177, 237, 221)
-                    } else {
-                        MUTED
-                    },
+                    liquid::mix(MUTED, TEXT, amount),
                     Align::Center,
                 );
                 right -= 10.0;
@@ -295,6 +291,7 @@ impl<'a> Local<'a> {
             // 回收区与整行选择区独立，避免悬停回收时错误高亮选择按钮。
             row_highlight(
                 ui,
+                recycle.id,
                 trash,
                 self.reason.is_empty() && (recycle.hovered() || recycle.has_focus()),
                 Color32::from_rgb(94, 49, 52),
@@ -340,7 +337,13 @@ pub(super) fn release(ui: &mut Ui, release: &Release, installed: bool, latest: b
         return false;
     }
     let active = !installed && (response.hovered() || response.has_focus());
-    row_highlight(ui, area.shrink2(vec2(0.0, 2.0)), active, SELECTED);
+    row_highlight(
+        ui,
+        response.id,
+        area.shrink2(vec2(0.0, 2.0)),
+        active,
+        SELECTED,
+    );
     if !active {
         ui.painter().hline(
             area.left() + 10.0..=area.right() - 10.0,

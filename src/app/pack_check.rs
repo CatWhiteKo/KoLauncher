@@ -82,6 +82,7 @@ impl Launcher {
                                 let r = hit(ui, area, ("release", &row.id), &row.name);
                                 row_highlight(
                                     ui,
+                                    r.id,
                                     area,
                                     r.hovered() || i == check.selected,
                                     if i == check.selected { SELECTED } else { HOVER },

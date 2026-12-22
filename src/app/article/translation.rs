@@ -103,7 +103,7 @@ impl Translation {
                 _ => None,
             };
             let bar = rect(area.left() + 8., area.bottom() - 6., width - 16., 3.);
-            ui.painter().rect_filled(bar, 2, OUTLINE);
+            ui.painter().rect_filled(bar, CORNER_RADIUS, OUTLINE);
             liquid::progress(ui, response.id.with("translate-progress"), bar, ratio, MINT);
         }
         if response.clicked() {

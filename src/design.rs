@@ -7,39 +7,50 @@ pub mod liquid;
 pub(crate) mod theme;
 use egui::{
     epaint::{
-        Mesh,
         text::{LayoutJob, TextWrapping},
     },
     *,
 };
 use std::sync::Arc;
 
+/// 所有主题、交互状态和自绘控件共用这一处圆角，逻辑尺寸随界面缩放。
+/// egui 将圆角限制为短边的一半，细轨道和短进度段不会出现重叠。
+pub const CORNER_RADIUS: CornerRadius = CornerRadius::same(12);
+
 // 桌面层级从底板、侧栏到前景面板逐步提亮，边界和文字分别使用独立色阶。
-pub const BG: Color32 = Color32::from_rgb(17, 22, 29);
-pub const SURFACE: Color32 = Color32::from_rgb(23, 30, 39);
-pub const PANEL: Color32 = Color32::from_rgb(30, 39, 50);
-pub const DIVIDER: Color32 = Color32::from_rgb(44, 55, 67);
-pub const TEXT: Color32 = Color32::from_rgb(237, 242, 246);
-pub const MUTED: Color32 = Color32::from_rgb(161, 177, 193);
-pub const MINT: Color32 = Color32::from_rgb(116, 225, 191);
-pub const AMBER: Color32 = Color32::from_rgb(255, 194, 113);
-pub const ERROR: Color32 = Color32::from_rgb(255, 151, 137);
-pub const OUTLINE: Color32 = Color32::from_rgb(61, 76, 91);
-pub const SELECTED: Color32 = Color32::from_rgb(31, 61, 62);
-pub const ACCENT_FILL: Color32 = Color32::from_rgb(35, 73, 72);
-pub const HOVER: Color32 = Color32::from_rgb(38, 50, 64);
-const DARK: Color32 = Color32::from_rgb(42, 30, 19);
+pub const BG: Color32 = Color32::from_rgb(12, 19, 36);
+pub const SURFACE: Color32 = Color32::from_rgb(20, 31, 53);
+pub const PANEL: Color32 = Color32::from_rgb(30, 45, 72);
+pub const DIVIDER: Color32 = Color32::from_rgb(48, 64, 91);
+pub const TEXT: Color32 = Color32::from_rgb(241, 246, 255);
+pub const MUTED: Color32 = Color32::from_rgb(173, 190, 216);
+pub const ACCENT_TEXT: Color32 = Color32::from_rgb(224, 243, 255);
+// 全站交互强调色，实例图标和封面保留原图色彩。
+pub const MINT: Color32 = Color32::from_rgb(148, 202, 255);
+pub const AMBER: Color32 = Color32::from_rgb(255, 191, 137);
+pub const ERROR: Color32 = Color32::from_rgb(255, 146, 141);
+pub const OUTLINE: Color32 = Color32::from_rgb(80, 100, 129);
+pub const SELECTED: Color32 = Color32::from_rgb(32, 62, 101);
+pub const ACCENT_FILL: Color32 = Color32::from_rgb(39, 81, 130);
+pub const HOVER: Color32 = Color32::from_rgb(37, 55, 83);
+// 跨主题保留图片上方的浅色标注。主按钮拥有独立色阶，不借用提示文字的颜色。
+pub const COVER_MUTED: Color32 = Color32::from_rgb(227, 232, 252);
+const PRIMARY: Color32 = Color32::from_rgb(255, 191, 120);
+const PRIMARY_HOVER: Color32 = Color32::from_rgb(255, 212, 154);
+const PRIMARY_DOWN: Color32 = Color32::from_rgb(241, 166, 89);
+const PRIMARY_TEXT: Color32 = Color32::from_rgb(38, 29, 38);
+const TRACK_OFF: Color32 = Color32::from_rgb(102, 122, 153);
 
 pub fn face(size: f32, bold: bool) -> FontId {
     // 各处测量和实际排版共用字号映射。保留 12 号辅助文字下限，避免系统缩放后再次压缩。
     let size = if size <= 12. {
         size
     } else if size <= 16. {
-        12. + (size - 12.) * 0.5
+        12. + (size - 12.) * 0.65
     } else if size <= 18. {
-        size - 2.
+        14.6 + (size - 16.) * 0.85
     } else {
-        16. + (size - 18.) * 0.55
+        16.3 + (size - 18.) * 0.64
     };
     FontId::new(
         size,
@@ -144,12 +155,22 @@ pub fn configure(ctx: &Context) {
     visuals.panel_fill = BG;
     visuals.window_fill = PANEL;
     visuals.window_stroke = Stroke::new(1.0_f32, OUTLINE);
-    visuals.window_corner_radius = CornerRadius::same(12);
-    visuals.menu_corner_radius = CornerRadius::same(10);
+    // 窗口与弹出菜单使用下投阴影；静态面板只使用明度差，列表滚动不增加阴影绘制开销。
+    visuals.window_shadow.offset = [0, 8];
+    visuals.window_shadow.blur = 22;
+    visuals.window_shadow.spread = 0;
+    visuals.popup_shadow.offset = [0, 5];
+    visuals.popup_shadow.blur = 14;
+    visuals.popup_shadow.spread = 0;
+    visuals.window_corner_radius = CORNER_RADIUS;
+    visuals.menu_corner_radius = CORNER_RADIUS;
     visuals.faint_bg_color = HOVER;
     visuals.extreme_bg_color = BG;
+    // 原生输入、代码片段和文本光标也沿用同一套主题色。
+    visuals.code_bg_color = BG;
+    visuals.text_cursor.stroke.color = MINT;
     visuals.hyperlink_color = MINT;
-    visuals.selection.bg_fill = Color32::from_rgb(40, 96, 86);
+    visuals.selection.bg_fill = ACCENT_FILL;
     visuals.selection.stroke = Stroke::new(1.0_f32, MINT);
     visuals.warn_fg_color = AMBER;
     visuals.error_fg_color = ERROR;
@@ -160,7 +181,7 @@ pub fn configure(ctx: &Context) {
         (&mut visuals.widgets.active, SELECTED, MINT),
         (&mut visuals.widgets.open, SELECTED, MINT),
     ] {
-        widget.corner_radius = CornerRadius::same(8);
+        widget.corner_radius = CORNER_RADIUS;
         widget.bg_fill = bg;
         widget.weak_bg_fill = bg;
         widget.fg_stroke = Stroke::new(1.5_f32, fg);
@@ -220,6 +241,47 @@ pub fn line(
         .with_clip_rect(area.intersect(ui.clip_rect()))
         .galley(position.min, galley, color);
     span.x
+}
+
+/// 路径和实例名保留首尾两段。用实际字体二分查找能放下的最大字符数，兼顾数字与汉字。
+pub fn middle_line(ui: &Ui, area: Rect, text: &str, size: f32, bold: bool, color: Color32) -> bool {
+    if area.width() < 1.0 || !ui.is_rect_visible(area) {
+        return false;
+    }
+    let measure = |value: &str| {
+        ui.painter()
+            .layout_no_wrap(value.to_owned(), face(size, bold), color)
+            .size()
+            .x
+    };
+    let fitted = fit_middle(text, area.width(), measure);
+    line(ui, area, &fitted, size, bold, color, Align::Min);
+    matches!(fitted, std::borrow::Cow::Owned(_))
+}
+
+/// 所有实例标题和路径共用相同的宽度策略，完整显示时借用原文，省略时才分配结果。
+pub fn fit_middle(text: &str, width: f32, measure: impl Fn(&str) -> f32) -> std::borrow::Cow<'_, str> {
+    let count = text.chars().count();
+    if count <= 512 && measure(text) <= width {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let compact = |length: usize| {
+        let head: String = text.chars().take(length.div_ceil(2)).collect();
+        let tail: Vec<_> = text.chars().rev().take(length / 2).collect();
+        let end: String = tail.into_iter().rev().collect();
+        format!("{head}…{end}")
+    };
+    let mut lo = 0;
+    let mut hi = count.min(512);
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        if measure(&compact(mid)) <= width {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    std::borrow::Cow::Owned(compact(lo))
 }
 
 /// 缓存只包含近期绘制过的内置图标，按帧淘汰已离开的页面，避免遍历过的所有按钮纹理常驻。
@@ -305,7 +367,8 @@ fn block_svg(snapshot: bool) -> String {
         ]
     } else {
         [
-            "85d87c", "a97451", "785039", "58ae61", "358755", "b2ed92", "b2ed92", "875638",
+            // 正式版用雪顶方块呼应星夜山景，冷暖色差让快照版在密集列表里仍容易辨认。
+            "cbdcff", "777da8", "4c4e7d", "97aeef", "7689d2", "f2f7ff", "e6edff", "545b89",
         ]
     };
     let mut source = String::from("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 35'>");
@@ -339,7 +402,8 @@ pub fn glyph(ui: &Ui, key: &str, area: Rect, color: Color32) {
     ) {
         Color32::WHITE
     } else {
-        color
+        // 单色图标在乘入纹理前取得当前主题色，外部照片和皮肤不经过这个分支。
+        theme::resolve(color)
     };
     ui.painter()
         .image(image.id(), area, rect(0., 0., 1., 1.), tint);
@@ -388,50 +452,106 @@ pub fn portrait(ui: &Ui, area: Rect, uuid: &str) {
     }
 }
 
-/// 首页、登录页和默认实例封面共用同一套构图和渐变，避免窗口缩放时画面偏移。
-pub fn scene(ui: &Ui, key: &str, area: Rect) {
+/// 全幅封面与嵌入式横幅共用裁剪锚点，不重新分配缩放后的纹理。
+fn scene_crop(ui: &Ui, key: &str, area: Rect) -> (TextureHandle, Rect) {
     // 使用原图和原构图锚点，窗口越窄越优先保留右侧的主体。裁剪只改变纹理坐标。
     let texture = theme::background(ui, key);
     let size = texture.size_vec2();
     let scale = (area.width() / size.x).max(area.height() / size.y);
     let span = area.size() / scale / size;
-    let left = (0.678 - span.x * 0.735).clamp(0., (1. - span.x).max(0.));
-    let top = (1. - span.y) * 0.52;
-    ui.painter().image(
-        texture.id(),
-        area,
-        rect(left, top, span.x, span.y),
-        Color32::WHITE,
-    );
-    panorama_shade(ui, area);
+    let left = (0.735 - span.x * 0.735).clamp(0., (1. - span.x).max(0.));
+    let top = (1. - span.y) * 0.40;
+    (texture, rect(left, top, span.x, span.y))
 }
 
-/// 角色预览与实例封面共享同一份山谷纹理，各自为不同宽高比选择画面和光照。
+/// 版本编辑器的横幅四周留白，图像和标题保护色共用圆角，避免矩形遮罩在边角露出。
+pub fn scene_banner(ui: &Ui, key: &str, area: Rect) {
+    let (texture, uv) = scene_crop(ui, key, area);
+    Image::new((texture.id(), area.size()))
+        .uv(uv)
+        .corner_radius(CORNER_RADIUS)
+        .paint_at(ui, area);
+    theme::shade(ui, area, CORNER_RADIUS);
+    ui.painter().rect_filled(area, CORNER_RADIUS, Color32::from_rgba_unmultiplied(10, 14, 36, 124));
+}
+
+/// 实例封面使用圆角图像与同轮廓的暗部遮罩。异步图片只需重新提交纹理，切换时不会抹掉画框。
+pub fn postcard(ui: &Ui, key: &str, area: Rect, picture: Option<(&TextureHandle, Rect, f32)>) {
+    let image = |texture: &TextureHandle, uv: Rect, opacity: f32| {
+        Image::new((texture.id(), area.size())).uv(uv)
+            .corner_radius(CORNER_RADIUS)
+            .tint(Color32::WHITE.gamma_multiply(opacity))
+            .paint_at(ui, area);
+    };
+    // 尚未加载完成时复用全景，获得完整不透明图片后即可跳过底图绘制。
+    if picture.is_none_or(|(_, _, opacity)| opacity < 1.) {
+        let (background, uv) = scene_crop(ui, key, area);
+        image(&background, uv, 1.);
+    }
+    if let Some((texture, uv, opacity)) = picture {
+        image(texture, uv, opacity);
+    }
+    theme::shade(ui, area, CORNER_RADIUS);
+    // 左下角保证标题可读，保留上部天空和右侧主体的颜色。遮罩只生成一次，缩放时复用。
+    let shade = texture(ui.ctx(), "postcard-shade", || {
+        let mut mask = ColorImage::filled([64, 96], Color32::TRANSPARENT);
+        for y in 0..96 {
+            let t = y as f32 / 95.;
+            let base = 0.07 + 0.84 * t.powf(3.4);
+            for x in 0..64 {
+                let left = (1. - x as f32 / 63.).powi(2);
+                let alpha = base + (1. - base) * left * (0.22 + 0.58 * t);
+                mask[(x, y)] = Color32::from_rgba_unmultiplied(5, 12, 30, (255. * alpha) as u8);
+            }
+        }
+        mask
+    });
+    image(&shade, Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)), 1.);
+}
+
+/// 角色预览与实例封面共享同一份夜景纹理，各自为不同宽高比选择画面和光照。
 pub fn scenery(ui: &Ui, key: &str) -> TextureHandle {
-    // 按窗口实际像素切换分辨率。同一窗口里只保留一幅全景，缩放时留出回差防止边界反复解码。
+    // 复用最近两张全景，反复切换实例库和版本页时不再同步解码两张 PNG。
+    // DPI 或窗口尺寸越过回差范围时一并释放旧分辨率，避免同一张图保留两种尺寸。
+    #[derive(Clone, Default)]
+    struct Scenes {
+        small: bool,
+        recent: Vec<TextureHandle>,
+    }
     let ctx = ui.ctx();
     let id = Id::new("current-scene");
-    let previous = ctx.data(|d| d.get_temp::<(bool, TextureHandle)>(id));
     let pixels = ctx.content_rect().size() * ctx.pixels_per_point();
-    let was_small = previous.as_ref().is_some_and(|v| v.0);
+    let was_small = ctx.data_mut(|d| d.get_temp_mut_or_default::<Scenes>(id).small);
     let small = pixels.x <= if was_small { 1240. } else { 1120. }
         && pixels.y <= if was_small { 870. } else { 790. };
-    if let Some((old, handle)) = previous
-        && old == small
-        && handle.name() == key
-    {
+    let cached = ctx.data_mut(|d| {
+        let cache = d.get_temp_mut_or_default::<Scenes>(id);
+        if cache.small != small {
+            cache.recent.clear();
+            cache.small = small;
+        }
+        let i = cache.recent.iter().position(|image| image.name() == key)?;
+        cache.recent.swap(0, i);
+        Some(cache.recent[0].clone())
+    });
+    if let Some(handle) = cached {
         return handle;
     }
     let data: &[u8] = match key {
+        "starlight" => include_bytes!("../assets/starlight.png"),
         "sky" => include_bytes!("../assets/sky.png"),
         _ => include_bytes!("../assets/valley.png"),
     };
     let texture = ctx.load_texture(key, panorama_pixels(data, small), TextureOptions::LINEAR);
-    ctx.data_mut(|d| d.insert_temp(id, (small, texture.clone())));
+    ctx.data_mut(|d| {
+        let cache = d.get_temp_mut_or_default::<Scenes>(id);
+        cache.recent.truncate(1);
+        cache.recent.insert(0, texture.clone());
+    });
     texture
 }
 
-/// 两张内置 PNG 均为无透明度的 RGB8。全尺寸只分配最终像素，常规窗口按 2×2 区域平均以抑制锯齿。
+/// 内置全景 PNG 均为无透明度的 RGB8。全尺寸只分配最终像素，常规窗口按 2×2 区域平均以抑制锯齿。
 fn panorama_pixels(data: &[u8], small: bool) -> ColorImage {
     let mut reader = png::Decoder::new(std::io::Cursor::new(data))
         .read_info()
@@ -480,46 +600,11 @@ fn panorama_pixels(data: &[u8], small: bool) -> ColorImage {
     ColorImage::new(size, pixels)
 }
 
-/// 本地照片与内置插画使用相同的标题对比度，覆盖层只绘制少量顶点。
-pub fn panorama_shade(ui: &Ui, area: Rect) {
-    theme::shade(ui, area);
-    // 三组渐变分别保护标题、窗口栏和画布接缝，不遮暗右侧灯光和天空。
-    let shade = |vertical: bool, a: f32, b: f32, col: [u8; 3], alpha: u8, beta: u8| {
-        let mut mesh = Mesh::default();
-        let from = Color32::from_rgba_unmultiplied(col[0], col[1], col[2], alpha);
-        let to = Color32::from_rgba_unmultiplied(col[0], col[1], col[2], beta);
-        let band = if vertical {
-            rect(area.left(), area.top() + a, area.width(), b - a)
-        } else {
-            rect(area.left() + a, area.top(), b - a, area.height())
-        };
-        mesh.colored_vertex(band.left_top(), from);
-        mesh.colored_vertex(band.right_top(), if vertical { from } else { to });
-        mesh.colored_vertex(band.right_bottom(), to);
-        mesh.colored_vertex(band.left_bottom(), if vertical { to } else { from });
-        mesh.add_triangle(0, 1, 2);
-        mesh.add_triangle(0, 2, 3);
-        ui.painter().add(Shape::mesh(mesh));
-    };
-    let w = area.width();
-    let h = area.height();
-    // 相邻渐变段共用端点透明度，保证标题侧和底部过渡连续。
-    let (near, far) = (164, 46);
-    shade(false, 0., w * 0.27, [7, 22, 32], 229, near);
-    shade(false, w * 0.27, w * 0.53, [8, 24, 36], near, far);
-    shade(false, w * 0.53, w * 0.77, [9, 25, 36], far, 0);
-    let top = (h * 0.5).min(154.);
-    shade(true, 0., top * 0.43, [7, 20, 31], 208, 138);
-    shade(true, top * 0.43, top, [7, 20, 31], 138, 0);
-    let edge = (h * 0.31).min(165.);
-    let mid = 117;
-    shade(true, h - edge, h - edge * 0.5, [17, 22, 29], 0, mid);
-    shade(true, h - edge * 0.5, h, [17, 22, 29], mid, 255);
-}
-
 #[derive(Clone, Copy, PartialEq)]
 pub enum Tone {
     Plain,
+    // 封面下的工具栏共用一条分隔线，只有悬停或键盘聚焦时显示按钮轮廓。
+    Tool,
     Primary,
     // 游戏停止操作在封面和深色日志栏上都要与启动、暂停日志有明显区别。
     Stop,
@@ -548,32 +633,38 @@ pub fn hit(ui: &Ui, area: Rect, key: impl std::hash::Hash, tip: &str) -> Respons
     }
 }
 
-/// 列表项直接绘制当帧底色，滚动、筛选或改变选择时无需记录上一行的视觉状态。
-pub fn row_highlight(ui: &Ui, area: Rect, active: bool, color: Color32) {
-    if active && ui.is_rect_visible(area) {
-        ui.painter().rect_filled(area, 10, color);
+/// 用行本身的标识保存悬停进度，滚动时不会把上一行的高亮带给新条目。
+pub fn row_highlight(ui: &Ui, id: Id, area: Rect, active: bool, color: Color32) {
+    if !ui.is_rect_visible(area) {
+        return;
+    }
+    let t = liquid::ease(ui.ctx(), id.with("row-highlight"), active);
+    if t > 0. {
+        ui.painter().rect_filled(area, CORNER_RADIUS, color.gamma_multiply(t));
     }
 }
 
-/// 所有设置和模组开关共用静态绘制，滑块始终在当前状态对应的端点。
-pub fn paint_switch(ui: &Ui, track: Rect, on: bool, enabled: bool) {
+/// 轨道和滑块按同一时钟变化，使用已提交的状态，切换失败时不提前展示成功。
+pub fn paint_switch(ui: &Ui, id: Id, track: Rect, on: bool, enabled: bool) {
     if !ui.is_rect_visible(track) {
         return;
     }
+    let t = liquid::switch_progress(ui.ctx(), id.with("switch"), on);
     let alpha = if enabled { 1. } else { 0.5 };
     let r = track.height() * 0.5;
-    let (fill, knob, x) = if on {
-        (MINT, PANEL, track.right() - r)
-    } else {
-        (Color32::from_rgb(62, 89, 103), TEXT, track.left() + r)
-    };
-    ui.painter()
-        .rect_filled(track, r, fill.gamma_multiply(alpha));
-    ui.painter().circle_filled(
+    let fill = liquid::mix(TRACK_OFF, MINT, t);
+    let knob = liquid::mix(Color32::WHITE, PANEL, t);
+    // 通过中点时沿运动方向略微拉长，抵达端点时精确恢复为圆形。
+    let x = egui::lerp(track.left() + r..=track.right() - r, t);
+    let radius = (r - 3.).max(1.);
+    let knob_rect = Rect::from_center_size(
         pos2(x, track.center().y),
-        (r - 3.).max(1.),
-        knob.gamma_multiply(alpha),
+        vec2(radius * 2. + 12. * t * (1. - t), radius * 2.),
     );
+    ui.painter()
+        .rect_filled(track, CORNER_RADIUS, fill.gamma_multiply(alpha));
+    ui.painter()
+        .rect_filled(knob_rect, radius, knob.gamma_multiply(alpha));
 }
 
 fn render_button(ui: &Ui, r: &Response, key: &str, text: &str, tone: Tone) {
@@ -583,10 +674,15 @@ fn render_button(ui: &Ui, r: &Response, key: &str, text: &str, tone: Tone) {
     }
     // 保持排版宽度和命中范围恒定，动画只影响表面和图标，避免文字在按压时换行。
     let heat = liquid::ease(ui.ctx(), r.id.with("heat"), r.hovered() || r.has_focus());
-    let down = liquid::press(ui.ctx(), r.id, r.is_pointer_button_down_on());
+    let down = liquid::feedback(ui, r);
     // 按压时略微压扁，松开回弹不超过一像素，避免挤到相邻按钮。
     let surface = area.shrink2(vec2(2.2, 2.6) * down);
-    let soft = Color32::from_rgba_unmultiplied(240, 250, 255, 22).gamma_multiply(heat);
+    // 灰阶悬停层使用纯黑或纯白，避免低透明度预乘时与面板颜色混淆。
+    let soft = if ui.visuals().dark_mode {
+        Color32::from_white_alpha((22. * heat) as u8)
+    } else {
+        Color32::from_black_alpha((16. * heat) as u8)
+    };
     let tint = |a, b| liquid::mix(a, b, heat);
     let (bg, fg, outline) = match tone {
         Tone::Stop => (
@@ -599,47 +695,66 @@ fn render_button(ui: &Ui, r: &Response, key: &str, text: &str, tone: Tone) {
         ),
         Tone::Primary => (
             if !ui.is_enabled() {
-                Color32::from_rgb(148, 166, 169)
+                Color32::from_rgb(147, 149, 173)
             } else {
-                liquid::mix(
-                    tint(AMBER, Color32::from_rgb(255, 218, 155)),
-                    Color32::from_rgb(238, 183, 106),
-                    down,
-                )
+                liquid::mix(tint(PRIMARY, PRIMARY_HOVER), PRIMARY_DOWN, down)
             },
-            DARK,
+            PRIMARY_TEXT,
+            false,
+        ),
+        // 浅色登录页使用深靛墨色，四方标志保留原色，按钮与白底表单保持鲜明对比。
+        Tone::Login if !ui.visuals().dark_mode => (
+            tint(Color32::from_rgb(23, 41, 79), Color32::from_rgb(35, 63, 121)),
+            Color32::WHITE,
             false,
         ),
         Tone::Login => (
             tint(
-                Color32::from_rgb(248, 251, 250),
-                Color32::from_rgb(223, 235, 233),
+                Color32::from_rgb(248, 249, 255),
+                Color32::from_rgb(225, 228, 251),
             ),
-            PANEL,
-            false,
+            // 微软登录按钮始终为浅色，前景也保持固定墨色。
+            Color32::from_rgb(26, 31, 54),
+            true,
         ),
         Tone::Glass => (
-            tint(Color32::from_rgba_unmultiplied(18, 25, 33, 225), HOVER),
-            TEXT,
+            tint(
+                Color32::from_rgba_unmultiplied(17, 18, 37, 186),
+                Color32::from_rgb(42, 46, 74),
+            ),
+            Color32::WHITE,
             true,
         ),
         Tone::Plain => (tint(PANEL, HOVER), TEXT, true),
-        Tone::Active => (ACCENT_FILL, Color32::from_rgb(187, 244, 226), false),
-        Tone::Selected => (
-            Color32::TRANSPARENT,
-            Color32::from_rgb(187, 244, 226),
-            false,
-        ),
+        Tone::Tool => (tint(SURFACE, SELECTED), tint(TEXT, MINT), false),
+        Tone::Active | Tone::Selected | Tone::Tab => {
+            // 启用状态有自己的底色，分段导航则由外层滑块绘制底色。两者共享文字的过渡。
+            let selected = liquid::ease(ui.ctx(), r.id.with("tab"), tone != Tone::Tab);
+            let active = liquid::ease(ui.ctx(), r.id.with("active"), tone == Tone::Active);
+            let base = soft.gamma_multiply(1. - selected);
+            (
+                liquid::mix(base, ACCENT_FILL, active),
+                liquid::mix(TEXT, ACCENT_TEXT, selected),
+                false,
+            )
+        }
         Tone::Quit => (
             Color32::from_rgb(187, 63, 61).gamma_multiply(heat),
-            TEXT,
+            tint(TEXT, Color32::WHITE),
             false,
         ),
         Tone::Link => (soft, MINT, false),
-        Tone::NavOn => (Color32::TRANSPARENT, MINT, false),
+        Tone::Nav | Tone::NavOn => {
+            // 指示底板横向移动时同步交换两侧前景，快速切换沿用当前颜色。
+            let amount = liquid::ease(ui.ctx(), r.id.with("nav"), tone == Tone::NavOn);
+            (
+                Color32::TRANSPARENT,
+                liquid::mix(tint(MUTED, TEXT), ACCENT_TEXT, amount),
+                false,
+            )
+        }
         _ => (soft, TEXT, false),
     };
-    let radius = if area.height() >= 42. { 9. } else { 7. };
     let stroke = if r.has_focus() {
         Stroke::new(1.5_f32, MINT)
     } else if outline {
@@ -648,22 +763,20 @@ fn render_button(ui: &Ui, r: &Response, key: &str, text: &str, tone: Tone) {
             if tone == Tone::Glass {
                 Color32::from_rgba_unmultiplied(235, 249, 255, (70. + heat * 56.) as u8)
             } else {
-                tint(OUTLINE, Color32::from_rgb(82, 120, 132))
+                if ui.visuals().dark_mode { tint(DIVIDER, OUTLINE) } else { tint(OUTLINE, MINT) }
             },
         )
     } else {
         Stroke::NONE
     };
-    ui.painter().rect(
-        surface,
-        radius + heat * 1.5 + down * 2.,
-        bg,
-        stroke,
-        StrokeKind::Inside,
-    );
+    // 悬停、按压与回弹只改变表面大小和颜色，焦点描边始终跟随同一条圆角轮廓。
+    ui.painter().rect(surface, CORNER_RADIUS, bg, stroke, StrokeKind::Inside);
     let nav = matches!(tone, Tone::Nav | Tone::NavOn);
     let large = area.height() >= 45. && !nav;
-    let size = if large {
+    let size = if area.height() >= 52. && area.width() >= 154. && tone == Tone::Primary {
+        // 为主要启动操作保留更醒目的字号，其他紧凑工具条维持正文尺寸。
+        19.
+    } else if large {
         16.
     } else if nav || matches!(tone, Tone::Primary | Tone::Stop) {
         15.
@@ -672,7 +785,7 @@ fn render_button(ui: &Ui, r: &Response, key: &str, text: &str, tone: Tone) {
     };
     let font = face(
         size,
-        matches!(tone, Tone::Primary | Tone::Stop | Tone::Login),
+        nav || matches!(tone, Tone::Primary | Tone::Stop | Tone::Login),
     );
     let icon_size = if key.is_empty() {
         0.
@@ -693,14 +806,14 @@ fn render_button(ui: &Ui, r: &Response, key: &str, text: &str, tone: Tone) {
     let mut label = LayoutJob::simple_singleline(text.to_owned(), font, fg);
     label.wrap = TextWrapping::truncate_at_width((area.width() - icon_size - gap - 8.).max(1.));
     let label = ui.painter().layout_job(label);
-    let center = area.center();
+    let center = area.center() + vec2(0., down);
     let start = center.x - (label.size().x + icon_size + gap) * 0.5;
     if icon_size > 0. {
         glyph(
             ui,
             key,
             centered(
-                pos2(start + icon_size * 0.5, center.y - heat + down),
+                pos2(start + icon_size * 0.5, center.y - heat),
                 icon_size * (1. + heat * 0.09 - down * 0.18),
             ),
             fg,
@@ -837,20 +950,24 @@ pub fn search_field(
             state.store(ui.ctx(), edit_id);
         }
     }
-    if !value.is_empty() {
+    // 文本清空后只让图标退场，立即撤销点击区域，避免再次点击空白处触发清空。
+    let present = !value.is_empty();
+    let reveal = liquid::ease(ui.ctx(), edit_id.with("has-text"), present);
+    if present || reveal > 0. {
         let clear = centered(area.right_center() - vec2(17., 0.), 26.);
-        let r = hit(ui, clear, (id, "clear"), tr("清空"));
+        let r = present.then(|| hit(ui, clear, (id, "clear"), tr("清空")));
+        let heat = liquid::ease(
+            ui.ctx(),
+            edit_id.with("clear-heat"),
+            r.as_ref().is_some_and(Response::hovered),
+        );
         glyph(
             ui,
             "close",
-            centered(clear.center(), 16.),
-            liquid::mix(
-                MUTED,
-                TEXT,
-                liquid::ease(ui.ctx(), r.id.with("clear"), r.hovered()),
-            ),
+            centered(clear.center(), 10. + 6. * reveal + heat),
+            liquid::mix(MUTED, TEXT, heat).gamma_multiply(reveal),
         );
-        if r.clicked() {
+        if r.is_some_and(|r| r.clicked()) {
             value.clear();
             response.mark_changed();
             response.request_focus();

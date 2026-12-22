@@ -36,9 +36,14 @@ pub(super) fn entry(
     );
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, title));
     let color = if enabled { MINT } else { MUTED };
-    if enabled && (response.hovered() || response.has_focus()) {
-        ui.painter().rect_filled(row.shrink(1.), 8, HOVER);
-    }
+    // 整行与右侧操作图标共享同一命中区，焦点移入和移出时沿用通用列表过渡。
+    row_highlight(
+        ui,
+        response.id,
+        row.shrink(1.),
+        enabled && (response.hovered() || response.has_focus()),
+        HOVER,
+    );
     let left = row.left() + 46.;
     let width = (row.width() - 96.).max(1.);
     glyph(
