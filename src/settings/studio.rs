@@ -69,13 +69,44 @@ fn working<T>(ui: &mut Ui, task: &Task<T>) {
         }
         clipped(ui, &progress.phase);
     });
+    // 多文件阶段按完成数，单个大文件按实际传输字节绘制，未声明长度的安装器仍保留活动进度。
+    let details = task.job.install_details();
+    let mut fraction = (progress.total > 0).then(|| progress.done as f32 / progress.total as f32);
+    if let Some(details) = &details
+        && let [file] = details.active.as_slice()
+        && file.size > 0
+        && fraction.is_none()
+    {
+        fraction = Some((file.received as f32 / file.size as f32).min(1.));
+    }
     let area = widgets::slot(ui, 4.);
-    widgets::progress(
-        ui,
-        "studio-progress",
-        area,
-        (progress.total > 0).then(|| progress.done as f32 / progress.total as f32),
-    );
+    widgets::progress(ui, "studio-progress", area, fraction);
+    if let Some(details) = details
+        && !details.active.is_empty()
+    {
+        // 工作线程仅修改传输计数，限频重绘使慢速下载也能看见速度变化。
+        let now = std::time::Instant::now();
+        let speed: u64 = details
+            .active
+            .iter()
+            .filter_map(|file| file.speed(now))
+            .sum();
+        let mut label = match details.active.as_slice() {
+            [file] if file.size > 0 && progress.total == 0 => {
+                format!("{} / {}", size(file.received), size(file.size))
+            }
+            _ => format!(
+                "{}  {}",
+                t("已下载", "Downloaded"),
+                size(details.downloaded())
+            ),
+        };
+        if speed > 0 {
+            label.push_str(&format!("   ·   {}/s", size(speed)));
+        }
+        clipped(ui, &label);
+        ui.ctx().request_repaint_after(Duration::from_millis(240));
+    }
 }
 #[derive(Default)]
 pub(crate) struct Studio {
@@ -84,6 +115,9 @@ pub(crate) struct Studio {
     migration: migration::Panel,
     sync: sync::Panel,
     server: server::Panel,
+    catalog: saves::Catalog,
+    // 世界窗口可从任一实例或全部世界打开，写入取消与退出等待由主任务统一管理。
+    pub(super) edits: saves::Edits,
 }
 impl Studio {
     // 从命令面板直达对应实例的趋势，不改变实例库选择。
@@ -91,6 +125,40 @@ impl Studio {
         self.tab = 0;
         self.appearance.selected = uuid.to_owned();
         self.appearance.reveal_performance = true;
+    }
+
+    /// 全部世界排在存档同步后面，命令面板与工具栏共用相同的页签顺序。
+    pub(crate) fn open_worlds(&mut self) {
+        self.tab = 3;
+    }
+
+    /// 重返主导航时将上次选中的条目滚回可见区域，运行状态与创建草稿由同一个面板保管。
+    pub(crate) fn reveal_server(&mut self) {
+        self.server.reveal();
+    }
+
+    /// 联机页按登记 ID 选择房源，切换工作台页签或改名不会改变选择对应的服务端。
+    pub(crate) fn room_servers(&self, lib: &Library) -> Vec<(String, String, u16, std::time::Instant)> {
+        self.server.room_servers(lib)
+    }
+
+    /// 仅服务端页接管拖放。选择目录或现有入口都不触发启动。
+    pub(crate) fn import_server(&mut self, ctx: &Context, path: PathBuf) -> Result<()> {
+        self.server.import(ctx, path, None)
+    }
+
+    /// 主页独立显示服务端工作区，文件操作仍与后台迁移、同步和存档任务互斥。
+    pub(crate) fn servers(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        lib: &mut Library,
+        busy: bool,
+        java: crate::app::ServerJava,
+    ) -> Result<()> {
+        let busy = busy || self.migration.job().is_some()
+            || self.sync.job().is_some() || self.catalog.job().is_some() || self.edits.job().is_some();
+        self.server.show(ui, area, lib, busy, java)
     }
 
     pub(crate) fn new(ctx: &Context, lib: &Library) -> Self {
@@ -101,9 +169,10 @@ impl Studio {
     }
     pub(crate) fn finish_frame(&mut self) {
         self.sync.finish_frame();
+        self.catalog.finish_frame();
     }
     pub(crate) fn uses(&self, id: &str) -> bool {
-        self.sync.active(id)
+        self.sync.active(id) || self.catalog.uses(id) || self.edits.uses(id) || self.server.uses(id)
     }
     pub(crate) fn running(&self) -> bool {
         self.server.running()
@@ -114,13 +183,20 @@ impl Studio {
             || self.server.job().is_some()
             || self.migration.job().is_some()
             || self.sync.job().is_some()
+            || self.catalog.job().is_some() || self.edits.job().is_some()
     }
     pub(crate) fn cancel_work(&self) -> bool {
         // 请求退出时同时通知所有后台写入，等待暂存清理或已提交操作完成。
         let mut waiting = false;
-        for job in [self.server.job(), self.migration.job(), self.sync.job()]
-            .into_iter()
-            .flatten()
+        for job in [
+            self.server.job(),
+            self.migration.job(),
+            self.sync.job(),
+            self.catalog.job(),
+            self.edits.job(),
+        ]
+        .into_iter()
+        .flatten()
         {
             job.cancel();
             waiting = true;
@@ -128,9 +204,11 @@ impl Studio {
         waiting
     }
     pub(crate) fn poll(&mut self, ctx: &Context, lib: &mut Library) -> Result<bool> {
-        self.server.poll(ctx)?;
+        self.server.poll(ctx, lib)?;
         self.appearance.poll(ctx, lib)?;
         self.sync.poll()?;
+        self.edits.poll()?;
+        self.catalog.poll()?;
         if self.migration.poll()? {
             lib.scan()?;
             return Ok(true);
@@ -155,9 +233,15 @@ impl Studio {
             ("clock", t("本机统计", "Activity")),
             ("package", t("迁移实例", "Migration")),
             ("update", t("存档同步", "World sync")),
-            ("server", t("本地服务端", "Local server")),
+            ("world-map", t("全部世界", "All worlds")),
         ];
         widgets::tabs(&mut pane, &tabs, &mut self.tab);
+        // 实例读写操作与其他工具的提交互斥，已运行的独立服务端不占用来源实例。
+        let file_busy = busy
+            || self.migration.job().is_some()
+            || self.sync.job().is_some()
+            || self.server.job().is_some()
+            || self.catalog.job().is_some() || self.edits.job().is_some();
         // 标签栏保持原位，只有选中的工具变化时才播放内容动画，后台任务进度不参与判断。
         liquid::page(&mut pane, "studio-section", self.tab);
         ScrollArea::vertical()
@@ -169,8 +253,12 @@ impl Studio {
                 match self.tab {
                     0 => self.appearance.activity(ui, lib),
                     1 => self.migration.show(ui, lib),
-                    2 => self.sync.show(ui, lib, busy),
-                    _ => self.server.show(ui, lib),
+                    2 => self.sync.show(
+                        ui,
+                        lib,
+                        busy || self.catalog.job().is_some() || self.edits.job().is_some() || self.server.job().is_some(),
+                    ),
+                    _ => self.catalog.show(ui, lib, file_busy, &mut self.edits),
                 }
             })
             .inner

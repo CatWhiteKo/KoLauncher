@@ -39,6 +39,8 @@ struct State {
     pressures: HashMap<Id, Pressure>,
     slides: HashMap<Id, Slide>,
     pages: HashMap<Id, motion::Page>,
+    // 实例失效时仅到下一次实际提交为止，不回放已关闭的旧确认框和详情。
+    invalid_instance: bool,
     // 只有原生绘制器能提供上一帧时才接管整页过渡。其他平台和测试继续使用图元动画。
     composite: bool,
     #[cfg(windows)]
@@ -47,6 +49,12 @@ struct State {
 
 fn state<T>(ctx: &Context, f: impl FnOnce(&mut State) -> T) -> T {
     ctx.data_mut(|d| f(d.get_temp_mut_or_default(Id::new("ko-liquid"))))
+}
+
+/// 目录已被移走或替换，旧弹窗和大封面不再代表可操作的对象。
+/// 这里仅标记失效，等真实绘制完成再消费，避免中途的测量帧提前复位。
+pub(crate) fn invalidate_instance_frame(ctx: &Context) {
+    state(ctx, |s| s.invalid_instance = true);
 }
 
 pub(super) fn install(ctx: &Context) {

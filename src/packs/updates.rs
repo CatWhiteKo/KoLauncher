@@ -1,9 +1,9 @@
 //! 已安装模组只按平台项目和文件摘要识别。文件名、显示名和模组声明的版本号都不能作为替换依据。
+use super::preferences::Channel;
 use super::{
     Kind, Project, Query, Release, Source, Target, curse, files, managed::Item, modrinth,
     modrinth_mod, network, rows, supported_loader, text,
 };
-use super::preferences::Channel;
 use crate::job::Job;
 use anyhow::{Context, Result, ensure};
 use jiff::Timestamp;
@@ -51,8 +51,28 @@ fn same_jar(row: &Value, item: &Item) -> bool {
 pub struct Available {
     pub project: Project,
     pub releases: Vec<Release>,
+    // 只有单项选择器保留旧版与隐藏版本。自动检查永远只接收未忽略的新版。
+    pub history: Vec<Release>,
+    pub ignored: HashSet<String>,
     current: Installed,
 }
+
+impl Available {
+    // 只展示相对当前版本改变的必需依赖，提交时仍然用完整发布信息重新校验。
+    pub fn dependency_changes(&self, row: &Release) -> (Vec<String>, Vec<String>) {
+        review::changes(&self.current.required, row)
+    }
+
+    pub fn has_update(&self) -> bool {
+        self.releases.iter().any(|row| !self.ignored.contains(&row.id))
+    }
+}
+
+mod downgrade;
+pub(super) use downgrade::check_downgrade;
+mod ignored;
+pub(crate) use ignored::{ignore_revision, set_ignored};
+use ignored::Ignored;
 
 /// 批量选择只需要旧发布的身份、时间、渠道及必须保留的精确依赖，避免把整份旧清单带出查询。
 struct Installed {
@@ -60,6 +80,7 @@ struct Installed {
     date: Timestamp,
     channel: Option<u64>,
     pinned: Vec<String>,
+    required: HashSet<String>,
 }
 
 /// Modrinth 的版本编号全局唯一。只锁定明确要求的版本，不把可选、内嵌和不兼容关系当作必需项。
@@ -102,6 +123,7 @@ fn modrinth_versions(
             "alpha" => Some(3),
             _ => None,
         },
+        required: review::required(row),
         pinned: pins(row),
     };
     let releases = modrinth_mod::releases(query, project, &data, job)?;
@@ -137,6 +159,7 @@ fn curse_versions(
                     channel: row.data["releaseType"]
                         .as_u64()
                         .filter(|n| (1..=3).contains(n)),
+                    required: review::required(&row.data),
                     pinned: Vec::new(),
                 });
             } else if row.loader == query.loader
@@ -159,7 +182,7 @@ fn curse_versions(
 /// 检查和更新使用同一渠道。跟随已装版本时，手动选择仍允许查看所有兼容发布。
 pub fn check(item: &Item, target: &Target, channel: Channel, job: &Job) -> Result<Available> {
     ensure!(!item.locked, "此模组已锁定，请先解除版本锁。");
-    lookup(item, target, None, channel, job)
+    lookup(item, target, None, channel, job, &Ignored::read(target)?, true)
 }
 
 /// 两种批量操作共用分组查询。服务明确限流时停止，网络不支持 POST 时沿用逐个查询。
@@ -196,6 +219,7 @@ pub fn check_many(
     job: &Job,
     mut report: impl FnMut(&Item, Result<bool>),
 ) -> Result<()> {
+    let ignored = Ignored::read(target)?;
     let mut done = 0;
     for chunk in items.chunks(30) {
         job.check()?;
@@ -207,7 +231,7 @@ pub fn check_many(
                 job.progress(&item.name, done, items.len());
                 continue;
             }
-            let result = lookup(item, target, group.as_ref(), channel, job);
+            let result = lookup(item, target, group.as_ref(), channel, job, &ignored, false);
             if let Err(error) = &result
                 && limited(error)
             {
@@ -234,6 +258,8 @@ fn lookup(
     group: Option<&Value>,
     channel: Channel,
     job: &Job,
+    skip: &Ignored,
+    manual: bool,
 ) -> Result<Available> {
     ensure!(
         supported_loader(&target.loader),
@@ -300,6 +326,8 @@ fn lookup(
         curse_versions(query, &project, item, job)?
     };
     let mut newer = Vec::new();
+    let mut history = Vec::new();
+    let mut ignored = HashSet::new();
     for row in releases {
         job.check()?;
         // 平台返回的渠道编码统一为 1 正式、2 Beta、3 Alpha，未知渠道不作稳定版处理。
@@ -315,7 +343,9 @@ fn lookup(
         let Ok(published) = timestamp(&row.data["fileDate"]) else {
             continue;
         };
-        if published <= installed.date || row.validate_file(&project).is_err() {
+        // 同时发布的不同附件没有可靠先后顺序，不作为升级或降级候选。
+        let older = published < installed.date;
+        if published == installed.date || (older && !manual) || row.validate_file(&project).is_err() {
             continue;
         }
         // 相同文件重新发布不需要改写实例；同名但内容不同的版本仍可由用户选择。
@@ -326,12 +356,27 @@ fn lookup(
                 .sha1
                 .eq_ignore_ascii_case(&item.sha1)
         };
-        if !identical {
+        if identical {
+            continue;
+        }
+        // 忽略仅控制更新提示。手动浏览仍能恢复提醒，历史版本也不受影响。
+        if older {
+            history.push((published, row));
+        } else {
+            if skip.contains(&row) {
+                if !manual {
+                    continue;
+                }
+                ignored.insert(row.id.clone());
+            }
             newer.push((published, row));
         }
     }
     newer.sort_by_key(|(date, _)| Reverse(*date));
+    history.sort_by_key(|(date, _)| Reverse(*date));
     Ok(Available {
+        history: history.into_iter().map(|(_, r)| r).collect(),
+        ignored,
         project,
         releases: newer.into_iter().map(|(_, r)| r).collect(),
         current: installed,
@@ -376,6 +421,7 @@ fn collect_updates<'a>(
     summary: &mut Summary,
     channel: Channel,
 ) -> Result<Vec<Pending<'a>>> {
+    let ignored = Ignored::read(target)?;
     let mut pending = Vec::new();
     let mut pins_in_use = HashSet::new();
     let mut seen = HashSet::new();
@@ -399,7 +445,7 @@ fn collect_updates<'a>(
                 summary.skipped += 1;
                 continue;
             }
-            let result = lookup(item, target, group.as_ref(), channel, job);
+            let result = lookup(item, target, group.as_ref(), channel, job, &ignored, false);
             job.check()?;
             let available = match result {
                 Ok(available) => available,
@@ -422,6 +468,7 @@ fn collect_updates<'a>(
                 project,
                 releases,
                 current,
+                ..
             } = available;
             let key = (project.source, project.id.clone());
             if !seen.insert(key.clone()) {
@@ -551,8 +598,12 @@ fn order(edges: &[Vec<usize>]) -> Vec<usize> {
     result
 }
 
+mod review;
+pub(crate) use review::{UpdateRow, changelog};
+
 /// 每次只提交一个模组。完成的更新归实例所有，取消或限流只阻止尚未提交的部分。
 pub fn update_all(
+    choose: impl FnOnce(Vec<UpdateRow>, usize, &[String]) -> Result<Vec<bool>>,
     before_write: impl FnOnce() -> Result<()>,
     root: &Path,
     target: &Target,
@@ -572,9 +623,37 @@ pub fn update_all(
     let initial = super::install::verify_target(root, target)?;
     let mut summary = Summary::default();
     let result = (|| -> Result<()> {
-        let pending = collect_updates(items, target, job, &mut summary, options.preferences.channel)?;
+        let mut pending = collect_updates(
+            items,
+            target,
+            job,
+            &mut summary,
+            options.preferences.channel,
+        )?;
+        if !pending.is_empty() {
+            // 确认时使用已核验的发布快照，不在点击确认后重新选择另一版。关闭对话框不写文件。
+            let rows = pending.iter().map(UpdateRow::from_pending).collect();
+            let selected = choose(rows, summary.skipped, &summary.failed)?;
+            ensure!(selected.len() == pending.len(), "更新选择已失效。");
+            job.check()?;
+            // 根据安装时的旧版本约束复核勾选结果，避免跳过父项目却改变其精确前置。
+            let review = pending
+                .iter()
+                .map(UpdateRow::from_pending)
+                .collect::<Vec<_>>();
+            let keep = UpdateRow::effective(&review, &selected);
+            summary.skipped += keep.iter().filter(|&&active| !active).count();
+            let mut flags = keep.into_iter();
+            pending.retain(|_| flags.next() == Some(true));
+            ensure!(
+                super::install::verify_target(root, target)? == initial,
+                "预览期间实例组件已变化。"
+            );
+        }
         // 找到待更新项后只做一次整实例备份，失败时尚未替换任何文件。
-        if !pending.is_empty() { before_write()?; }
+        if !pending.is_empty() {
+            before_write()?;
+        }
         let edges = dependencies(&pending);
         let sequence = order(&edges);
         let mut done = vec![false; pending.len()];

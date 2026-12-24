@@ -125,6 +125,7 @@ impl Launcher {
             || self.sidebar.edit.is_some()
             || self.sidebar.updates.is_some()
             || self.remove.is_some()
+            || self.sleep_request.is_some()
             || self.export.is_some()
             || self.history.is_some()
             || self.doctor.is_some()
@@ -135,6 +136,19 @@ impl Launcher {
             || self.rename.is_some()
             || self.transfer.is_some()
         {
+            return;
+        }
+        // 只让当前可见的服务端工作区接收目录和启动文件，设置页覆盖主页时不在背后导入。
+        if self.page == Page::Servers && self.settings.page_scope().is_none() {
+            if self.palette.is_some() || !self.warnings.is_empty() {
+                return;
+            }
+            if let [path] = paths.as_slice() {
+                let result = self.studio.import_server(ctx, path.clone());
+                self.report(result);
+            } else {
+                self.warn("请一次拖入一个服务端目录或启动文件。");
+            }
             return;
         }
         if let [path] = paths.as_slice() {
@@ -195,6 +209,8 @@ impl Launcher {
             }
         } else if !self.checks.is_empty() {
             self.check_dialog(ctx);
+        } else if self.review.is_some() {
+            self.review_dialog(ctx);
         } else if let Some(request) = self.manual.front().cloned() {
             self.missing_files(ctx, &request);
         } else if !self.diagnoses.is_empty() {
@@ -207,6 +223,8 @@ impl Launcher {
             self.shelf_dialog(ctx);
         } else if self.sidebar.updates.is_some() {
             self.pack_check_dialog(ctx);
+        } else if self.sleep_request.is_some() {
+            self.confirm_hibernation(ctx);
         } else if self.remove.is_some() {
             self.confirm_removal(ctx);
         } else if self.export.is_some() {
@@ -291,7 +309,7 @@ impl Launcher {
                 } else {
                     "同时重命名实例文件夹"
                 };
-                ui.checkbox(folder, caption);
+                ui.add(crate::design::pixel_check(folder, caption));
             }
             let validation = Instance::validate_name(name);
             if let Err(message) = &validation {
@@ -381,12 +399,27 @@ impl Launcher {
         let Some(current) = self.preview.as_mut() else {
             return;
         };
+        // 只在内容实际改变时保存，滚动、展开和悬停不会重写下载队列。
+        let mut changed = false;
+        let previous_name = current.pack.instance_name.clone();
+        let previous_target = current.target.as_ref().map(|item| item.id.clone());
         if let Some(done) = Task::take(&mut current.loading) {
             match done {
                 Ok(files) => {
-                    current
-                        .chosen
-                        .retain(|id| files.iter().any(|f| f.available && f.id == *id));
+                    // 使用集合线性核对恢复的勾选，避免大包全选时在界面线程逐项嵌套查找。
+                    let available: HashSet<_> = files.iter()
+                        .filter(|f| f.available)
+                        .map(|f| f.id)
+                        .collect();
+                    let before = current.chosen.len();
+                    current.chosen.retain(|id| available.contains(id));
+                    if current.chosen.len() != before {
+                        changed = true;
+                        current.error = format!(
+                            "{} 个原选文件已变化或不可用，已取消勾选。",
+                            before - current.chosen.len()
+                        );
+                    }
                     current.choices = files;
                 }
                 Err(e) => current.error = format!("{e:#}"),
@@ -395,7 +428,9 @@ impl Launcher {
         let mut accept = false;
         let mut cancel = false;
         let dialog = modal("preview").show(ctx, |ui| {
-            ui.set_width(432.);
+            // 根据窗口宽度留出边框与外侧间隔，记录正文起点用于计算可选列表的剩余高度。
+            ui.set_width((ctx.content_rect().width() - 64.).clamp(260., 432.));
+            let top = ui.cursor().top();
             let package = current.pack.kind == Kind::Pack;
             heading(
                 ui,
@@ -424,7 +459,7 @@ impl Launcher {
             // 在线整合包、本地 ZIP 和目录导入共用此处。给现有实例添加内容时不提供改名入口。
             // 新建为默认行为，用户显式选择同一来源、同一项目的实例才进入更新预览。
             if package && !current.candidates.is_empty() {
-                ComboBox::from_id_salt("upgrade-target")
+                crate::design::combo("upgrade-target")
                     .width(ui.available_width())
                     .selected_text(
                         current
@@ -518,9 +553,6 @@ impl Launcher {
                     if pack.overlays() > 0 {
                         parts.push(format!("{} 个配置包", pack.overlays()));
                     }
-                    if pack.source != Some(Source::CurseForge) && pack.optional > 0 {
-                        parts.push(format!("跳过 {} 个可选文件", pack.optional));
-                    }
                     parts.join("   ·   ")
                 };
                 if !summary.is_empty() {
@@ -534,9 +566,12 @@ impl Launcher {
                 };
                 ui.add(Label::new(RichText::new(preparation).size(13.).color(MUTED)).wrap());
             }
-            // 在线整合包和本地 ZIP 使用同一份清单，是否可选由各文件的核验结果决定。
-            if pack.source == Some(Source::CurseForge) && pack.optional > 0 {
-                choices(ui, current);
+            // 在线整合包和本地清单共用选装列表。恢复时即使列表已清空，也展示失效提示。
+            if pack.optional > 0 {
+                choices(ui, current, top, &mut changed);
+            } else if !current.error.is_empty() {
+                ui.add(Label::new(RichText::new(&current.error).color(AMBER)).truncate())
+                    .on_hover_text(&current.error);
             }
             ui.add_space(3.);
             if matches!(current.pack.kind, Kind::Pack | Kind::Mod) {
@@ -580,13 +615,20 @@ impl Launcher {
         if cancel || dialog.should_close() {
             self.preview = None;
             self.end_download(downloads::Outcome::Cancelled);
-        } else if accept && let Some(confirmation) = self.preview.take() {
-            self.save_preview(&confirmation);
-            let result = self.install_pack(confirmation);
-            if result.is_err() {
-                self.end_download(downloads::Outcome::Failed);
+        } else {
+            // 确认前同步最后一次编辑。只写当前在线请求，本地导入不会把文件路径写入队列。
+            if changed || accept || previous_name != current.pack.instance_name
+                || previous_target.as_deref() != current.target.as_ref().map(|item| item.id.as_str())
+            {
+                self.save_preview();
             }
-            self.report(result);
+            if accept && let Some(confirmation) = self.preview.take() {
+                let result = self.install_pack(confirmation);
+                if result.is_err() {
+                    self.end_download(downloads::Outcome::Failed);
+                }
+                self.report(result);
+            }
         }
     }
 
@@ -739,7 +781,7 @@ impl Launcher {
     }
 }
 
-fn choices(ui: &mut Ui, current: &mut Confirmation) {
+fn choices(ui: &mut Ui, current: &mut Confirmation, top: f32, changed: &mut bool) {
     // 只在主动展开时查询可选文件。未展开或核对失败时仍能安装全部必需文件。
     let available = current.choices.iter().filter(|item| item.available).count();
     let total = if current.choices.is_empty() {
@@ -748,12 +790,26 @@ fn choices(ui: &mut Ui, current: &mut Confirmation) {
         available
     };
     ui.horizontal(|ui| {
-        let title = format!("可选文件     {} / {total}", current.chosen.len());
-        if button(
+        // 标题只显示一次数量，过长时为右侧全选图标预留独立点击区域。
+        let title = if crate::locale::english() {
+            format!("Optional files   {} / {total}", current.chosen.len())
+        } else {
+            format!("可选文件     {} / {total}", current.chosen.len())
+        };
+        let width = (ui.available_width() - 34. - ui.spacing().item_spacing.x).max(1.);
+        let (_, area) = ui.allocate_space(vec2(width, 34.));
+        if btn(
             ui,
+            area,
             if current.expanded { "down" } else { "forward" },
             &title,
-            false,
+            match (crate::locale::english(), current.expanded) {
+                (true, true) => "Collapse optional files",
+                (true, false) => "Expand optional files",
+                (false, true) => "收起可选文件",
+                (false, false) => "展开可选文件",
+            },
+            Tone::Plain,
         )
         .clicked()
         {
@@ -766,6 +822,14 @@ fn choices(ui: &mut Ui, current: &mut Confirmation) {
                         packs::choices(&pack, job)
                     }));
             }
+        }
+        // 恢复时目录查询失败，保留原选择供重试。用户也可明确清空后只装必需文件。
+        if current.expanded && current.loading.is_none() && current.choices.is_empty()
+            && !current.chosen.is_empty()
+            && icon(ui, "reset", tr("取消全选")).clicked()
+        {
+            current.chosen.clear();
+            *changed = true;
         }
         if current.expanded && available > 0 {
             let all = available == current.chosen.len();
@@ -780,6 +844,7 @@ fn choices(ui: &mut Ui, current: &mut Confirmation) {
             )
             .clicked()
             {
+                *changed = true;
                 current.chosen.clear();
                 if !all {
                     current
@@ -797,29 +862,43 @@ fn choices(ui: &mut Ui, current: &mut Confirmation) {
         return;
     }
     if !current.error.is_empty() {
-        ui.colored_label(ERROR, &current.error);
-        return;
+        // 查询失败时可以收起再重试。恢复时仅部分失效的提示不应挡住其余可选项。
+        let color = if current.choices.is_empty() { ERROR } else { AMBER };
+        ui.add(Label::new(RichText::new(&current.error).color(color)).truncate())
+            .on_hover_text(&current.error);
+        if current.choices.is_empty() {
+            return;
+        }
     }
     // 小窗口中为名称框和校验提示留足高度，展开可选文件时确认按钮仍需可见。
-    let height = (ui.ctx().content_rect().height() - 416.).clamp(80., 240.);
-    ScrollArea::vertical().max_height(height).show_rows(
+    let used = ui.cursor().top() - top;
+    let height = (ui.ctx().content_rect().height() - used - 168.).clamp(36., 240.);
+    ScrollArea::vertical().min_scrolled_height(36.).max_height(height).show_rows(
         ui,
         30.,
         current.choices.len(),
         |ui, rows| {
+            // 虚拟滚动按固定行高定位，勾选控件与列表使用相同高度以免长清单滚动跳行。
+            ui.spacing_mut().interact_size.y = 30.;
+            ui.style_mut().wrap_mode = Some(TextWrapMode::Truncate);
             for i in rows {
                 let file = &current.choices[i];
-                ui.style_mut().wrap_mode = Some(TextWrapMode::Truncate);
-                let mut checked = current.chosen.contains(&file.id);
-                let row = ui.add_enabled(file.available, Checkbox::new(&mut checked, &file.name));
+                let mut checked = file.available && current.chosen.contains(&file.id);
+                let row = ui.add_enabled(file.available, crate::design::pixel_check(&mut checked, &file.name));
                 if row.changed() {
+                    *changed = true;
                     if checked {
                         current.chosen.insert(file.id);
                     } else {
                         current.chosen.remove(&file.id);
                     }
                 }
-                row.on_hover_text(&file.name);
+                // 长路径只占一行，禁用项同样允许悬停查看完整路径及校验失败原因。
+                if file.available {
+                    row.on_hover_text(&file.name);
+                } else {
+                    row.on_disabled_hover_text(format!("{}\n{}", file.name, file.reason));
+                }
             }
         },
     );

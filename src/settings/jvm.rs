@@ -4,7 +4,7 @@ use crate::locale::tr;
 use super::{Dialog, widgets};
 use crate::{
     design::{
-        AMBER, BG, CORNER_RADIUS, DIVIDER, ERROR, MINT, MUTED, OUTLINE, PANEL, TEXT, Tone, btn,
+        AMBER, BG, CORNER_RADIUS, ERROR, MINT, MUTED, OUTLINE, PANEL, SURFACE, TEXT, Tone, btn,
         centered, face, glyph, line, liquid, rect,
     },
     java::{self, Jvm, Memory},
@@ -137,7 +137,7 @@ fn heading(ui: &mut Ui, symbol: &str, title: &str, global: bool, follows: bool, 
     glyph(
         ui,
         symbol,
-        centered(row.left_center() + vec2(12.0, 0.0), 22.0),
+        centered(row.left_center() + vec2(16.0, 0.0), 31.0),
         MINT,
     );
     let compact = row.width() < 340.0;
@@ -148,7 +148,7 @@ fn heading(ui: &mut Ui, symbol: &str, title: &str, global: bool, follows: bool, 
     } else {
         118.0
     };
-    let x = row.left() + 33.0;
+    let x = row.left() + 44.0;
     // 展开与继承分开命中。点击文字、图标或空白均可展开，避免用户为查看参数误改继承。
     let mut label_end = row.right() - mode_width - 9.;
     if let Some(open) = expand {
@@ -411,10 +411,18 @@ fn memory_slider(ui: &mut Ui, area: Rect, draft: &mut Draft, follows: bool) -> R
     response.widget_info(|| WidgetInfo::slider(response.enabled(), value as f64, tr("内存分配")));
 
     // 一条连续的容量轴，自动档为空轨。达到物理容量时手柄与下方的预警使用同一种颜色。
-    let painter = rail.painter();
+    // 继承时只禁用滑轨的交互层。容量文字仍需可读，不能再叠加整行禁用透明度。
+    let display = widgets::pane(ui, area, "heap-scale");
+    let painter = display.painter();
     let x = scale.x(value);
     let right = scale.x(capacity);
-    let accent = if value >= capacity { AMBER } else { MINT };
+    let accent = if value >= capacity {
+        AMBER
+    } else if follows {
+        MUTED
+    } else {
+        MINT
+    };
     painter.rect_filled(
         rect(scale.left, mid - 3.0, right - scale.left, 6.0),
         CORNER_RADIUS,
@@ -459,7 +467,7 @@ fn memory_slider(ui: &mut Ui, area: Rect, draft: &mut Draft, follows: bool) -> R
                 format!("{:.1} GiB", mib as f32 / 1024.0)
             };
             line(
-                &rail,
+                &display,
                 rect(tick - 36.0, mid + 10.0, 72.0, 21.0),
                 &label,
                 13.0,
@@ -585,129 +593,159 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
         .auto_shrink([false, false])
         .show(&mut body, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            ui.add_space(12.0);
-            let mut follow_memory = !global && local.memory.is_none();
-            if heading(ui, "memory", tr("内存分配"), global, follow_memory, None) {
-                // 解除继承时从当前生效值开始，恢复继承只移除当前这一项。
-                edited = true;
-                flush_now = true;
-                local.memory = if follow_memory {
-                    draft.set_memory(effective.memory.unwrap_or_default());
-                    effective.memory
-                } else {
-                    None
+            // 两项可独立继承。分别包住其输入和错误，使收起参数时内存刻度、右侧来源按钮仍然对齐。
+            let page_top = ui.max_rect().top();
+            let panel = Frame::new()
+                .fill(SURFACE)
+                .corner_radius(CORNER_RADIUS)
+                .inner_margin(Margin {
+                    left: 16,
+                    right: 8,
+                    top: 15,
+                    bottom: 15,
+                })
+                .outer_margin(Margin {
+                    right: 8,
+                    ..Margin::ZERO
+                });
+            panel.show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let mut follow_memory = !global && local.memory.is_none();
+                if heading(
+                    ui,
+                    "kit-memory",
+                    tr("内存分配"),
+                    global,
+                    follow_memory,
+                    None,
+                ) {
+                    // 解除继承时从当前生效值开始，恢复继承只移除当前这一项。
+                    edited = true;
+                    flush_now = true;
+                    local.memory = if follow_memory {
+                        draft.set_memory(effective.memory.unwrap_or_default());
+                        effective.memory
+                    } else {
+                        None
+                    };
+                    follow_memory = !follow_memory;
+                }
+                if follow_memory {
+                    draft.set_memory(global_config.memory.unwrap_or_default());
+                }
+                ui.add_space(11.0);
+                let (changed, commit) = memory_row(ui, draft, follow_memory);
+                flush_now |= commit;
+                edited |= changed;
+                match draft.memory() {
+                    Ok(memory) => {
+                        if changed {
+                            local.memory = Some(memory);
+                        }
+                        if draft.physical > 0 && memory.mib >= draft.physical {
+                            message(
+                                ui,
+                                tr("所设内存已达到或超过物理内存，请为系统和其他程序预留空间。"),
+                                AMBER,
+                            );
+                        }
+                    }
+                    Err(reason) => {
+                        if changed {
+                            local.memory = original.memory;
+                        }
+                        message(ui, &format!("{reason}内存设置未保存。"), ERROR);
+                    }
+                }
+            });
+            ui.add_space(14.);
+            panel.show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                let mut follow_arguments = !global && local.arguments.is_none();
+                if heading(
+                    ui,
+                    "kit-terminal",
+                    tr("JVM 参数"),
+                    global,
+                    follow_arguments,
+                    Some(&mut draft.arguments_open),
+                ) {
+                    draft.arguments_open = true;
+                    edited = true;
+                    flush_now = true;
+                    local.arguments = if follow_arguments {
+                        draft.set_arguments(effective.arguments.as_deref().unwrap_or_default());
+                        effective.arguments.clone()
+                    } else {
+                        None
+                    };
+                    follow_arguments = !follow_arguments;
+                }
+                if follow_arguments {
+                    draft.set_arguments(global_config.arguments.as_deref().unwrap_or_default());
+                }
+                // 折叠只改变可见性，保留未完成的草稿与原有的合并保存时钟。
+                let open = draft.arguments_open || !draft.argument_error.is_empty();
+                let reveal = liquid::ease(ui.ctx(), ui.id().with("jvm-advanced"), open);
+                if reveal <= 0. {
+                    return;
+                }
+                ui.add_space(9.0);
+                // 用内容坐标计算剩余高度，避免向下滚动时把偏移量反复加到输入框高度上。
+                let offset = ui.next_widget_position().y - page_top;
+                let available = (content.height() - offset - 24.0).max(100.0);
+                let width = (ui.available_width() - 8.0).max(1.0);
+                // 编辑器始终按目标宽度排版，折叠时只改变可见边界，文本不反复断行。
+                let id = ui.id().with("extra-jvm-arguments");
+                let top = ui.next_widget_position();
+                let bounds = Rect::from_min_size(top, vec2(width, available));
+                let mut editor_ui = widgets::pane(ui, bounds, "advanced-arguments");
+                editor_ui.shrink_clip_rect(bounds.with_max_y(top.y + available * reveal));
+                if !open {
+                    editor_ui.disable();
+                }
+                editor_ui.multiply_opacity(reveal);
+                ui.add_space(available * reveal);
+                // TextEdit 的最小尺寸包含边距，期望字宽只含正文。把二者分开以对齐上方内存字段。
+                let mut editor = |text: &mut dyn TextBuffer| {
+                    editor_ui.add(
+                        TextEdit::multiline(text)
+                            .id(id)
+                            .font(face(14.0, false))
+                            .min_size(vec2(width, available))
+                            .margin(Margin::same(12))
+                            .text_color(if follow_arguments { MUTED } else { TEXT })
+                            .hint_text(if follow_arguments {
+                                tr("全局未添加参数")
+                            } else {
+                                tr("用空格或换行分隔参数，例如 -XX:+UseG1GC")
+                            })
+                            .desired_rows(3)
+                            .desired_width((width - 24.0).max(1.0)),
+                    )
                 };
-                follow_memory = !follow_memory;
-            }
-            if follow_memory {
-                draft.set_memory(global_config.memory.unwrap_or_default());
-            }
-            ui.add_space(11.0);
-            let (changed, commit) = memory_row(ui, draft, follow_memory);
-            flush_now |= commit;
-            edited |= changed;
-            match draft.memory() {
-                Ok(memory) => {
-                    if changed {
-                        local.memory = Some(memory);
-                    }
-                    if draft.physical > 0 && memory.mib >= draft.physical {
-                        message(
-                            ui,
-                            tr("所设内存已达到或超过物理内存，请为系统和其他程序预留空间。"),
-                            AMBER,
-                        );
-                    }
-                }
-                Err(reason) => {
-                    if changed {
-                        local.memory = original.memory;
-                    }
-                    message(ui, &format!("{reason}内存设置未保存。"), ERROR);
-                }
-            }
-
-            ui.add_space(16.0);
-            let rule = widgets::slot(ui, 1.0);
-            ui.painter().rect_filled(rule, 0, DIVIDER);
-            ui.add_space(12.0);
-            let mut follow_arguments = !global && local.arguments.is_none();
-            if heading(ui, "terminal", tr("JVM 参数"), global, follow_arguments, Some(&mut draft.arguments_open)) {
-                draft.arguments_open = true;
-                edited = true;
-                flush_now = true;
-                local.arguments = if follow_arguments {
-                    draft.set_arguments(effective.arguments.as_deref().unwrap_or_default());
-                    effective.arguments.clone()
+                // 只读时用不可变文本缓冲，仍可选中并复制继承参数；编辑时保留原始引号和换行。
+                let response = if follow_arguments {
+                    let mut readonly = draft.arguments.as_str();
+                    editor(&mut readonly)
                 } else {
-                    None
+                    editor(&mut draft.arguments)
                 };
-                follow_arguments = !follow_arguments;
-            }
-            if follow_arguments {
-                draft.set_arguments(global_config.arguments.as_deref().unwrap_or_default());
-            }
-            // 折叠只改变可见性，保留未完成的草稿与原有的合并保存时钟。
-            let open = draft.arguments_open || !draft.argument_error.is_empty();
-            let reveal = liquid::ease(ui.ctx(), ui.id().with("jvm-advanced"), open);
-            if reveal <= 0. {
-                return;
-            }
-            ui.add_space(9.0);
-            // 用内容坐标计算剩余高度，避免向下滚动时把偏移量反复加到输入框高度上。
-            let offset = ui.next_widget_position().y - ui.max_rect().top();
-            let available = (content.height() - offset - 14.0).max(100.0);
-            let width = (ui.available_width() - 8.0).max(1.0);
-            // 编辑器始终按目标宽度排版，折叠时只改变可见边界，文本不反复断行。
-            let id = ui.id().with("extra-jvm-arguments");
-            let top = ui.next_widget_position();
-            let bounds = Rect::from_min_size(top, vec2(width, available));
-            let mut editor_ui = widgets::pane(ui, bounds, "advanced-arguments");
-            editor_ui.shrink_clip_rect(bounds.with_max_y(top.y + available * reveal));
-            if !open {
-                editor_ui.disable();
-            }
-            editor_ui.multiply_opacity(reveal);
-            ui.add_space(available * reveal);
-            // TextEdit 的最小尺寸包含边距，期望字宽只含正文。把二者分开以对齐上方内存字段。
-            let mut editor = |text: &mut dyn TextBuffer| {
-                editor_ui.add(
-                    TextEdit::multiline(text)
-                        .id(id)
-                        .font(face(14.0, false))
-                        .min_size(vec2(width, available))
-                        .margin(Margin::same(12))
-                        .text_color(if follow_arguments { MUTED } else { TEXT })
-                        .hint_text(if follow_arguments {
-                            tr("全局未添加参数")
-                        } else {
-                            tr("用空格或换行分隔参数，例如 -XX:+UseG1GC")
-                        })
-                        .desired_rows(3)
-                        .desired_width((width - 24.0).max(1.0)),
-                )
-            };
-            // 只读时用不可变文本缓冲，仍可选中并复制继承参数；编辑时保留原始引号和换行。
-            let response = if follow_arguments {
-                let mut readonly = draft.arguments.as_str();
-                editor(&mut readonly)
-            } else {
-                editor(&mut draft.arguments)
-            };
-            let response = response.on_hover_text(tr("含空格的值用引号括起"));
-            flush_now |= !follow_arguments && response.lost_focus();
-            if !follow_arguments && response.changed() {
-                edited = true;
-                draft.argument_error = argument_error(&draft.arguments);
-                ui.ctx().request_repaint();
-                if draft.argument_error.is_empty() {
-                    local.arguments = Some(draft.arguments.clone());
-                } else {
-                    // 例如连打 -Xmx 时，不把上一次分词暂时通过的前缀作为最终参数留在磁盘。
-                    local.arguments = original.arguments.clone();
+                let response = response.on_hover_text(tr("含空格的值用引号括起"));
+                flush_now |= !follow_arguments && response.lost_focus();
+                if !follow_arguments && response.changed() {
+                    edited = true;
+                    draft.argument_error = argument_error(&draft.arguments);
+                    ui.ctx().request_repaint();
+                    if draft.argument_error.is_empty() {
+                        local.arguments = Some(draft.arguments.clone());
+                    } else {
+                        // 例如连打 -Xmx 时，不把上一次分词暂时通过的前缀作为最终参数留在磁盘。
+                        local.arguments = original.arguments.clone();
+                    }
                 }
-            }
-            ui.add_space(12.0);
+                ui.add_space(12.0);
+            });
         });
     // 输入时实时反馈错误，连续按键合并为一次原子保存。空闲时显式预约下一帧，避免须移动鼠标才会落盘。
     let now = Instant::now();

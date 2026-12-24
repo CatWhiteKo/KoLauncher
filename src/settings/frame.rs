@@ -3,7 +3,7 @@
 use super::{Dialog, Page, Settings, widgets};
 use crate::{
     design::{
-        self, AMBER, DIVIDER, ERROR, MINT, MUTED, OUTLINE, PANEL, SURFACE, TEXT, Tone, btn,
+        self, AMBER, BG, DIVIDER, ERROR, MINT, MUTED, OUTLINE, PANEL, SURFACE, TEXT, Tone, btn,
         centered, face, glyph, line, liquid, rect,
     },
     io, java,
@@ -27,7 +27,7 @@ impl Settings {
     ) {
         // 按本次打开的设置分隔焦点、滚动位置和动画，并将所有内容裁剪在工作区内。
         let mut pane = widgets::pane(ui, area, dialog.id());
-        pane.painter().rect_filled(area, 0, SURFACE);
+        pane.painter().rect_filled(area, 0, BG);
         self.content(&mut pane, area, app, dialog, busy);
     }
 
@@ -92,13 +92,20 @@ impl Settings {
         let request = dialog.request.is_some();
         if !request {
             super::navigation::sidebar(ui, &mut body, dialog);
-            // 矮窗先收紧标题区，保留游戏偏好的完整末行和工具栏按钮的交互高度。
-            let h = (body.height() * 0.10).clamp(48., 64.);
+            // 自带来源切换的三个栏目将整行宽度留给工具，其他栏目在标题右侧展示当前作用域的风景。
+            let tools = matches!(dialog.page, Page::Mods | Page::Resources | Page::Shaders);
+            let h = if tools {
+                (body.height() * 0.10).clamp(48., 64.)
+            } else if dialog.page == Page::Launcher {
+                // 启动器页把背景预览直接放进页头。四个页签共用固定高度，切换时工具栏不会移动。
+                (body.height() * 0.20).clamp(78., 158.)
+            } else {
+                (body.height() * 0.127).clamp(54., 104.)
+            };
             let top = rect(body.left(), body.top(), body.width(), h);
-            body.min.y = top.bottom();
-            header(ui, top, &app.lib, dialog);
-            if dialog.tools.is_some() && !dialog.page.preference() {
-                body.min.y += 14.;
+            body.min.y = top.bottom() + if tools { 14. } else { 8. };
+            header(ui, top, app, dialog, tools);
+            if tools && dialog.tools.is_some() {
                 super::instance::header_action(ui, top, app, dialog);
             }
         }
@@ -126,7 +133,11 @@ impl Settings {
             }
             Page::Downloads => download_page(ui, body, app, dialog),
             Page::Launcher => launcher_page(ui, body, app, dialog, self),
-            Page::Studio => app.studio.show(ui, body, &mut app.lib, busy),
+            Page::Studio => {
+                // 全局工具可以选择任一实例，检查所有实例的写入任务，避免复制到正在更新的目录。
+                let occupied = busy || app.lib.instances.iter().any(|item| app.instance_busy(item));
+                app.studio.show(ui, body, &mut app.lib, occupied)
+            }
             Page::About => dialog.about.show(ui, body, app, self.active()),
             _ => super::instance::show(ui, body, app, dialog, &mut self.command),
         });
@@ -243,17 +254,44 @@ fn padding(area: Rect) -> f32 {
 }
 
 /// 返回由主标题栏统一处理，栏目右侧只保留目录和当前操作。
-fn header(ui: &Ui, area: Rect, lib: &Library, dialog: &mut Dialog) {
+fn header(ui: &Ui, area: Rect, app: &mut crate::app::Launcher, dialog: &mut Dialog, tools: bool) {
     let mid = area.center().y;
-    // 自带二级导航的页面只保留下方一条分隔线，标题与标签自然组成同一导航区。
-    if !matches!(dialog.page, Page::Game | Page::Launcher | Page::Studio) {
+    let pad = padding(area);
+    let title = dialog.page.heading();
+    let size = if tools {
+        24.
+    } else {
+        (area.height() * 0.36).clamp(23., 30.)
+    };
+    let tone = if tools {
+        // 来源、筛选与配置编辑器有自己的操作区，沿用纯色标题栏并与下方内容分开。
         ui.painter()
             .hline(area.x_range(), area.bottom(), Stroke::new(1_f32, DIVIDER));
-    }
-    let folder = centered(pos2(area.right() - 28., mid), 32.);
+        Tone::Tab
+    } else {
+        // 按本机字体实测标题宽度，避免长英文名与高亮的天空、雪山相接。
+        let width = ui
+            .painter()
+            .layout_no_wrap(title.into(), face(size, true), TEXT)
+            .size()
+            .x;
+        let image = if dialog.page == Page::Launcher {
+            // 外观设置以主页第一幅风景为参照，选择手动背景、调节压暗或恢复默认都实时体现在这里。
+            design::theme::background(ui, "starlight")
+        } else {
+            app.settings_picture(ui, &dialog.scope)
+        };
+        design::settings_banner(ui, area, image, pad + width + 14.);
+        Tone::Glass
+    };
+    let folder = if tools {
+        centered(pos2(area.right() - 28., mid), 32.)
+    } else {
+        centered(pos2(area.right() - pad - 18., mid), 36.)
+    };
     // 模组工具栏已提供对应 mods 目录，避免在相邻两行展示外观相同、目标不同的文件夹。
     if dialog.page != Page::Mods
-        && let Err(error) = directory_action(ui, folder, lib, dialog)
+        && let Err(error) = directory_action(ui, folder, &app.lib, dialog, tone)
     {
         dialog.error = format!("{error:#}");
         ui.ctx().request_repaint();
@@ -266,11 +304,10 @@ fn header(ui: &Ui, area: Rect, lib: &Library, dialog: &mut Dialog) {
         Page::Mods => area.left() + 100.,
         _ => folder.left() - 12.,
     };
-    let x = area.left() + padding(area);
+    let x = area.left() + pad;
     let width = right - x;
-    let title = dialog.page.heading();
-    let heading = rect(x, mid - 15., width, 30.);
-    line(ui, heading, title, 24., true, TEXT, Align::Min);
+    let heading = rect(x, area.top(), width, area.height());
+    line(ui, heading, title, size, true, TEXT, Align::Min);
 }
 
 fn error_strip(ui: &Ui, area: Rect, dialog: &mut Dialog) {
@@ -351,7 +388,13 @@ fn error_strip(ui: &Ui, area: Rect, dialog: &mut Dialog) {
 }
 
 /// 目录操作始终使用当前窗口绑定的作用域，悬浮可提前核对目标路径。
-fn directory_action(ui: &Ui, area: Rect, lib: &Library, dialog: &Dialog) -> Result<()> {
+fn directory_action(
+    ui: &Ui,
+    area: Rect,
+    lib: &Library,
+    dialog: &Dialog,
+    tone: Tone,
+) -> Result<()> {
     let (title, folder) = if dialog.scope.is_empty() {
         ("游戏数据", lib.root.clone())
     } else {
@@ -365,7 +408,7 @@ fn directory_action(ui: &Ui, area: Rect, lib: &Library, dialog: &Dialog) -> Resu
         ("实例目录", folder)
     };
     let tip = format!("{}\n{}", tr(title), folder.display());
-    if btn(ui, area, "folder", "", &tip, Tone::Tab).clicked() {
+    if btn(ui, area, "folder", "", &tip, tone).clicked() {
         let meta = fs::symlink_metadata(&folder).context("无法访问游戏目录。")?;
         ensure!(
             io::regular(&meta) && meta.is_dir(),
@@ -639,9 +682,9 @@ fn launcher_page(
                     ui.colored_label(
                         MUTED,
                         if en {
-                            "Each snapshot keeps a full copy. Older snapshots are retained."
+                            "Full snapshots are kept until you set a retention policy in Instance history."
                         } else {
-                            "每次保存完整实例，保留所有历史快照。"
+                            "每次备份完整实例，可在实例历史中设置保留数量或容量。"
                         },
                     );
                     for (trigger, glyph, zh, english, detail, hint) in [

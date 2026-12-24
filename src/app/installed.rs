@@ -6,6 +6,11 @@ use super::{
 };
 use crate::locale::tr;
 mod profiles;
+mod organization;
+mod share;
+mod versions;
+mod environment;
+use packs::managed::labels;
 mod timeline;
 use packs::{managed::Item, updates::Available};
 
@@ -14,6 +19,8 @@ pub(crate) struct List {
     // 导入跟随当前实例的本地列表，不跨工作区发布后台选择的文件。
     import: crate::settings::ModImport,
     items: Vec<Item>,
+    // 列表与命令面板共享索引规则，翻页和筛选时不再读取 JAR。
+    organization: organization::Organization,
     // 设置可能在主模组页隐藏时改变，回来后只重新计算受影响的检查结果。
     hide_conflicts: bool,
     channel: packs::preferences::Channel,
@@ -22,6 +29,9 @@ pub(crate) struct List {
     scan: Option<Task<Vec<Item>>>,
     error: String,
     filter: String,
+    scope: environment::Filter,
+    share: Option<share::Panel>,
+    ignore_revision: u64,
     tab: usize,
     // 默认保留扫描器的名称顺序。按体积排序时只调整显示索引，不改动磁盘文件。
     by_size: bool,
@@ -46,14 +56,16 @@ struct Dialog {
 
 enum Action {
     Relations,
+    Embedded,
     Delete,
     DeleteMany(Vec<Item>),
     Checking(Option<Task<Available>>),
-    Versions(Result<Box<Available>>),
+    Versions(Result<Box<Available>>, versions::Picker),
 }
 
 enum Click {
     Relations,
+    Embedded,
     Lock,
     Select,
     Toggle,
@@ -74,21 +86,9 @@ pub(crate) fn checkbox(ui: &Ui, id: Id, center: Pos2, checked: bool, partial: bo
     let heat = liquid::ease(ui.ctx(), id.with("check-hover"), hover);
     let area = centered(center, 18. - 6. * fill * (1. - fill));
     let edge = liquid::mix(MUTED, MINT, heat.max(fill));
-    ui.painter().rect(
-        area,
-        CORNER_RADIUS,
-        MINT.gamma_multiply(fill),
-        Stroke::new(1.4_f32, edge),
-        StrokeKind::Inside,
-    );
-    if fill > 0. {
-        glyph(
-            ui,
-            if partial { "minimize" } else { "check" },
-            centered(center, 10. + 6. * fill),
-            BG.gamma_multiply(fill),
-        );
-    }
+    // 选中和半选都使用镂空的方格标记，避免小图标被第二层圆形背景吞掉。
+    let key = if partial { "box-partial" } else if checked { "box-full" } else { "box-empty" };
+    glyph(ui, key, area, edge);
 }
 
 impl Selection {
@@ -120,6 +120,7 @@ impl Selection {
         found: &[&Item],
         can_update: bool,
         by_size: &mut bool,
+        share: &mut Option<share::Panel>,
     ) -> Option<Batch> {
         // 搜索或切换分类后移除隐藏项，批量删除绝不能误伤当前列表外的文件。
         // 未勾选时不构造按文件名的临时集合，减少大型整合包滚动时的开销。
@@ -139,9 +140,10 @@ impl Selection {
         let x = area.left();
         let y = area.top();
         let select_width = if self.files.is_empty() {
-            (area.width() - 270.).clamp(92., 170.)
+            (area.width() - 310.).clamp(44., 130.)
         } else {
-            170.
+            // 窄窗缩短计数区，为右边的预设和取消预留独立热区。
+            (area.width() - 282.).clamp(44., 152.)
         };
         let control = hit(
             ui,
@@ -186,10 +188,18 @@ impl Selection {
         control.widget_info(|| {
             WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), all, &label)
         });
+        // 分享清单始终紧邻选区，勾选后只分享所选项，未勾选时分享当前可见结果。
+        if !found.is_empty() && btn(ui, rect(x + select_width + 2., y + 2., 32., 32.), "share", "",
+            if count == 0 { "分享筛选结果中的模组清单" } else { "分享所选模组清单" }, Tone::Tab).clicked() {
+            let rows = found.iter().copied().filter(|item| count == 0 || self.files.contains(&item.file)).cloned().collect();
+            *share = Some(share::Panel::new(rows));
+        }
         // 混合选择时两个方向都可用，只处理需要变更的文件。
         if count > 0 {
+            let start = x + select_width + 40.;
+            let step = ((area.right() - start - 124.) / 2.).clamp(36., 80.);
             for (index, enabled, label) in [(0., true, tr("启用")), (1., false, tr("禁用"))] {
-                let button = rect(x + 174. + index * 80., y, 72., 36.);
+                let button = rect(start + index * step, y, step - 5., 36.);
                 let mut child = ui.new_child(UiBuilder::new().max_rect(button));
                 if !found
                     .iter()
@@ -203,7 +213,7 @@ impl Selection {
             }
             if btn(
                 ui,
-                rect(x + 334., y, 38., 36.),
+                rect(start + step * 2., y, 38., 36.),
                 "trash",
                 "",
                 "删除所选模组",
@@ -246,11 +256,9 @@ impl Selection {
         }
         // 窄窗把文件大小合并到副标题，排序仍可从表头访问，不能与全选区域重叠。
         // 极窄的嵌入窗口在方案按钮左边收紧排序区，两个点击热区始终保持间距。
-        let size = if area.width() < 440. {
-            rect(right - 266., y, 98., 36.)
-        } else {
-            rect((right - 356.).max(x + 174.), y, 100., 36.)
-        };
+        let sort_end = if area.width() < 520. { right - 166. } else { right - 256. };
+        let sort_left = (right - 356.).max(x + select_width + 38.).max(sort_end - 104.);
+        let size = rect(sort_left, y, (sort_end-sort_left).max(1.), 36.);
         let sort = hit(
             ui,
             size,
@@ -288,7 +296,7 @@ impl Selection {
             &child,
             update,
             "update",
-            tr("全部更新"),
+            if crate::locale::english() { "Preview" } else { "更新预览" },
             tr("更新整个实例的兼容模组，跳过版本锁并保留启用状态"),
             Tone::Active,
         )
@@ -300,6 +308,7 @@ impl Selection {
 impl List {
     /// 命令面板传入磁盘上的完整文件名，保留禁用后缀，清空分类后回到首行。
     pub(super) fn focus_file(&mut self, file: String) {
+        self.scope = Default::default();
         self.filter = file;
         self.reset = true;
         self.tab = 0;
@@ -314,6 +323,7 @@ impl List {
         self.dialog = None;
         self.timeline = None;
         self.profiles = None;
+        self.share = None;
     }
 
     pub(crate) fn reload(&mut self, ctx: &Context, root: &Path, instance: &Instance) {
@@ -343,6 +353,8 @@ impl List {
                     let present: HashSet<_> = items.iter().map(|i| &i.sha1).collect();
                     self.checks.retain(|hash, _| present.contains(hash));
                     self.icons.retain(|hash, _| present.contains(hash));
+                    let labels = labels::Book::read(&app.lib.root);
+                    self.organization = organization::Organization::load(&items, app.report(labels));
                     self.items = items;
                 }
                 Err(e) => {
@@ -513,7 +525,9 @@ impl List {
         embedded: bool,
     ) {
         let prefs = app.lib.mod_preferences();
-        if self.channel != prefs.channel {
+        let revision = packs::updates::ignore_revision();
+        if self.channel != prefs.channel || self.ignore_revision != revision {
+            self.ignore_revision = revision;
             // 已经返回的候选也受渠道限制，切换渠道时不再展示旧版红点或继续接收原查询。
             self.channel = prefs.channel;
             self.batch = None;
@@ -552,14 +566,15 @@ impl List {
             .filter(|i| !i.locked && matches!(self.checks.get(&i.sha1), Some(Ok(true))))
             .count();
         // 顶栏固定宽度，异步返回的计数不会推动搜索框或工具按钮。
+        let unused=self.organization.unused.len();
         let show_updates = newer > 0 || self.tab == 5 || self.batch.is_some();
-        let tabs = if show_updates { 6 } else { 5 };
-        let split = right - x < tabs as f32 * 82. + 519.;
+        let tabs = if unused>0 || self.tab==6 {7} else if show_updates { 6 } else { 5 };
+        let split = right - x < tabs as f32 * 82. + 570.;
         let y = top + if split { 43. } else { 0. };
         let width = if split {
             ((right - x - 8.) / tabs as f32).min(125.)
         } else {
-            ((right - x - 534.) / tabs as f32).clamp(82., 106.)
+            ((right - x - 574.) / tabs as f32).clamp(82., 106.)
         };
         let end = x + tabs as f32 * width + 8.;
         ui.painter()
@@ -579,6 +594,7 @@ impl List {
             (tr("需检查"), issues),
             (tr("已锁定"), locked),
             (tr("可更新"), newer),
+            (if crate::locale::english() {"Unused?"} else {"疑似多余"}, unused),
         ]
         .into_iter()
         .take(tabs)
@@ -599,17 +615,22 @@ impl List {
             }
         }
         let search_left = if split { x } else { end + 10. };
+        // 在最窄的侧栏中将检查更新收成图标，给搜索框留下足够的输入空间。
+        let compact = right - search_left < 510.;
+        let gap = if compact { 70. } else { 0. };
+        let filter_button = rect(right - 374. + gap, y, 32., 36.);
+        self.organization.filters(ui, filter_button, &mut self.filter, &mut self.reset, &mut self.scope, &self.items);
         self.reset |= search(
             ui,
-            rect(search_left, y, (right - search_left - 336.).max(36.), 36.),
+            rect(search_left, y, (right - search_left - 380. + gap).max(36.), 36.),
             "local-mods",
             &mut self.filter,
-            tr("模组、文件名或版本"),
+            if crate::locale::english() {"Mods, author, @tag"} else {"模组、拼音、作者、@标签"},
         )
         .changed();
         // 共用一个扳手入口，补齐依赖或在单独副本二分排错，窄窗口跟随搜索栏换行。
-        self.import_button(app, ui, rect(right - 326., y, 36., 36.), instance);
-        let history = rect(right - 282., y, 36., 36.);
+        self.import_button(app, ui, rect(right - 326. + gap, y, 36., 36.), instance);
+        let history = rect(right - 282. + gap, y, 36., 36.);
         if btn(
             ui,
             history,
@@ -626,7 +647,7 @@ impl List {
         {
             self.timeline = Some(timeline::Panel::new(app, instance));
         }
-        let tools = rect(right - 238., y, 36., 36.);
+        let tools = rect(right - 238. + gap, y, 36., 36.);
         let mut controls = ui.new_child(UiBuilder::new().max_rect(tools));
         if busy
             || active == 0
@@ -648,11 +669,11 @@ impl List {
         {
             app.open_doctor(instance, &self.items);
         }
-        let check = rect(right - 194., y, 106., 36.);
+        let check = rect(right - 194. + gap, y, 106. - gap, 36.);
         if let Some(task) = &self.batch {
             let progress = task.job.snapshot();
             let tip = format!("正在检查 {}/{}，点击停止", progress.done, total);
-            if btn(ui, check, "close", tr("停止检查"), &tip, Tone::Plain).clicked() {
+            if btn(ui, check, "close", if compact { "" } else { tr("停止检查") }, &tip, Tone::Plain).clicked() {
                 self.batch = None;
                 self.results = None;
             }
@@ -674,7 +695,7 @@ impl List {
                 &controls,
                 check,
                 "inspect",
-                tr("检查更新"),
+                if compact { "" } else { tr("检查更新") },
                 tr("跳过锁定项，未登记的模组按 SHA-1 在 Modrinth 上识别"),
                 Tone::Plain,
             )
@@ -720,11 +741,21 @@ impl List {
                     2 => !item.enabled,
                     3 => item.issues > 0,
                     4 => item.locked,
+                    6 => self.organization.unused.contains(&item.file),
                     5 => !item.locked && matches!(self.checks.get(&item.sha1), Some(Ok(true))),
                     _ => true,
                 };
-                visible
+                visible && self.scope.matches(item)
                     && (query.is_empty()
+                        || self.organization.index.get(&item.file).is_some_and(|i| {
+                            if let Some(tag) = query.strip_prefix('@') {
+                                i.tags.iter().any(|v| v.to_lowercase() == tag)
+                            } else {
+                                i.search.contains(&query)
+                            }
+                        })
+                        || item.embedded.iter().any(|inner| [&inner.name, &inner.id, &inner.version]
+                            .iter().any(|v| v.to_lowercase().contains(&query)))
                         || [&item.name, &item.file, &item.version]
                             .iter()
                             .any(|s| s.to_lowercase().contains(&query))
@@ -748,6 +779,10 @@ impl List {
                 SELECTED
             },
         );
+        // 预设只记住平台项目，切换实例后仍需自行选择具体版本。
+        if !self.selection.files.is_empty(){
+            self.organization.preset(app,ui,strip,&self.selection.files,&found,busy);
+        }
         let order = self.by_size;
         let mut bar = ui.new_child(UiBuilder::new().max_rect(strip));
         if busy {
@@ -762,7 +797,7 @@ impl List {
         }
         if let Some(action) =
             self.selection
-                .toolbar(&mut bar, strip, &found, can_update, &mut self.by_size)
+                .toolbar(&mut bar, strip, &found, can_update, &mut self.by_size, &mut self.share)
         {
             let items = if matches!(action, Batch::UpdateAll) {
                 self.items.clone()
@@ -867,6 +902,8 @@ impl List {
                     self.selection.files.contains(&item.file),
                     self.checks.get(&item.sha1),
                     self.icons.get(&item.sha1),
+                    &mut self.organization,
+                    app,
                 ) {
                     action = Some((item.clone(), click));
                 }
@@ -874,6 +911,7 @@ impl List {
         });
         let Some((item, click)) = action else { return };
         let action = match click {
+            Click::Embedded => Action::Embedded,
             Click::Relations => Action::Relations,
             Click::Lock => {
                 self.batch = None;
@@ -925,6 +963,8 @@ impl List {
         selected: bool,
         check: Option<&Result<bool, String>>,
         icon: Option<&TextureHandle>,
+        organization:&mut organization::Organization,
+        app:&mut Launcher,
     ) -> Option<Click> {
         let y = row.center().y;
         let x = row.left();
@@ -999,7 +1039,7 @@ impl List {
         line(
             ui,
             rect(x + 84., y - 21., width, 23.),
-            &item.name,
+            organization.index.get(&item.file).map(|v|v.title.as_str()).unwrap_or(&item.name),
             15.,
             true,
             tint,
@@ -1019,9 +1059,12 @@ impl List {
         } else {
             item.file.clone()
         };
+        // 环境与内嵌组件只占用副标题开头，标题保留整行宽度，两个小图标与选择区独立命中。
+        let (indent, inspect) = environment::badges(ui, item, pos2(x + 84., y + 11.));
+        if inspect { return Some(Click::Embedded); }
         line(
             ui,
-            rect(x + 84., y + 1., width, 20.),
+            rect(x + 84. + indent, y + 1., (width - indent).max(1.), 20.),
             &subtitle,
             13.,
             false,
@@ -1034,16 +1077,13 @@ impl List {
         }
         let title_click = hit(
             ui,
-            rect(x + 79., row.top(), if narrow { width + 10. } else { width + 130. }, row.height()),
+            rect(x + 79., row.top(), if narrow { width + 10. } else { width + 130. }, row.height() / 2.),
             "details",
             "",
-        )
-        .on_hover_text(format!(
-            "{}  {}
-{}",
-            item.name, item.version, item.file
-        ));
-        if pick.clicked() || title_click.clicked() {
+        );
+        organization.edit(&title_click,item,app);
+        let detail_click = hit(ui, rect(x + 84. + indent, y, (width-indent).max(1.), row.height()/2.), "file-detail", &item.file);
+        if pick.clicked() || title_click.clicked() || detail_click.clicked() {
             return Some(Click::Select);
         }
         if !compact {
@@ -1090,14 +1130,14 @@ impl List {
             return Some(Click::Lock);
         }
         let (key, tip, tone) = match check {
-            Some(Ok(true)) => ("update", tr("选择更新版本"), Tone::Active),
-            Some(Ok(false)) => ("check", "未发现兼容更新，点击重新检查", Tone::Tab),
+            Some(Ok(true)) => ("update", "选择新版或降级", Tone::Active),
+            Some(Ok(false)) => ("check", "查看历史版本或恢复已忽略的更新", Tone::Tab),
             Some(Err(error)) => ("notice", error.as_str(), Tone::Tab),
             None if instance.loader.is_empty() => ("update", "需先安装加载器", Tone::Tab),
             None if item.source.is_none() => {
-                ("update", "通过文件 SHA-1 在 Modrinth 检查更新", Tone::Tab)
+                ("update", "在 Modrinth 识别文件并选择新旧版本", Tone::Tab)
             }
-            None => ("update", tr("检查更新"), Tone::Tab),
+            None => ("update", "检查更新或选择历史版本", Tone::Tab),
         };
         if item.locked {
             // 锁定只限制替换及回收，仍能用同一行的开关临时禁用。
@@ -1151,6 +1191,7 @@ impl Launcher {
         // 目标不可见时连同历史与确认弹层一起暂停，不为隐藏的模组列表处理额外输入。
         !self.sidebar.filtered_out && self.mods.as_ref().is_some_and(|w| {
             w.installed.dialog.is_some()
+                || w.installed.share.is_some()
                 || w.installed.timeline.is_some()
                 || w.installed.profiles.is_some()
         })
@@ -1166,6 +1207,10 @@ impl Launcher {
 
     /// 操作确认与更新候选绑定最初点击时的列表，不能误写主窗口当前选中的另一实例。
     pub(crate) fn mod_dialog_for(&mut self, ctx: &Context, list: &mut List) {
+        if let Some(mut panel) = list.share.take() {
+            if panel.show(ctx) { list.share = Some(panel); }
+            return;
+        }
         if let Some(mut panel) = list.profiles.take() {
             if !panel.show(ctx, self, &list.items) {
                 list.profiles = Some(panel);
@@ -1193,23 +1238,25 @@ impl Launcher {
                 d.item.sha1.clone(),
                 result
                     .as_ref()
-                    .map(|list| !list.releases.is_empty())
+                    .map(Available::has_update)
                     .map_err(|e| format!("{e:#}")),
             );
-            d.action = Action::Versions(result.map(Box::new));
+            d.action = Action::Versions(result.map(Box::new), Default::default());
         }
         let mut choice = None;
         let mut close = false;
         let deleting = matches!(d.action, Action::Delete | Action::DeleteMany(_));
         let mut bulk_delete = false;
         let modal = dialogs::modal("manage-mod").show(ctx, |ui| {
-            ui.set_width(if deleting { 418. } else { 510. });
+            ui.set_width((ctx.content_rect().width() - 76.).clamp(272., if deleting {418.} else {510.}));
             ui.horizontal(|ui| {
                 let (area, _) = ui.allocate_exact_size(Vec2::splat(24.), Sense::hover());
                 glyph(
                     ui,
                     if deleting {
                         "trash"
+                    } else if matches!(d.action, Action::Embedded) {
+                        "nested"
                     } else if matches!(d.action, Action::Relations) {
                         "relations"
                     } else {
@@ -1220,10 +1267,11 @@ impl Launcher {
                 );
                 ui.label(
                     RichText::new(match &d.action {
+                        Action::Embedded => format!("内嵌模组  {}", d.item.embedded.len()),
                         Action::Relations => tr("依赖与冲突").to_owned(),
                         Action::DeleteMany(items) => format!("删除 {} 个模组", items.len()),
                         Action::Delete => tr("删除模组").to_owned(),
-                        _ => tr("更新模组").to_owned(),
+                        _ => "选择模组版本".to_owned(),
                     })
                     .font(face(19., true)),
                 );
@@ -1254,10 +1302,11 @@ impl Launcher {
                     .on_hover_text(&d.item.file);
             }
             ui.add_space(8.);
-            match &d.action {
+            match &mut d.action {
+                Action::Embedded => environment::details(ui, &d.item),
                 Action::Relations => {
                     timeline::graph(ui, &d.item, &list.items);
-                    // 不解包内嵌 JAR，不执行加载器代码；未知关系不得被描述成已验证兼容。
+                    // 只显示静态声明，动态加载条件仍由游戏实际判断。
                     if d.item.relations.is_empty() {
                         ui.colored_label(MUTED, tr("没有可识别的依赖声明。"));
                     } else {
@@ -1281,122 +1330,33 @@ impl Launcher {
                     }
                     ui.colored_label(
                         MUTED,
-                        tr("仅检查顶层模组声明。内嵌依赖和动态条件由加载器判断。"),
+                        "仅检查可识别的静态声明，实际加载结果以加载器为准。",
                     );
                 }
-                Action::DeleteMany(_) => {
-                    ui.label("只将所选文件移到回收站，依赖它们的模组可能无法运行。");
-                }
-                Action::Delete => {
-                    ui.label("只将此文件移到回收站，依赖它的模组可能无法运行。");
-                }
+                Action::DeleteMany(items) => list.organization.impact(ui,&list.items,items),
+                Action::Delete => list.organization.impact(ui,&list.items,std::slice::from_ref(&d.item)),
                 Action::Checking(_) => {
                     ui.horizontal(|ui| {
                         liquid::waiting(ui);
                         ui.label("正在获取兼容版本…");
                     });
                 }
-                Action::Versions(Err(e)) => {
+                Action::Versions(Err(e), _) => {
                     ui.add(
                         Label::new(RichText::new(format!("{e:#}")).color(ERROR))
                             .wrap()
                             .selectable(true),
                     );
                 }
-                Action::Versions(Ok(list)) if list.releases.is_empty() => {
-                    ui.colored_label(MINT, "未发现更新的兼容版本");
-                }
-                Action::Versions(Ok(list)) => {
-                    let source = if list.project.source == Source::Modrinth {
-                        "Modrinth"
-                    } else {
-                        "CurseForge"
-                    };
-                    let state = if d.item.enabled {
-                        ""
-                    } else {
-                        "，更新后保持禁用"
-                    };
-                    // 更新也遵循自动安装前置偏好，确认内容必须与实际提交范围一致。
-                    let deps = if self.lib.mod_preferences().dependencies {
-                        "并安装必需依赖"
-                    } else {
-                        "，前置模组需自行安装"
-                    };
-                    ui.colored_label(MUTED, format!("选择 {source} 版本替换当前文件{deps}{state}。"));
-                    ui.add_space(4.);
-                    ui.spacing_mut().item_spacing.y = 0.;
-                    // 显式标注发布渠道和日期，不因预览版排在前面就自动安装。
-                    ScrollArea::vertical()
-                        .id_salt(&d.item.sha1)
-                        .max_height(235.)
-                        .show_rows(ui, 58., list.releases.len(), |ui, range| {
-                            for i in range {
-                                let release = &list.releases[i];
-                                let (row, _) = ui.allocate_exact_size(
-                                    vec2(ui.available_width(), 58.),
-                                    Sense::hover(),
-                                );
-                                let button = hit(
-                                    ui,
-                                    row,
-                                    ("new", &release.id),
-                                    &format!("更新至 {}", release.file_name()),
-                                );
-                                // 更新候选行也响应键盘聚焦，切换时只绘制可见区域。
-                                row_highlight(
-                                    ui,
-                                    button.id,
-                                    row.shrink(1.),
-                                    button.hovered() || button.has_focus(),
-                                    SELECTED,
-                                );
-                                let x = row.left() + 10.;
-                                line(
-                                    ui,
-                                    rect(x, row.top() + 4., row.width() - 62., 26.),
-                                    &release.name,
-                                    15.,
-                                    true,
-                                    TEXT,
-                                    Align::Min,
-                                );
-                                let meta = [
-                                    release.channel().to_owned(),
-                                    release.date().to_owned(),
-                                    release.size().map(bytes_text).unwrap_or_default(),
-                                ]
-                                .into_iter()
-                                .filter(|v| !v.is_empty())
-                                .collect::<Vec<_>>()
-                                .join("   ·   ");
-                                line(
-                                    ui,
-                                    rect(x, row.top() + 29., row.width() - 62., 24.),
-                                    &meta,
-                                    13.,
-                                    false,
-                                    if release.channel() == "正式版" {
-                                        MUTED
-                                    } else {
-                                        AMBER
-                                    },
-                                    Align::Min,
-                                );
-                                glyph(
-                                    ui,
-                                    "download",
-                                    centered(row.right_center() - vec2(24., 0.), 20.),
-                                    MINT,
-                                );
-                                if button.clicked() {
-                                    choice = Some(ModChange::Update(Box::new((
-                                        list.project.clone(),
-                                        release.clone(),
-                                    ))));
-                                }
-                            }
-                        });
+                Action::Versions(Ok(available), picker) => {
+                    choice = picker.show(ui, self, &d.target, &d.item, available);
+                    if list.ignore_revision != packs::updates::ignore_revision() {
+                        // 单项操作保持其他行的检查结果，只丢弃还在按旧偏好执行的后台查询。
+                        list.ignore_revision = packs::updates::ignore_revision();
+                        list.batch = None;
+                        list.results = None;
+                        list.checks.insert(d.item.sha1.clone(), Ok(available.has_update()));
+                    }
                 }
             }
             ui.add_space(12.);

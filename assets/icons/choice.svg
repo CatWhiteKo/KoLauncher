@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- 切角的未选中标记，内孔与背景相通。 -->
+  <path fill="#ffffff" d="M5 0h6v1h-6zM3 1h10v1h-10zM2 2h3v1h-3zM11 2h3v1h-3zM1 3h3v1h-3zM12 3h3v1h-3zM1 4h2v1h-2zM13 4h2v1h-2zM0 5h2v6h-2zM14 5h2v6h-2zM1 11h2v1h-2zM13 11h2v1h-2zM1 12h3v1h-3zM12 12h3v1h-3zM2 13h3v1h-3zM11 13h3v1h-3z"/>
+  <path fill="#c0cce0" d="M3 14h10v1h-10zM5 15h6v1h-6z"/>
+</svg>

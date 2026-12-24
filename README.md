@@ -2,7 +2,7 @@
 
 跨平台 Minecraft Java 版启动器。每个实例独立保存模组、配置和存档，可同时运行多个实例。
 
-**[下载最新版](https://github.com/CatWhiteKo/KoLauncher/releases/latest)** · [使用指南](docs/guide.md) · [构建与发布](docs/build.md) · [隐私说明](PRIVACY.md) · [第三方许可](THIRD_PARTY.md)
+**[下载最新版](https://github.com/CatWhiteKo/KoLauncher/releases/latest)** · [使用指南](docs/guide.md) · [构建与发布](docs/build.md) · [隐私说明](PRIVACY.md) · [项目许可](#项目许可) · [第三方许可](THIRD_PARTY.md)
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/library-light.png">
@@ -34,4 +34,10 @@
 
 **迁移或手动升级前**，退出游戏和启动器，备份 `data/`、`config/` 和 `java/`。安装版和便携版的[数据位置](docs/guide.md#实例与数据)可能不同。
 
-KoLauncher 独立于 Mojang、Microsoft、MultiMC、Prism Launcher 和各整合包平台。插画及图标来源见[第三方许可](THIRD_PARTY.md#字体图形与平台资源)。
+## 项目许可
+
+Copyright © 2026 CatWhiteKo。KoLauncher 采用 [GNU Affero 通用公共许可证第 3 版](LICENSE)（`AGPL-3.0-only`），允许商用、修改和再分发，不提供担保。分发修改版时请标明修改及日期，分发二进制时请按 AGPLv3 提供完整的对应源码。
+
+若修改版支持网络远程交互，须按[第 13 条](LICENSING.md#对应源码与远程交互)向所有与其远程交互的用户显著提供免费获取该版本完整对应源码的途径。
+
+名称、标志和原创视觉素材的授权范围见[项目许可说明](LICENSING.md)。KoLauncher 独立于 Mojang、Microsoft、MultiMC、Prism Launcher 和各整合包平台。第三方组件和资源见[第三方许可](THIRD_PARTY.md)。

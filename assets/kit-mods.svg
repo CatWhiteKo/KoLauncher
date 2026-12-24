@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40">
+ <!-- 上、右凸榫与左、下凹槽共用一条外轮廓 -->
+ <path fill="#402854" d="M1 10H12V8H9V3h2V1h8v2h2v5h-2v2h11v7h1v-3h5v2h2v2h1v7h-2v3h-5v-2h-2v10h-9v-6h2v-3h-2v-2h-5v2h-2v3h2v6H1V22h4v2h3v-2h1v-5H8v-2H5v2H1z"/>
+ <!-- 厚侧壁和凹槽内侧的反光 -->
+ <path fill="#7244ae" d="M27 11h2v8h-2zm6 10h4v3h-2v2h-2v-2h-5v-2h5zM2 30h12v4H2zm21 0h5v-7h1v11h-6z"/>
+ <path fill="#8954c3" d="M14 22h9v2h-9zm-2 2h2v3h-2zm11 0h2v3h-2zM4 13h5v2H4zm5 2h2v3H9z"/>
+ <!-- 紫晶正面，四个咬合处保留清晰的窄颈 -->
+ <path fill="#ac70ed" d="M2 11h11V6h-2V4h2V3h4v1h2v2h-2v5h10v7h6v-2h2v2h1v4h-1v2h-2v-2h-6v9h-4v-1h2v-6h-2v-2h-9v2h-2v6h2v1H2v-8h2v2h5v-2h2v-7H9v-2H4v2H2z"/>
+ <path fill="#9356dc" d="M25 13h2v5h6v2h3v2h-1v2h-2v-2h-6v9h-4v-1h2v-6h-2v-2h-9v2h-2v6h2v1H2v-3h6v-2h3v-4h4v-2h5v-3h5z"/>
+ <!-- 左上切面与凸榫顶端的高光 -->
+ <path fill="#d7a2ff" d="M2 11h11V6h-2V4h2V3h4v1h2v1h-4v8H9v-1H4v2H2zm15 0h10v2H17zm10 7h6v-2h2v3h-8zM2 23h2v2h5v2H2z"/>
+ <path fill="#f5dcff" d="M11 4h2V3h4v1h-3v2h-3zM2 11h7v2H4v2H2zm9 4h4v3h-4z"/>
+ <path fill="#ca87ff" d="M14 21h9v1h-9zm9 1h2v2h-2zm-14 1h2v2H9z"/>
+</svg>

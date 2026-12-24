@@ -143,7 +143,7 @@ pub(super) fn save(
         );
         rows.push(if query.source==Source::Modrinth {
             json!({"project_type":modrinth::category(p.kind),"project_id":p.id,"slug":p.data["slug"],"title":p.name,
-                "icon_url":p.icon,"downloads":p.downloads(),"author":p.author,"description":p.description})
+                "icon_url":p.icon,"environment":p.data["environment"],"downloads":p.downloads(),"author":p.author,"description":p.description})
         } else {
             json!({"id":p.data["id"],"gameId":p.data["gameId"],"classId":p.data["classId"],"name":p.name,
                 "logo":{"thumbnailUrl":p.icon},"downloadCount":p.downloads(),"authors":[{"name":p.author}],

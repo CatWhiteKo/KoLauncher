@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20">
+  <!-- 后窗只画露出的区域，前窗的透明内孔不会透出多余的边。 -->
+  <path fill="#556d98" d="M6 2h12v12h-4v-3h1V5H9v1H6z"/>
+  <path fill="#a8c4f0" d="M6 2h11v11h-3v-2h1V5H8v1H6z"/>
+  <path fill="#e0eeff" d="M6 2h11v1H6z"/>
+  <path fill="#556d98" fill-rule="evenodd" d="M2 6h12v12H2zM5 10h6v5H5z"/>
+  <path fill="#a8c4f0" fill-rule="evenodd" d="M2 6h11v11H2zM4 9h7v6H4z"/>
+  <path fill="#e0eeff" d="M2 6h11v1H3v9H2zM4 15h7v1H4z"/>
+</svg>

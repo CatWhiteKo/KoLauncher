@@ -1,8 +1,8 @@
 //! 设置页公共绘制单元。滚动、文字输入和列表拥有各自的剪裁区与稳定 ID，不因其他窗口重排而串焦点。
 
 use crate::design::{
-    self, CORNER_RADIUS, DIVIDER, HOVER, MINT, MUTED, TEXT, Tone, centered, face, glyph, line,
-    liquid, rect,
+    self, CORNER_RADIUS, DIVIDER, HOVER, MINT, MUTED, SELECTED, SURFACE, TEXT, Tone, centered, face,
+    glyph, line, liquid, rect,
 };
 use egui::*;
 use std::hash::Hash;
@@ -34,7 +34,12 @@ enum TabStyle {
     Icon,
 }
 
-/// 游戏、启动器和工具页使用相同的二级导航。按最宽字重排版，避免切换时相邻标签跳动。
+/// 滑块与焦点共用轮廓。42 高的整行保留给鼠标，底色在轨道内四周各退 3 个逻辑像素。
+fn tab_surface(area: Rect) -> Rect {
+    area.shrink2(vec2(3., 4.))
+}
+
+/// 每段只负责自己的命中、焦点与前景，滑块由整条导航在所有文字下方绘制。
 fn tab(
     ui: &Ui,
     area: Rect,
@@ -51,53 +56,45 @@ fn tab(
         ("settings-tab", icon),
         if style == TabStyle::Icon { title } else { "" },
     );
-    response
-        .widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, title));
-    let hover = response.hovered() || response.has_focus();
-    let inside = area.shrink2(vec2(2., 4.));
-    liquid::hover(ui, response.id, inside, hover && !selected, HOVER);
-    if response.has_focus() {
-        ui.painter()
-            .rect_stroke(inside, CORNER_RADIUS, Stroke::new(1_f32, MINT), StrokeKind::Inside);
+    response.widget_info(|| {
+        WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), selected, title)
+    });
+    let inside = tab_surface(area);
+    if !inside.is_positive() || !ui.is_rect_visible(area) {
+        return response.clicked();
     }
-    // 图标、文字和滑动标记共用选中状态。测量在分配尺寸时完成，过渡期间无需重复测量。
+    // 悬停只提亮图文，键盘焦点单独描边。快速横移时不会在滑块两侧留下多个色块。
+    let hover = response.hovered() || response.has_focus();
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            inside,
+            CORNER_RADIUS,
+            Stroke::new(1_f32, MINT),
+            StrokeKind::Inside,
+        );
+    }
+    // 纯文字模式也保留按压反馈，缩放图标时不移动文字或相邻的点击区。
     let amount = liquid::ease(ui.ctx(), response.id.with("tab-selection"), selected);
     let heat = liquid::ease(ui.ctx(), response.id.with("tab-heat"), hover);
     let down = liquid::feedback(ui, &response);
-    let color = liquid::mix(liquid::mix(MUTED, TEXT, heat), MINT, amount);
-    let span = match style {
-        TabStyle::Full => label + 25.,
-        TabStyle::Text => label,
-        TabStyle::Icon => 17.,
-    };
-    let left = area.center().x - span / 2.;
+    let color = liquid::mix(liquid::mix(MUTED, TEXT, heat), MINT, amount.max(0.5 * down));
+    // 图标宽 17，图文间距 7。以组合的中心为锚点，收起任意一项后另一项仍独立居中。
+    let center = area.center();
     if style != TabStyle::Text {
-        glyph(
-            ui,
-            icon,
-            centered(
-                pos2(left + 8.5, area.center().y),
-                17. + 1.5 * heat - 2. * down,
-            ),
-            color,
-        );
+        let shift = if style == TabStyle::Full {
+            (label + 7.) * 0.5
+        } else {
+            0.
+        };
+        let size = (17. + heat - 2. * down).min(inside.width());
+        glyph(ui, icon, centered(center - vec2(shift, 0.), size), color);
     }
     if style != TabStyle::Icon {
-        let offset = if style == TabStyle::Full { 24. } else { 0. };
-        line(
-            ui,
-            rect(left + offset, area.top(), span - offset + 1., area.height()),
-            title,
-            15.,
-            selected,
-            color,
-            Align::Center,
-        );
-    }
-    // 下划线只标记当前页，键盘激活与鼠标点击走同一条切换路径。
-    if selected {
-        let bar = rect(left - 2., area.bottom() - 3., span + 4., 3.);
-        liquid::selection(ui, ui.id().with("settings-underline"), bar, MINT);
+        let shift = if style == TabStyle::Full { 12. } else { 0. };
+        // 两侧各留一个逻辑像素吸收非整数缩放取整误差，避免完整的英文末字被省略。
+        let caption =
+            Rect::from_center_size(center + vec2(shift, 0.), vec2(label + 2., area.height()));
+        line(ui, caption, title, 15., selected, color, Align::Center);
     }
     response.clicked()
 }
@@ -109,65 +106,87 @@ pub(super) fn tab_strip<const N: usize>(
     entries: &[(&str, &str); N],
     current: usize,
 ) -> Option<usize> {
+    if N == 0 || !row.is_positive() {
+        return None;
+    }
+    // 先量出两种字重的最大值。英文切换粗体、中文字体回退都不会挤动后续标签。
     let labels = entries.map(|(_, title)| {
-        ui.painter()
-            .layout_no_wrap(title.into(), face(15., true), TEXT)
-            .size()
-            .x
-            .ceil()
+        let measure = |bold| {
+            ui.painter()
+                .layout_no_wrap(title.into(), face(15., bold), TEXT)
+                .size()
+                .x
+        };
+        measure(false).max(measure(true)).ceil()
     });
+    // 只分配调用方交给标签的宽度。先让出图标及间距，连完整文字也放不下才统一改用图标。
     let spare = (row.width() - labels.iter().sum::<f32>()) / N as f32;
-    let style = if spare >= 41. {
+    let style = if spare >= 42. {
         TabStyle::Full
-    } else if spare >= 16. {
+    } else if spare >= 14. {
         TabStyle::Text
     } else {
         TabStyle::Icon
     };
-    // 整帧只绘制一条指示线。所有标签均按切换前的选中位置绘制，最后一起提交新位置。
-    let mut left = row.left();
+    // 宽窗限制每段的留白，轨道止于最后一段。相邻命中区共享同一个边界，末端不越过继承区。
+    let widths = match style {
+        TabStyle::Icon => [(row.width() / N as f32).min(68.); N],
+        _ => labels.map(|label| label + spare.min(66.)),
+    };
+    let mut right = row.left();
+    let cells = widths.map(|width| {
+        let left = right;
+        right = (left + width).min(row.right());
+        row.with_min_x(left).with_max_x(right)
+    });
+    // 先画一条连续的浅色轨道，再画唯一的活动底色。跨段滑动时始终从所有图文下方经过。
+    let track = row.with_max_x(right).shrink2(vec2(0., 1.));
+    ui.painter()
+        .rect_filled(track, CORNER_RADIUS, liquid::mix(SURFACE, HOVER, 0.5));
+    if let Some(&cell) = cells.get(current) {
+        // 只有布局相同才沿用上一次的滑动位置，缩窗或换语言时旧坐标可能已经位于右侧控件内。
+        let slide = ui.id().with((
+            "settings-segments",
+            row.left().to_bits(),
+            widths.map(f32::to_bits),
+        ));
+        liquid::selection(ui, slide, tab_surface(cell), SELECTED);
+    }
+    // 点击只返回目标，是否切页仍由调用方决定。需要确认放弃编辑的页面也能保留原选中项。
     let mut next = None;
     for (index, &(icon, title)) in entries.iter().enumerate() {
-        let label = labels[index];
-        let width = if style == TabStyle::Icon {
-            (row.width() / N as f32).min(68.)
-        } else {
-            label + spare.min(66.)
-        };
-        let area = rect(left, row.top(), width, row.height());
-        if tab(ui, area, icon, title, current == index, style, label) && current != index {
+        let selected = current == index;
+        if tab(ui, cells[index], icon, title, selected, style, labels[index]) && !selected {
             next = Some(index);
             ui.ctx().request_repaint();
         }
-        left += width;
     }
     next
 }
 
 /// 通用二级导航占用正文整行。游戏偏好需要在右边保留独立设置区，直接复用上方布局。
 pub(super) fn tabs<const N: usize>(ui: &mut Ui, entries: &[(&str, &str); N], current: &mut usize) {
+    // 轨道自身已经区分导航与正文，沿用原行高和下方间距，不再补画横线。
     let row = slot(ui, 42.);
-    ui.painter()
-        .hline(row.x_range(), row.bottom(), Stroke::new(1_f32, DIVIDER));
     if let Some(index) = tab_strip(ui, row, entries, *current) {
         *current = index;
     }
     ui.add_space(6.);
 }
 
-/// 返回单选项的总宽和色样占位，供外观页提前判断整行是否放得下。
+/// 按实际粗体宽度分配单选区。主题选项多一幅微缩窗口，普通选项维持原来的一行。
 pub(super) fn choice_size(ui: &Ui, title: &str, swatch: bool) -> (f32, f32) {
-    // 主题色样需要完整放下五个名称和还原图标。压缩左右空白，保留与其他单选项相同的高度。
-    let (lead, pad) = if swatch { (17., 16.) } else { (0., 24.) };
-    let width = ui
+    let label = ui
         .painter()
         .layout_no_wrap(title.into(), face(14., true), TEXT)
         .size()
         .x
-        .ceil()
-        + lead
-        + pad;
-    (width, lead)
+        .ceil();
+    if swatch {
+        ((label + 16.).max(82.), 96.)
+    } else {
+        (label + 24., 34.)
+    }
 }
 
 /// 行内单选控件。用实际字宽参与自动换行，主题可额外传入色样，其他选项不留图标空位。
@@ -176,10 +195,15 @@ pub(super) fn choice<T: PartialEq>(
     current: &mut T,
     value: T,
     title: &str,
-    swatch: Option<Color32>,
+    swatch: Option<u8>,
 ) -> Response {
-    let (width, lead) = choice_size(ui, title, swatch.is_some());
-    let (area, mut response) = ui.allocate_exact_size(vec2(width, 34.), Sense::click());
+    let (width, height) = choice_size(ui, title, swatch.is_some());
+    let width = if swatch.is_some() {
+        ui.available_width()
+    } else {
+        width
+    };
+    let (area, mut response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     response = response.on_hover_cursor(CursorIcon::PointingHand);
     // 保留原生单选的 clicked / changed 区别，重复点选时不会重置已加载的数据。
     let mut selected = *current == value;
@@ -214,19 +238,26 @@ pub(super) fn choice<T: PartialEq>(
         );
     }
     if response.has_focus() {
-        ui.painter()
-            .rect_stroke(surface, CORNER_RADIUS, Stroke::new(1_f32, MINT), StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            surface,
+            CORNER_RADIUS,
+            Stroke::new(1_f32, MINT),
+            StrokeKind::Inside,
+        );
     }
-    if let Some(color) = swatch {
-        // 初雪的白色色样在近白背景上也需要清晰的轮廓，其他色板沿用同一条细线。
-        let center = area.left_center() + vec2(13., 0.);
-        let radius = 5. + amount;
-        ui.painter().circle_filled(center, radius, color);
-        ui.painter().circle_stroke(center, radius, Stroke::new(1_f32, design::OUTLINE));
-    }
+    let text_area = if let Some(index) = swatch {
+        // 缩略图和下方名称共用一次命中。大窗口居中展示，小窗口按比例缩小。
+        let width = (surface.width() - 12.).clamp(1., 116.);
+        let middle = surface.center() - vec2(0., 13.);
+        let preview = Rect::from_center_size(middle, vec2(width, width * 0.5));
+        design::theme::swatch(ui, preview, index);
+        area.with_min_y(area.bottom() - 29.)
+    } else {
+        area
+    };
     line(
         ui,
-        area.with_min_x(area.left() + lead),
+        text_area,
         title,
         14.,
         true,
@@ -266,7 +297,26 @@ pub(super) fn progress(ui: &Ui, key: &str, area: Rect, ratio: Option<f32>) {
     liquid::progress(ui, ui.id().with(key), area, ratio, MINT);
 }
 
-/// CurseForge 开关与目录整行可点。只用固定的右侧操作区绘制开关或文件夹，保留左右边距。
+/// 开关、目录和日志行数共用图标与标题列。只绘制装饰图标，不为它另建点击区域。
+pub(super) fn setting_icon(
+    ui: &Ui,
+    row: Rect,
+    control: Rect,
+    symbol: &str,
+    size: f32,
+    color: Color32,
+) -> Rect {
+    // 先给右侧控件留出净距，极窄时把图标列还给文字，控件大小始终不变。
+    let text = row.with_max_x(control.left() - 14.);
+    if text.width() < 120. {
+        return text.with_min_x(row.left() + 10.);
+    }
+    let center = row.left_center() + vec2(21., 0.);
+    glyph(ui, symbol, centered(center, size), color);
+    text.with_min_x(row.left() + 46.)
+}
+
+/// 整行只触发一次切换或目录选择，末端的重置、移除和重启提示由调用方独立分配。
 pub(super) fn setting_row(
     ui: &Ui,
     area: Rect,
@@ -285,91 +335,110 @@ pub(super) fn setting_row(
         Some(on) => WidgetInfo::selected(WidgetType::Checkbox, enabled, on, title),
         None => WidgetInfo::labeled(WidgetType::Button, enabled, title),
     });
-    // 先登记点击，再跳过不可见行的动画计算。实际值由调用方写入，失败时不会显示未保存的状态。
-    if !ui.is_rect_visible(area) {
-        return enabled && response.clicked();
-    }
-    let hover = enabled && (response.hovered() || response.has_focus());
-    let painter = ui.painter();
-    let heat = liquid::ease(ui.ctx(), response.id.with("heat"), hover);
-    let amount = liquid::ease(ui.ctx(), response.id.with("symbol"), toggle.unwrap_or(true));
-    let down = liquid::feedback(ui, &response);
-    // 分隔线与悬停底色交替淡入，指针划过多个开关时保持每行高度不变。
-    if heat > 0. {
-        painter.rect_filled(area.shrink(1.), CORNER_RADIUS, HOVER.gamma_multiply(heat));
-    }
-    painter.hline(
-        area.left() + 46. ..=area.right() - 8.,
-        area.bottom(),
-        Stroke::new(1.0_f32, DIVIDER.gamma_multiply(1. - heat)),
-    );
-    if response.has_focus() {
-        painter.rect_stroke(
-            area.shrink(1.0),
-            CORNER_RADIUS,
-            Stroke::new(1.0_f32, MINT),
-            StrokeKind::Inside,
-        );
-    }
-    let mid = area.center().y;
-    let color = if !enabled {
-        MUTED.gamma_multiply(0.65)
-    } else {
-        liquid::mix(MUTED, MINT, amount)
-    };
-    glyph(
-        ui,
-        symbol,
-        centered(pos2(area.left() + 21.0, mid), 20. + 1.5 * heat - 2. * down),
-        color,
-    );
-    let x = area.left() + 46.0;
-    let w = area.width() - if toggle.is_some() { 108. } else { 96. };
-    line(
-        ui,
-        rect(x, mid - 23., w, 24.),
-        title,
-        15.0,
-        true,
-        if enabled { TEXT } else { MUTED },
-        Align::Min,
-    );
-    let secondary = rect(x, mid + 1.0, w, 22.0);
-    if let Some(on) = toggle {
-        let width = line(ui, secondary, detail, 13.0, false, MUTED, Align::Min);
-        // 仅在说明确实超出可用宽度时补充悬停全文。
-        if width + 14. > secondary.width() && response.hovered() {
-            response.clone().on_hover_text(detail);
-        }
-        let track = rect(area.right() - 48.0, mid - 9.5, 35.0, 19.0);
-        design::paint_switch(ui, response.id, track, on, enabled);
-    } else {
-        let shortened = path_line(
-            ui,
-            secondary,
-            detail,
-            13.0,
-            if enabled { MUTED } else { color },
-        );
-        if shortened {
-            response.clone().on_hover_text(detail);
-        }
-        glyph(
-            ui,
-            "folder",
-            centered(pos2(area.right() - 24.0, mid), 19.0),
-            color,
-        );
-    }
-    // 点击提交后下一帧才有新的开关值，键盘操作和减少动效模式同样需要刷新。
+    // 只提交点击，实际值由调用方保存。键盘操作和减少动效模式也需要下一帧显示保存后的状态。
     let clicked = enabled && response.clicked();
     if clicked {
         ui.ctx().request_repaint();
     }
+    if !ui.is_rect_visible(area) {
+        return clicked;
+    }
+    // 开启状态只在图标和开关上保留主题色，目录行没有开关状态。静止时整页共用正文底色。
+    let hover = enabled && (response.hovered() || response.has_focus());
+    let painter = ui.painter();
+    let heat = liquid::ease(ui.ctx(), response.id.with("heat"), hover);
+    let amount = liquid::ease(ui.ctx(), response.id.with("symbol"), toggle == Some(true));
+    let down = liquid::feedback(ui, &response);
+    let surface = area.shrink2(vec2(0., 1.));
+    if heat > 0. {
+        let fill = liquid::mix(HOVER, SELECTED, 0.4 * amount + 0.4 * down);
+        painter.rect_filled(surface, CORNER_RADIUS, fill.gamma_multiply(0.72 * heat));
+    }
+    if enabled && response.has_focus() {
+        painter.rect_stroke(
+            surface,
+            CORNER_RADIUS,
+            Stroke::new(1_f32, MINT),
+            StrokeKind::Inside,
+        );
+    }
+    // 保留原有开关、文件夹的尺寸与位置，两行文字从控件左侧反推可用宽度。
+    let mid = area.center().y;
+    let control = if toggle.is_some() {
+        rect(area.right() - 48., mid - 9.5, 35., 19.)
+    } else {
+        centered(area.right_center() - vec2(24., 0.), 19.)
+    };
+    let secondary = if enabled {
+        MUTED
+    } else {
+        MUTED.gamma_multiply(0.7)
+    };
+    let tint = if enabled {
+        let idle = if toggle.is_some() { 0.82 * amount } else { 0.35 };
+        liquid::mix(MUTED, MINT, idle + 0.4 * heat)
+    } else {
+        secondary
+    };
+    let text = setting_icon(ui, area, control, symbol, 20. + heat - 2. * down, tint);
+    // 细线从文字列开始，悬停时让位给底色。无说明时标题回到整行中心。
+    if text.width() > 0. && heat < 1. {
+        painter.hline(
+            text.left()..=area.right() - 13.,
+            area.bottom() - 0.5,
+            Stroke::new(1_f32, DIVIDER.gamma_multiply(0.45 * (1. - heat))),
+        );
+    }
+    let heading = if detail.is_empty() {
+        text
+    } else {
+        rect(text.left(), mid - 21., text.width(), 22.)
+    };
+    line(
+        ui,
+        heading,
+        title,
+        15.,
+        true,
+        if enabled { TEXT } else { MUTED },
+        Align::Min,
+    );
+    // 普通说明从末尾省略，路径保留首尾并直接使用路径绘制函数返回的截短状态。
+    let caption = rect(text.left(), mid + 1., text.width(), 20.);
+    let short_path = if let Some(on) = toggle {
+        line(ui, caption, detail, 13., false, secondary, Align::Min);
+        design::paint_switch(ui, response.id, control, on, enabled);
+        false
+    } else {
+        let color = if enabled {
+            liquid::mix(MUTED, MINT, heat)
+        } else {
+            secondary
+        };
+        glyph(ui, "folder", control, color);
+        path_line(ui, caption, detail, 13., secondary)
+    };
+    // 仅在鼠标所在行核对完整字宽。标题与说明同时截短时合并提示，不重复可见的内容。
+    if response.hovered() {
+        let clipped = |value: &str, size, bold| {
+            painter
+                .layout_no_wrap(value.to_owned(), face(size, bold), TEXT)
+                .size()
+                .x
+                > text.width()
+        };
+        let short_title = clipped(title, 15., true);
+        let short_detail = short_path || (toggle.is_some() && clipped(detail, 13., false));
+        if short_title && short_detail {
+            response.on_hover_text(format!("{title}\n{detail}"));
+        } else if short_title || short_detail {
+            response.on_hover_text(if short_title { title } else { detail });
+        }
+    }
     clicked
 }
 
-/// 按照下载页的行高和边距布局，整行可切换，窄窗口自动提供完整说明。
+/// 保持 56 高的完整命中区，单次激活只修改调用方持有的值，交由所在页面统一保存。
 pub(super) fn toggle(ui: &mut Ui, icon: &str, title: &str, detail: &str, value: &mut bool) {
     let row = slot(ui, 56.);
     if setting_row(ui, row, icon, title, detail, Some(*value), true) {

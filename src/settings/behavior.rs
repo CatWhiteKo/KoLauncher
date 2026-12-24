@@ -1,7 +1,7 @@
 //! 实例操作、创建时机与下次启动时使用的日志策略。
-use super::widgets::{choice, slot, toggle};
+use super::widgets::{choice, setting_icon, slot, toggle};
 use crate::{
-    design::{TEXT, face, line, rect},
+    design::{MINT, MUTED, TEXT, face, line, liquid, rect},
     library::{Library, preferences::RenameMode},
 };
 use anyhow::Result;
@@ -11,10 +11,17 @@ fn t(zh: &'static str, en: &'static str) -> &'static str {
     if crate::locale::english() { en } else { zh }
 }
 
-/// 分组标题与右侧控件各自保留空间，长文本沿用设置行的省略提示。
+/// 分组标题与首个单选项的文字、下方图标的左缘对齐。用字重和留白分组，不叠加底板。
 fn heading(ui: &mut Ui, text: &str) {
     ui.add_space(4.);
-    ui.label(RichText::new(text).font(face(16., true)).color(TEXT));
+    ui.horizontal(|ui| {
+        ui.add_space(12.);
+        // 窄窗允许英文标题自然换行，下面的选项仍按各自的实际字宽排列。
+        let title = RichText::new(text)
+            .font(face(17., true))
+            .color(liquid::mix(TEXT, MINT, 0.45));
+        ui.add(Label::new(title).wrap());
+    });
 }
 
 pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
@@ -83,19 +90,21 @@ pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
         &mut value.prepare_packs,
     );
 
-    // 数值允许键入，完成一次键盘编辑再应用范围限制。
+    // 输入框右缘对齐下方开关，日志图标和标题复用设置行的列宽，整行不额外响应点击。
     heading(ui, t("控制台", "Console"));
     let row = slot(ui, 40.);
-    let field = rect(row.right() - 122., row.center().y - 15., 120., 30.);
+    let field = rect(row.right() - 133., row.center().y - 15., 120., 30.);
+    let label = setting_icon(ui, row, field, "log", 20., liquid::mix(MUTED, MINT, 0.35));
     line(
         ui,
-        row.with_max_x(field.left() - 8.),
+        label,
         t("日志行数上限", "Line limit"),
         15.,
         true,
         TEXT,
         Align::Min,
     );
+    // 保留拖动微调与键入两种操作，完成一次键盘编辑再应用范围限制。
     ui.put(
         field,
         DragValue::new(&mut value.console_lines)

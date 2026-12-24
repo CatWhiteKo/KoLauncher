@@ -42,10 +42,8 @@ fn ranges(value: &Value) -> Option<Value> {
 
 impl Declarations {
     pub(in crate::packs) fn json(root: &Value, quilt: bool, version: &str) -> Self {
-        let mut data = Self {
-            server: root["environment"] == "server",
-            ..Default::default()
-        };
+        // 运行侧由持有完整根对象的解析器统一判定，Quilt 的环境并不在组件对象中。
+        let mut data = Self::default();
         if let Some(id) = root["id"].as_str().and_then(label) {
             data.providers.push((id, version.into(), false));
         }
@@ -100,10 +98,10 @@ impl Declarations {
         data
     }
 
-    pub(super) fn forge(table: &toml::Table, first: Option<&str>) -> Self {
+    pub(super) fn forge(table: &toml::Table, manifest_version: Option<&str>) -> Self {
         let mut data = Self::default();
         let mods = table.get("mods").and_then(toml::Value::as_array);
-        for (index, entry) in mods.into_iter().flatten().take(128).enumerate() {
+        for entry in mods.into_iter().flatten().take(128) {
             let Some(id) = entry
                 .get("modId")
                 .and_then(toml::Value::as_str)
@@ -111,15 +109,11 @@ impl Declarations {
             else {
                 continue;
             };
-            // 首个组件可沿用主清单解析出的版本，其他组件缺少版本就保留未知状态。
-            let version = if index == 0 {
-                first.unwrap_or_default().to_owned()
-            } else {
-                entry
-                    .get("version")
-                    .and_then(toml::Value::as_str)
-                    .and_then(label)
-                    .unwrap_or_default()
+            // 每个实际引用主清单的组件独立展开版本，缺失时不能借用同包其他组件的版本。
+            let version = match entry.get("version").and_then(toml::Value::as_str).map(str::trim) {
+                Some("${file.jarVersion}") => manifest_version.unwrap_or_default().to_owned(),
+                Some(raw) => label(raw).unwrap_or_default(),
+                None => String::new(),
             };
             let deps = table
                 .get("dependencies")
@@ -207,6 +201,9 @@ fn maven_matches(range: &str, actual: &str) -> Option<bool> {
 #[derive(Default)]
 struct Provider {
     active: Option<(String, String)>,
+    // 内嵌候选与顶层主组件分开索引。多个内嵌版本由加载器选取，不以磁盘顺序定胜负。
+    embedded: Option<(String, String)>,
+    ambiguous: bool,
     disabled: Option<String>,
     primary: usize,
 }
@@ -243,13 +240,34 @@ impl Rule {
             "需要"
         };
         let title = format!("{name}  {}  {range}", self.id);
+        // 仅在缺少顶层提供者时参考内嵌候选。它可能按需加载，不能据此断言已经发生冲突。
+        if let Some(p) = provider
+            && p.active.is_none()
+            && let Some((path, version)) = &p.embedded
+        {
+            if p.ambiguous {
+                return (false, format!("{title}   ·   多个内嵌版本，待加载器选取"));
+            }
+            let matched = self.matches(version);
+            let note = match (self.conflict, matched) {
+                (false, Some(true)) => "内嵌版本符合",
+                (false, Some(false)) => "内嵌版本不符",
+                (true, Some(false)) => "内嵌版本未命中",
+                (true, Some(true)) => "内嵌冲突待核实",
+                _ => "内嵌版本待核实",
+            };
+            return (
+                enabled && !self.conflict && !self.optional && matched == Some(false),
+                format!("{title}   ·   {note}   ·   {path} {version}"),
+            );
+        }
         let Some((file, version)) = provider.and_then(|p| p.active.as_ref()) else {
             let detail = if let Some(disabled) = provider.and_then(|p| p.disabled.as_ref()) {
                 format!("已禁用 · {disabled}")
             } else if self.id == "java" {
                 "启动时检查".into()
             } else {
-                "未在顶层清单找到".into()
+                "未找到可确认的提供者".into()
             };
             return (
                 enabled && !self.conflict && !self.optional && self.id != "java",
@@ -308,6 +326,17 @@ pub(in crate::packs) fn analyse(
                 }
             } else {
                 p.disabled = Some(item.file.clone());
+            }
+        }
+        // 禁用外层时整条内嵌链都不可用。只记录定位信息，不增加主组件数量或冒充别名。
+        for entry in item.embedded_providers() {
+            let p = index.entry(entry.id.clone()).or_default();
+            if !item.enabled {
+                p.disabled.get_or_insert_with(|| format!("{}!/{}", item.file, entry.path));
+            } else if let Some((_, version)) = &p.embedded {
+                p.ambiguous |= version != &entry.version;
+            } else {
+                p.embedded = Some((format!("{}!/{}", item.file, entry.path), entry.version.clone()));
             }
         }
         if item.enabled {

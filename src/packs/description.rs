@@ -425,7 +425,7 @@ fn paragraph_centered(style: &str, align: &str, inherited: bool) -> bool {
         .unwrap_or(inherited)
 }
 
-fn parse(source: Source, website: &str, body: &str, job: &Job) -> Result<Vec<Block>> {
+pub(super) fn parse(source: Source, website: &str, body: &str, job: &Job) -> Result<Vec<Block>> {
     // Markdown 和原生 HTML 进入同一个静态解析器。限制原文、展开大小和标签数量，防止畸形页面卡住排版。
     ensure!(
         body.len() <= 512 * 1024 && !body.contains('\0'),

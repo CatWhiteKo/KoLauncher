@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- 朝右上方飞出的纸飞机，以深蓝色阶梯折痕分出纸翼。 -->
+  <path fill="#d8e8ff" d="M13 1h2v1h-2zM11 2h2v1h-2zM9 3h2v1h-2zM7 4h2v1h-2zM5 5h2v1h-2zM3 6h2v1h-2zM1 7h2v1h-2zM0 8h1v1h-1z"/>
+  <path fill="#556d98" d="M15 1h1v3h-1zM14 4h1v3h-1zM10 6h3v1h-3zM8 7h3v1h-3zM13 7h1v3h-1zM6 8h3v1h-3zM5 9h2v1h-2zM4 10h2v3h-2zM12 10h1v3h-1zM4 13h1v1h-1zM11 13h1v2h-1z"/>
+  <path fill="#f1f7ff" d="M13 2h1v1h-1zM11 3h2v1h-2zM9 4h3v1h-3zM7 5h4v1h-4zM5 6h4v1h-4zM3 7h4v1h-4zM1 8h4v1h-4z"/>
+  <path fill="#92add3" d="M14 2h1v1h-1zM13 3h2v1h-2zM12 4h2v1h-2zM11 5h3v1h-3zM9 6h1v1h-1zM13 6h1v1h-1zM7 7h1v1h-1zM11 7h2v1h-2zM5 8h1v1h-1zM9 8h4v1h-4zM2 9h3v1h-3zM7 9h6v1h-6zM6 10h6v1h-6zM6 11h1v1h-1zM8 11h4v1h-4zM9 12h3v1h-3zM10 13h1v1h-1z"/>
+  <path fill="#50649e" d="M7 11h1v1h-1zM6 12h1v1h-1zM5 13h1v1h-1zM4 14h1v1h-1z"/>
+</svg>

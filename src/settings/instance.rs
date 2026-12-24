@@ -1,4 +1,5 @@
 //! 实例设置页独立管理功能侧栏、列表、筛选条件和后台任务，切换主界面实例不会改变操作目标。
+mod config;
 use super::{Command, Dialog, Page, components, logs, media, notes, saves, widgets};
 use crate::locale::tr;
 use crate::{
@@ -16,6 +17,8 @@ pub(super) struct Tools {
     pub mods: Option<ModList>,
     // 模组下载只接管当前栏目的正文，主窗口的模组管理页与当前选择保持原样。
     pub mod_catalog: Option<(Source, ModCatalog)>,
+    // 配置与模组在线目录互斥，打开配置不丢弃已安装清单和筛选状态。
+    config: Option<config::Editor>,
     live: Option<LogView>,
     history: logs::Archive,
     pub notes: Option<notes::Notes>,
@@ -33,6 +36,7 @@ impl Tools {
             components: Default::default(),
             mods: None,
             mod_catalog: None,
+            config: None,
             live: None,
             history: Default::default(),
             notes: None,
@@ -48,11 +52,33 @@ impl Tools {
 
 /// 侧栏和首页快捷入口共用切换后的清理逻辑，目录状态只属于当前资源类型。
 impl Tools {
+    /// 顶栏返回和编辑器自己的返回按钮共用层级，先退出预览和文件，最后回到已安装。
+    pub(super) fn back_config(&mut self) -> bool {
+        let Some(editor) = &mut self.config else {
+            return false;
+        };
+        if editor.back() {
+            self.config = None;
+        }
+        true
+    }
+
+    /// 离页时不猜测尚未完成的数字或原文，要求用户先修正、应用或明确放弃。
+    pub(super) fn guard_config(&self) -> Result<()> {
+        if let Some(editor) = &self.config {
+            editor.guard()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn enter(&mut self, next: Page) {
         self.catalog = None;
         // 离开模组栏目释放未完成的目录查询，已提交的安装任务仍由主窗口负责。
         if next != Page::Mods {
             self.mod_catalog = None;
+            if self.guard_config().is_ok() {
+                self.config = None;
+            }
         }
         // 重返目录时发现游戏刚写入的日志，沿用上次的文件选择和搜索词。
         if next == Page::Logs {
@@ -154,6 +180,13 @@ pub(super) fn header_action(
         }
         return;
     }
+    // 配置的路径、返回和刷新占用来源栏原有空间，窄窗口也保持完整的操作区。
+    if let Some(editor) = &mut tools.config {
+        if editor.header(ui, top, &item) {
+            tools.back_config();
+        }
+        return;
+    }
     // 空目录的两个来源放在内容区中央，避免在标题栏重复提供同一操作。
     let current = tools.mod_catalog.as_ref().map(|(source, _)| *source);
     let empty = current.is_none() && tools.mods.as_ref().is_none_or(ModList::empty);
@@ -179,7 +212,26 @@ pub(super) fn header_action(
     }
     // 设置顶栏已显示实例名，在此显示兼容版本。在线模式复用更换加载器的校验与交互。
     let left = top.left() + 100.;
-    let end = if empty { right } else { track.left() - 14. };
+    let mut end = if empty { right } else { track.left() - 14. };
+    if current.is_none() {
+        let width = if end - left > 308. { 94. } else { 36. };
+        let action = rect(end - width, top.center().y - 18., width, 36.);
+        if btn(
+            ui,
+            action,
+            "settings",
+            if width > 36. { tr("配置") } else { "" },
+            tr("编辑模组配置"),
+            Tone::Plain,
+        )
+        .clicked()
+        {
+            tools.config = Some(config::Editor::new(ui.ctx(), &item));
+            ui.ctx().request_repaint();
+            return;
+        }
+        end = action.left() - 10.;
+    }
     let details = rect(left, top.center().y - 19., end - left, 38.);
     if let Some((source, catalog)) = &mut tools.mod_catalog {
         if catalog.details(ui, details, app, &item, Some(*source)) {
@@ -211,7 +263,8 @@ pub(super) fn show(
     let tools = dialog.tools.as_deref_mut().context("当前窗口没有实例。")?;
     // 各类内容只对更换来源的正文做过渡，切换目录时保持标题与侧栏位置。
     if page == Page::Mods {
-        liquid::page(ui, "mod-source", tools.mod_catalog.as_ref().map(|(source, _)| *source));
+        let source = tools.mod_catalog.as_ref().map(|(source, _)| *source);
+        liquid::page(ui, "mod-source", (tools.config.is_some(), source));
     } else if matches!(page, Page::Resources | Page::Shaders) {
         let source = tools.catalog.as_ref().map(|catalog| catalog.source());
         liquid::page(ui, "media-source", source);
@@ -229,12 +282,14 @@ pub(super) fn show(
                 area,
                 &item,
                 busy,
-                app.lib
-                    .download_sources()
-                    .mirror(crate::game::DownloadKind::Manifest),
+                &app.lib,
             )? {
                 *next = Some((item, Command::Version(action)));
             }
+        }
+        Page::Mods if tools.config.is_some() => {
+            let editor = tools.config.as_mut().expect("配置编辑器已打开");
+            editor.show(ui, area, &app.lib.root, &item, busy);
         }
         Page::Mods if tools.mod_catalog.is_some() => {
             let (source, catalog) = tools.mod_catalog.as_mut().expect("模组来源已选中");
@@ -283,7 +338,7 @@ pub(super) fn show(
         Page::Notes => notes::show(ui, area, dialog, &app.lib)?,
         Page::Worlds | Page::Servers => {
             if page == Page::Worlds {
-                tools.saves.worlds(ui, area, &item, busy)?;
+                tools.saves.worlds(ui, area, &item, busy, &mut app.studio.edits)?;
             } else {
                 tools.saves.servers(ui, area, &item, busy)?;
             }

@@ -42,7 +42,7 @@ docker run --rm --network none --user nobody --env HOME=/tmp --env "PACKAGE=$nam
             grep -Fxq "depend = $dependency" <<< "$metadata"
         done
         files=$(pacman -Qlpq "$PACKAGE" | sed "s|^/||")
-        for file in bin/kolauncher share/applications/kolauncher.desktop share/icons/hicolor/scalable/apps/kolauncher.svg share/doc/kolauncher/THIRD_PARTY_NOTICES.txt; do
+        for file in bin/kolauncher share/applications/kolauncher.desktop share/icons/hicolor/scalable/apps/kolauncher.svg share/doc/kolauncher/{LICENSE,LICENSING.md,THIRD_PARTY_NOTICES.txt}; do
             grep -Fxq "usr/$file" <<< "$files"
         done
         cat "$PACKAGE"

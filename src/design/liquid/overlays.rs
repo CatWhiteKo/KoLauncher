@@ -67,7 +67,9 @@ impl Overlays {
         if ctx.will_discard() {
             return;
         }
-        let (now, still) = state(ctx, |s| (s.now, s.still));
+        // 外部移走实例时，丢弃这一帧失效的退场快照。仍在绘制的浮层继续保留。
+        let (now, still, invalidated) =
+            state(ctx, |s| (s.now, s.still, std::mem::take(&mut s.invalid_instance)));
         let screen = ctx.content_rect();
         let viewport = (screen, ctx.pixels_per_point());
         let resized = self
@@ -136,7 +138,7 @@ impl Overlays {
                 if graphics.get(*id).is_some_and(|list| !list.is_empty()) {
                     return true;
                 }
-                if opened || resized || layer.last.is_empty() {
+                if invalidated || opened || resized || layer.last.is_empty() {
                     return false;
                 }
                 let start = *layer.closed.get_or_insert(now);

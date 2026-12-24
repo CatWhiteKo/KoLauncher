@@ -1,7 +1,8 @@
-//! 实例模组列表只读取 JAR 内的固定描述文件及其声明的图标。不会加载类、执行脚本或展开嵌套 JAR。
-//! 这些字段只用于界面，不能决定文件名、安装路径、远端项目身份或启动参数。
+//! 只在内存中读取固定描述文件、顶层图标及限额内的嵌套 JAR，不加载类或执行脚本。
+//! 声明用于展示与依赖诊断，不能决定文件名、安装路径、远端项目身份或启动参数。
 
 use super::{archive, files};
+use crate::job::Job;
 use serde_json::Value;
 use std::{
     io::{self, Read, Seek, SeekFrom},
@@ -9,7 +10,11 @@ use std::{
 };
 use zip::ZipArchive;
 
+mod embedded;
+mod environment;
 mod relations;
+pub use embedded::EmbeddedMod;
+pub use environment::Environment;
 pub(super) use relations::{Declarations, analyse};
 
 // 描述文件通常很小。签名 JAR 的主清单还包含各个类的摘要，给它单独的读取上限。
@@ -22,8 +27,16 @@ const ICON_LIMIT: u64 = 2 * files::MIB;
 #[derive(Default)]
 pub(super) struct Descriptor {
     pub name: String,
+    pub author: String,
     pub version: String,
     pub declarations: Declarations,
+    // 同时保留展示结果和判定依据，使界面无需再次打开文件。
+    pub environment: Environment,
+    pub environment_source: String,
+    pub embedded: Vec<EmbeddedMod>,
+    pub embedded_incomplete: bool,
+    // 仅扫描期间使用。外层和内层共享解析逻辑，但不合并模组身份。
+    manifest: embedded::Manifest,
     // 仅在同一个归档中按名称查找，绝不拼接到磁盘目录或作为网址访问。
     icon: Option<String>,
 }
@@ -104,6 +117,15 @@ impl<R: Read + Seek> Read for IndexedJar<R> {
 
 /// 只接受完全匹配的普通文件。压缩长度和解压长度都受限，不能只依赖中央目录中声明的长度。
 fn member<R: Read + Seek>(jar: &mut ZipArchive<R>, name: &str, limit: u64) -> Option<Vec<u8>> {
+    // 固定元数据已有独立上限，只有嵌套归档需要跨条目共用可变预算。
+    let mut remaining = u64::MAX;
+    read_member(jar, name, limit, &mut remaining)
+}
+
+/// 在读取前扣除本次开销。即使 CRC 或压缩流损坏，也不能靠反复失败绕过累计上限。
+fn read_member<R: Read + Seek>(
+    jar: &mut ZipArchive<R>, name: &str, limit: u64, remaining: &mut u64,
+) -> Option<Vec<u8>> {
     let directory = jar.central_directory_start();
     let entry = jar.by_name(name).ok()?;
     let size = entry.size();
@@ -116,6 +138,7 @@ fn member<R: Read + Seek>(jar: &mut ZipArchive<R>, name: &str, limit: u64) -> Op
     {
         return None;
     }
+    *remaining = (*remaining).checked_sub(size.max(entry.compressed_size()))?;
     // 额外读取一个字节，让 ZIP 读取器完成 CRC 校验，也能识别实际解压量比声明更大的条目。
     let mut bytes = Vec::with_capacity(size as usize);
     entry.take(size + 1).read_to_end(&mut bytes).ok()?;
@@ -187,19 +210,35 @@ fn json_mod(source: &str, quilt: bool) -> Option<Descriptor> {
         .as_str()
         .and_then(label)
         .unwrap_or_default();
-    Some(Descriptor {
+    // Quilt 的运行侧属于根对象的 minecraft，不能从 quilt_loader 或某个 mixin 推断。
+    let mut info = Descriptor {
         name,
+        // 兼容作者字符串与带名称的对象；Quilt 的贡献者以名称作为键。
+        author: metadata["authors"].as_array().into_iter().flatten()
+            .filter_map(|v|v.as_str().or_else(||v["name"].as_str()))
+            .chain(metadata["contributors"].as_object().into_iter().flat_map(|m|m.keys().map(String::as_str)))
+            .filter_map(label).take(32).collect::<Vec<_>>().join(" "),
         declarations: Declarations::json(component, quilt, &version),
         version,
         icon: icon_path(&metadata["icon"]),
-    })
+        ..Default::default()
+    };
+    info.json_environment(&root, quilt);
+    info.manifest.json(&root, component, quilt);
+    Some(info)
 }
 
 /// 一个 Forge 文件可声明多个组件。列表按 JAR 管理，使用首个有名称或标识的组件及其自身的版本。
 fn forge_mod<R: Read + Seek>(jar: &mut ZipArchive<R>, source: &str) -> Option<Descriptor> {
     let table = source.parse::<toml::Table>().ok()?;
     let mods = table.get("mods")?.as_array()?;
-    mods.iter().find_map(|component| {
+    // 多个组件可共用同一个主清单版本，最多读取一次，避免重复解压签名清单。
+    let manifest_version = mods.iter().take(128).any(|component| {
+        component.get("version").and_then(toml::Value::as_str).map(str::trim)
+            == Some("${file.jarVersion}")
+    }).then(|| member(jar, "META-INF/MANIFEST.MF", MANIFEST_LIMIT)
+        .and_then(|bytes| implementation_version(&bytes))).flatten();
+    let mut info = mods.iter().take(128).find_map(|component| {
         let name = ["displayName", "modId"]
             .into_iter()
             .find_map(|key| label(component.get(key)?.as_str()?))?;
@@ -209,8 +248,7 @@ fn forge_mod<R: Read + Seek>(jar: &mut ZipArchive<R>, source: &str) -> Option<De
             .and_then(toml::Value::as_str)
             .map(str::trim)
         {
-            Some("${file.jarVersion}") => member(jar, "META-INF/MANIFEST.MF", MANIFEST_LIMIT)
-                .and_then(|bytes| implementation_version(&bytes)),
+            Some("${file.jarVersion}") => manifest_version.clone(),
             Some(value) => label(value),
             None => None,
         };
@@ -221,11 +259,19 @@ fn forge_mod<R: Read + Seek>(jar: &mut ZipArchive<R>, source: &str) -> Option<De
             .map(str::to_owned);
         Some(Descriptor {
             name,
-            declarations: Declarations::forge(&table, version.as_deref()),
+            author: component.get("authors").and_then(toml::Value::as_str).and_then(label).unwrap_or_default(),
+            declarations: Declarations::forge(&table, manifest_version.as_deref()),
             version: version.unwrap_or_default(),
             icon,
+            ..Default::default()
         })
-    })
+    })?;
+    // 为内嵌多模组文件保留各自的名称，不套用第一个组件的展示名。
+    info.manifest.forge(mods);
+    if table.get("clientSideOnly").and_then(toml::Value::as_bool) == Some(true) {
+        info.environment = Environment::Client;
+    }
+    Some(info)
 }
 
 /// 多加载器 JAR 可同时提供几种描述，逐个尝试固定主清单。损坏的辅助描述不能盖过另一个有效描述。
@@ -256,8 +302,11 @@ fn metadata<R: Read + Seek>(jar: &mut ZipArchive<R>, loader: &str) -> Option<Des
             "fabric.mod.json" => json_mod(source, false),
             _ => forge_mod(jar, source),
         };
-        if result.is_some() {
-            return result;
+        if let Some(mut info) = result {
+            // 记录实际命中的清单，跨加载器回退只用于展示，不能假定它会被实例加载。
+            info.manifest.path = path;
+            info.finish_environment(loader);
+            return Some(info);
         }
     }
     None
@@ -293,8 +342,8 @@ fn open_jar(path: &Path) -> Option<ZipArchive<IndexedJar<std::fs::File>>> {
 }
 
 /// 搜索只读模组声明，跳过缩略图解码，损坏或无声明时由调用者显示文件名。
-pub(super) fn title(path: &Path, loader: &str) -> Option<String> {
-    metadata(&mut open_jar(path)?, loader).map(|info| info.name).filter(|name| !name.is_empty())
+pub(super) fn title(path: &Path, loader: &str) -> Option<Descriptor> {
+    metadata(&mut open_jar(path)?, loader)
 }
 
 /// 手动导入兼容未声明现代模组清单的旧版 JAR，但同样要求中央目录可读且非空。
@@ -302,15 +351,23 @@ pub(super) fn valid(path: &Path) -> bool {
     open_jar(path).is_some_and(|jar| !jar.is_empty())
 }
 
-pub(super) fn read(path: &Path, loader: &str) -> Option<(Descriptor, Option<image::RgbaImage>)> {
+pub(super) fn read(
+    path: &Path, loader: &str, job: &Job,
+) -> anyhow::Result<Option<(Descriptor, Option<image::RgbaImage>)>> {
     // 名称和图标共用同一份中央目录，滚动列表时无需重新打开 JAR。
-    let mut jar = open_jar(path)?;
-    let info = metadata(&mut jar, loader)?;
+    let Some(mut jar) = open_jar(path) else { return Ok(None) };
+    // 纯容器可只带 JarJar 索引。即使没有外层模组声明也能展示内部组件。
+    let mut info = metadata(&mut jar, loader).unwrap_or_default();
+    embedded::scan(&mut jar, loader, &mut info, job)?;
+    // 仍然让调用者区分普通 ZIP 和可识别的模组，不能将空描述用于候选核验。
+    if info.manifest.path.is_empty() && info.embedded.is_empty() && !info.embedded_incomplete {
+        return Ok(None);
+    }
     let icon = info
         .icon
         .as_deref()
         .and_then(|path| thumbnail(&mut jar, path));
-    Some((info, icon))
+    Ok(Some((info, icon)))
 }
 
 /// 只有通过发布文件摘要核验后才允许用这份声明判断依赖范围。路径、来源和启动参数仍由启动器决定。

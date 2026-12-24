@@ -1,4 +1,4 @@
-//! 只允许快速进入当前实例列表里由用户明确点击的一项。进入和状态查询均重新核对磁盘来源。
+//! 快速进入只接收用户选中的目标。存档和已保存服务器复查磁盘，局域网世界复查发送方地址和端口。
 use super::*;
 use crate::locale::tr;
 use serde_json::Value;
@@ -12,9 +12,13 @@ use std::{
 pub(crate) enum Quick {
     World(PathBuf, crate::library::DirectoryId),
     Server(usize, String),
+    // 临时世界无需先写入 servers.dat。只有发现页能从实际接收的报文构造此目标。
+    Lan(servers::LanTarget),
+    // 房间只允许当前会话创建的回环监听器。邀请码不经过 Java 命令行或服务器收藏。
+    Room(crate::rooms::Local),
 }
 
-// 首页可见性与启动时的最终校验共用参数模板，不按版本号推测。
+// 服务器页显示快速进入操作和启动时的最终校验共用游戏参数模板，不按版本号推测。
 pub(super) fn supports(metadata: &Value, flag: &str) -> bool {
     metadata["arguments"]["game"].as_array().is_some_and(|rows| {
         rows.iter().any(|row| row["value"].as_array()
@@ -22,7 +26,10 @@ pub(super) fn supports(metadata: &Value, flag: &str) -> bool {
     })
 }
 
-// 独立核验游戏存档和服务器清单，不接受外部快捷方式传来的路径或地址。
+// 已保存服务器与临时局域网世界使用同一个多人参数，保持入口判断和启动参数一致。
+pub(super) const MULTIPLAYER: &str = "--quickPlayMultiplayer";
+
+// 独立核验游戏存档、服务器清单和临时联机目标，不接受外部快捷方式传来的路径或地址。
 impl Quick {
     pub(crate) fn arguments(self, item: &Instance, metadata: &Value) -> Result<[String; 2]> {
         let _guard = guard(item)?;
@@ -55,8 +62,11 @@ impl Quick {
                 } else {
                     format!("{host}:{port}")
                 };
-                ("--quickPlayMultiplayer", value)
+                (MULTIPLAYER, value)
             }
+            // 仅把数值 IP 和游戏端口组成一个参数，广播名称不会进入命令行。
+            Self::Lan(target) => (MULTIPLAYER, target.argument()?),
+            Self::Room(local) => (MULTIPLAYER, local.address()?),
         };
         // 直接看本次启动用的原版模板，不按版本名猜测支持范围。旧客户端不能静默落回主菜单。
         ensure!(

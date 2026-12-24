@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12">
+  <!-- 滑钮像一颗切角的矿石。用灰阶分出底面、右侧和正面，所有亮度随同一主题色变化。 -->
+  <path fill="#4b5370" d="M2 0H10V1H11V2H12V10H11V11H10V12H2V11H1V10H0V2H1V1H2Z"/>
+  <path fill="#97a8c9" d="M2 0H10V1H11V2H12V9H11V10H10V11H2V10H1V9H0V2H1V1H2Z"/>
+  <path fill="#d4e7ff" d="M2 0H10V1H11V9H10V10H2V9H1V8H0V2H1V1H2Z"/>
+  <!-- 亮面集中在左上角，小尺寸下也能看清光源方向。 -->
+  <path fill="#fff" d="M2 0H10V1H3V2H2V4H1V1H2Z"/>
+</svg>

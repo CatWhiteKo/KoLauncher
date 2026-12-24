@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- 还原箭头环绕一颗琥珀色的中心方块。 -->
+  <path fill="#92add3" d="M5 0h6v1h-6zM4 1h1v1h-1zM11 1h1v1h-1zM1 2h1v4h-1zM3 2h1v1h-1zM7 2h7v1h-7zM6 3h1v1h-1zM11 3h3v1h-3zM5 4h1v1h-1zM12 4h2v1h-2zM4 5h4v1h-4zM13 5h2v5h-2zM1 6h7v1h-7zM1 10h3v2h-3zM12 10h3v1h-3zM11 11h3v1h-3zM2 12h2v1h-2zM6 12h7v1h-7zM3 13h2v1h-2zM9 13h3v1h-3z"/>
+  <path fill="#d8e8ff" d="M5 1h6v1h-6zM4 2h3v1h-3zM2 3h4v1h-4zM2 4h3v1h-3zM2 5h2v1h-2zM4 11h1v1h-1zM4 12h2v1h-2zM5 13h4v1h-4z"/>
+  <path fill="#556d98" d="M14 3h1v2h-1zM15 5h1v6h-1zM1 7h6v1h-6zM14 11h1v1h-1zM13 12h1v1h-1zM12 13h1v1h-1zM5 14h6v1h-6z"/>
+  <path fill="#ffca77" d="M7 7h3v1h-3z"/>
+  <path fill="#a15a38" d="M10 7h1v3h-1zM7 10h4v1h-4z"/>
+  <path fill="#ee994d" d="M7 8h3v2h-3z"/>
+</svg>

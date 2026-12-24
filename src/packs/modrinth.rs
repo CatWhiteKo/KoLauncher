@@ -324,8 +324,9 @@ pub(super) fn parse_page(query: &Query, value: &Value, job: &Job) -> Result<Page
             icon: file_url(text(&item["icon_url"]), false)
                 .map(String::from)
                 .unwrap_or_default(),
-            // 只保留本页需要的统计，正文和画廊在打开项目时单独读取。
-            data: Arc::new(json!({"downloadCount":item["downloads"],"slug":slug})),
+            // 保留项目声明的运行侧作为版本缺省信息，正文和画廊在打开项目时单独读取。
+            data: Arc::new(json!({"downloadCount":item["downloads"],"slug":slug,
+                "environment":super::jarinfo::Environment::modrinth(item).record()})),
         });
     }
     Ok(Page { items, total })
@@ -522,13 +523,13 @@ fn dependencies(index: &Value, release: Option<&Release>) -> Result<Profile> {
     Ok(profile)
 }
 
-fn required(item: &Value) -> Result<Artifact> {
+fn manifest_file(item: &Value) -> Result<Artifact> {
     let path = text(&item["path"]);
     let hash = checksum(&item["hashes"], true)?;
     let size = item["fileSize"]
         .as_u64()
         .filter(|size| *size <= files::MAX_FILE)
-        .context("整合包必需文件没有合法的文件大小。")?;
+        .context("整合包文件没有合法的文件大小。")?;
     let downloads = rows(&item["downloads"]);
     ensure!(
         files::game_path(path) && (1..=16).contains(&downloads.len()),
@@ -550,6 +551,18 @@ fn required(item: &Value) -> Result<Artifact> {
         size,
         origin: Origin::Remote(urls),
     })
+}
+
+/// 在线发布附带的必需和可选资源包共用官方 CDN、文件名、大小和摘要校验。
+fn resource_pack(item: &Value) -> Result<Artifact> {
+    let mut file = attachment(item)?;
+    ensure!(
+        file.path.to_ascii_lowercase().ends_with(".zip"),
+        "Modrinth 资源包不是 ZIP。"
+    );
+    // 只允许单个附件名，目标目录由启动器指定。
+    file.path.insert_str(0, "resourcepacks/");
+    Ok(file)
 }
 
 pub(super) fn resolve(
@@ -620,7 +633,11 @@ fn read_pack(
             match text(&item["env"]["client"]) {
                 "unsupported" => continue,
                 "optional" => {
-                    content.optional += 1;
+                    // 未勾选项也先检查路径和下载来源，单项无效只禁用本行。
+                    content.optional.push(
+                        text(&item["path"]),
+                        manifest_file(item),
+                    );
                     continue;
                 }
                 "required" => {}
@@ -629,28 +646,25 @@ fn read_pack(
         }
         content
             .files
-            .push(required(item).with_context(|| format!("Modrinth 清单第 {} 项无效。", i + 1))?);
+            .push(manifest_file(item).with_context(|| format!("Modrinth 清单第 {} 项无效。", i + 1))?);
     }
     // 本地清单没有对应的在线发布页，不能根据包名或版本号查找额外附件。
     let attachments = origin
         .map(|(_, release)| rows(&release.data["files"]))
         .unwrap_or_default();
     for item in attachments {
-        // 附加资源包只在发布者明确声明它是必需项时安装，资源包类型单独检查。
+        job.check()?;
+        // 发布页附件与清单条目独立，只有明确标记的客户端资源包才参与选择。
         match text(&item["file_type"]) {
-            "optional-resource-pack" => content.optional += 1,
-            "required-resource-pack" => {
-                let mut file = attachment(item)?;
-                ensure!(
-                    file.path.to_ascii_lowercase().ends_with(".zip"),
-                    "Modrinth 资源包不是 ZIP。"
-                );
-                file.path.insert_str(0, "resourcepacks/");
-                content.files.push(file);
-            }
+            "optional-resource-pack" => content.optional.push(
+                text(&item["filename"]),
+                resource_pack(item),
+            ),
+            "required-resource-pack" => content.files.push(resource_pack(item)?),
             _ => {}
         }
     }
+    // 必需文件在预览时先检查一次，勾选后的实际数量由安装和更新共用的入口复查。
     ensure!(
         content.files.len() <= 10_000,
         "Modrinth 必需文件超过 10000 项。"

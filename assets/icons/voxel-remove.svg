@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- 珊瑚红减号与放置工具的加号保持相同的宽度和位置。 -->
+  <path fill="#d8e8ff" d="M0 3H1V2H3V1H5V0H9V1H11V2H13V4H11V5H9V6H7V7H6V6H4V5H2V4H0zM0 6H1V7H2V8H1V11H0z"/>
+  <path fill="#92add3" d="M0 4H2V5H4V6H6V7H7V13H4V12H1V8H2V7H1V6H0zM7 6H8V7H7zM9 5H10V6H9zM11 4H12V5H11zM13 3H14V4H13z"/>
+  <path fill="#556d98" d="M0 11H1V12H0zM2 12H4V13H2zM4 13H7V7H8V6H10V5H12V4H14V10H8V14H4z"/>
+  <path fill="#a33f49" d="M8 10H16V14H8zM9 11V13H15V11z"/>
+  <path fill="#ff9186" d="M9 12H15V13H9z"/>
+  <path fill="#ffd0b9" d="M9 11H15V12H9z"/>
+</svg>

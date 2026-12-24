@@ -1,5 +1,22 @@
-//! 独立服务端进程。只对用户选择的 JAR 执行 java -jar，EULA 由用户在服务端目录自行确认。
+//! 独立服务端进程。只在用户点击启动后执行选定的 Java 入口，EULA 由用户自行确认。
+mod console;
+mod create;
+mod deck;
+mod details;
+mod detect;
+mod editor;
+mod environment;
+mod items;
+mod list;
+mod register;
+mod room;
+mod rule_state;
+mod scene;
 use super::*;
+use crate::library::servers::Server;
+use detect::GameVersion;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 use std::{
     io::{Read, Write},
     process::{Child, Stdio},
@@ -8,26 +25,125 @@ use std::{
 };
 use zip::{ZipWriter, write::SimpleFileOptions};
 
+/// 列表和上次选择持久化到启动器配置。这里仅保留界面、进程与临时工作，绝不在恢复列表时开服。
 #[derive(Default)]
 pub(super) struct Panel {
-    jar: Option<PathBuf>,
-    java: Option<PathBuf>,
+    sessions: HashMap<String, Session>,
+    filter: String,
+    reveal: bool,
+    creating: bool,
+    creator: create::Creator,
+    discovering: Option<Task<register::Found>>,
+    choices: Option<register::Found>,
+}
+
+/// 按不可变的登记标识管理每个控制台。修改显示名称或切换选中项均不改变命令通道。
+#[derive(Default)]
+struct Session {
     process: Option<Running>,
     console: game::Console,
-    input: String,
+    // 筛选、暂停快照和命令草稿随服务端切换，不能把 A 的输入发送到 B 的进程。
+    terminal: console::View,
+    // 只记录本次运行的真实退出结果，刚从列表恢复的条目没有可供推断的历史。
+    exit_ok: Option<bool>,
+    // 停服后先保留退出信息。返回世界场景只收起控制台，用户仍能从原服务端重新查看输出。
+    show_output: bool,
+    tab: usize,
+    editor: editor::Editor,
+    // 备份进度和结果都留在发起任务的服务端，切换列表不会把另一个世界的路径放进当前控制台。
     backup: Option<Task<PathBuf>>,
     copy: Option<PathBuf>,
     force: bool,
+    forgetting: bool,
+    // 入口仅在选中、重试与执行操作时检查，不在每一帧或启动器打开时轮询所有磁盘。
+    checked: Option<Result<EntryInfo, String>>,
+    rename: Option<String>,
+    focus_name: bool,
 }
+
+/// 入口校验时一并记录首次启动提示所需的信息。只判断文件是否存在，不读取或代替用户处理 EULA。
+struct EntryInfo {
+    eula_missing: bool,
+}
+
+/// 先绘制当前选中项再应用操作，让同帧失焦的设置输入框始终写回原目录。
+enum Action {
+    Create,
+    Back,
+    Select(String),
+    Browse,
+    File,
+    Register(PathBuf),
+    Relink,
+    Locate,
+    Forget,
+    Java,
+    InheritJava,
+    Start,
+    Backup,
+}
+
 struct Running {
+    // 持有根目录句柄，避免运行中目录被移走后把下一次写入交给同名的新目录。
+    _guard: File,
+    identity: library::DirectoryId,
     child: Child,
     tx: SyncSender<String>,
+    // 每个进程只采信一次实际启动版本，日志暂停、截断和切换服务端均不影响命令格式。
+    version: Arc<OnceLock<Option<GameVersion>>>,
+    // 本次开服的规则缓存与读管道共享，切换或重启进程不会串用状态。
+    rules: Arc<rule_state::LiveRules>,
+    // 端口属于一次 Java 启动。即使旧进程的读线程仍在排空管道，也写不到新进程。
+    room: Arc<room::Listener>,
     started: Instant,
     stopping: bool,
 }
+
+/// 规则面板、手动命令和停服按钮都只投递一行，保留队列繁忙与管道关闭的区别。
+fn enqueue(tx: &SyncSender<String>, command: String) -> Result<()> {
+    tx.try_send(command).map_err(|error| match error {
+        std::sync::mpsc::TrySendError::Full(_) => anyhow::anyhow!("控制台队列已满，请稍后重试。"),
+        std::sync::mpsc::TrySendError::Disconnected(_) => anyhow::anyhow!("控制台已断开。"),
+    })
+}
+
+impl Running {
+    /// 控制台与停服按钮共用入队路径，只有成功提交单独的 stop 后才收起操作入口。
+    fn submit(&mut self, command: String) -> Result<()> {
+        let stop = matches!(command.as_str(), "stop" | "/stop");
+        enqueue(&self.tx, command)?;
+        if stop {
+            self.stopping = true;
+        }
+        Ok(())
+    }
+}
+
 /// 将 stdout、stderr 持续排空，单行截断在固定长度，复用现有内存日志的脱敏和容量限制。
-fn capture(mut source: impl Read + Send + 'static, console: game::Console, error: bool) {
+fn capture(
+    mut source: impl Read + Send + 'static,
+    console: game::Console,
+    error: bool,
+    version: Arc<OnceLock<Option<GameVersion>>>,
+    rules: Arc<rule_state::LiveRules>,
+    room: Arc<room::Listener>,
+) {
     std::thread::spawn(move || {
+        // 在日志进入有界缓冲区之前识别启动行，防止模组刷屏挤掉版本信息。
+        let record = |bytes: &[u8]| {
+            let text = String::from_utf8_lossy(bytes);
+            if version.get().is_none()
+                && let Some(found) = GameVersion::startup(&text)
+            {
+                let _ = version.set(found);
+            }
+            // 旁路观察完整启动行，不把清理过颜色的副本交给规则解析或日志窗口。
+            room.observe(&text);
+            // 只过滤面板自己的查询结果，用户命令、设置结果和错误都保留在控制台。
+            if !rules.observe(&text) {
+                console.push(&text, error);
+            }
+        };
         let mut line = Vec::new();
         let mut buf = [0; 8192];
         loop {
@@ -39,13 +155,13 @@ fn capture(mut source: impl Read + Send + 'static, console: game::Console, error
                 }
             };
             if n == 0 {
-                console.push(&String::from_utf8_lossy(&line), error);
+                record(&line);
                 break;
             }
             for &byte in &buf[..n] {
                 if byte == b'\n' || byte == b'\r' {
                     if !line.is_empty() {
-                        console.push(&String::from_utf8_lossy(&line), error);
+                        record(&line);
                         line.clear();
                     }
                 } else if line.len() < 16384 {
@@ -55,26 +171,80 @@ fn capture(mut source: impl Read + Send + 'static, console: game::Console, error
         }
     });
 }
-fn launch(jar: &Path, java: &Path, console: &game::Console) -> Result<Running> {
-    let folder = jar.parent().context("找不到服务端目录。")?;
-    let _guard = identify_directory(folder)?;
+/// 普通 JAR 位于根目录。Forge 系列把系统专用参数放在运行库深处，工作目录仍是服务端根目录。
+fn server_root(entry: &Path) -> Result<&Path> {
+    ensure!(entry.is_absolute(), "请选择绝对路径。");
+    if entry
+        .extension()
+        .is_some_and(|v| v.eq_ignore_ascii_case("jar"))
+    {
+        return entry.parent().context("找不到服务端目录。");
+    }
+    let root = entry
+        .ancestors()
+        .nth(6)
+        .context("请在已安装的服务端运行库中选择启动参数。")?;
+    let relative = entry
+        .strip_prefix(root)?
+        .to_str()
+        .context("无法读取启动路径。")?
+        .replace(std::path::MAIN_SEPARATOR, "/");
+    let parts: Vec<_> = relative.split('/').collect();
+    let system = if cfg!(windows) {
+        "win_args.txt"
+    } else {
+        "unix_args.txt"
+    };
     ensure!(
-        jar.is_absolute()
-            && jar
-                .extension()
-                .is_some_and(|v| v.eq_ignore_ascii_case("jar"))
-            && saves::exists(jar, false)?,
-        "请选择服务端 JAR。"
+        matches!(parts.as_slice(),
+            ["libraries", "net", "minecraftforge", "forge", _, file]
+            | ["libraries", "net", "neoforged", "neoforge" | "forge", _, file] if *file == system
+        ),
+        "请选择服务端 JAR 或 Forge / NeoForge 的 {system}。"
     );
+    Ok(root)
+}
+
+/// 选中和真正启动时都检查一次，防止中间目录被换成链接。
+fn validate(entry: &Path) -> Result<&Path> {
+    let root = server_root(entry)?;
+    packs::check_local(root)?;
+    let relative = entry
+        .strip_prefix(root)?
+        .to_str()
+        .context("无法读取服务端路径。")?
+        .replace(std::path::MAIN_SEPARATOR, "/");
+    let path = game::checked_path(root, &relative, false)?;
+    ensure!(saves::exists(&path, false)?, "服务端入口不存在。");
+    Ok(root)
+}
+
+fn launch(
+    entry: &Path,
+    java: &Path,
+    console: &game::Console,
+    sessions: &HashMap<String, Session>,
+) -> Result<Running> {
+    let folder = validate(entry)?;
+    let (guard, identity) = identify_directory(folder)?;
+    // 一个目录中可能并存旧核心、新核心或多套加载器参数，同一份世界禁止由两个进程同时打开。
+    ensure!(!in_use(sessions, identity), "该目录已有正在运行的服务端。");
     ensure!(
         java.is_absolute() && java.is_file(),
         "请选择 Java 可执行文件。"
     );
-    // 禁用 shell 和继承的命令行参数。进程退出前保留写端，以正常 stop 完成世界保存。
-    let mut child = io::java_command(java)
-        .current_dir(folder)
-        .arg("-jar")
-        .arg(jar)
+    // 直接构造 Java 参数，不调用模板中的批处理或 shell 脚本。相对路径由服务端根目录解析。
+    let mut command = io::java_command(java);
+    command.current_dir(folder);
+    if entry.parent() == Some(folder) {
+        command.arg("-jar").arg(entry);
+    } else {
+        if saves::exists(&folder.join("user_jvm_args.txt"), false)? {
+            command.arg("@user_jvm_args.txt");
+        }
+        command.arg(format!("@{}", entry.strip_prefix(folder)?.display()));
+    }
+    let mut child = command
         .arg("nogui")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -82,15 +252,25 @@ fn launch(jar: &Path, java: &Path, console: &game::Console) -> Result<Running> {
         .spawn()
         .context("无法启动本地服务端。")?;
     let mut stdin = child.stdin.take().context("服务端没有输入管道。")?;
+    let version = Arc::new(OnceLock::new());
+    let rules = Arc::new(rule_state::LiveRules::default());
+    // 不同日志配置可能将 INFO 写入不同管道，两边只共同确认这一轮启动。
+    let room = Arc::new(room::Listener::default());
     capture(
         child.stdout.take().context("服务端没有输出管道。")?,
         console.clone(),
         false,
+        version.clone(),
+        rules.clone(),
+        room.clone(),
     );
     capture(
         child.stderr.take().context("服务端没有错误管道。")?,
         console.clone(),
         true,
+        version.clone(),
+        rules.clone(),
+        room.clone(),
     );
     // 后台写入有界队列，服务端卡住时界面仍允许查看日志和请求结束。
     let (tx, rx) = sync_channel::<String>(32);
@@ -104,8 +284,13 @@ fn launch(jar: &Path, java: &Path, console: &game::Console) -> Result<Running> {
         }
     });
     Ok(Running {
+        _guard: guard,
+        identity,
         child,
         tx,
+        version,
+        rules,
+        room,
         started: Instant::now(),
         stopping: false,
     })
@@ -193,228 +378,196 @@ fn backup(root: &Path, target: &Path, job: &Job) -> Result<PathBuf> {
         .context("无法保存服务端备份。")?;
     Ok(out)
 }
+/// 按实际目录标识互斥，即使写法不同也不能同时启动或备份同一份世界。
+fn in_use(sessions: &HashMap<String, Session>, identity: library::DirectoryId) -> bool {
+    sessions.values().any(|state| {
+        state
+            .process
+            .as_ref()
+            .is_some_and(|running| running.identity == identity)
+    })
+}
+
 impl Panel {
+    /// 沿用登记列表的顺序和当前显示名。只有本面板成功启动、尚未被 poll 回收的进程才有房源。
+    pub(super) fn room_servers(&self, lib: &Library) -> Vec<(String, String, u16, Instant)> {
+        lib.servers()
+            .iter()
+            .filter_map(|server| {
+                let process = self.sessions.get(&server.id)?.process.as_ref()?;
+                // stop 成功入队就撤下房源，不等待世界保存或 Java 进程退出。
+                if process.stopping {
+                    return None;
+                }
+                let port = process.room.port()?;
+                Some((server.id.clone(), server.name.clone(), port, process.started))
+            })
+            .collect()
+    }
+
     pub(super) fn running(&self) -> bool {
-        self.process.is_some()
+        self.sessions
+            .values()
+            .any(|session| session.process.is_some())
     }
+
     pub(super) fn job(&self) -> Option<&Job> {
-        self.backup.as_ref().map(|task| &task.job)
+        self.sessions
+            .values()
+            .find_map(|session| session.backup.as_ref().map(|task| &task.job))
+            .or_else(|| self.discovering.as_ref().map(|task| &task.job))
+            .or_else(|| self.creator.job())
     }
-    pub(super) fn poll(&mut self, ctx: &Context) -> Result<()> {
-        if let Some(result) = Task::take(&mut self.backup) {
-            self.copy = Some(result?);
-        }
-        if let Some(process) = &mut self.process {
+
+    pub(super) fn uses(&self, id: &str) -> bool {
+        self.creator.uses(id)
+    }
+
+    /// 不可见的服务端也要回收进程。每个退出结果及最终日志归还原有会话，不依赖当前选中项。
+    pub(super) fn poll(&mut self, ctx: &Context, lib: &mut Library) -> Result<()> {
+        for session in self.sessions.values_mut() {
+            if let Some(result) = Task::take(&mut session.backup) {
+                session.copy = Some(result?);
+            }
+            let Some(process) = &mut session.process else {
+                continue;
+            };
             if let Some(status) = process.child.try_wait()? {
-                self.console.push(
+                session.console.push(
                     &format!("{}  {status}", t("服务端已退出", "Server exited")),
                     !status.success(),
                 );
-                self.process = None;
-                self.input.clear();
-                self.force = false;
+                session.process = None;
+                session.exit_ok = Some(status.success());
+                session.show_output = true;
+                session.terminal.finish();
+                // 即使整个运行期都停留在控制台，下一次编辑也必须读进程退出时最终落盘的配置与名单。
+                session.editor = editor::Editor::default();
+                session.force = false;
+                session.checked = None;
             } else {
                 ctx.request_repaint_after(Duration::from_millis(250));
             }
         }
+        if let Some(result) = Task::take(&mut self.discovering) {
+            let found = result?;
+            if let [entry] = found.entries.as_slice() {
+                self.register(lib, entry.clone(), None, found.relink.as_deref(), true)?;
+            } else {
+                // 有多个版本或未识别出标准核心时由用户明确指定，不自动执行第一个 JAR。
+                self.choices = Some(found);
+            }
+        }
+        if let Some(created) = self.creator.poll()? {
+            // 先完成同盘发布，再把真实入口和匹配的 Java 一起登记。配置失败时仍交代已创建的位置。
+            let select = self.creating;
+            self.creator = create::Creator::default();
+            self.creating = false;
+            let path = created.entry.display().to_string();
+            self.register(lib, created.entry, created.runtime, None, select)
+                .with_context(|| format!("服务端已创建，未能写入列表。启动入口为 {path}。"))?;
+        }
         Ok(())
     }
-    pub(super) fn show(&mut self, ui: &mut Ui, lib: &Library) -> Result<()> {
-        let idle = self.process.is_none() && self.backup.is_none();
-        ui.add_enabled_ui(idle, |ui| {
-            ui.horizontal(|ui| {
-                if icon(
-                    ui,
-                    "server",
-                    t("选择可信的服务端 JAR", "Select a trusted server JAR"),
-                )
-                .clicked()
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("JAR", &["jar"])
-                        .pick_file()
-                {
-                    self.jar = Some(path);
-                    self.copy = None;
-                    self.console = game::Console::configured(lib.behavior());
-                }
-                clipped(
-                    ui,
-                    &self
-                        .jar
-                        .as_deref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| t("选择服务端 JAR", "Select server JAR").into()),
-                );
-            });
-            ui.horizontal(|ui| {
-                if icon(
-                    ui,
-                    "java",
-                    t("选择 Java 可执行文件", "Choose Java executable"),
-                )
-                .clicked()
-                    && let Some(path) = rfd::FileDialog::new().pick_file()
-                {
-                    self.java = Some(path);
-                }
-                if self.java.is_some()
-                    && icon(ui, "reset", t("使用全局 Java", "Use global Java")).clicked()
-                {
-                    self.java = None;
-                }
-                let selected = self.java.as_deref().or_else(|| lib.choice(""));
-                clipped(
-                    ui,
-                    &selected
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|| {
-                            t("选择 Java 可执行文件", "Choose Java executable").into()
-                        }),
-                );
-            });
-        });
-        if let Some(task) = &self.backup {
-            working(ui, task);
-            return Ok(());
-        }
-        if let Some(path) = &self.copy {
-            clipped(ui, &path.display().to_string());
-        }
-        if let Some(process) = &mut self.process {
-            ui.horizontal_wrapped(|ui| -> Result<()> {
-                ui.colored_label(
-                    MINT,
-                    format!(
-                        "PID {}   ·   {} s",
-                        process.child.id(),
-                        process.started.elapsed().as_secs()
-                    ),
-                );
-                if !process.stopping
-                    && icon(ui, "stop", t("正常停服并保存世界", "Stop and save worlds")).clicked()
-                {
-                    process.stopping = true;
-                    process
-                        .tx
-                        .try_send("stop".into())
-                        .map_err(|_| anyhow::anyhow!("停服请求发送失败。"))?;
-                }
-                if process.stopping {
-                    if !self.force && icon(ui, "exit", t("强制结束…", "Force stop…")).clicked()
-                    {
-                        self.force = true;
-                    }
-                    if self.force {
-                        ui.colored_label(
-                            ERROR,
-                            t("强制结束可能损坏世界。", "Force stop may corrupt worlds."),
-                        );
-                        if button(ui, "stop", t("强制结束", "Force stop"), false).clicked() {
-                            process.child.kill()?;
-                            self.force = false;
-                        }
-                        if icon(ui, "close", t("取消", "Cancel")).clicked() {
-                            self.force = false;
-                        }
-                    }
-                }
-                Ok(())
-            })
-            .inner?;
-        } else {
-            hint(
-                ui,
-                t(
-                    "请仅运行可信 JAR。首次启动后请自行阅读目录中的 EULA。备份包含服务端配置及玩家数据。",
-                    "Run trusted JARs only. Review the EULA in the server folder after first launch. Backups include settings and player data.",
-                ),
-            );
-            if let Some(jar) = &self.jar
-                && let Some(folder) = jar.parent()
-            {
-                ui.horizontal_wrapped(|ui| -> Result<()> {
-                    if button(ui, "play", t("启动服务端", "Start server"), true).clicked() {
-                        let java = self
-                            .java
-                            .as_deref()
-                            .or_else(|| lib.choice(""))
-                            .context("请选择 Java 可执行文件。")?;
-                        self.console = game::Console::configured(lib.behavior());
-                        self.process = Some(launch(jar, java, &self.console)?);
-                    } else if icon(ui, "folder", t("打开服务端目录", "Open folder")).clicked()
-                    {
-                        open::that(folder)?;
-                    } else if icon(ui, "history", t("备份到…", "Back up to…")).clicked()
-                        && let Some(target) = rfd::FileDialog::new().pick_folder()
-                    {
-                        let root = folder.to_owned();
-                        self.copy = None;
-                        self.backup = Some(Task::start(
-                            ui.ctx(),
-                            t("备份服务端", "Backing up server"),
-                            move |job| backup(&root, &target, job),
-                        ));
-                    }
-                    Ok(())
-                })
-                .inner?;
-            }
-        }
-        let lines = self.console.lines();
-        if !lines.is_empty() || self.process.is_some() {
-            Frame::new()
-                .fill(BG)
-                .corner_radius(CORNER_RADIUS)
-                .inner_margin(8)
-                .show(ui, |ui| {
-                    ScrollArea::vertical()
-                        .id_salt("server-output")
-                        .max_height(165.)
-                        .stick_to_bottom(true)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            for (_, error, line) in lines {
-                                ui.add(
-                                    Label::new(RichText::new(line.as_ref()).color(if error {
-                                        ERROR
-                                    } else {
-                                        TEXT
-                                    }))
-                                    .wrap()
-                                    .selectable(true),
-                                );
-                            }
-                        });
-                });
-        }
-        if let Some(process) = &mut self.process
-            && !process.stopping
-        {
-            let entry = ui.add(
-                TextEdit::singleline(&mut self.input)
-                    .desired_width(f32::INFINITY)
-                    .char_limit(2048)
-                    .hint_text(t(
-                        "控制台命令，按 Enter 发送",
-                        "Console command · Enter to send",
-                    )),
-            );
-            if entry.lost_focus()
-                && ui.input(|i| i.key_pressed(Key::Enter))
-                && !self.input.trim().is_empty()
-            {
-                ensure!(
-                    !self.input.contains(['\n', '\r', '\0']),
-                    "一次只能执行一条命令。"
-                );
-                process
-                    .tx
-                    .try_send(self.input.trim().to_owned())
-                    .map_err(|_| anyhow::anyhow!("服务端未接收命令。"))?;
-                self.input.clear();
-                entry.request_focus();
-            }
-        }
+
+    /// 仅在点击启动后创建进程，成功后才替换旧日志；失败时仍可回看上一次的控制台输出。
+    fn start(&mut self, lib: &Library, server: &Server) -> Result<()> {
+        let java = server
+            .java
+            .as_deref()
+            .or_else(|| lib.choice(""))
+            .context("请先选择此服务端使用的 Java，或在全局设置中指定 Java。")?;
+        let console = game::Console::configured(lib.behavior());
+        let process = launch(&server.entry, java, &console, &self.sessions)?;
+        let session = self.sessions.entry(server.id.clone()).or_default();
+        // 启动成功才释放上次运行的编辑器快照，启动失败仍然可以继续核对原来的设置。
+        session.editor = editor::Editor::default();
+        session.process = Some(process);
+        session.console = console;
+        session.tab = 0;
+        // 新进程使用全新的日志视图，解除旧的暂停和筛选，首屏始终跟随此次启动。
+        session.terminal = console::View::default();
+        session.exit_ok = None;
+        session.show_output = false;
+        session.force = false;
+        session.forgetting = false;
+        session.copy = None;
         Ok(())
+    }
+
+    /// 备份沿用现有的文件校验和取消流程。选择目标后重新检查源目录，防止将运行中的世界打包。
+    fn start_backup(&mut self, ctx: &Context, server: &Server) -> Result<()> {
+        let Some(target) = rfd::FileDialog::new()
+            .set_title(t("选择备份位置", "Choose a backup folder"))
+            .pick_folder()
+        else {
+            return Ok(());
+        };
+        let root = validate(&server.entry)?.to_owned();
+        let (guard, identity) = identify_directory(&root)?;
+        ensure!(
+            !in_use(&self.sessions, identity),
+            "请先停止该目录中的服务端。"
+        );
+        let session = self.sessions.entry(server.id.clone()).or_default();
+        session.copy = None;
+        session.backup = Some(Task::start(
+            ctx,
+            t("备份服务端", "Backing up server"),
+            move |job| {
+                let _guard = guard;
+                ensure!(
+                    identify_directory(&root)?.1 == identity,
+                    "服务端目录已变化。"
+                );
+                backup(&root, &target, job)
+            },
+        ));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 手动联网验证两条官方安装路径。各自使用空的临时数据目录，完成后不保留安装文件，不启动服务器。
+    fn install(loader: &str, version: &str) -> Result<()> {
+        let temp = tempfile::Builder::new().prefix("Ko Server ").tempdir()?;
+        let stage = tempfile::tempdir_in(temp.path())?;
+        let preferred = std::env::var_os("KO_TEST_JAVA").map(PathBuf::from);
+        let job = Job::new(&Context::default(), "安装服务端");
+        let (entry, java) = game::install_forge_server(
+            temp.path(),
+            stage.path(),
+            "1.21.1",
+            loader,
+            version,
+            |metadata, job| {
+                crate::java::select(game::required_java(metadata)?, preferred.as_deref(), job)?
+                    .context("联网安装验证需要本机 Java 21。")
+            },
+            &job,
+        )?;
+        // 按生产流程在安装后更名，核对控制台、配置、存档备份都指向新的根目录。
+        let name = library::publish_directory(temp.path(), stage.path(), "新建 Server", &job)?;
+        let _ = stage.keep();
+        let root = temp.path().join(name);
+        assert_eq!(validate(&root.join(entry))?, root);
+        assert!(java.is_file());
+        assert!(!root.join("installer.jar").exists() && !root.join("eula.txt").exists());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "仅手动联网安装 Forge 服务端，需要 Java 21"]
+    fn live_install_forge_server() -> Result<()> {
+        install("forge", "52.1.2")
+    }
+
+    #[test]
+    #[ignore = "仅手动联网安装 NeoForge 服务端，需要 Java 21"]
+    fn live_install_neoforge_server() -> Result<()> {
+        install("neoforge", "21.1.268")
     }
 }

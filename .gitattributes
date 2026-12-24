@@ -1,3 +1,5 @@
 # Windows 和 WSL 共用工作树，脚本的解释器行及控制文件结束符必须保留 LF。
 *.sh text eol=lf
 PKGBUILD text eol=lf
+# 保留 AGPL 正文的原始换行，各平台内嵌和随包分发同一份文本。
+/LICENSE text eol=lf

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- 半选的像素方框使用横杠，不与最小化窗口混淆。 -->
+  <path fill="#ffffff" d="M1 1h14v1h-14zM1 2h13v5h-13zM1 7h3v2h-3zM12 7h2v2h-2zM1 9h13v5h-13z"/>
+  <path fill="#c0cce0" d="M14 2h1v12h-1zM1 14h14v1h-14z"/>
+</svg>

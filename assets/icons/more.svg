@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- 三颗带底部阴影的方铆钉。 -->
+  <path fill="#ffffff" d="M1 6h3v3h-3zM6 6h3v3h-3zM11 6h3v3h-3z"/>
+  <path fill="#c0cce0" d="M1 9h3v1h-3zM6 9h3v1h-3zM11 9h3v1h-3z"/>
+</svg>

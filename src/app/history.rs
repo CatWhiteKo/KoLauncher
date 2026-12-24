@@ -2,6 +2,7 @@
 use super::*;
 use crate::{
     library::history as archive,
+    library::backups::{self, Limit, Retention},
     locale::{english, tr},
 };
 
@@ -13,6 +14,10 @@ pub(super) struct Dialog {
     picking: Option<Task<Option<archive::Entry>>>,
     copy_name: Option<String>,
     restore: Option<archive::Entry>,
+    // 回收确认与恢复确认互斥，始终保存用户选中时的目录编号和清单摘要。
+    discard: Option<archive::Entry>,
+    changing: Option<Task<(PathBuf, Option<bool>)>>,
+    policy: Option<PolicyEditor>,
     // 崩溃入口只预选与上次正常退出记录匹配的自动快照，不默认选取最新备份。
     good_run: Option<String>,
     error: String,
@@ -24,6 +29,159 @@ pub(super) enum Operation {
     Save(Option<PathBuf>),
     Restore(archive::Entry),
     Upgrade(archive::upgrade::Plan),
+}
+
+fn local(zh: &'static str, en: &'static str) -> &'static str {
+    if english() { en } else { zh }
+}
+
+fn usage_text(bytes: Option<u64>) -> String {
+    bytes.map(progress::size).unwrap_or_else(|| local("占用未知", "Size unknown").into())
+}
+
+enum RowAction {
+    Folder,
+    Restore,
+    Pin,
+    Trash,
+}
+
+fn snapshot_row(ui: &mut Ui, row: Rect, entry: &archive::Entry, center: bool, narrow: bool) -> Option<RowAction> {
+    // 时间与版本共用第一行。第二行右侧为占用预留固定宽度，长名称不会挤走快照原因。
+    let info = rect(row.left() + 3., row.top(), row.width() - if narrow { 6. } else { 165. }, 52.);
+    let date = format!("{:.0}", entry.created);
+    let title = if center {
+        format!("{}  ·  {date}  ·  {}", entry.id, entry.version)
+    } else {
+        format!("{date}  ·  {}", entry.version)
+    };
+    let size = usage_text(entry.usage.bytes);
+    line(ui, rect(info.left(), info.top(), info.width(), 26.), &title, 14., true, TEXT, Align::Min);
+    line(ui, rect(info.left(), info.top()+26., info.width()-99., 24.), &entry.reason, 13., false, MUTED, Align::Min);
+    line(ui, rect(info.right()-96., info.top()+26., 96., 24.), &size, 13., false, MINT, Align::Max);
+    ui.interact(info, ui.id().with((&entry.path, "details")), Sense::hover())
+        .on_hover_text(format!("{title}\n{}  ·  {size}", entry.reason));
+
+    // 路径决定交互身份，避免滚动、重名或移除行后沿用上一条快照的点击状态。
+    let controls = ui.new_child(UiBuilder::new().id_salt(&entry.path).max_rect(row));
+    let y = if narrow { row.bottom()-18. } else { row.center().y };
+    let x = if narrow { row.center().x } else { row.right()-78. };
+    let slot = |i: f32| centered(pos2(x + (i-1.5)*38., y), 34.);
+    let status = &entry.usage;
+    if status.manageable {
+        let (tip, tone) = if status.pinned {
+            (local("取消固定", "Unpin snapshot"), Tone::Active)
+        } else {
+            (local("固定快照，防止回收", "Pin to protect this snapshot"), Tone::Tab)
+        };
+        if btn(&controls, slot(0.), "pushpin", "", tip, tone).clicked() {
+            return Some(RowAction::Pin);
+        }
+    }
+    if btn(&controls, slot(1.), "folder", "", tr("打开目录"), Tone::Tab).clicked() {
+        return Some(RowAction::Folder);
+    }
+    if btn(&controls, slot(2.), "reset", "", tr("恢复"), Tone::Tab).clicked() {
+        return Some(RowAction::Restore);
+    }
+    // 受保护时直接将回收图标替换为盾牌，悬浮查看不可回收的原因。
+    if status.protected() {
+        let tip = if status.restoring {
+            local("正在恢复，禁止回收", "Restore in progress")
+        } else if !status.manageable {
+            local("无法确认快照状态，仅供读取", "Unverified snapshot · read only")
+        } else if status.latest {
+            local("保留最新快照", "Latest snapshot protected")
+        } else {
+            local("已固定，禁止回收", "Pinned snapshot protected")
+        };
+        glyph(ui, "shield", centered(slot(3.).center(), 17.), MINT);
+        controls.interact(slot(3.), controls.id().with("protected"), Sense::hover()).on_hover_text(tip);
+    } else if btn(&controls, slot(3.), "trash", "", local("移到回收站…", "Move to trash…"), Tone::Tab).clicked() {
+        return Some(RowAction::Trash);
+    }
+    None
+}
+
+struct PolicyEditor {
+    open: bool,
+    saved: Option<Retention>,
+    capacity: bool,
+    value: String,
+}
+
+impl PolicyEditor {
+    fn new(saved: Option<Retention>) -> Self {
+        // 未配置时只展示空输入框，不预填份数，也不替用户启用策略。
+        let (capacity, value) = match saved.map(|p| p.limit) {
+            Some(Limit::Count(n)) => (false, n.to_string()),
+            Some(Limit::MiB(n)) => (true, n.to_string()),
+            None => (false, String::new()),
+        };
+        Self { open: false, saved, capacity, value }
+    }
+
+    fn header(&mut self, ui: &mut Ui, count: usize, bytes: Option<u64>) {
+        // 汇总行直接展示当前上限；仅当已开启且确实超限时才用警示色。
+        if icon(ui, "gear", local("此实例的快照保留策略", "Snapshot retention for this instance")).clicked() {
+            self.open = !self.open;
+        }
+        if !self.open && let Some(policy) = self.saved.filter(|p| p.enabled) {
+            let label = match policy.limit {
+                Limit::Count(n) => format!("{} {n} {}", local("上限", "Limit"), local("份", "snapshots")),
+                Limit::MiB(n) => format!("{} {n} MiB", local("上限", "Limit")),
+            };
+            let over = bytes.is_some_and(|size| policy.exceeded(count, size));
+            ui.colored_label(if over { AMBER } else { MUTED }, label);
+        }
+    }
+
+    fn show(&mut self, ui: &mut Ui, root: &Path, item: &Instance) -> Result<()> {
+        let mut enabled = self.saved.is_some_and(|p| p.enabled);
+        // 计算单位变化时清空旧数值，避免误将几份快照变成几 MiB。
+        // 开启期间锁定数值，防止把正在输入的 100 的第一个数字当作回收上限。
+        let old_unit = self.capacity;
+        ui.add_enabled_ui(!enabled, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut self.capacity, false, local("按数量", "Count"));
+                ui.selectable_value(&mut self.capacity, true, local("按容量", "Size"));
+                if old_unit != self.capacity {
+                    self.value.clear();
+                }
+                ui.add(TextEdit::singleline(&mut self.value).desired_width(96.).char_limit(20)
+                    .hint_text(local("正整数", "Integer")));
+                ui.label(if self.capacity { "MiB" } else { local("份", "snapshots") });
+            });
+        }).response.on_disabled_hover_text(local("先关闭自动回收再更改上限", "Turn off automatic recycling to edit the limit"));
+        // 只有明确勾选才允许自动回收，输入中间态或溢出均不能将上限意外改为零。
+        let number = self.value.trim().parse::<u64>().ok()
+            .filter(|n| *n > 0 && (!self.capacity || *n <= u64::MAX >> 20));
+        let allowed = enabled || number.is_some();
+        ui.add_enabled(allowed, crate::design::pixel_check(&mut enabled, local("自动移到回收站", "Automatically move to trash")));
+        ui.colored_label(MUTED, local(
+            "下次创建快照后从最早的开始回收。固定、恢复中和最新有效快照始终保留，可能超出上限。",
+            "After the next snapshot, recycle oldest first. Pinned, restoring and newest valid copies may exceed the limit.",
+        ));
+        let limit = if let Some(n) = number {
+            if self.capacity { Limit::MiB(n) } else { Limit::Count(n) }
+        } else {
+            if !self.value.is_empty() || enabled {
+                ui.colored_label(AMBER, local("请输入有效正整数，原策略未变。", "Enter a positive integer. Previous limit still applies."));
+            }
+            return Ok(());
+        };
+        let next = Retention { enabled, limit };
+        if self.saved != Some(next) {
+            // 配置原子落盘成功才更新开关。失败后还原原值，避免每帧重复写入。
+            if let Err(error) = archive::space::set_policy(root, item, next) {
+                *self = Self::new(self.saved);
+                self.open = true;
+                return Err(error);
+            }
+            self.saved = Some(next);
+        }
+        Ok(())
+    }
 }
 
 impl Launcher {
@@ -45,7 +203,19 @@ impl Launcher {
     fn open_archive(&mut self, item: Option<Instance>) {
         let root = self.lib.root.clone();
         let id = item.as_ref().map(|instance| instance.id.clone());
+        // 备份中心跨多个实例，只有进入具体实例历史时才能更改该实例的策略。
+        let mut error = String::new();
+        let policy = item.as_ref().and_then(|target| match backups::retention(&root, &target.uuid) {
+            Ok(saved) => Some(PolicyEditor::new(saved)),
+            Err(e) => {
+                error = format!("{e:#}");
+                None
+            }
+        });
         self.history = Some(Dialog {
+            policy,
+            discard: None,
+            changing: None,
             item,
             new_name: String::new(),
             entries: vec![],
@@ -61,7 +231,7 @@ impl Launcher {
             copy_name: None,
             restore: None,
             good_run: None,
-            error: String::new(),
+            error,
         });
     }
 
@@ -70,6 +240,19 @@ impl Launcher {
         let Some(mut d) = self.history.take() else {
             return;
         };
+        // 等后台提交成功后才移除本行或点亮图钉，失败时保留原状态和可见错误。
+        if let Some(result) = Task::take(&mut d.changing) {
+            match result {
+                Ok((path, Some(pin))) => {
+                    if let Some(entry) = d.entries.iter_mut().find(|e| e.path == path) {
+                        // 标记自身属于管理数据，不影响实例及清单的逻辑占用。
+                        entry.usage.pinned = pin;
+                    }
+                }
+                Ok((path, None)) => d.entries.retain(|e| e.path != path),
+                Err(e) => d.error = format!("{e:#}"),
+            }
+        }
         if let Some(result) = Task::take(&mut d.loading) {
             match result {
                 Ok(entries) => {
@@ -96,6 +279,7 @@ impl Launcher {
         }
         let mut action = None;
         let mut create = None;
+        let mut change = None;
         let title = match &d.item {
             Some(item) => format!("{}   ·   {}", tr("实例历史"), item.label()),
             None if english() => "Backup center".to_owned(),
@@ -103,9 +287,25 @@ impl Launcher {
         };
         let mut close = false;
         let result = dialogs::modal("instance-history").show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width()-80.).clamp(280.,590.));
+            ui.set_width((ctx.content_rect().width()-60.).clamp(186.,650.));
             dialogs::heading(ui,"history",&title,MINT);
-            if let Some(entry)=&d.restore {
+            // 低矮窗口中连同确认提示和操作区一起滚动，确保按钮始终可以到达。
+            // 各层独立记住滚动位置，从列表底部进入确认页时从标题开始阅读。
+            let confirming = d.discard.is_some() || d.restore.is_some() || d.copy_name.is_some();
+            ScrollArea::vertical().id_salt(("history-body", confirming))
+                .max_height((ctx.content_rect().height()-112.).max(68.)).show(ui, |ui| {
+            if let Some(entry) = &d.discard {
+                // 二次确认展示明确的实例、时间、快照原因和占用，取消不触发任何文件操作。
+                ui.add(Label::new(format!("{}  ·  {}", entry.id, entry.label)).wrap());
+                ui.colored_label(AMBER, format!("{}  ·  {}", usage_text(entry.usage.bytes),
+                    local("将这份完整快照移到系统回收站？", "Move this full snapshot to the system trash?")));
+                ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
+                    if button(ui, "trash", local("移到回收站", "Move to trash"), false).clicked() {
+                        change = Some((entry.clone(), true));
+                    }
+                    close = button(ui, "", tr("取消"), false).clicked();
+                });
+            } else if let Some(entry)=&d.restore {
                 if d.good_run.is_some() && entry.good_run == d.good_run {
                     ui.colored_label(MINT, if english(){"Matches the last successful exit"}else{"与上次正常退出记录匹配"});
                 }
@@ -114,7 +314,7 @@ impl Launcher {
                     // 全局入口只可新建，绝不根据旧目录名覆盖碰巧同名的实例。
                     ui.colored_label(AMBER, if english(){"Only restore trusted backups. Existing instances will be kept."}else{"请仅恢复可信备份。现有实例将保留。"});
                     let valid = dialogs::instance_name_field(ui, &mut d.new_name, &entry.id);
-                    ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
+                    ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true),|ui|{
                         if ui.add_enabled_ui(valid && self.transfer.is_none(),|ui| button(ui,"copy",if english(){"Restore as new"}else{"恢复为新实例"},true)).inner.clicked(){
                             let name = if d.new_name.trim().is_empty() {entry.id.clone()} else {d.new_name.trim().to_owned()};
                             create = Some((entry.clone(), name));
@@ -139,13 +339,22 @@ impl Launcher {
                 });
             }else if let (Some(name),Some(item))=(&mut d.copy_name,&d.item) {
                 let valid=dialogs::instance_name_field(ui,name,&item.name);
-                ui.with_layout(Layout::right_to_left(Align::Center),|ui|{
+                ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true),|ui|{
                     if ui.add_enabled_ui(valid,|ui| button(ui,"copy",tr("复制实例"),true)).inner.clicked(){
                         action=Some(Operation::Duplicate(if name.trim().is_empty(){item.name.clone()}else{name.trim().to_owned()}));
                     }
                     if button(ui,"",tr("取消"),false).clicked(){close=true;}
                 });
             }else{
+                if let Some(task) = &d.changing {
+                    // 禁止同一确认重复提交，校验期间可由关闭弹窗取消尚未提交的任务。
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spinner();
+                        ui.label(task.job.snapshot().phase);
+                    });
+                    close = button(ui, "", tr("关闭"), false).clicked();
+                    return;
+                }
                 ui.horizontal_wrapped(|ui|{
                     if d.item.is_some() {
                     if button(ui,"add",tr("创建快照"),true).clicked(){action=Some(Operation::Save(None));}
@@ -160,36 +369,73 @@ impl Launcher {
                     }
                 });
                 ui.separator();
+                // 汇总值只包含当前入口的记录。未知容量明确标注，避免把漏算结果当成精确总数。
+                let total = d.entries.iter().try_fold(0u64, |sum, e| sum.checked_add(e.usage.bytes?));
+                if d.loading.is_none() {
+                    ui.horizontal_wrapped(|ui| {
+                        if !d.entries.is_empty() {
+                            let count = d.entries.len();
+                            let caption = if english() { format!("{count} snapshots") } else { format!("{count} 份快照") };
+                            ui.colored_label(MINT, format!("{caption}  ·  {}", usage_text(total)))
+                                .on_hover_text(local("文件逻辑大小，移入回收站后仍可能占用磁盘", "Logical size. Trash may still use disk space."));
+                        }
+                        if let Some(editor) = &mut d.policy {
+                            editor.header(ui, d.entries.len(), total);
+                        }
+                    });
+                }
+                if let (Some(editor), Some(item)) = (&mut d.policy, &d.item)
+                    && editor.open
+                    && let Err(error) = editor.show(ui, &self.lib.root, item)
+                {
+                    d.error = format!("{error:#}");
+                }
                 if d.loading.is_some()||d.picking.is_some(){ui.spinner();}
                 else if d.good_run.is_some() && !d.entries.iter().any(|e|e.good_run == d.good_run) {
                     ui.colored_label(MUTED,if english(){"No matching exit snapshot. Choose a trusted backup."}else{"没有与上次正常退出匹配的快照，可手动选择可信备份。"});
                 }
                 else if d.entries.is_empty(){ui.colored_label(MUTED,if english(){"No snapshots yet"}else{"暂无快照"});}
-                // 按可见行绘制，历史数量不影响窗口高度。
-                ScrollArea::vertical().max_height((ctx.content_rect().height()-290.).clamp(92.,320.)).show_rows(ui,40.,d.entries.len(),|ui,range|{
+                // 窄窗口将整组操作移到下一行，保留完整的占用与原因区域。
+                let narrow = ui.available_width() < 455.;
+                let height = if narrow { 90. } else { 54. };
+                ScrollArea::vertical().id_salt("snapshot-rows").max_height((ctx.content_rect().height()-304.).clamp(height,340.)).show_rows(ui,height,d.entries.len(),|ui,range|{
                     for i in range{
                         let entry=&d.entries[i];
-                        let (_,row)=ui.allocate_space(vec2(ui.available_width(),40.));
-                        let title=rect(row.left()+4.,row.top(),(row.width()-90.).max(1.),40.);
-                        let label=if d.item.is_none(){format!("{}  ·  {}",entry.id,entry.label)}else{entry.label.clone()};
-                        line(ui,title,&label,14.,false,TEXT,Align::Min);
-                        ui.interact(title,ui.id().with(i),Sense::hover()).on_hover_text(label);
-                        let restore=centered(row.right_center()-vec2(18.,0.),34.);
-                        // 操作键按快照路径区分，滚动和多条同名快照不会共用点击状态。
-                        let controls=ui.new_child(UiBuilder::new().id_salt(&entry.path).max_rect(row));
-                        if btn(&controls,restore.translate(vec2(-40.,0.)),"folder","",tr("打开目录"),Tone::Tab).clicked(){self.folder(&entry.path);}
-                        if btn(&controls,restore,"reset","",tr("恢复"),Tone::Tab).clicked(){d.restore=Some(entry.clone());}
+                        let (_, row) = ui.allocate_space(vec2(ui.available_width(), height));
+                        match snapshot_row(ui, row, entry, d.item.is_none(), narrow) {
+                            Some(RowAction::Folder) => self.folder(&entry.path),
+                            Some(RowAction::Restore) => d.restore = Some(entry.clone()),
+                            Some(RowAction::Pin) => change = Some((entry.clone(), false)),
+                            Some(RowAction::Trash) => d.discard = Some(entry.clone()),
+                            None => (),
+                        }
                     }
                 });
                 if !d.error.is_empty(){ui.colored_label(ERROR,&d.error);}
                 ui.with_layout(Layout::right_to_left(Align::Center),|ui|{close=button(ui,"",tr("关闭"),false).clicked();});
             }
+            });
         });
         if close || result.should_close() {
-            if d.restore.take().is_some() || d.copy_name.take().is_some() {
+            if d.discard.take().is_some() || d.restore.take().is_some() || d.copy_name.take().is_some() {
                 d.new_name.clear();
                 self.history = Some(d);
             }
+        } else if let Some((entry, recycle)) = change {
+            // 文件校验和系统回收均放在后台，不阻塞界面，也不占用实例下载任务的进度槽。
+            let root = self.lib.root.clone();
+            d.discard = None;
+            d.error.clear();
+            d.changing = Some(Task::start(ctx, local("核对快照", "Checking snapshot"), move |job| {
+                if recycle {
+                    archive::space::recycle(&root, &entry, job)?;
+                    Ok((entry.path, None))
+                } else {
+                    archive::space::toggle_pin(&root, &entry, job)?;
+                    Ok((entry.path, Some(!entry.usage.pinned)))
+                }
+            }));
+            self.history = Some(d);
         } else if let Some((entry, name)) = create {
             let result = self.restore_new(entry, name);
             self.report(result);

@@ -5,6 +5,7 @@ pkgrel=@PKGREL@
 pkgdesc='Minecraft Java Edition launcher and instance manager'
 arch=('x86_64')
 url='https://github.com/CatWhiteKo/KoLauncher'
+license=('AGPL-3.0-only')
 # Vulkan 加载器本身不提供渲染设备。即使已安装硬件驱动，WSLg 也可能找不到可用适配器。
 # 由 pacman 安装 Mesa 软件驱动作为后备，不修改用户的 Vulkan 配置或强制选择软件渲染。
 # 中文首页需要 Noto CJK 字形，精简安装的 Arch 通常没有预装字体。
@@ -30,5 +31,7 @@ package() {
     install -Dm755 usr/bin/kolauncher "$pkgdir/usr/bin/kolauncher"
     install -Dm644 usr/share/applications/kolauncher.desktop "$pkgdir/usr/share/applications/kolauncher.desktop"
     install -Dm644 usr/share/icons/hicolor/scalable/apps/kolauncher.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/kolauncher.svg"
+    # 两份项目许可由 CMake 安装到暂存树，第三方清单由本平台构建任务另行生成。
+    install -Dm644 -t "$pkgdir/usr/share/doc/kolauncher" usr/share/doc/kolauncher/{LICENSE,LICENSING.md}
     install -Dm644 -t "$pkgdir/usr/share/doc/kolauncher" PRIVACY.md THIRD_PARTY.md THIRD_PARTY_NOTICES.txt
 }

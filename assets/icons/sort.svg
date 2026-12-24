@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- 三行不同宽度的列表与指示方向的金色短箭。 -->
+  <path fill="#d8e8ff" d="M0 2h8v1h-8zM0 3h1v1h-1zM0 6h6v1h-6zM0 7h1v1h-1zM0 10h4v1h-4zM0 11h1v1h-1z"/>
+  <path fill="#556d98" d="M8 2h1v2h-1zM0 4h9v1h-9zM6 6h1v2h-1zM0 8h7v1h-7zM4 10h1v2h-1zM0 12h5v1h-5z"/>
+  <path fill="#ffe4b0" d="M11 2h1v8h-1z"/>
+  <path fill="#ee994d" d="M12 2h1v8h-1z"/>
+  <path fill="#92add3" d="M1 3h7v1h-7zM1 7h5v1h-5zM1 11h3v1h-3z"/>
+  <path fill="#ffca77" d="M8 10h8v1h-8zM9 11h6v1h-6zM10 12h4v1h-4z"/>
+  <path fill="#a15a38" d="M11 13h2v1h-2z"/>
+</svg>

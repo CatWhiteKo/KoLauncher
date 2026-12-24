@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- 翠绿色向下箭头落入金属托盘。 -->
+  <path fill="#9aefbc" d="M6 1h4v1h-4zM4 6h2v1h-2zM10 6h2v1h-2zM11 13h2v1h-2z"/>
+  <path fill="#54c5a2" d="M6 2h4v5h-4zM5 7h6v1h-6zM6 8h4v1h-4zM7 9h2v1h-2z"/>
+  <path fill="#28776b" d="M3 6h1v1h-1zM12 6h1v1h-1zM4 7h1v1h-1zM11 7h1v1h-1zM5 8h1v1h-1zM10 8h1v1h-1zM6 9h1v1h-1zM9 9h1v1h-1zM7 10h2v1h-2z"/>
+  <path fill="#d8e8ff" d="M1 10h2v1h-2zM13 10h2v1h-2zM2 12h12v1h-12zM2 13h9v1h-9zM13 13h1v1h-1z"/>
+  <path fill="#92add3" d="M1 11h2v1h-2zM13 11h2v1h-2zM1 12h1v2h-1zM14 12h1v2h-1z"/>
+  <path fill="#556d98" d="M3 11h10v1h-10zM1 14h14v1h-14z"/>
+</svg>

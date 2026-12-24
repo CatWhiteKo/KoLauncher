@@ -500,14 +500,13 @@ fn paint_row(
     );
 }
 
-// 静态单选圈，点击整行与点击末端标记行为一致。
+// 单选的空槽与选中勾号使用同一套像素图，整行保持原有点击范围。
 fn select_icon(ui: &Ui, row: Rect, selected: bool) {
     let center = row.right_center() - vec2(22., 0.);
     if selected {
         glyph(ui, "check", centered(center, 17.), MINT);
     } else {
-        ui.painter()
-            .circle_stroke(center, 7., Stroke::new(1.3_f32, MUTED));
+        glyph(ui, "choice", centered(center, 15.), MUTED);
     }
 }
 

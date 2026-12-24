@@ -816,6 +816,11 @@ impl Manifest {
     }
 }
 
+/// 展开时只核对文件元数据。允许缺项或单条下架，提交时再按选中的项目核对分发许可。
+pub(super) fn optional_files(ids: &[u64], job: &Job) -> Result<HashMap<u64, File>> {
+    Ok(batches(ids, &[], true, job)?.files)
+}
+
 pub(super) fn choices(manifest: &Manifest, job: &Job) -> Result<Vec<Choice>> {
     let selected: Vec<_> = manifest
         .references
@@ -824,7 +829,7 @@ pub(super) fn choices(manifest: &Manifest, job: &Job) -> Result<Vec<Choice>> {
         .collect();
     // 下架或缺少有效摘要的选装文件保持禁用，不阻止必需文件安装。
     let ids: Vec<_> = selected.iter().map(|item| item.id).collect();
-    let mut available = batches(&ids, &[], true, job)?.files;
+    let mut available = optional_files(&ids, job)?;
     let mut choices = Vec::with_capacity(selected.len());
     for item in selected {
         job.check()?;
@@ -842,6 +847,11 @@ pub(super) fn choices(manifest: &Manifest, job: &Job) -> Result<Vec<Choice>> {
             id: item.id,
             name,
             available: file.is_some(),
+            reason: if file.is_some() {
+                String::new()
+            } else {
+                "文件已下架或无法核验其来源和摘要。".to_owned()
+            },
         });
     }
     job.check()?;

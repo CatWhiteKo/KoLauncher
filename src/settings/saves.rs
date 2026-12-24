@@ -1,12 +1,19 @@
 //! 世界和服务器使用游戏原本的数据文件，不在启动器配置中维护第二份列表。
 pub(super) mod archive;
+mod datapacks;
 mod nbt;
 mod servers;
 mod quick;
 pub(crate) use quick::Quick;
 use crate::locale::tr;
 mod worlds;
+pub(super) use worlds::{Catalog, Edits};
 pub(crate) use worlds::downgrade_risks;
+
+/// 由退出任务在游戏进程释放存档后调用，独立于整实例快照开关。
+pub(crate) fn auto_backup(game: &Path, job: &Job) -> Result<()> {
+    worlds::timeline::auto_backup(game, job)
+}
 
 use super::widgets;
 use crate::{
@@ -30,6 +37,58 @@ pub(super) fn validate_world(path: &Path) -> Result<()> {
     worlds::metadata(path).map(|_| ())
 }
 
+/// 与世界元数据读取保持相同的 32 MiB 上限，磁盘文件和解压结果分别限长。
+fn read_world_dat(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+
+    // 先校验普通文件和实际读取长度。未压缩的 NBT 可以直接交给根标签解析器。
+    const LIMIT: u64 = 32 * 1024 * 1024;
+    let raw = io::read_limited(path, LIMIT)
+        .with_context(|| format!("无法读取 {}。", path.display()))?;
+    if !raw.starts_with(&[0x1f, 0x8b]) {
+        return Ok(raw);
+    }
+
+    // 多读取一个字节区分刚好达到上限与超限，避免把截断的载荷当作完整存档。
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(raw.as_slice())
+        .take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("无法解压 {}。", path.display()))?;
+    ensure!(bytes.len() as u64 <= LIMIT, "解压后的存档数据过大。");
+    Ok(bytes)
+}
+
+/// 从实际存档结构选择规则来源，不根据启动入口的版本推测世界是否已升级。
+pub(super) fn world_game_rules(world: &Path) -> Result<std::collections::HashMap<String, String>> {
+    // 在整个读取期间持有世界目录句柄，拒绝目录联接和符号链接。
+    let _world = identify_directory(world).context("无法打开服务端世界目录。")?;
+    {
+        // 一次遍历定位两种内嵌规则表。若两者并存，拒绝自行选择或混合不同来源。
+        let bytes = read_world_dat(&world.join("level.dat"))?;
+        let data = nbt::Tag::root(&bytes)?
+            .get("Data")?
+            .context("存档缺少 Data 标签。")?;
+        match data.map_fields(["GameRules", "game_rules"])? {
+            [Some(rules), None] => return rules.game_rules(false),
+            [None, Some(rules)] => return rules.game_rules(true),
+            [Some(_), Some(_)] => anyhow::bail!("存档同时包含两种游戏规则表。"),
+            [None, None] => {}
+        }
+    }
+
+    // 26.1 将规则拆到独立文件。只有内嵌表缺失时才逐级打开子目录，损坏的表直接报错。
+    let data = world.join("data");
+    let _data = identify_directory(&data).context("存档缺少可读取的规则数据目录。")?;
+    let namespace = data.join("minecraft");
+    let _namespace = identify_directory(&namespace).context("无法打开存档的 data/minecraft 目录。")?;
+    let bytes = read_world_dat(&namespace.join("game_rules.dat"))?;
+    nbt::Tag::root(&bytes)?
+        .get("data")?
+        .context("game_rules.dat 缺少 data 标签。")?
+        .game_rules(true)
+}
+
 /// 两页各自持有查询、滚动位置和后台任务，不跨实例复用选择或图标。
 #[derive(Default)]
 pub(super) struct Saves {
@@ -46,8 +105,9 @@ impl Saves {
         area: Rect,
         item: &Instance,
         busy: bool,
+        edits: &mut Edits,
     ) -> Result<()> {
-        self.worlds.show(ui, area, item, busy)
+        self.worlds.show(ui, area, item, busy, edits)
     }
     pub(super) fn servers(
         &mut self,
@@ -162,52 +222,4 @@ impl Picture {
             glyph(ui, fallback, area, MINT);
         }
     }
-}
-
-/// 首页与设置页共用真实客户端清单。分别识别单人和多人参数，支持只有其中一项的模板。
-pub(crate) fn supported(item: &Instance) -> Result<(bool, bool)> {
-    if item.needs_preparation()? {
-        return Ok((false, false));
-    }
-    let metadata = item.metadata()?;
-    Ok((
-        quick::supports(&metadata, "--quickPlaySingleplayer"),
-        quick::supports(&metadata, "--quickPlayMultiplayer"),
-    ))
-}
-
-/// 展开菜单时才读取世界与已保存服务器；一侧文件损坏时另一侧仍可用。这里不连接任何服务器。
-pub(crate) fn destinations(item: &Instance, job: &Job) -> Result<Vec<(String, Quick, bool)>> {
-    let _guard = guard(item)?;
-    let (single, multi) = supported(item)?;
-    let mut rows = Vec::new();
-    let mut error = None;
-    if single {
-        match worlds::recent(item, job) {
-            Ok(worlds) => rows = worlds,
-            Err(e) => error = Some(e),
-        }
-    }
-    job.check()?;
-    if multi {
-        match servers::read(item).and_then(|data| nbt::List::parse(data.as_deref())) {
-            Ok(list) => {
-                for (index, server) in list.entries.into_iter().enumerate() {
-                    if quick::endpoint(&server.address).is_err() {
-                        continue;
-                    }
-                    // 与游戏一致，隐藏地址的服务器只展示名称。
-                    let title = if server.hidden { server.name }
-                        else { format!("{} · {}", server.name, server.address) };
-                    rows.push((title, Quick::Server(index, server.address), false));
-                }
-            }
-            Err(e) => error = Some(e),
-        }
-    }
-    if let Some(e) = error {
-        if rows.is_empty() { return Err(e); }
-        eprintln!("部分快速进入目标不可用，{e:#}");
-    }
-    Ok(rows)
 }

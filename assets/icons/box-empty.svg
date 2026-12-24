@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- 未选中方框保留方角与下缘阴影。 -->
+  <path fill="#ffffff" d="M1 1h14v1h-14zM1 2h13v1h-13zM1 3h2v10h-2zM13 3h1v10h-1zM1 13h13v1h-13z"/>
+  <path fill="#c0cce0" d="M14 2h1v12h-1zM1 14h14v1h-14z"/>
+</svg>

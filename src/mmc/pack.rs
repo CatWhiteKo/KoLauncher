@@ -252,6 +252,11 @@ pub(crate) fn update(mut doc: Value, generated: &Value) -> Result<Value> {
 
 /// MultiMC 与 Prism 新建游戏目录使用不同拼写。仅允许普通目录，两个同时存在时不能猜测哪份存档有效。
 pub(crate) fn game_folder(instance: &Path) -> Result<&'static str> {
+    // 缺失的游戏目录也可能已被休眠。拦住安装器、存档复制等操作，避免创建第二套游戏目录。
+    ensure!(
+        !crate::library::hibernate::present(instance),
+        "实例已休眠，请先唤醒再操作。"
+    );
     let mut selected = None;
     for name in [".minecraft", "minecraft"] {
         match fs::symlink_metadata(instance.join(name)) {

@@ -21,6 +21,41 @@ const FOLDERS: [&str; 8] = [
 ];
 const OTHER: usize = FOLDERS.len();
 
+/// 仅在确认去重后请求目标的写权限。Windows 块克隆本身不会比对内容，
+/// 因此必须从复核到提交一直禁止其他写入与改名，不能复用允许共享写入的续传句柄。
+pub(crate) fn open_share_target(path: &Path) -> Result<fs::File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        ensure!(
+            files::ordinary(&fs::symlink_metadata(path)?, false),
+            "去重目标不是本机普通文件。"
+        );
+        // 只打开既有文件，不创建、不截断。再用实际句柄核实路径和硬链接数。
+        let file = fs::File::options()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        verify_archive(&file, path)?;
+        Ok(file)
+    }
+    // Linux 由内核在同一次调用中完成比较和去重，其余系统不授予写权限。
+    #[cfg(target_os = "linux")]
+    {
+        files::open_checked(path, true)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    anyhow::bail!("此平台仅支持分析，无法共享 {}。", path.display())
+}
+
+/// 这里仅复用断点校验的元数据检查，不打开新写句柄，也不对文件执行续传。
+pub(crate) fn verify_archive(file: &fs::File, path: &Path) -> Result<()> {
+    files::verify_partial(file, path)
+}
+
 pub(crate) struct Usage {
     pub item: Instance,
     pub total: u64,

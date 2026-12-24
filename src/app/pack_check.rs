@@ -4,7 +4,8 @@ use crate::locale::tr;
 
 type Releases = (Value, packs::Project, Vec<packs::Release>);
 pub(super) struct Check {
-    item: Instance,
+    // 实例库重新扫描时需要核对任务打开时的目录身份。
+    pub(super) item: Instance,
     task: Option<Task<Releases>>,
     ready: Option<Releases>,
     selected: usize,

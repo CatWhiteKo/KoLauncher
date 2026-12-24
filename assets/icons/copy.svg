@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- 靛蓝后页与浅蓝前页错位叠放，露出的两条宽边强调副本。 -->
+  <path fill="#c6dbff" d="M1 0H11V1H1zM0 1H1V11H0zM5 5H14V14H5zM4 14H5V15H4z"/>
+  <path fill="#93a8fa" d="M1 1H11V3H4V4H3V10H1z"/>
+  <path fill="#50649e" d="M11 1H12V4H4V3H11zM3 4H4V12H1V11H3zM15 5H16V15H15zM5 15H15V16H5z"/>
+  <path fill="#92add3" d="M14 5H15V15H5V14H14zM1 10H3V11H1z"/>
+  <path fill="#e9f4ff" d="M5 4H15V5H5zM4 5H5V14H4z"/>
+</svg>

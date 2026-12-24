@@ -6,6 +6,7 @@ use uuid::Uuid;
 use walkdir::WalkDir;
 mod doctor;
 mod recovery;
+pub(crate) mod space;
 pub(crate) mod upgrade;
 pub(crate) use doctor::{StableTest, duplicate_stable, duplicate_test};
 pub(super) use recovery::recover;
@@ -33,6 +34,14 @@ pub(crate) struct Entry {
     pub id: String,
     pub uuid: Option<String>,
     pub good_run: Option<String>,
+    // 操作只认清单身份与本机目录编号，展示用的译文、版本和目录名均不参与排序。
+    pub reason: String,
+    pub version: String,
+    pub created: jiff::Timestamp,
+    pub usage: space::Usage,
+    // 即便用户把外部备份放进快照根目录，也不让它占用自动保留名额。
+    external: bool,
+    directory_id: Option<DirectoryId>,
     fingerprint: Vec<u8>,
 }
 
@@ -63,14 +72,18 @@ fn read_entry(path: &Path) -> Result<(Entry, Manifest)> {
         "降级保护" => crate::locale::tr("降级保护"),
         _ => anyhow::bail!("快照类型无效。"),
     };
-    let label = format!(
-        "{}   ·   {}   ·   {}",
-        manifest.created, manifest.version, reason
-    );
+    let created = manifest.created.parse::<jiff::Timestamp>()?;
+    let label = format!("{created:.0}   ·   {}   ·   {}", manifest.version, reason);
     Ok((
         Entry {
             path: path.to_owned(),
             label,
+            reason: reason.to_owned(),
+            version: manifest.version.clone(),
+            created,
+            usage: space::Usage::default(),
+            external: manifest.reason == "备份",
+            directory_id: identify_directory(path).ok().map(|(_, id)| id),
             // 恢复为新实例时只把原目录名作为标题建议，禁止把内部命名空间写进实例名称。
             id: manifest
                 .id
@@ -96,13 +109,16 @@ pub(crate) fn list(root: &Path, id: &str, job: &Job) -> Result<Vec<Entry>> {
     let path = folders::resolve(root, id)?;
     let _guard = identify_directory(&path)?;
     let uuid = identity::read(&path)?.context("缺少实例身份，请刷新后再试。")?;
-    let mut entries = list_all(root, job)?;
-    entries.retain(|entry| entry.uuid.as_ref() == Some(&uuid));
-    Ok(entries)
+    inventory(root, Some(&uuid), job)
 }
 
 /// 备份中心独立遍历历史目录，原实例已移走或改名时也能找到记录。
 pub(crate) fn list_all(root: &Path, job: &Job) -> Result<Vec<Entry>> {
+    inventory(root, None, job)
+}
+
+// 先按身份筛选，再统计实际文件长度，查看单实例时不遍历其他实例的存档。
+fn inventory(root: &Path, uuid: Option<&str>, job: &Job) -> Result<Vec<Entry>> {
     let mut result = Vec::new();
     let mut homes = vec![game::checked_path(root, "snapshots", true)?];
     // 异盘实例替换前的快照保留在同一卷，避免原子移动跨卷失效。
@@ -123,13 +139,15 @@ pub(crate) fn list_all(root: &Path, job: &Job) -> Result<Vec<Entry>> {
                 .is_some_and(|name| name.to_string_lossy().starts_with("ko-"))
             {
                 match entry(&path) {
-                    Ok(info) => result.push(info),
+                    Ok(info) if uuid.is_none() || info.uuid.as_deref() == uuid => result.push(info),
+                    Ok(_) => (),
                     Err(error) => eprintln!("无法读取快照 {}，{error:#}", path.display()),
                 }
             }
         }
     }
-    result.sort_by(|a, b| b.label.cmp(&a.label));
+    result.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.path.cmp(&a.path)));
+    space::measure(&mut result, job)?;
     Ok(result)
 }
 
@@ -268,7 +286,8 @@ fn describe(folder: &Path, item: &Instance, reason: &str, tree: Tree) -> Result<
         uuid: Some(item.uuid.clone()),
         version,
         reason: reason.into(),
-        created: format!("{now:.0}"),
+        // 保留亚秒精度，避免同一秒内的两次快照因随机目录名而颠倒先后。
+        created: now.to_string(),
         tree,
     };
     let bytes = serde_json::to_vec(&data)?;
@@ -368,6 +387,10 @@ fn save_to(
         job.check()?;
     }
     io::move_directory(temp.path(), &destination)?;
+    // 只在本地快照成功发布后执行保留策略，用户指定的外部备份永远不参与。
+    if external.is_none() {
+        space::after_publish(root, item, &destination, job);
+    }
     Ok(destination)
 }
 
@@ -435,10 +458,15 @@ fn replace(
         transaction.finish()?;
         return Err(error).context("发布失败，已还原原实例。");
     }
-    transaction.finish()
+    // 必须先结束中断恢复日志，随后才能让保留策略检查旧快照。
+    transaction.finish()?;
+    space::after_publish(root, item, &destination, job);
+    Ok(())
 }
 
 pub(crate) fn restore(root: &Path, item: &Instance, selected: &Entry, job: &Job) -> Result<()> {
+    // 保护源目录直到替换、回退和保留策略均结束，错误返回也自动释放。
+    let _restoring = space::restoring(selected)?;
     verify(root, item)?;
     ensure!(
         selected.uuid.as_ref() == Some(&item.uuid),
@@ -458,6 +486,8 @@ pub(crate) fn restore_as_new(
     job: &Job,
 ) -> Result<String> {
     Instance::validate_name(name)?;
+    // 从备份中心恢复为新实例同样需要保护源快照。
+    let _restoring = space::restoring(selected)?;
     let temp = restore_payload(&folders::ensure_instances(root)?, selected, job)?;
     publish_copy(root, &temp.path().join("instance"), name, job)
 }

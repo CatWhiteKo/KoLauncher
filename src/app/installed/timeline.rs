@@ -248,7 +248,8 @@ pub(super) fn graph(ui: &mut Ui, item: &Item, items: &[Item]) {
                     let end = b - vec2(9., 0.);
                     ui.painter()
                         .line_segment([a, end], Stroke::new(1_f32, MUTED));
-                    ui.painter().arrow(end, b - end, Stroke::new(1.4_f32, MINT));
+                    // 保留依赖连线的位置，箭头改用固定大小的像素三角，避免挡住节点名称。
+                    glyph(ui, "area-pointer", centered(b - vec2(5., 0.), 11.), MINT);
                     draw(child, name, false);
                 }
             }

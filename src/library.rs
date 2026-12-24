@@ -3,7 +3,9 @@ pub(crate) mod backups;
 pub(crate) mod folders;
 pub(crate) mod network;
 pub(crate) mod preferences;
+pub(crate) mod servers;
 pub(crate) mod history;
+pub(crate) mod hibernate;
 pub(crate) mod activity;
 mod identity;
 mod shelf;
@@ -46,6 +48,8 @@ pub struct Instance {
     pub path: PathBuf,
     // 与扫描快照绑定，不能在一次操作中途从原来的存档目录切换到另一套目录。
     game_folder: &'static str,
+    // 休眠只收起游戏目录，MMC 入口、封面和 UUID 始终留在原位。
+    sleep: Option<hibernate::State>,
     // 目录名和显示名都能重复使用，不能只按字符串判断确认框仍指向原来的存档。
     directory_id: Option<DirectoryId>,
     metadata_hash: [u8; 32],
@@ -141,7 +145,12 @@ impl Instance {
             loader_version,
             extra_lite,
         } = mmc::pack::parse(&pack)?;
-        let game_folder = mmc::pack::game_folder(&path)?;
+        // 休眠时目录可能已不存在。必须记住原来的拼写，不能把 minecraft 唤醒到 .minecraft。
+        let sleep = hibernate::inspect(&path);
+        let game_folder = match &sleep {
+            Some(state) => state.folder(),
+            None => mmc::pack::game_folder(&path)?,
+        };
         mmc::pack::check_patches(&path, &pack)?;
         let bytes = io::read_limited(&path.join("instance.cfg"), 256 * 1024)?;
         mmc::pack::check_type(&bytes)?;
@@ -162,6 +171,7 @@ impl Instance {
             extra_lite,
             path,
             game_folder,
+            sleep,
             directory_id,
             metadata_hash: digest.finalize().into(),
         })
@@ -223,6 +233,7 @@ impl Instance {
     /// 修复前和提交前都重新读取组件，外部改动过的实例必须刷新后再操作。
     pub fn check_repair_target(&self, root: &Path) -> Result<()> {
         let current = self.read_target(root)?;
+        ensure!(!current.sleeping(), "请先唤醒实例再修复。");
         ensure!(
             self.same_directory(&current)
                 && self.game_folder == current.game_folder
@@ -554,6 +565,12 @@ struct Config {
     // 并发数仅由启动器的全局下载设置指定，实例与导入的整合包不能影响请求数量。
     download_parallelism: usize,
     last_instance: String,
+    // 本地服务端按导入顺序保存在启动器配置中，独立于客户端实例和游戏内的联机收藏。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    local_servers: Vec<servers::Server>,
+    // 选择跟随稳定标识，改名或重新定位启动文件后仍可恢复原来的服务端。
+    #[serde(skip_serializing_if = "String::is_empty")]
+    last_local_server: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pending_instance_removal: Option<PendingInstance>,
     java: JavaConfig,
@@ -593,6 +610,8 @@ impl Default for Config {
             mirror: crate::game::DownloadSources::Uniform(true),
             download_parallelism: io::DEFAULT_DOWNLOAD_PARALLELISM,
             last_instance: String::new(),
+            local_servers: Vec::new(),
+            last_local_server: String::new(),
             pending_instance_removal: None,
             java: JavaConfig::default(),
             jvm: json!({}),

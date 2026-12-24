@@ -161,9 +161,11 @@ jobs:
         run: |
           (cd dist && sha256sum --strict --check SHA256SUMS)
           # 签名后不再运行打包脚本，上传与清单一致的文件，由维护者复核后公开。
-          notes=()
+          # 紧邻二进制下载提供同一提交的源码和构建说明，仓库默认分支后续变化不会改变链接。
+          source="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          notes="[下载 v$VERSION 对应源码]($source/archive/$GITHUB_SHA.zip) · [构建说明]($source/blob/$GITHUB_SHA/docs/build.md) · [项目许可]($source/blob/$GITHUB_SHA/LICENSING.md)"
           if [[ "$WINDOWS_SIGNED" != true ]]; then
-            notes+=(--notes 'Windows 主程序未做 Authenticode 签名。请先验证 SHA256SUMS 的 Ed25519 签名及下载包的哈希值。')
+            notes+=$'\n\nWindows 主程序未做 Authenticode 签名。请先验证 SHA256SUMS 的 Ed25519 签名及下载包的哈希值。'
           fi
           gh release create "v$VERSION" dist/KoLauncher-* dist/kolauncher-*.pkg.tar.zst dist/SHA256SUMS dist/SHA256SUMS.sig \
-            --target "$GITHUB_SHA" --title "KoLauncher $VERSION" --draft --generate-notes "${notes[@]}"
+            --target "$GITHUB_SHA" --title "KoLauncher $VERSION" --draft --generate-notes --notes "$notes"

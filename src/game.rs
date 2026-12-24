@@ -8,6 +8,9 @@ mod console;
 mod performance;
 mod download;
 mod forge;
+// 只有 Windows 启动进程时才需要临时协调同一 Java 路径的图形偏好。
+#[cfg(windows)]
+mod gpu;
 mod install;
 mod launch;
 pub(crate) mod network;
@@ -23,6 +26,7 @@ mod window;
 pub(crate) use commands::Commands;
 pub use console::{Console, GameProcess, Stop};
 pub use install::{install, local_versions, versions};
+pub(crate) use forge::install_forge_server;
 pub(crate) use benchmark::benchmark;
 pub(crate) use sources::{DownloadKind, DownloadSources, SourceRates};
 pub use launch::launch;

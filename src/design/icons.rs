@@ -1,135 +1,64 @@
-//! 项目原有的 SVG 路径。所有线条统一由 resvg 渲染，不依赖系统字体符号。
-pub(super) fn path(key: &str) -> Option<&'static str> {
-    Some(match key {
-        "bell" => "M5 10a7 7 0 0 1 14 0v3l2 4H3l2-4zM10 20a2.5 2.5 0 0 0 4 0M12 2v1",
-        "pushpin" => "M10 3h11v11l-4-2-4 4 1 5L3 10l5 1 4-4zM8.5 15.5 3 21",
-        "signal" => "M3 17v3h2v-3zM8 13v7h2v-7zM13 9v11h2V9zM18 4v16h2V4z",
-        // 版本锁与依赖关系使用不同轮廓，禁用态和高亮态不依赖文字标记。
-        "mod-lock" => "M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3",
-        "mod-unlock" => "M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0M12 14v3",
-        "relations" => "M9 3h6v5H9zM3 16h6v5H3zM15 16h6v5h-6zM12 8v4M6 16v-4h12v4",
-        // 账号资料、衣柜与相机操作均用同一组 24 像素矢量图标，不依赖字体中的符号。
-        "shirt" => "M8 3a4 4 0 0 0 8 0l6 3-2 5-3-1v11H7V10l-3 1-2-5Z",
-        "cape" => "M6 4q6-4 12 0l3 17q-5-3-9-1t-9 1ZM6 5q6 4 12 0",
-        "favorite" | "favorited" => {
-            "M12 2.8l2.9 5.9 6.6 1-4.8 4.6 1.2 6.5L12 17.7l-5.9 3.1 1.2-6.5-4.8-4.6 6.6-1Z"
+//! 公共像素图标。物件使用独立配色，文字旁的操作符号继承主题明暗和控件状态。
+
+/// 下列物件与顶栏、详情页采用同一幅画，统一到已有纹理键，避免同一张图重复解码。
+pub(super) fn canonical(key: &str) -> &str {
+    match key {
+        "gear" => "nav-settings",
+        "exit" => "nav-close",
+        "minimize" => "nav-minimize",
+        "maximize" => "nav-maximize",
+        "restore" => "nav-restore",
+        "server" => "nav-server",
+        "globe" => "nav-rooms",
+        "terminal" => "kit-terminal",
+        "mods" => "kit-mods",
+        "java" => "kit-java",
+        "memory" => "kit-memory",
+        "clock" => "kit-clock",
+        "screen" => "kit-screen",
+        _ => key,
+    }
+}
+
+/// 编译时按语义键嵌入像素图。清单同时决定是否跟随前景色，避免增加图标后遗漏着色规则。
+macro_rules! icons {
+    (color: [$($color:literal),* $(,)?], tint: [$($tint:literal),* $(,)?]) => {
+        pub(super) fn source(key: &str) -> Option<&'static str> {
+            match key {
+                $($color => Some(include_str!(concat!("../../assets/icons/", $color, ".svg"))),)*
+                $($tint => Some(include_str!(concat!("../../assets/icons/", $tint, ".svg"))),)*
+                _ => None,
+            }
         }
-        "walk" => {
-            "M14 3a1.8 1.8 0 1 1-3.6 0A1.8 1.8 0 1 1 14 3ZM5 13l1-4 5-2 4 4 4 1M11 7l-1 7 5 2 2 6M10 14l-2 5-4 2"
+
+        // 深色、浅色、选中、危险操作和主按钮的前景色不同，保留图案本身的亮暗层次。
+        pub(super) fn tinted(key: &str) -> bool {
+            matches!(key, $($tint)|*)
         }
-        // 前倾的躯干、屈肘和向后抬起的脚跟，在小尺寸下也能与行走图标区分。
-        "run" => {
-            "M18 3.5a1.8 1.8 0 1 1-3.6 0 1.8 1.8 0 1 1 3.6 0ZM5 10l3-3h5l3.5 5 4.5-2M13 7l-4 6 6 2.5 1.5 6M9 13l-3 5-4-2"
-        }
-        "turn" => "M6 8C0 10 1 16 12 16s12-6 6-8M7 13l-2-5 5-1M12 3v3m0 4v3m0 6v2",
-        "focus" => "M8 4H4v4m12-4h4v4M4 16v4h4m12-4v4h-4M16 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0Z",
-        "unwear" => "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM6 6l12 12",
-        "upload" => "M12 16V3m-5 5 5-5 5 5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4",
-        "shield" => "M12 2 3.5 5.5V11c0 5 4 9 8.5 11 4.5-2 8.5-6 8.5-11V5.5ZM8.5 11.5l2.5 2.6 5-5",
-        "signout" => "M9 4H4v16h5M9 12h12m-4-4 4 4-4 4",
-        // 更多操作与排序独立绘制为矢量图标，避免不同系统的省略号基线偏移。
-        "more" => {
-            "M4 12a1 1 0 1 0 2 0 1 1 0 1 0-2 0M11 12a1 1 0 1 0 2 0 1 1 0 1 0-2 0M18 12a1 1 0 1 0 2 0 1 1 0 1 0-2 0"
-        }
-        "sort" => "M4 6h11M4 11h8M4 16h5M18 5v14m-3-3 3 3 3-3",
-        "open" => "M6 18 18 6M7 6h11v11",
-        "minimize" => "M4.5 12h15",
-        "maximize" => "M5 5h14v14H5z",
-        "screen" => {
-            "M4 4h16a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM12 18v3m-4 0h8"
-        }
-        "clock" => "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM12 6v6l4 2",
-        "variable" => {
-            "M8 3H7a2 2 0 0 0-2 2v4a3 3 0 0 1-3 3 3 3 0 0 1 3 3v4a2 2 0 0 0 2 2h1M16 3h1a2 2 0 0 1 2 2v4a3 3 0 0 0 3 3 3 3 0 0 0-3 3v4a2 2 0 0 1-2 2h-1M9 9l6 6m0-6-6 6"
-        }
-        "restore" => "M4 8h12v12H4zM8 8V4h12v12h-4",
-        "exit" => "M5 5l14 14M19 5 5 19",
-        "grid" => "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
-        "gear" => {
-            "M10 2h4l.65 2.4 2.15.92 2.25-1.18 2.7 3.5-1.7 1.95.18 2.38 1.82 1.65-1.65 4-2.53-.08-1.94 1.45-.45 2.53H8.67l-.56-2.51-1.94-1.45-2.56.1-1.65-4.04 1.85-1.68.15-2.38-1.67-1.96 2.7-3.49L7.2 5.3l2.12-.9ZM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0Z"
-        }
-        "package" => "M3 4h18v5H3zM5 9v11h14V9M10 13h4",
-        "update" => "M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM12 17V7m-5 5 5-5 5 5",
-        "inspect" => "M17 11a7 7 0 1 1-14 0 7 7 0 0 1 14 0ZM15 16l6 6M7 11l2 2 4-4",
-        "pause" => "M8 5v14M16 5v14",
-        "mods" => "M4 4h5a3 3 0 1 1 6 0h5v5a3 3 0 1 0 0 6v5h-5a3 3 0 1 0-6 0H4v-5a3 3 0 1 1 0-6Z",
-        "trash" => "M3 6h18M9 6V3h6v3M5 6l1 14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1l1-14M10 10v7m4-7v7",
-        "flame" => {
-            "M12 2c1 5-6 6-4 12 1-2 3-3 4-5 0 4 4 4 3 8 3-2 4-5 3-8 6 8 0 13-6 13C2 22 1 11 7 7c0 1 0 2 1 3 0-3 3-5 4-8Z"
-        }
-        "globe" => {
-            "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM2 12h20M12 2C6 8 6 16 12 22M12 2c6 6 6 14 0 20"
-        }
-        "inherit" => {
-            "M9 15l6-6M10 6l2-2a5.65 5.65 0 0 1 8 8l-2 2M6 10l-2 2a5.65 5.65 0 0 0 8 8l2-2"
-        }
-        "memory" => {
-            "M2 6h20v11H2zM5 9h3v4H5zM11 9h2v4h-2zM16 9h3v4h-3zM5 17v2m3-2v2m3-2v2m5-2v2m3-2v2"
-        }
-        "terminal" => {
-            "M4 3h16a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM6 8l4 4-4 4m7 0h5"
-        }
-        "automatic" => {
-            "M10 4c0 6-2 8-8 8 6 0 8 2 8 8 0-6 2-8 8-8-6 0-8-2-8-8ZM19 2v6m-3-3h6M19 16v5m-2.5-2.5h5"
-        }
-        "java" => {
-            "M3 9h14v4a6 6 0 0 1-6 6H9a6 6 0 0 1-6-6ZM17 10h2a3 3 0 1 1 0 6h-2M6 22h9M7 2c-2.5 1.7 2.5 2.3 0 4M12 2c-2.5 1.7 2.5 2.3 0 4"
-        }
-        "folderAdd" => {
-            "M3 8V6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM12 10v7m-3.5-3.5h7"
-        }
-        "mountain" => "M2 20 9 5l5 9 3-5 5 11ZM6.3 11l3 2 2-2",
-        "photo" => "M3 4h18v16H3zM3 17l6-6 5 5 3-3 4 4M16 9a1 1 0 1 1-2 0 1 1 0 1 1 2 0Z",
-        "log" => "M5 2h10l4 4v16H5zM14 2v5h5M9 12h6M9 16h5",
-        "cube" => "M12 2 3 7v10l9 5 9-5V7L12 2ZM3 7l9 5 9-5M12 12v10M7.5 4.5l9 5",
-        "download" => "M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4",
-        "play" => "M6 4.7a1 1 0 0 1 1.6-.8l12 7.25a1 1 0 0 1 0 1.7l-12 7.25a1 1 0 0 1-1.6-.8Z",
-        // 圆角实心方块与播放三角使用同一套视框，缩小到日志栏仍可辨认。
-        "stop" => "M7 5h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2Z",
-        "settings" => {
-            "M4 7h7m4 0h5M4 17h3m4 0h9M15 7a2 2 0 1 0-4 0 2 2 0 1 0 4 0ZM11 17a2 2 0 1 0-4 0 2 2 0 1 0 4 0Z"
-        }
-        "user" => "M16 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM4 21v-1a6 6 0 0 1 6-6h4a6 6 0 0 1 6 6v1",
-        "folder" => {
-            "M3 8V6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 10h18"
-        }
-        "check" => "m5 12 4 4 10-10",
-        "reset" => "M3 4v6h6M3 10a9 9 0 1 1 2 8M12 7v5l3 2",
-        "down" => "m6 9 6 6 6-6",
-        // 目录树的折叠箭头与向下箭头使用相同的笔画宽度和留白。
-        "tree-right" => "m9 6 6 6-6 6",
-        "up" => "m6 15 6-6 6 6",
-        // 实例侧栏保持一致的笔宽，区分实时输出、历史文件与可编辑的备注。
-        "notes" => {
-            "M5 3h14a2 2 0 0 1 2 2v10l-6 6H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM15 21v-6h6M7 8h10M7 12h6"
-        }
-        "brush" => "M3 3h15v6H3zM18 6h3v6h-10v4M9 16h4v5H9z",
-        "prism" => "M12 3 2 20h20L12 3ZM12 3l2 11-12 6M14 14l8 6",
-        "seed" => {
-            "M12 21v-7M12 15C4 15 3 11 3 6c6 0 9 3 9 9ZM12 12c0-6 3-9 9-9 0 6-3 9-9 9ZM12 15l-5-5m5 2 5-5"
-        }
-        "history" => "M3 4v5h5M3.4 9A9 9 0 1 1 4 16M12 7v5l4 2",
-        "add" => "M12 4v16M4 12h16",
-        "back" => "m11 5-7 7 7 7M4 12h16",
-        "forward" => "m13 5 7 7-7 7M4 12h16",
-        // 分栏图标的竖线对应版本面板，箭头始终指向点击后面板移动的方向。
-        "fold-versions" => "M18 4v16M7 6l6 6-6 6",
-        "show-versions" => "M3 5h18v14H3zM14 5v14M10 9l-3 3 3 3",
-        "search" => "M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6",
-        "edit" => "M14 5 19 10M4 15 16 3a2 2 0 0 1 3 0l2 2a2 2 0 0 1 0 3L9 20l-6 1Z",
-        "refresh" => "M20 10a8.2 8.2 0 0 0-14-4L3 9m0-5v5h5m-4 5a8.2 8.2 0 0 0 14 4l3-3m0 5v-5h-5",
-        "close" => "M6 6l12 12M18 6 6 18",
-        "notice" => "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0ZM12 7v6m0 4v-.2",
-        "copy" => "M8 8h13v13H8zM16 5V3H3v13h2",
-        // 左上角的「文」和右下角的 A 分别用路径绘制，避免小尺寸下字体替换或缺字。
-        "translate" => {
-            "M8 2v3M2 5h12M12 5Q10.5 12 2.5 16M4.5 8Q6.5 12 11 14M12 22l5-12 5 12M14 18h6"
-        }
-        "link" => "M13 4h7v7m0-7L9 15M9 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4",
-        "server" => "M3 4h18v6H3ZM3 14h18v6H3ZM7 7h1m-1 10h1",
-        "repair" => {
-            "M21 7a6 6 0 0 1-7.9 6.7L6.4 20.4a2.7 2.7 0 0 1-3.8-3.8l6.7-6.7A6 6 0 0 1 17 2.5L13 7l4 4Z"
-        }
-        _ => return None,
-    })
+
+        // 离线校验只读当前构建实际使用的图标，避免维护第二份键名表。
+        #[cfg(test)]
+        pub(super) const ALL: &[&str] = &[$($color,)* $($tint,)*];
+    };
+}
+
+icons! {
+    color: [
+        "world-map", "world-edit", "voxel-pointer", "voxel-place", "voxel-remove", "voxel-ortho", "voxel-perspective", "voxel-shortcuts", "area-select", "area-move", "area-fill", "area-swap", "area-pick", "area-undo", "area-redo", "area-eye", "area-frame", "world-stats", "share", "nested", "both-sides", "unknown-side", "bell", "moon", "sunrise", "pushpin", "signal", "mod-lock", "mod-unlock", "lan-broadcast", "relations", "shirt", "cape", "favorite", "walk", "run", "turn", "focus", "unwear", "upload", "shield", "signout", "sort", "variable", "grid", "package", "update", "inspect", "trash", "flame", "inherit", "send", "automatic", "folderAdd", "mountain", "photo", "log", "cube", "download", "settings", "user", "folder", "reset", "notes", "brush", "prism", "seed", "history", "tag", "fold-versions", "show-versions", "search", "edit", "refresh", "notice", "copy", "translate", "link", "repair", "favorited",
+    ],
+    tint: [
+        "switch-track", "switch-thumb", "switch-check",
+        "partial", "choice", "box-empty", "box-full", "box-partial", "area-pointer", "check", "play", "pause", "stop", "add", "more", "close", "down", "up", "tree-right", "open", "back", "forward",
+    ]
+}
+
+#[cfg(test)]
+#[test]
+fn pixel_artwork() {
+    // 新增资源缺失会在编译时报错。这里还验证渲染器能解析、主体非空且留有透明背景。
+    for key in ALL {
+        let image = super::svg(key);
+        assert!(image.pixels.iter().any(|p| p.a() == 255), "{key}");
+        assert!(image.pixels.iter().any(|p| p.a() == 0), "{key}");
+    }
 }

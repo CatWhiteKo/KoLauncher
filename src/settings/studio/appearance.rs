@@ -95,21 +95,7 @@ impl Panel {
     }
     pub(super) fn look(&mut self, ui: &mut Ui, lib: &mut Library) -> Result<()> {
         let mut look = lib.activity().look.clone();
-        // 预览直接调用首页同一构图函数，标题侧和顶部的明暗与实际应用一致。
-        // 小窗口适当降低预览占比，让主题、背景和界面缩放都能尽量留在首屏。
-        let preview_height = (ui.clip_rect().height() * 0.24).clamp(86., 146.);
-        let preview = widgets::slot(ui, preview_height);
-        // 预览与添加实例共用同一张圆角横幅，图片和压暗遮罩始终沿同一边界裁切。
-        scene_banner(ui, "starlight", preview);
-        line(
-            ui,
-            preview.shrink(20.),
-            "KoLauncher",
-            28.,
-            true,
-            Color32::WHITE,
-            Align::Min,
-        );
+        // 页头负责预览当前背景；正文直接展示五种可操作的主题，避免页面重复绘制整幅风景。
         let names = [
             t("星夜", "Starlight"),
             t("冰川", "Glacier"),
@@ -117,35 +103,56 @@ impl Panel {
             t("紫罗兰", "Violet"),
             t("初雪", "Snow"),
         ];
-        // 先按本机字体计算一整行色样、间距与还原入口的宽度，避免还原按钮单独掉到下一行。
-        let spacing = 4.;
-        let options = names
-            .iter()
-            .map(|name| widgets::choice_size(ui, name, true).0)
-            .sum::<f32>();
-        let title = t("主题", "Theme");
-        let stacked = ui.available_width() < caption_width() + options + 34. + 6. * spacing + 8.;
-        if stacked {
-            ui.horizontal(|ui| caption(ui, "brush", title));
+        // 五个微缩窗口等宽排列，预留右侧还原图标。窄窗口把组名和还原移到上方，完整保留五个选项。
+        let gap = 6.;
+        let metrics = names.map(|name| widgets::choice_size(ui, name, true));
+        let needed = metrics.iter().map(|p| p.0).fold(0., f32::max) * 5. + 4. * gap;
+        let stacked = ui.available_width() - 8. < caption_width() + needed + 44.;
+        let height = metrics[0].1;
+        let area = widgets::slot(ui, if stacked { height + 38. } else { height });
+        let top = if stacked {
+            area.top()
+        } else {
+            area.center().y - 17.
+        };
+        let heading = rect(area.left(), top, caption_width(), 34.);
+        let mut label = widgets::pane(ui, heading, "appearance-title");
+        caption(&mut label, "brush", t("主题", "Theme"));
+        let reset = centered(pos2(area.right() - 17., top + 17.), 34.);
+        let choices = if stacked {
+            area.with_min_y(area.top() + 38.)
+        } else {
+            area.with_min_x(heading.right())
+                .with_max_x(reset.left() - 10.)
+        };
+        let width = ((choices.width() - 4. * gap) / 5.).min(136.);
+        for (i, name) in names.into_iter().enumerate() {
+            let cell = rect(
+                choices.left() + (width + gap) * i as f32,
+                choices.top(),
+                width,
+                height,
+            );
+            let mut choice = widgets::pane(ui, cell, ("theme-option", i));
+            widgets::choice(&mut choice, &mut look.palette, i as u8, name, Some(i as u8));
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = spacing;
-            if !stacked {
-                caption(ui, "brush", title);
-            }
-            for (i, name) in names.iter().enumerate() {
-                // 色样和实际主题从同一份色板取值，选中后立刻预览。
-                let color = crate::design::theme::swatch(i as u8);
-                widgets::choice(ui, &mut look.palette, i as u8, name, Some(color));
-            }
-            if icon(ui, "reset", t("还原默认外观", "Reset appearance")).clicked() {
-                look = Default::default();
-                self.load = None;
-                self.image = None;
-                self.dim = None;
-                self.zoom = None;
-            }
-        });
+        // 恢复时同时丢弃尚未提交的缩放或压暗草稿，避免后续控件又写回旧偏好。
+        if btn(
+            ui,
+            reset,
+            "reset",
+            "",
+            t("还原默认外观", "Reset appearance"),
+            Tone::Tab,
+        )
+        .clicked()
+        {
+            look = Default::default();
+            self.load = None;
+            self.image = None;
+            self.dim = None;
+            self.zoom = None;
+        }
         ui.horizontal_wrapped(|ui| {
             caption(ui, "mountain", t("背景", "Background"));
             for (n, label) in [
@@ -300,7 +307,7 @@ impl Panel {
             {
                 *month = month.last_of_month().tomorrow().unwrap_or(*month);
             }
-            ComboBox::from_id_salt("stats-scope")
+            crate::design::combo("stats-scope")
                 .width(210.)
                 .truncate()
                 .selected_text(selected)

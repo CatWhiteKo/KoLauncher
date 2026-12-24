@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- 浅色相框内以金色太阳、蓝天和两层绿坡表现照片。 -->
+  <path fill="#d8e8ff" d="M1 1H15V14H0V2H1zM2 3V12H14V3z"/>
+  <path fill="#556d98" d="M15 2H16V14H15zM1 14H15V15H1z"/>
+  <path fill="#79b9eb" d="M2 3H14V9H13V8H11V9H10V10H9V9H8V8H7V7H6V6H4V7H3V8H2zM10 4V7H13V4z"/>
+  <path fill="#ffca77" d="M10 4H13V7H10z"/>
+  <path fill="#54c5a2" d="M4 6H6V7H7V8H8V9H9V11H8V12H2V8H3V7H4z"/>
+  <path fill="#28776b" d="M11 8H13V9H14V12H8V11H9V10H10V9H11z"/>
+</svg>

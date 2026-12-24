@@ -23,6 +23,8 @@ impl Target {
             .iter()
             .find(|i| i.uuid == self.uuid && i.version == self.mc)
             .context("目标实例已移除或版本已变化，请重新选择。")?;
+        // 重启后恢复的下载不能直接写进已归档的实例。
+        ensure!(!item.sleeping(), "请先唤醒目标实例，再继续下载。");
         let _guard = item.cover_guard()?;
         Ok(item.clone())
     }
@@ -379,7 +381,11 @@ impl Launcher {
         }
         Ok(())
     }
-    pub(super) fn save_preview(&mut self, dialog: &Confirmation) {
+    /// 勾选、切换目标或改名时立即更新当前在线任务。后台并发项各自保留已确认的快照。
+    pub(super) fn save_preview(&mut self) {
+        let Some(dialog) = self.preview.as_ref() else {
+            return;
+        };
         if let Some(Entry {
             request:
                 Request::Online {
@@ -393,7 +399,9 @@ impl Launcher {
         {
             *target = dialog.target.as_ref().map(Target::from);
             *name = dialog.pack.instance_name.clone();
+            // 集合迭代顺序不稳定，按编号排序后再写入，便于队列比较和中断恢复。
             *chosen = dialog.chosen.iter().copied().collect();
+            chosen.sort_unstable();
             self.save_downloads();
         }
     }
@@ -406,11 +414,9 @@ impl Launcher {
             if !name.is_empty() {
                 dialog.pack.instance_name = name.clone();
             }
-            // 重新获取可选文件，过滤已下架的项目后才允许确认。
-            if !chosen.is_empty()
-                && dialog.pack.source == Some(Source::CurseForge)
-                && dialog.pack.optional > 0
-            {
+            // 队列只提供候选编号。所有平台都从刚核对的原发布重建可选列表，
+            // 即便新清单已移除全部可选项，也要先清除旧选择再允许确认。
+            if !chosen.is_empty() && dialog.pack.kind == Kind::Pack {
                 dialog.chosen.extend(chosen.iter().copied());
                 dialog.expanded = true;
                 let pack = dialog.pack.clone();

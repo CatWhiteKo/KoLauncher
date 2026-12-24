@@ -107,6 +107,8 @@ fn arrival(ui: &Ui, slot: &'static str, key: impl Hash, seconds: f64, bounds: Re
         },
     };
     let anchored = ui.opacity() < 1. || ui.input(|i| i.pointer.any_down());
+    // 当前实例被移走时，旧封面可能仍包含刚刚失效的确认框。不要再把这一帧合成回来。
+    let details = slot == "instance-detail";
     let slot = ui.id().with(("content", slot));
     let key = Id::new(key);
     state(ui.ctx(), |s| {
@@ -125,7 +127,9 @@ fn arrival(ui: &Ui, slot: &'static str, key: impl Hash, seconds: f64, bounds: Re
         });
         if page.key != key {
             page.key = key;
-            if s.composite && use_frames {
+            if details && s.invalid_instance {
+                page.start = f64::NEG_INFINITY;
+            } else if s.composite && use_frames {
                 // 同一帧只提交最高层的一次切换，避免新页面里的标签页触发第二轮过渡。
                 #[cfg(windows)]
                 if s.pending.is_none_or(|p| p.priority < request.priority) {

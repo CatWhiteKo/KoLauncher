@@ -1,11 +1,16 @@
 //! 服务器使用标准 servers.dat。编辑时保留未展示字段，提交前比较原始文件，防止覆盖游戏刚写入的数据。
+mod lan;
 use super::*;
 use base64::{Engine, engine::general_purpose::STANDARD};
+pub(super) use lan::Target as LanTarget;
 use nbt::{Entry, List};
 
 #[derive(Default)]
 pub(super) struct Servers {
     pub(super) quick: Option<Quick>,
+    // 实例之间不共享发现结果。默认没有套接字，只有用户点开局域网入口才开始接收。
+    lan: lan::Panel,
+    multiplayer: bool,
     // 每次只对用户点选的一项发起状态请求，未触发的行不会访问网络。
     ping: Option<Task<String>>,
     checking: Option<usize>,
@@ -70,12 +75,38 @@ impl Servers {
         Ok(())
     }
 
+    /// 清单和游戏列表各自读取。列表损坏时仍然允许复制、快速加入，清单缺失时仍能管理列表。
+    fn reload(&mut self, item: &Instance) {
+        // 只在进入、刷新或实例解除占用时读取版本文件，避免每帧访问磁盘。
+        self.multiplayer = match item.needs_preparation() {
+            Ok(true) => false,
+            Ok(false) => match item.metadata() {
+                Ok(metadata) => quick::supports(&metadata, quick::MULTIPLAYER),
+                Err(err) => {
+                    eprintln!("无法读取多人快速进入参数，{err:#}");
+                    false
+                }
+            },
+            Err(err) => {
+                eprintln!("无法检查实例准备状态，{err:#}");
+                false
+            }
+        };
+        if let Err(err) = self.refresh(item) {
+            self.error = format!("{err:#}");
+            eprintln!("{}", self.error);
+        }
+    }
+
     fn commit(&mut self, item: &Instance, change: Change) -> Result<()> {
         let _guard = guard(item)?;
         ensure!(
             read(item)? == self.snapshot,
             "服务器文件已在外部修改，请刷新后再操作。"
         );
+        // 只有在列表内手动新增才需要清空筛选以展示新行。从发现视图添加时保留原先的筛选。
+        let reveal_new = self.edit.is_some()
+            && matches!(&change, Change::Confirm(Edit::Form { index: None, .. }));
         // 在独立副本上执行修改，校验失败时原界面和磁盘内容都保持不变。
         let mut candidate = List::parse(self.snapshot.as_deref())?;
         let rows = &mut candidate.entries;
@@ -104,7 +135,6 @@ impl Servers {
                     let mut row = Entry::default();
                     row.update(name, address, textures, hidden)?;
                     rows.push(row);
-                    self.query.clear();
                 }
             }
         }
@@ -120,6 +150,9 @@ impl Servers {
             "服务器文件已更改，请刷新列表。"
         );
         io::write_atomic(&path, &data)?;
+        if reveal_new {
+            self.query.clear();
+        }
         self.snapshot = Some(data);
         self.invalidate();
         self.pictures.clear();
@@ -138,15 +171,33 @@ impl Servers {
         item: &Instance,
         busy: bool,
     ) -> Result<()> {
-        let (top, body) = bar(ui, area, &mut self.query, "搜索名称或服务器地址", 2);
-        let reload = tool(ui, top, 0, "refresh", "重新读取服务器列表", true);
-        if reload || (self.was_busy && !busy) || (self.state.is_none() && self.error.is_empty()) {
-            if let Err(err) = self.refresh(item) {
-                self.error = format!("{err:#}");
-                eprintln!("{}", self.error);
-            }
-        }
+        // 发现视图和已保存列表共用实例与写入保护，返回列表后仍保留原搜索条件和滚动位置。
+        let released = self.was_busy && !busy;
         self.was_busy = busy;
+        if self.show_lan(ui, area, item, busy, released)? {
+            return Ok(());
+        }
+        let (top, body) = bar(ui, area, &mut self.query, "搜索名称或服务器地址", 3);
+        let reload = tool(ui, top, 0, "refresh", "重新读取服务器列表", true);
+        if tool(
+            ui,
+            top,
+            2,
+            "lan-broadcast",
+            if crate::locale::english() {
+                "Discover LAN worlds"
+            } else {
+                "发现局域网世界"
+            },
+            true,
+        ) {
+            self.open_lan(ui.ctx(), item);
+            ui.ctx().request_repaint();
+            return Ok(());
+        }
+        if reload || released || (self.state.is_none() && self.error.is_empty()) {
+            self.reload(item);
+        }
         if busy {
             self.edit = None;
         }
@@ -210,16 +261,26 @@ impl Servers {
         }
         let mut change = None;
         let mut pane = widgets::pane(ui, body, "servers");
+        // 旧客户端省去快速进入。窄窗口把操作区放在地址下方，给刚添加的局域网端点留足显示宽度。
+        let columns = if self.multiplayer { 7 } else { 6 };
+        let tools_width = columns as f32 * 40.;
+        let stacked = body.width() < tools_width + 276.;
+        let height = if stacked { 100. } else { 60. };
         ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show_rows(&mut pane, 60., visible.len(), |ui, range| {
+            .show_rows(&mut pane, height, visible.len(), |ui, range| {
                 for i in range {
                     let (index, entry) = visible[i];
-                    let row = widgets::slot(ui, 60.);
+                    let row = widgets::slot(ui, height);
                     let mut pane = widgets::pane(ui, row, ("server", index));
                     let ui = &mut pane;
                     let enabled = can_edit && needle.is_empty();
-                    let target = rect(row.left(), row.top(), row.width() - 280., row.height());
+                    let width = if stacked {
+                        row.width()
+                    } else {
+                        row.width() - tools_width
+                    };
+                    let target = rect(row.left(), row.top(), width, 60.);
                     let r = hit(
                         ui,
                         target,
@@ -233,7 +294,7 @@ impl Servers {
                     row_highlight(ui, r.id, row, r.hovered(), HOVER);
                     self.pictures[index].show(
                         ui,
-                        centered(row.left_center() + vec2(27., 0.), 38.),
+                        centered(target.left_center() + vec2(27., 0.), 38.),
                         "server",
                         || {
                             let icon = entry.icon.as_deref()?;
@@ -273,15 +334,25 @@ impl Servers {
                         entry.address,
                         status.map_or("", |s| s.0.as_str())
                     ));
+                    // 图标、查询中的旋转指示器共用一条基线，窄窗口内整组居中。
+                    let row = if stacked {
+                        let width = tools_width - 6.;
+                        rect(row.center().x - width / 2., row.bottom() - 38., width, 34.)
+                    } else {
+                        row
+                    };
                     if self.checking == Some(index) {
                         ui.put(
-                            centered(row.right_center() - vec2(257., 0.), 20.),
+                            centered(
+                                row.right_center() - vec2(17. + (columns - 1) as f32 * 40., 0.),
+                                20.,
+                            ),
                             Spinner::new(),
                         );
                     } else if tool(
                         ui,
                         row,
-                        6,
+                        columns - 1,
                         "signal",
                         tr("查询服务器状态"),
                         self.ping.is_none(),
@@ -295,7 +366,8 @@ impl Servers {
                             move |job| quick::status(&item, index, &address, job),
                         ));
                     }
-                    if tool(ui, row, 5, "play", tr("快速加入服务器"), can_edit) {
+                    if self.multiplayer && tool(ui, row, 5, "play", tr("快速加入服务器"), can_edit)
+                    {
                         self.quick = Some(Quick::Server(index, entry.address.clone()));
                     }
                     if tool(ui, row, 4, "copy", "复制服务器地址", true)
@@ -382,7 +454,7 @@ impl Servers {
                                 }
                             });
                         });
-                        ui.checkbox(hidden, "在游戏的多人列表中隐藏");
+                        ui.add(crate::design::pixel_check(hidden, "在游戏的多人列表中隐藏"));
                     }
                 }
                 if !self.error.is_empty() {

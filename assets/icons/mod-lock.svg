@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- 银钢锁梁两端扣入金色锁身，深色钥匙孔居中。 -->
+  <path fill="#44577c" d="M6 0H10V1H11V2H12V7H14V15H13V16H3V15H2V7H4V2H5V1H6zM7 3V7H9V3z"/>
+  <path fill="#92add3" d="M7 1H11V7H9V5H10V2H8V3H6V2H7zM5 3H6V7H4V5H5z"/>
+  <path fill="#d8e8ff" d="M6 0H10V1H7V2H6V3H5V5H4V2H5V1H6zM9 3H10V5H9z"/>
+  <path fill="#ffe4b0" d="M2 7H14V8H3V12H2z"/>
+  <path fill="#ffbd5c" d="M3 8H12V14H9V12H10V10H9V9H7V10H6V12H7V14H2V12H3z"/>
+  <path fill="#cb774c" d="M12 8H13V15H2V14H12z"/>
+</svg>

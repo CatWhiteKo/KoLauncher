@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- 分叉导轨与三枚节点表示依赖关系。 -->
+  <path fill="#ffe4b0" d="M5 0h5v1h-5zM5 1h1v4h-1z"/>
+  <path fill="#a15a38" d="M10 0h1v5h-1zM5 5h6v1h-6z"/>
+  <path fill="#ee994d" d="M6 1h4v4h-4z"/>
+  <path fill="#92add3" d="M7 6h2v1h-2zM2 7h12v2h-12zM2 9h2v1h-2zM12 9h2v1h-2z"/>
+  <path fill="#9fe5ff" d="M0 10h5v1h-5zM10 10h5v1h-5zM0 11h1v4h-1zM10 11h1v4h-1z"/>
+  <path fill="#2c628b" d="M5 10h1v5h-1zM15 10h1v5h-1zM0 15h6v1h-6zM10 15h6v1h-6z"/>
+  <path fill="#6caff9" d="M1 11h4v4h-4zM11 11h4v4h-4z"/>
+</svg>

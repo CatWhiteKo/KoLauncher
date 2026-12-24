@@ -293,7 +293,12 @@ struct Glyphs {
     entries: std::collections::HashMap<Id, (TextureHandle, u64)>,
 }
 
-fn texture(ctx: &Context, name: &str, make: impl FnOnce() -> ColorImage) -> TextureHandle {
+/// 用资源名复用图标、风景缩略图和界面遮罩。调用方只传入数量有上限的内置资源键。
+pub(crate) fn texture(
+    ctx: &Context,
+    name: &str,
+    make: impl FnOnce() -> ColorImage,
+) -> TextureHandle {
     let cache_id = Id::new("ko-artwork");
     let key = Id::new(name);
     let frame = ctx.cumulative_frame_nr();
@@ -325,14 +330,35 @@ fn texture(ctx: &Context, name: &str, make: impl FnOnce() -> ColorImage) -> Text
 }
 
 fn svg(key: &str) -> ColorImage {
-    // 原有 SVG 和统一描边路径都用相同渲染器，颜色由绘制时的 tint 控制。
+    // 独立物件和小尺寸像素图统一走内嵌资源，不再用描边路径生成符号。
     let source=match key {
         "ko"=>include_str!("../assets/ko.svg").to_owned(),
+        // 主导航有专用的像素图案，其他工具栏仍沿用各自的图标。
+        "nav-library"=>include_str!("../assets/nav-library.svg").to_owned(),
+        "nav-add"=>include_str!("../assets/nav-add.svg").to_owned(),
+        "nav-server"=>include_str!("../assets/nav-server.svg").to_owned(),
+        "nav-rooms"=>include_str!("../assets/nav-rooms.svg").to_owned(),
+        // 标题栏单独使用像素窗口控件，避免改动其他页面复用的还原、最小化等符号。
+        "nav-settings"=>include_str!("../assets/nav-settings.svg").to_owned(),
+        "nav-minimize"=>include_str!("../assets/nav-minimize.svg").to_owned(),
+        "nav-maximize"=>include_str!("../assets/nav-maximize.svg").to_owned(),
+        "nav-restore"=>include_str!("../assets/nav-restore.svg").to_owned(),
+        "nav-close"=>include_str!("../assets/nav-close.svg").to_owned(),
         // 加载器图标随程序内嵌，网络断开或版本目录仍在加载时也能立刻识别来源。
         "loader-fabric"=>include_str!("../assets/loader-fabric.svg").to_owned(),
         "loader-quilt"=>include_str!("../assets/loader-quilt.svg").to_owned(),
         "loader-forge"=>include_str!("../assets/loader-forge.svg").to_owned(),
         "loader-neoforge"=>include_str!("../assets/loader-neoforge.svg").to_owned(),
+        // 详情操作与设置分区共用同一组彩色物件。使用专用键，其他页面的单色符号不会变样。
+        "kit-java"=>include_str!("../assets/kit-java.svg").to_owned(),
+        "kit-memory"=>include_str!("../assets/kit-memory.svg").to_owned(),
+        "kit-screen"=>include_str!("../assets/kit-screen.svg").to_owned(),
+        "kit-mods"=>include_str!("../assets/kit-mods.svg").to_owned(),
+        "kit-settings"=>include_str!("../assets/kit-settings.svg").to_owned(),
+        "kit-terminal"=>include_str!("../assets/kit-terminal.svg").to_owned(),
+        "kit-folder"=>include_str!("../assets/kit-folder.svg").to_owned(),
+        "kit-gpu"=>include_str!("../assets/kit-gpu.svg").to_owned(),
+        "kit-clock"=>include_str!("../assets/kit-clock.svg").to_owned(),
         "fox"=>include_str!("../assets/fox.svg").to_owned(),
         "world"=>include_str!("../assets/world.svg").to_owned(),
         "chest"=>include_str!("../assets/chest.svg").to_owned(),
@@ -340,15 +366,20 @@ fn svg(key: &str) -> ColorImage {
         "book"=>include_str!("../assets/book.svg").to_owned(),
         "microsoft"=>r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path fill='#f35325' d='M2 2h9v9H2z'/><path fill='#81bc06' d='M13 2h9v9h-9z'/><path fill='#05a6f0' d='M2 13h9v9H2z'/><path fill='#ffba08' d='M13 13h9v9h-9z'/></svg>"#.into(),
         "release"|"snapshot"=>block_svg(key=="snapshot"),
-        _=>format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'><path d='{}' stroke='white' stroke-width='1.85' stroke-linecap='round' stroke-linejoin='round' fill='{}'/></svg>",
-            icons::path(key).expect("缺少已注册的图标"),if matches!(key,"play"|"stop"|"favorited"){"white"}else{"none"}),
+        _=>icons::source(key).unwrap_or_else(|| panic!("缺少像素图标：{key}")).to_owned(),
     };
     let tree = resvg::usvg::Tree::from_str(&source, &Default::default()).expect("内置 SVG 无效");
     // 常规 SVG 以三至四倍控件尺寸栅格化，避免为每个 16 像素的按钮常驻一张大图。
     let width = match key {
         "fox" => 224,
+        // 轨道和滑钮按各自网格的四倍栅格化，让切角和亮面保持清晰。
+        "switch-track" => 80,
+        "switch-thumb" | "switch-check" => 48,
+        name if name.starts_with("nav-") => 100,
+        name if name.starts_with("kit-") => 144,
         "ko" | "world" | "chest" | "camera" | "book" | "microsoft" | "release" | "snapshot" => 120,
-        _ => 72,
+        // 16 格画布放大到整数倍再采样，分数缩放时依然能保留一格宽的高光。
+        _ => 64,
     };
     let ratio = width as f32 / tree.size().width();
     let height = (tree.size().height() * ratio).round() as u32;
@@ -394,21 +425,76 @@ fn block_svg(snapshot: bool) -> String {
 }
 
 pub fn glyph(ui: &Ui, key: &str, area: Rect, color: Color32) {
-    if key.is_empty() || !ui.is_rect_visible(area) {
+    if key.is_empty() || !area.is_positive() || !ui.is_rect_visible(area) || color.a() == 0 {
         return;
     }
+    // 相同物件的小图和大图共用缓存。彩色图保留原色，仍接收调用处的禁用和过渡透明度。
+    let key = icons::canonical(key);
     let image = texture(ui.ctx(), key, || svg(key));
-    let tint = if matches!(
-        key,
-        "ko" | "fox" | "world" | "chest" | "camera" | "book" | "microsoft" | "release" | "snapshot"
-    ) {
-        Color32::WHITE
-    } else {
-        // 单色图标在乘入纹理前取得当前主题色，外部照片和皮肤不经过这个分支。
+    let tint = if icons::tinted(key) {
+        // 小符号跟随文字颜色，避免浅色主题和主按钮上的勾、箭头丢失对比度。
         theme::resolve(color)
+    } else {
+        Color32::from_white_alpha(color.a())
     };
     ui.painter()
         .image(image.id(), area, rect(0., 0., 1., 1.), tint);
+}
+
+/// 下拉选择沿用原生弹层、键盘与焦点处理，箭头和目录树共用一套像素阶梯。
+pub(crate) fn combo(id: impl std::hash::Hash) -> ComboBox {
+    ComboBox::from_id_salt(id).icon(|ui, area, style, open| {
+        glyph(ui, if open { "up" } else { "down" }, area, style.fg_stroke.color);
+    })
+}
+
+/// 折叠标题保留原本的展开动画，图标只切换方向，旋转插值不会把方格边缘拉斜。
+pub(crate) fn disclosure(title: impl Into<WidgetText>) -> CollapsingHeader {
+    CollapsingHeader::new(title).icon(|ui, open, response| {
+        let color = ui.style().interact(response).fg_stroke.color;
+        glyph(ui, if open >= 0.5 { "down" } else { "tree-right" }, response.rect, color);
+    })
+}
+
+/// 在原生文本布局中预留图标槽，换行、无文字的选框和整行点击都只生成一条响应。
+pub(crate) fn pixel_check<'a>(checked: &'a mut bool, title: impl IntoAtoms<'a>) -> impl Widget + 'a {
+    check_state(checked, title, false)
+}
+
+pub(crate) fn check_state<'a>(checked: &'a mut bool, title: impl IntoAtoms<'a>, partial: bool) -> impl Widget + 'a {
+    let mut atoms = title.into_atoms();
+    move |ui: &mut Ui| {
+        let slot = Id::new("ko-checkbox-icon");
+        let size = ui.spacing().icon_width;
+        let height = size.max(ui.spacing().interact_size.y);
+        let caption = atoms.text().map(String::from).unwrap_or_default();
+        atoms.push_left(Atom::custom(slot, vec2(size, height)));
+        let mut layout = AtomLayout::new(atoms)
+            .min_size(Vec2::splat(height))
+            .sense(Sense::click())
+            .allocate(ui);
+        // 无障碍信息、禁用和键盘触发使用同一响应，状态变化当帧即可被上层保存。
+        if layout.response.clicked() {
+            *checked = !*checked;
+            layout.response.mark_changed();
+        }
+        layout.response.widget_info(|| {
+            if partial {
+                WidgetInfo::labeled(WidgetType::Checkbox, ui.is_enabled(), &caption)
+            } else {
+                WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), *checked, &caption)
+            }
+        });
+        layout.fallback_text_color = ui.style().interact(&layout.response).text_color();
+        let painted = layout.paint(ui);
+        if let Some(area) = painted.rect(slot) {
+            let state = if partial && !painted.response.changed() { "box-partial" }
+                else if *checked { "box-full" } else { "box-empty" };
+            let active = *checked || partial || painted.response.hovered() || painted.response.has_focus();
+            glyph(ui, state, centered(area.center(), size + 2.), if active { MINT } else { MUTED });
+        }
+        painted.response
+    }
 }
 
 pub fn portrait(ui: &Ui, area: Rect, uuid: &str) {
@@ -455,9 +541,8 @@ pub fn portrait(ui: &Ui, area: Rect, uuid: &str) {
 }
 
 /// 全幅封面与嵌入式横幅共用裁剪锚点，不重新分配缩放后的纹理。
-fn scene_crop(ui: &Ui, key: &str, area: Rect) -> (TextureHandle, Rect) {
+fn scene_crop(texture: TextureHandle, area: Rect) -> (TextureHandle, Rect) {
     // 使用原图和原构图锚点，窗口越窄越优先保留右侧的主体。裁剪只改变纹理坐标。
-    let texture = theme::background(ui, key);
     let size = texture.size_vec2();
     let scale = (area.width() / size.x).max(area.height() / size.y);
     let span = area.size() / scale / size;
@@ -466,15 +551,35 @@ fn scene_crop(ui: &Ui, key: &str, area: Rect) -> (TextureHandle, Rect) {
     (texture, rect(left, top, span.x, span.y))
 }
 
-/// 版本编辑器的横幅四周留白，图像和标题保护色共用圆角，避免矩形遮罩在边角露出。
-pub fn scene_banner(ui: &Ui, key: &str, area: Rect) {
-    let (texture, uv) = scene_crop(ui, key, area);
-    Image::new((texture.id(), area.size()))
-        .uv(uv)
-        .corner_radius(CORNER_RADIUS)
-        .paint_at(ui, area);
-    theme::shade(ui, area, CORNER_RADIUS);
-    ui.painter().rect_filled(area, CORNER_RADIUS, Color32::from_rgba_unmultiplied(10, 14, 36, 124));
+/// 设置页把风景留在右侧，标题所在的左侧与页面底色融为一体。横幅裁剪只改变纹理坐标。
+pub(crate) fn settings_banner(ui: &Ui, area: Rect, picture: TextureHandle, reserved: f32) {
+    // 不让超宽窗口把山脊和地标裁成一条细线；长标题靠右的部分仍落在实色保护区内。
+    let width = (area.width() * 0.80)
+        .min(area.height() * 6.8)
+        .min((area.width() - reserved).max(0.) * 1.34);
+    if width < 1. {
+        return;
+    }
+    let view = area.with_min_x(area.right() - width);
+    let (image, uv) = scene_crop(picture, view);
+    ui.painter().image(image.id(), view, uv, Color32::WHITE);
+    theme::shade(ui, view, CornerRadius::ZERO);
+
+    // 同一张透明度纹理适配所有主题，左边沿和下边沿精确回到画布色，保留右上方地标的亮度。
+    let fade = texture(ui.ctx(), "settings-panorama-fade", || {
+        let mut mask = ColorImage::filled([128, 64], Color32::TRANSPARENT);
+        for y in 0..64 {
+            let bottom = (y as f32 / 63.).powf(5.);
+            for x in 0..128 {
+                let t = (x as f32 / 82.).min(1.);
+                let light = t * t * (3. - 2. * t) * (1. - bottom);
+                mask[(x, y)] = Color32::from_white_alpha(((1. - light) * 255.).round() as u8);
+            }
+        }
+        mask
+    });
+    ui.painter()
+        .image(fade.id(), view, rect(0., 0., 1., 1.), theme::resolve(BG));
 }
 
 /// 实例封面使用圆角图像与同轮廓的暗部遮罩。异步图片只需重新提交纹理，切换时不会抹掉画框。
@@ -487,7 +592,8 @@ pub fn postcard(ui: &Ui, key: &str, area: Rect, picture: Option<(&TextureHandle,
     };
     // 尚未加载完成时复用全景，获得完整不透明图片后即可跳过底图绘制。
     if picture.is_none_or(|(_, _, opacity)| opacity < 1.) {
-        let (background, uv) = scene_crop(ui, key, area);
+        // 场景键已按当前配色选定，避免初雪主题把所有实例都展开成同一张晴空。
+        let (background, uv) = scene_crop(theme::background_for(ui, key, key), area);
         image(&background, uv, 1.);
     }
     if let Some((texture, uv, opacity)) = picture {
@@ -539,18 +645,47 @@ pub fn scenery(ui: &Ui, key: &str) -> TextureHandle {
     if let Some(handle) = cached {
         return handle;
     }
-    let data: &[u8] = match key {
-        "starlight" => include_bytes!("../assets/starlight.png"),
-        "sky" => include_bytes!("../assets/sky.png"),
-        _ => include_bytes!("../assets/valley.png"),
-    };
-    let texture = ctx.load_texture(key, panorama_pixels(data, small), TextureOptions::LINEAR);
+    let texture = ctx.load_texture(
+        key,
+        panorama_pixels(scene_bytes(key, false), small),
+        TextureOptions::LINEAR,
+    );
     ctx.data_mut(|d| {
         let cache = d.get_temp_mut_or_default::<Scenes>(id);
         cache.recent.truncate(1);
         cache.recent.insert(0, texture.clone());
     });
     texture
+}
+
+/// 大图和小图始终由相同的资源键取出。构建脚本已提前缩放，界面无需再解码原图来制作缩略图。
+fn scene_bytes(key: &str, preview: bool) -> &'static [u8] {
+    macro_rules! picture {
+        ($name:literal) => {
+            if preview {
+                include_bytes!(concat!(env!("OUT_DIR"), "/scene-", $name, ".png"))
+            } else {
+                include_bytes!(concat!("../assets/", $name, ".png"))
+            }
+        };
+    }
+    match key {
+        "relay" => picture!("relay"),
+        "starlight" => picture!("starlight"),
+        "sky" => picture!("sky"),
+        "blossom" => picture!("blossom"),
+        "aurora" => picture!("aurora"),
+        "mesa" => picture!("mesa"),
+        "windmill" => picture!("windmill"),
+        _ => picture!("valley"),
+    }
+}
+
+/// 选服与游戏窗口比例预览共用小图，不挤占正文两张大图的缓存位。离开页面后随普通图标一起回收。
+pub(crate) fn scenery_preview(ui: &Ui, key: &str) -> TextureHandle {
+    texture(ui.ctx(), &format!("scene-preview-{key}"), || {
+        panorama_pixels(scene_bytes(key, true), false)
+    })
 }
 
 /// 内置全景 PNG 均为无透明度的 RGB8。全尺寸只分配最终像素，常规窗口按 2×2 区域平均以抑制锯齿。
@@ -619,8 +754,6 @@ pub enum Tone {
     Selected,
     Caption,
     Quit,
-    Nav,
-    NavOn,
 }
 
 /// 带悬浮说明的命中区域。调用方给出稳定的语义标识，避免按钮位置改变后沿用另一个动作的点击。
@@ -646,27 +779,45 @@ pub fn row_highlight(ui: &Ui, id: Id, area: Rect, active: bool, color: Color32) 
     }
 }
 
-/// 轨道和滑块按同一时钟变化，使用已提交的状态，切换失败时不提前展示成功。
+/// 统一绘制像素开关。各页面继续使用自己的命中范围、快捷键和已提交的状态。
 pub fn paint_switch(ui: &Ui, id: Id, track: Rect, on: bool, enabled: bool) {
-    if !ui.is_rect_visible(track) {
+    use egui::emath::GuiRounding;
+
+    if !track.is_positive() || !ui.is_rect_visible(track) {
         return;
     }
+    // 点击范围仍由页面分配。图形缩到原有范围内，窄列表和游戏规则卡片共用一套比例。
+    let scale = ui.painter().pixels_per_point();
+    let side = (track.height() * 0.95).round_to_pixels(scale);
+    let width = track.width().round_to_pixels(scale);
+    let origin = (track.center() - vec2(width, side) * 0.5).round_to_pixels(scale);
     let t = liquid::switch_progress(ui.ctx(), id.with("switch"), on);
     let alpha = if enabled { 1. } else { 0.5 };
-    let r = track.height() * 0.5;
-    let fill = liquid::mix(TRACK_OFF, MINT, t);
-    let knob = liquid::mix(Color32::WHITE, PANEL, t);
-    // 通过中点时沿运动方向略微拉长，抵达端点时精确恢复为圆形。
-    let x = egui::lerp(track.left() + r..=track.right() - r, t);
-    let radius = (r - 3.).max(1.);
-    let knob_rect = Rect::from_center_size(
-        pos2(x, track.center().y),
-        vec2(radius * 2. + 12. * t * (1. - t), radius * 2.),
+
+    // 用滑钮中心确定轨道中线，避免连续多行或不同缩放下轨道高度相差一个像素。
+    let margin = (side * 0.10).round_to_pixels(scale);
+    let top = (side * 0.24).round_to_pixels(scale);
+    let rail = Rect::from_min_size(
+        origin + vec2(margin, top),
+        vec2(width - 2. * margin, side - 2. * top),
     );
-    ui.painter()
-        .rect_filled(track, CORNER_RADIUS, fill.gamma_multiply(alpha));
-    ui.painter()
-        .rect_filled(knob_rect, radius, knob.gamma_multiply(alpha));
+    // 轨道表达状态，降低它和正面的亮度相似度，避免开关开启时轮廓融在一起。
+    let rail_color = liquid::mix(OUTLINE, MINT, t * 0.42);
+    glyph(ui, "switch-track", rail, rail_color.gamma_multiply(alpha));
+
+    // 关闭时使用冷灰石块，开启时点亮正面。初雪主题用深蓝衬托白勾。
+    let stone = liquid::mix(TRACK_OFF, MUTED, 0.65);
+    let lift = if ui.visuals().dark_mode { 0.14 } else { 0. };
+    let light = liquid::mix(MINT, Color32::WHITE, lift);
+    let offset = ((width - side) * t).round_to_pixels(scale);
+    let thumb = Rect::from_min_size(origin + vec2(offset, 0.), Vec2::splat(side));
+    let color = stone.lerp_to_gamma(light, t).gamma_multiply(alpha);
+    glyph(ui, "switch-thumb", thumb, color);
+
+    // 勾与滑钮共用同一像素网格，右半程逐渐显现。只靠位置和形状也能辨认状态。
+    let reveal = ((t - 0.5) * 2.).max(0.);
+    let ink = theme::resolve(BG).gamma_multiply(alpha * reveal);
+    glyph(ui, "switch-check", thumb, ink);
 }
 
 fn render_button(ui: &Ui, r: &Response, key: &str, text: &str, tone: Tone) {
@@ -746,15 +897,6 @@ fn render_button(ui: &Ui, r: &Response, key: &str, text: &str, tone: Tone) {
             false,
         ),
         Tone::Link => (soft, MINT, false),
-        Tone::Nav | Tone::NavOn => {
-            // 指示底板横向移动时同步交换两侧前景，快速切换沿用当前颜色。
-            let amount = liquid::ease(ui.ctx(), r.id.with("nav"), tone == Tone::NavOn);
-            (
-                Color32::TRANSPARENT,
-                liquid::mix(tint(MUTED, TEXT), ACCENT_TEXT, amount),
-                false,
-            )
-        }
         _ => (soft, TEXT, false),
     };
     let stroke = if r.has_focus() {
@@ -773,28 +915,28 @@ fn render_button(ui: &Ui, r: &Response, key: &str, text: &str, tone: Tone) {
     };
     // 悬停、按压与回弹只改变表面大小和颜色，焦点描边始终跟随同一条圆角轮廓。
     ui.painter().rect(surface, CORNER_RADIUS, bg, stroke, StrokeKind::Inside);
-    let nav = matches!(tone, Tone::Nav | Tone::NavOn);
-    let large = area.height() >= 45. && !nav;
+    let large = area.height() >= 45.;
     let size = if area.height() >= 52. && area.width() >= 154. && tone == Tone::Primary {
         // 为主要启动操作保留更醒目的字号，其他紧凑工具条维持正文尺寸。
         19.
     } else if large {
         16.
-    } else if nav || matches!(tone, Tone::Primary | Tone::Stop) {
+    } else if matches!(tone, Tone::Primary | Tone::Stop) {
         15.
     } else {
         14.
     };
     let font = face(
         size,
-        nav || matches!(tone, Tone::Primary | Tone::Stop | Tone::Login),
+        matches!(tone, Tone::Primary | Tone::Stop | Tone::Login),
     );
     let icon_size = if key.is_empty() {
         0.
     } else if key == "microsoft" {
         23.
-    } else if matches!(tone, Tone::Caption | Tone::Quit) {
-        17.
+    } else if key.starts_with("nav-") {
+        // 像素齿轮和窗口按钮共用 20 格画布，状态变化只调整位置和底板。
+        20.
     } else if large && !text.is_empty() {
         21.
     } else {
@@ -816,7 +958,11 @@ fn render_button(ui: &Ui, r: &Response, key: &str, text: &str, tone: Tone) {
             key,
             centered(
                 pos2(start + icon_size * 0.5, center.y - heat),
-                icon_size * (1. + heat * 0.09 - down * 0.18),
+                if key.starts_with("nav-") {
+                    icon_size
+                } else {
+                    icon_size * (1. + heat * 0.09 - down * 0.18)
+                },
             ),
             fg,
         );
@@ -918,13 +1064,26 @@ pub fn search_field(
     hint: &str,
     shortcut: bool,
 ) -> Response {
+    search_field_with_icons(ui, area, id, value, hint, shortcut, glyph)
+}
+
+/// 搜索栏只允许调用方替换绘制图案，快捷键、输入焦点和清空行为始终复用同一实现。
+pub(crate) fn search_field_with_icons(
+    ui: &mut Ui,
+    area: Rect,
+    id: &str,
+    value: &mut String,
+    hint: &str,
+    shortcut: bool,
+    draw: impl Fn(&Ui, &str, Rect, Color32),
+) -> Response {
     let edit_id = ui.id().with(id);
     let focus = shortcut
         && accepts_shortcuts(ui)
         && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F));
     let focused = focus || ui.memory(|m| m.has_focus(edit_id));
     let heat = liquid::field(ui, edit_id, area, focused);
-    glyph(
+    draw(
         ui,
         "search",
         centered(area.left_center() + vec2(19., -heat), 18.),
@@ -963,7 +1122,7 @@ pub fn search_field(
             edit_id.with("clear-heat"),
             r.as_ref().is_some_and(Response::hovered),
         );
-        glyph(
+        draw(
             ui,
             "close",
             centered(clear.center(), 10. + 6. * reveal + heat),

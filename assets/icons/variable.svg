@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- 左右两枚蓝色花括号，中间保留金色变量叉号。 -->
+  <path fill="#9fe5ff" d="M3 1h3v2h-3zM10 1h3v2h-3z"/>
+  <path fill="#6caff9" d="M2 2h1v4h-1zM13 2h1v4h-1zM1 6h2v1h-2zM13 6h2v1h-2zM0 7h3v2h-3zM13 7h3v2h-3zM1 9h2v1h-2zM13 9h2v1h-2zM2 10h1v3h-1zM13 10h1v3h-1zM3 13h3v2h-3zM10 13h3v2h-3z"/>
+  <path fill="#556d98" d="M3 3h1v10h-1zM12 3h1v10h-1zM2 13h1v1h-1zM13 13h1v1h-1z"/>
+  <path fill="#ffca77" d="M5 5h2v2h-2zM9 5h2v2h-2zM6 7h4v1h-4z"/>
+  <path fill="#ee994d" d="M6 8h4v1h-4zM5 9h2v1h-2zM9 9h2v1h-2z"/>
+  <path fill="#a15a38" d="M5 10h2v1h-2zM9 10h2v1h-2z"/>
+</svg>

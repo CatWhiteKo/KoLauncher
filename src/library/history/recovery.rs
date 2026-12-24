@@ -50,6 +50,16 @@ impl Transaction {
     }
 }
 
+/// 在系统回收调用期间保留事务锁，避免检查完日志后另一线程又开始替换实例。
+pub(super) fn idle(root: &Path) -> Result<Transaction> {
+    let transaction = Transaction::open(root)?;
+    ensure!(
+        transaction.pending()?.is_none(),
+        "实例恢复尚未完成，已暂停快照回收。"
+    );
+    Ok(transaction)
+}
+
 pub(super) fn begin(root: &Path, item: &Instance, destination: &Path) -> Result<Transaction> {
     let transaction = Transaction::open(root)?;
     ensure!(

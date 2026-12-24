@@ -21,6 +21,11 @@ pub(crate) struct ModCatalog {
 
 impl Launcher {
     pub(super) fn open_mods(&mut self, item: &Instance) {
+        // 诊断和快捷入口同样遵守目录替换期间的写入限制。
+        if item.sleeping() || self.history_busy(&item.id) {
+            self.warn("请等待实例恢复完成后再管理模组。");
+            return;
+        }
         // 从游戏日志进入时，侧栏可能已经换到别的实例。先校准选择，避免显示或操作错误目录。
         if self.current != item.id {
             self.select_instance(&item.id);

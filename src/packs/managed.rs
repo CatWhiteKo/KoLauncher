@@ -1,8 +1,11 @@
 //! 实例模组管理。直接枚举磁盘上的 JAR，安装记录只有在文件名、摘要及来源编号均相符时才参与操作。
 //! 启用、禁用、回收和更新都要重新校验扫描快照。真正的文件移动始终是最后一步，失败时还原安装记录。
 
+pub(crate) mod labels;
 pub(crate) mod history;
 pub(crate) mod profiles;
+// 界面统一从 managed 引入展示类型，无需访问私有的归档读取模块。
+pub use super::jarinfo::{EmbeddedMod, Environment};
 use super::{Source, Target, files, install, jarinfo, modrinth, numeric_id, text};
 use crate::{
     io,
@@ -23,7 +26,14 @@ use std::{
 #[derive(Clone)]
 pub struct Item {
     pub name: String,
+    pub author: String,
     pub version: String,
+    // 环境来源可直接用作悬浮说明。未知时不生成猜测性描述。
+    pub environment: Environment,
+    pub environment_source: String,
+    // 路径从当前文件内部算起，快照复制只增加引用计数。扫描受限时仍保留已核实的组件。
+    pub embedded: Arc<Vec<EmbeddedMod>>,
+    pub embedded_incomplete: bool,
     // 扫描快照和可见行的纹理共享同一份预乘透明度像素，滚动列表时不再逐张复制。
     pub icon: Option<Arc<egui::ColorImage>>,
     pub file: String,
@@ -40,6 +50,18 @@ pub struct Item {
     pub(super) declarations: Arc<jarinfo::Declarations>,
     // 界面只复制轻量快照，不持有文件锁。任何写入都从这份私有快照重新构造并复核目标。
     snapshot: Arc<Snapshot>,
+}
+
+impl Item {
+    // 只有加载器清单逐层引用、适用于当前客户端的组件才参与依赖检查。
+    pub(super) fn embedded_providers(&self) -> impl Iterator<Item = &EmbeddedMod> {
+        self.embedded.iter().filter(|entry| entry.provider)
+    }
+
+    // 已核验的全部来源都确认自动引入时，才允许将该文件列为疑似多余的前置。
+    pub(super) fn automatic(&self)->bool {
+        !self.snapshot.owners.is_empty() && self.snapshot.owners.iter().all(|o|o.automatic)
+    }
 }
 
 struct Snapshot {
@@ -107,7 +129,8 @@ fn locate(root: &Path, target: &Target) -> Result<Option<Location>> {
 }
 
 /// 命令面板只检索模组名和文件名，跳过摘要、依赖图和缩略图。实际操作重新按标准流程扫描。
-pub(crate) fn search_titles(root: &Path, target: &Target, job: &Job) -> Result<Vec<(String,String)>> {
+pub(crate) fn search_titles(root: &Path, target: &Target, job: &Job) -> Result<Vec<(String,String,String)>> {
+    let labels=labels::Book::read(root)?;
     let Some(location) = locate(root, target)? else { return Ok(Vec::new()); };
     let mut rows = Vec::new();
     for entry in fs::read_dir(&location.mods)? {
@@ -116,8 +139,10 @@ pub(crate) fn search_titles(root: &Path, target: &Target, job: &Job) -> Result<V
         let Some(name) = file.file_name().to_str().map(str::to_owned) else { continue };
         let Some((base, _)) = jar_name(&name) else { continue };
         if !fs::symlink_metadata(file.path()).is_ok_and(|meta| files::ordinary(&meta, false)) { continue; }
-        let title = jarinfo::title(&file.path(), &target.loader).unwrap_or_else(|| base[..base.len()-4].to_owned());
-        rows.push((title, name));
+        let info = jarinfo::title(&file.path(), &target.loader).unwrap_or_default();
+        let title = if info.name.is_empty(){ &base[..base.len()-4] }else{ &info.name };
+        let index = labels.make(title,&name,&info.author,&info.declarations);
+        rows.push((index.title, name, index.search));
     }
     rows.sort_unstable();
     Ok(rows)
@@ -232,6 +257,9 @@ struct Owner {
     hash: String,
     size: Option<u64>,
     disabled: bool,
+    automatic: bool,
+    // 连同候选身份一起参与快照比较，平台补录环境后增量刷新也会重新识别。
+    environment: Environment,
 }
 
 struct Records {
@@ -329,6 +357,13 @@ impl Records {
                 hash,
                 size,
                 disabled,
+                automatic: row["autoDependency"] == true,
+                // 这里只暂存平台声明，必须等 identify 核对文件摘要后才允许展示。
+                environment: if source == Source::Modrinth {
+                    Environment::modrinth(row)
+                } else {
+                    Environment::Unknown
+                },
             },
         ))
     }
@@ -408,8 +443,9 @@ impl Records {
 
 /// 整合包更新仅用非别名的顶层 ID 辨认改名 JAR，不把文件名中的版本号当成项目 ID。
 pub(crate) fn mod_ids(path: &Path, loader: &str) -> Vec<String> {
-    jarinfo::read(path, loader)
-        .map(|(desc, _)| {
+    // 文件改名只看顶层身份，既不解码图标，也不让内嵌模组认领外层文件。
+    jarinfo::title(path, loader)
+        .map(|desc| {
             desc.declarations
                 .providers
                 .into_iter()
@@ -435,10 +471,12 @@ pub(crate) fn neighbors(item: &Item, items: &[Item]) -> (Vec<String>, Vec<String
         .filter(|other| other.enabled && other.file != item.file)
         .filter_map(|other| {
             let rules = required(other);
-            item.declarations
+            // 将内嵌前置的反向依赖指向真正能被启停的外层文件，同一文件只显示一次。
+            (item.declarations
                 .providers
                 .iter()
                 .any(|(id, _, _)| rules.contains(id))
+                || item.embedded_providers().any(|entry| rules.contains(&entry.id)))
                 .then(|| other.name.clone())
         })
         .collect();
@@ -514,7 +552,16 @@ pub fn rescan(
             .with_context(|| format!("无法校验模组 {file}。"))?;
         let (base, enabled) = jar_name(&file).context("模组文件名已变化。")?;
         // 缺少标准模组清单、旧格式或损坏的 JAR 也可由玩家禁用或回收，不猜测版本号。
-        let (info, icon) = jarinfo::read(&path, &target.loader).unwrap_or_default();
+        let (mut info, icon) = jarinfo::read(&path, &target.loader, job)?.unwrap_or_default();
+        // 本地安装记录只补充展示信息，不用平台的逻辑侧代替加载器的物理侧过滤依赖。
+        // 同一文件若被多条记录认领，只有已核验且相互一致的来源才可补充。
+        let mut sides = owners.iter().map(|owner| owner.environment)
+            .filter(|side| *side != Environment::Unknown);
+        if let Some(side) = sides.next()
+            && sides.all(|other| other == side)
+        {
+            info.supplement_environment(side);
+        }
         let mut name = info.name;
         if name.trim().is_empty() {
             name = base[..base.len() - 4].to_owned();
@@ -526,7 +573,12 @@ pub fn rescan(
         let first = owners.first();
         result.push(Item {
             name,
+            author: info.author,
             version: info.version,
+            environment: info.environment,
+            environment_source: info.environment_source,
+            embedded: Arc::new(info.embedded),
+            embedded_incomplete: info.embedded_incomplete,
             declarations: Arc::new(info.declarations),
             locked: false,
             issues: 0,

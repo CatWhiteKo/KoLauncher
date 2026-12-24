@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20">
+  <!-- 上下两层机架共用高光方向，右侧指示灯与真实在线标记分开。 -->
+  <path fill="#50638b" d="M1 3h18v7H1zM1 12h18v7H1z"/>
+  <path fill="#92add3" d="M1 2h18v6H1zM1 11h18v6H1z"/>
+  <path fill="#d8e8ff" d="M1 2h18v1H1zM1 11h18v1H1z"/>
+  <path fill="#37466c" d="M3 4h9v3H3zM3 13h9v3H3zM14 4h3v3h-3zM14 13h3v3h-3z"/>
+  <path fill="#ffca78" d="M14 4h3v2h-3zM14 13h3v2h-3z"/>
+</svg>

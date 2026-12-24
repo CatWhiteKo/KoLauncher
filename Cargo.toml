@@ -1,8 +1,9 @@
 [package]
 name = "kolauncher"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 publish = false
+license = "AGPL-3.0-only"
 description = "KoLauncher 原生桌面启动器"
 
 [dependencies]
@@ -21,6 +22,8 @@ keyring = { version = "3.6", features = ["windows-native", "apple-native", "sync
 md-5 = "0.10"
 open = "5"
 percent-encoding = "2"
+# 本地中文名、用户别名和标签使用无声调拼音建立检索索引。
+pinyin = { version = "0.11", default-features = false, features = ["plain"] }
 # 与 image 共用 PNG 解码器，内置全景按行读取，避免同时保留整图和缩放副本。
 png = "0.18"
 # 项目正文只解析成静态段落、图片与链接，不执行上游 HTML。视频点击后交给专用播放器。
@@ -39,13 +42,18 @@ ring = "0.17.14"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# 配置编辑器按源文位置替换标量，保留注释和未知配置。
+toml_edit = "0.25"
+serde_yaml_ng = "0.10"
 # Minecraft 的官方清单和部分整合包仍以 SHA-1 校验下载内容，与 SHA-2 共用分块摘要接口。
 sha1 = "0.10"
 sha2 = "0.10"
 # Minecraft 的存档与服务器列表使用 Java 修改版 UTF-8，复用已有的字符串编解码库。
 simd_cesu8 = "1.2"
 tar = "0.4"
-tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync"] }
+# 联机使用独立的临时端点与本机游戏连接，不启用自动操作路由器的端口映射。
+iroh = { version = "1.7", default-features = false, features = ["tls-ring"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync", "net", "io-util"] }
 futures-util = "0.3"
 quick-xml = "0.38"
 tempfile = "3"
@@ -74,12 +82,16 @@ x11rb = "0.13"
 # 直接调用系统 WebView2 的异步接口，与现有 winit 消息循环共用 UI 线程。
 webview2-com = "0.39.1"
 # 回收受阻时用 Shell 的目录标识核对资源管理器窗口，只允许目标实例内的视图退回上级。
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Variant", "Win32_UI_Shell_Common"] }
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_DXCore", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Variant", "Win32_UI_Shell_Common"] }
 winreg = "0.56"
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 egui-winit = { version = "0.33.3", default-features = false, features = ["clipboard", "links"] }
 # RtlGetVersion 提供内核构建号，用于清单中的 os.version 和 os.versionRange。
 windows-sys = { version = "0.61", features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Memory", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Pipes", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_WindowsProgramming", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_LibraryLoader"] }
+
+# 构建时用程序已有的图片库缩小内置插画，首屏不必同时解码多张原尺寸全景。
+[build-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

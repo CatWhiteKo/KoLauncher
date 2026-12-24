@@ -62,6 +62,8 @@ pub(super) struct Mod {
     pub(super) version: String,
     pub(super) file: Artifact,
     pub(super) sha1: Option<String>,
+    // 只保存平台可核对的运行侧。后续扫描还会用摘要绑定本次安装的确切文件。
+    pub(super) environment: Option<&'static str>,
     pub(super) incompatible: Vec<Value>,
     required: Vec<Value>,
 }
@@ -102,6 +104,7 @@ impl Mod {
             version: version.to_owned(),
             file,
             sha1,
+            environment: super::jarinfo::Environment::modrinth(row).record(),
             incompatible: Vec::new(),
             required: Vec::new(),
         };
@@ -191,6 +194,12 @@ pub(super) fn releases(
         };
         // 展示与安装共用所选发布的快照，确认后不再重新选取“最新”主文件。
         let mut data = entry.clone();
+        // 某些发布没有单独标注运行环境，沿用平台项目的两侧声明，不根据模组名称或作者推断。
+        if data.get("environment").is_none_or(Value::is_null)
+            && let Some(side) = super::jarinfo::Environment::modrinth(&project.data).record()
+        {
+            data["environment"] = json!(side);
+        }
         data["fileName"] = primary["filename"].clone();
         data["fileLength"] = primary["size"].clone();
         data["fileDate"] = entry["date_published"].clone();
@@ -787,6 +796,7 @@ mod tests {
         };
         let item = scan()?;
         assert!(!item.enabled);
+        assert_eq!(item.environment, packs::managed::Environment::Client);
         // 更新也走实际预览与缓存入口，不访问线上目录。覆盖新文件改名及同名替换两种情况。
         let prepare = |id: &str, content: &[u8]| -> Result<Preview> {
             let mut digest = Digest::new(512)?;
@@ -835,6 +845,30 @@ mod tests {
         update(&replacement, &second)?;
         assert_eq!(fs::read(&upgraded)?, b"second mod");
         assert_eq!(scan()?.release, "Version5");
+
+        // 用真正的双层 Fabric 归档走降级路径。核对它仍处于禁用状态，且能够找到内嵌前置。
+        let archive = |manifest: Value, child: Option<Vec<u8>>| -> Result<Vec<u8>> {
+            use std::io::{Cursor, Write};
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file("fabric.mod.json", opts)?;
+            zip.write_all(&serde_json::to_vec(&manifest)?)?;
+            if let Some(bytes) = child {
+                zip.start_file("nested.jar", opts)?;
+                zip.write_all(&bytes)?;
+            }
+            Ok(zip.finish()?.into_inner())
+        };
+        let inner = archive(json!({"schemaVersion":1,"id":"inner","version":"1.0.0"}),None)?;
+        let older = archive(json!({"schemaVersion":1,"id":"outer","version":"1.0.0",
+            "environment":"client","jars":[{"file":"nested.jar"}]}),Some(inner))?;
+        let prior = prepare("Version3", &older)?;
+        packs::switch_version(&root,&scan()?,&prior,Some(&vanilla),&Options::default(),
+            &|_| panic!("缓存降级无需补齐"),&job(),true)?;
+        let restored = scan()?;
+        assert!(!restored.enabled && restored.release == "Version3");
+        assert_eq!(restored.environment, packs::managed::Environment::Client);
+        assert!(restored.embedded.iter().any(|v| v.id == "inner" && v.path == "nested.jar"));
         assert_eq!(fs::read(game.join("mods/another.jar"))?, b"another mod");
         Ok(())
     }

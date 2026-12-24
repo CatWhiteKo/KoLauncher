@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40">
+ <!-- 八齿坯体，轴孔贯通，齿根向下露出厚度 -->
+ <path fill="#553438" fill-rule="evenodd" d="M16 1h8v5l2 1 4-4 6 6v2l-3 3 1 1h4v10h-5l3 4v2l-6 6-4-4-2 1v5h-8v-5l-2-1-4 4-6-6v-2l3-4H2V15h4l1-1-3-3V9l6-6 4 4 2-1zM17 15h6v2h2v5h-2v2h-6v-2h-2v-5h2z"/>
+ <path fill="#aa5940" d="M3 21h6v3H3zm28 0h6v3h-6zM5 29l5 4 4-3v2l-4 3zm21 1 4 3 5-4-5 6-4-3zM17 34h6v3h-6z"/>
+ <!-- 暖金属正面与八角形沉孔 -->
+ <path fill="#e3964c" fill-rule="evenodd" d="M17.5 3h5v4.5L26.5 9 30 5.5 33.5 9 30 12.5 31.5 17H36v4h-4.5L30 25.5l3.5 3.5-3.5 3.5-3.5-3.5-4 1.5V35h-5v-4.5l-4-1.5-3.5 3.5L6.5 29l3.5-3.5L8.5 21H4v-4h4.5l1.5-4.5L6.5 9 10 5.5 13.5 9l4-1.5zM16 11h8v2h3v3h2v6h-2v3h-3v2h-8v-2h-3v-3h-2v-6h2v-3h3z"/>
+ <path fill="#ffca77" d="M17.5 3h5v4.5L26.5 9 30 5.5 33.5 9 30 12.5 31.5 17H36v2h-7v-3h-2v-3h-3v-2h-8v2h-3v3h-2v6h2v3h3v2h-4v2l-2 2-3-2 3-3.5L8.5 21H4v-4h4.5l1.5-4.5L6.5 9 10 5.5 13.5 9l4-1.5z"/>
+ <!-- 受光的齿尖和斜切边 -->
+ <path fill="#fff1b1" d="M17.5 3h5v2h-3v3l-2 .8zM6.5 9 10 5.5 11.5 7 8 10.5zm20 0L30 5.5 31.5 7 28 10.5zM4 17h5v2H4zm27.5 0H36v2h-4zM7 29l3-3.5 1.5 1.5-3 3.5z"/>
+ <!-- 孔壁上暗下亮，内圈保留深色轮廓 -->
+ <path fill="#99533e" d="M16 11h8v2h3v3h2v5h-2v-4h-2v-2h-2v-1h-6v1h-2v2h-2v4h-2v-5h2v-3h3z"/>
+ <path fill="#ffdd90" d="M11 21h2v2h2v2h2v1h6v-1h2v-2h2v-2h2v2h-2v3h-3v2h-8v-2h-3v-3h-2z"/>
+ <path fill="#fff1bc" d="M16 26h7v2h-7z"/>
+</svg>

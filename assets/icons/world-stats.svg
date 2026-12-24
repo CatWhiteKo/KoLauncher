@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- 三根双色柱按高低错落排列，柱间留空以分隔数据。 -->
+  <path fill="#92add3" d="M0 1H1V14H15V15H0zM8 1H11V2H10V13H8z"/>
+  <path fill="#556d98" d="M0 15H15V14H16V16H0zM1 1H2V14H1zM8 13H10V2H11V14H8z"/>
+  <path fill="#9aefbc" d="M4 8H7V9H6V13H4z"/>
+  <path fill="#34aa88" d="M4 13H6V9H7V14H4z"/>
+  <path fill="#ffe4b0" d="M12 5H15V6H14V13H12z"/>
+  <path fill="#ee994d" d="M12 13H14V6H15V14H12z"/>
+</svg>

@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20">
+  <!-- 方窗保留透明内孔和加厚的标题条，避免缩小后变成空心细线。 -->
+  <path fill="#556d98" fill-rule="evenodd" d="M3 3h14v14H3zM6 7h8v7H6z"/>
+  <path fill="#a8c4f0" fill-rule="evenodd" d="M3 3h13v13H3zM5 6h9v8H5z"/>
+  <path fill="#e0eeff" d="M3 3h13v1H4v11H3zM5 14h9v1H5z"/>
+</svg>

@@ -24,7 +24,7 @@ cp assets/ko.icns "$bundle/Contents/Resources/"
 
 # 将文档放在应用包内，避免移动 .app 后丢失。先写完所有资源，再生成临时签名。
 resources="$bundle/Contents/Resources"
-cp PRIVACY.md THIRD_PARTY.md "$resources/"
+cp LICENSE LICENSING.md PRIVACY.md THIRD_PARTY.md "$resources/"
 notices="$resources/THIRD_PARTY_NOTICES.txt"
 if [[ -n "${KO_NOTICES:-}" ]]; then
     cp "$KO_NOTICES" "$notices"

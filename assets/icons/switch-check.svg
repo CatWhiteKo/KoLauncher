@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 12 12">
+  <!-- 与滑钮共用十二格画布。对勾落在上方十格的正面，避开侧面和下方两格暗边。 -->
+  <path fill="#fff" d="M8 2H10V4H9V5H8V6H7V7H6V8H4V7H3V6H2V4H4V5H6V4H7V3H8Z"/>
+</svg>

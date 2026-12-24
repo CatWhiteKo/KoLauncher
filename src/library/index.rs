@@ -32,7 +32,7 @@ impl Stamp {
 // 同一父目录下按路径排列即为按实例标识排列，文件系统的枚举顺序变化不会触发刷新。
 // 只比较两种游戏目录的存在性。外部复制可能先写完清单再创建 minecraft，
 // 游戏运行时频繁更新的日志和存档不应触发重新扫描或让详情页失去选择。
-type Files = BTreeMap<PathBuf, ([Stamp; 2], [bool; 2], Option<Stamp>)>;
+type Files = BTreeMap<PathBuf, ([Stamp; 2], [bool; 2], Option<Stamp>, Option<Stamp>)>;
 
 fn inspect(root: &Path) -> Result<Files> {
     let mut files = Files::new();
@@ -73,7 +73,9 @@ fn inspect_folder(dir: &Path, files: &mut Files) -> Result<()> {
             let folders = [".minecraft", "minecraft"].map(|name| directory(&path.join(name)));
             // 只增加一个小文件的属性检查，替换身份或删除标识也需要及时重新核对实例。
             let marker = Stamp::read(&path.join(super::identity::FILE));
-            files.insert(path, ([pack, config], folders, marker));
+            // 只轮询小清单。实际压缩内容在休眠和唤醒任务里流式校验。
+            let sleep = Stamp::read(&path.join(super::hibernate::HOME).join("info.json"));
+            files.insert(path, ([pack, config], folders, marker, sleep));
         }
     }
     Ok(())

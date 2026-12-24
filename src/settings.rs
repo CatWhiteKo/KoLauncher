@@ -13,6 +13,7 @@ mod network;
 mod connectivity;
 mod maintenance;
 mod game_ui;
+pub(crate) use game_ui::apply_game_preferences;
 mod instance;
 mod java_ui;
 mod jvm;
@@ -72,13 +73,6 @@ pub(crate) enum Page {
     Launcher,
     Studio,
     About,
-}
-
-impl Page {
-    /// 全局与实例侧栏共享三个可按实例覆盖的偏好页。下载设置只在全局窗口中出现。
-    fn preference(self) -> bool {
-        matches!(self, Page::Game | Page::Java | Page::Jvm)
-    }
 }
 
 /// 安装和打开在线目录由主窗口统一调度，避免绘制期间重入设置或改变所编辑的实例。
@@ -148,12 +142,14 @@ impl Dialog {
     /// 目录内部的返回只释放浏览状态。顶栏箭头和 Esc 共用层级，下载任务不受影响。
     fn back_to_mod_list(&mut self) -> bool {
         self.page == Page::Mods
-            && self.tools.as_mut().is_some_and(|tools| tools.mod_catalog.take().is_some())
+            && self.tools.as_mut().is_some_and(|tools| tools.back_config() || tools.mod_catalog.take().is_some())
     }
 
     /// 按离开前的栏目保存，确保返回、切换实例和侧栏跳转使用相同的校验规则。
     fn flush_page(&mut self, page: Page, lib: &mut Library) -> Result<()> {
         match page {
+            // 未通过语法校验的原文仍属于编辑器，切页时不能直接释放草稿。
+            Page::Mods => self.tools.as_ref().map_or(Ok(()),|tools|tools.guard_config()),
             Page::Jvm => jvm::flush(self, lib),
             Page::Game => game_ui::flush(self, lib),
             Page::Notes => notes::flush(self, lib),
@@ -636,7 +632,9 @@ impl Settings {
                 } else {
                     Ok(())
                 };
+                // 从其他入口启动游戏或退出启动器，同样检查未写入的配置编辑。
                 if let Err(error) = note
+                    .and_then(|_| dialog.tools.as_ref().map_or(Ok(()),|tools|tools.guard_config()))
                     .and(game_ui::flush(dialog, lib))
                     .and(jvm::flush(dialog, lib))
                 {

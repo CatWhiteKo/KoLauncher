@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- 青绿漆层从滚筒边缘滴落，钢架向下折回橙色手柄。 -->
+  <path fill="#9aefbc" d="M1 1H11V2H1zM0 2H1V5H0z"/>
+  <path fill="#54c5a2" d="M1 2H11V5H9V6H8V5H3V6H2V5H1z"/>
+  <path fill="#28776b" d="M11 2H12V6H9V5H11zM0 5H2V6H0zM3 5H8V6H3zM2 6H3V7H2zM8 6H9V7H8z"/>
+  <path fill="#92add3" d="M12 3H15V9H7V11H6V8H14V4H12z"/>
+  <path fill="#ffca77" d="M5 11H8V15H5z"/>
+  <path fill="#556d98" d="M15 3H16V9H15zM7 9H15V10H8V11H7zM8 11H9V15H8zM6 15H8V16H6z"/>
+</svg>

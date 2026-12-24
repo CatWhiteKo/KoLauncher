@@ -1,4 +1,12 @@
 //! 从所选实例的 saves 读取世界。读取和压缩在后台执行，单个损坏的存档仍可打开目录或导出。
+mod catalog;
+mod inspect;
+mod map;
+mod stats;
+pub(super) mod timeline;
+pub(in crate::settings) use catalog::Catalog;
+pub(in crate::settings) use map::Edits;
+use inspect::Inspector;
 use super::*;
 use flate2::read::GzDecoder;
 use jiff::Timestamp;
@@ -11,6 +19,10 @@ pub(super) struct Worlds {
     rows: Vec<World>,
     images: Vec<Picture>,
     search: String,
+    // 时间线拥有独立的异步查询，恢复仍走原有的暂存世界发布流程。
+    timeline: Option<timeline::Panel>,
+    // 地图和编辑器固定到点击时的存档目录和物理编号，刷新、换实例不会复用之前的地图。
+    inspector: Option<Inspector>,
     scan: Option<Task<Vec<World>>>,
     transfer: Option<Task<Option<archive::Transfer>>>,
     initialized: bool,
@@ -38,6 +50,7 @@ pub(super) struct Info {
     data_version: Option<i64>,
     mode: Option<&'static str>,
     time: Option<i64>,
+    ticks: Option<i64>,
     seed: Option<i64>,
 }
 
@@ -45,6 +58,13 @@ pub(super) struct Info {
 pub(super) fn metadata(path: &Path) -> Result<Info> {
     const LIMIT: u64 = 32 * 1024 * 1024;
     let raw = io::read_limited(&path.join("level.dat"), LIMIT)?;
+    decode_metadata(raw)
+}
+
+/// ZIP 预览仅展开受限大小的 level.dat，与本地世界使用完全相同的校验规则。
+fn decode_metadata(raw: Vec<u8>) -> Result<Info> {
+    const LIMIT: u64 = 32 * 1024 * 1024;
+    ensure!(raw.len() as u64 <= LIMIT, "level.dat 过大。");
     let bytes = if raw.starts_with(&[0x1f, 0x8b]) {
         let mut output = Vec::new();
         GzDecoder::new(raw.as_slice())
@@ -83,6 +103,8 @@ pub(super) fn metadata(path: &Path) -> Result<Info> {
         .map(nbt::Tag::number)
         .transpose()?
         .filter(|n| *n > 0);
+    // Time 是世界累计运行刻数，和可用指令调整的昼夜时间、上次游玩日期分别展示。
+    let ticks = data.get("Time")?.and_then(|t| t.number().ok()).filter(|n| *n >= 0);
     let mut seed = data.get("RandomSeed")?.map(nbt::Tag::number).transpose()?;
     if let Some(t) = data.get("WorldGenSettings")? {
         seed = t.get("seed")?.map(nbt::Tag::number).transpose()?.or(seed);
@@ -108,6 +130,7 @@ pub(super) fn metadata(path: &Path) -> Result<Info> {
         version,
         data_version,
         time,
+        ticks,
         mode,
         seed,
     })
@@ -206,15 +229,6 @@ fn world_format_uses_client_and_nbt() -> Result<()> {
     Ok(())
 }
 
-// 首页只取有真实游玩时间的有效存档，避免把第一个空白目录当作上次游戏。
-pub(super) fn recent(item: &Instance, job: &Job) -> Result<Vec<(String, Quick, bool)>> {
-    Ok(scan(item, job)?.into_iter().filter(|w| w.error.is_none()).map(|w| {
-        let name = w.dir.file_name().unwrap_or_default().to_string_lossy();
-        let title = if w.title == name { w.title } else { format!("{} · {name}", w.title) };
-        (title, Quick::World(w.dir, w.identity), w.info.time.is_some())
-    }).collect())
-}
-
 fn scan(item: &Instance, job: &Job) -> Result<Vec<World>> {
     let _guard = guard(item)?;
     let saves = item.game_dir().join("saves");
@@ -290,6 +304,7 @@ impl Worlds {
     fn refresh(&mut self, ctx: &Context, item: &Instance) {
         let item = item.clone();
         self.initialized = true;
+        self.inspector = None;
         self.remove = None;
         self.scan = Some(Task::start(ctx, "读取世界", move |job| {
             scan(&item, job)
@@ -302,14 +317,21 @@ impl Worlds {
         area: Rect,
         item: &Instance,
         busy: bool,
+        edits: &mut Edits,
     ) -> Result<()> {
-        let (top, mut body) = bar(ui, area, &mut self.search, "搜索世界、目录或版本", 3);
+        let (top, mut body) = bar(ui, area, &mut self.search, "搜索世界、目录或版本", 4);
         let refresh = tool(ui, top, 0, "refresh", "刷新世界", true);
-        if !self.initialized || (self.busy && !busy) || refresh {
+        // 地形提交只更新区域文件，完成时保留原视角和结果消息。其他任务结束后仍重新扫描世界。
+        let finishing = self.inspector.as_ref().is_some_and(Inspector::writing);
+        if !self.initialized || (self.busy && !busy && !finishing) || refresh {
             self.refresh(ui.ctx(), item);
         }
         self.busy = busy;
+        Inspector::display(&mut self.inspector, ui.ctx(),
+            busy || self.transfer.is_some() || self.scan.is_some() || self.timeline.is_some(), edits)?;
         if busy {
+            // 启动游戏后关闭旧视图；尚未提交的备份任务会收到取消信号。
+            self.timeline = None;
             self.remove = None;
         }
         if let Some(result) = Task::take(&mut self.scan) {
@@ -337,6 +359,15 @@ impl Worlds {
             open::that_detached(&saves)?;
         }
         let idle = !busy && self.transfer.is_none() && self.scan.is_none();
+        // 即便原世界已移走或没有可显示的世界，仍可从总入口恢复历史记录。
+        if tool(ui, top, 3, "history", "全部世界备份", idle) {
+            self.timeline = Some(timeline::Panel::open(ui.ctx(), item, None));
+        }
+        if let Some(panel) = &mut self.timeline
+            && panel.show(ui, item, idle, &mut self.transfer)
+        {
+            self.timeline = None;
+        }
         let add = centered(top.right_center() - vec2(97., 0.), 34.);
         let mut button = widgets::pane(ui, add, "import-world");
         if !idle {
@@ -418,24 +449,31 @@ impl Worlds {
         }
         let mut pane = widgets::pane(ui, body, "worlds");
         let mut open_folder = None;
+        // 窄窗口把工具移到独立一行，保留标题和副标题的完整可用宽度。
+        let stacked = body.width() < 610.;
+        let height = if stacked { 102. } else { 64. };
         ScrollArea::vertical()
             .auto_shrink([false, false])
-            .show_rows(&mut pane, 64., visible.len(), |ui, range| {
+            .show_rows(&mut pane, height, visible.len(), |ui, range| {
                 for i in range {
                     let (index, world) = visible[i];
-                    let row = widgets::slot(ui, 64.);
+                    let row = widgets::slot(ui, height);
                     let mut child = widgets::pane(ui, row, ("world", index));
                     let ui = &mut child;
-                    let target = rect(row.left(), row.top(), row.width() - 242., row.height());
+                    let target = rect(row.left(), row.top(),
+                        (row.width() - if stacked { 0. } else { 362. }).max(0.), 64.);
                     let tooltip = world
                         .error
                         .clone()
-                        .unwrap_or_else(|| world.dir.display().to_string());
-                    let r = hit(ui, target, "folder", &tooltip);
+                        .unwrap_or_else(|| format!("{}\n{}", if crate::locale::english() {
+                            "Preview map and statistics"
+                        } else { "查看地图与世界统计" }, world.dir.display()));
+                    // 直接点击世界本身查看预览，文件夹仍在行尾，避免窄窗口再增加两列按钮。
+                    let r = hit(ui, target, "inspect", &tooltip);
                     row_highlight(ui, r.id, row, r.hovered(), HOVER);
                     self.images[index].show(
                         ui,
-                        centered(row.left_center() + vec2(28., 0.), 42.),
+                        centered(target.left_center() + vec2(28., 0.), 42.),
                         "world",
                         || {
                             let _guard = guard(item).ok()?;
@@ -444,6 +482,15 @@ impl Worlds {
                             io::read_limited(&world.dir.join("icon.png"), 512 * 1024).ok()
                         },
                     );
+                    // 悬停时只在缩略图上显示地图图标，名称、版本和时间仍然清晰可见。
+                    if r.hovered() || r.has_focus() {
+                        let tile = centered(target.left_center()+vec2(28.,0.),42.);
+                        ui.painter().rect_filled(tile,CORNER_RADIUS,Color32::from_black_alpha(150));
+                        glyph(ui,"world-map",tile.shrink(10.),Color32::WHITE);
+                    }
+                    if r.clicked() {
+                        self.inspector = Some(Inspector::new(item, world, false));
+                    }
                     // 窄窗口优先保证世界标题有独立空间。
                     let margin = if world.date.is_empty() || target.width()<330. { 0. } else { 170. };
                     let left = row.left() + 62.;
@@ -477,6 +524,22 @@ impl Worlds {
                         if world.error.is_some() { ERROR } else { MUTED },
                         Align::Min,
                     );
+                    let row = if stacked {
+                        rect(row.left(), row.bottom() - 38., row.width(), 38.)
+                    } else { row };
+                    // 点击铅笔直接框选；特别窄的行从世界标题进入同一窗口，避免覆盖其他操作。
+                    if row.width() >= 356. && tool(ui, row, 8, "world-edit",
+                        if crate::locale::english() { "World editor" } else { "世界编辑器" },
+                        world.error.is_none()) {
+                        self.inspector = Some(Inspector::edit(item, world));
+                    }
+                    // 数据包入口使用独立的正方形区域，模态窗口的状态由数据包模块管理。
+                    let area = centered(row.right_center() - vec2(297., 0.), 34.);
+                    let mut packs = widgets::pane(ui, area, "world-datapacks");
+                    super::datapacks::entry(&mut packs, &item.game_dir(), &world.dir, !idle);
+                    if tool(ui, row, 6, "history", "世界备份时间线", idle) {
+                        self.timeline = Some(timeline::Panel::open(ui.ctx(), item, Some(world)));
+                    }
                     if tool(ui,row,5,"play",tr("直接进入世界"),idle && world.error.is_none()) {
                         self.quick=Some(Quick::World(world.dir.clone(),world.identity));
                     }
@@ -522,7 +585,7 @@ impl Worlds {
                         self.remove =
                             Some((world.dir.clone(), world.identity, world.title.clone()));
                     }
-                    if tool(ui, row, 0, "folder", "打开世界文件夹", true) || r.clicked() {
+                    if tool(ui, row, 0, "folder", "打开世界文件夹", true) {
                         open_folder = Some(world.dir.clone());
                     }
                 }

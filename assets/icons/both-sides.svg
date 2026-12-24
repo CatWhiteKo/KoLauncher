@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- 左侧显示器和右侧立式服务器共用一条基线。 -->
+  <path fill="#c6dbff" d="M11 1h4v1h-4zM11 2h1v12h-1z"/>
+  <path fill="#50649e" d="M15 1h1v13h-1zM11 14h5v1h-5z"/>
+  <path fill="#93a8fa" d="M12 2h3v2h-3zM12 6h3v1h-3zM12 9h3v2h-3zM14 11h1v2h-1zM12 13h3v1h-3z"/>
+  <path fill="#d8e8ff" d="M0 3h9v1h-9zM0 4h1v7h-1zM4 12h2v2h-2z"/>
+  <path fill="#556d98" d="M9 3h1v8h-1zM0 11h10v1h-10z"/>
+  <path fill="#92add3" d="M1 4h8v1h-8zM1 10h8v1h-8zM2 14h6v1h-6z"/>
+  <path fill="#35466d" d="M12 4h3v2h-3zM1 5h1v4h-1zM8 5h1v4h-1zM12 7h3v2h-3zM1 9h8v1h-8z"/>
+  <path fill="#6caff9" d="M2 5h5v1h-5z"/>
+  <path fill="#487fd4" d="M7 5h1v1h-1zM2 6h6v3h-6z"/>
+  <path fill="#9aefbc" d="M12 11h2v2h-2z"/>
+</svg>

@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40">
+ <!-- 两缕错开的金橙蒸汽 -->
+ <path fill="#a74e2e" d="M11 3h5v3h-2v2h2v2h-5V8H9V5h2zM21 1h5v4h-2v2h2v3h-5V8h-2V4h2z"/>
+ <path fill="#ffad45" d="M11 3h4v2h-2v3h2v2h-3V8h-2V5h1zM21 1h4v3h-2v3h2v2h-3V7h-2V4h1z"/>
+ <path fill="#ffdf83" d="M11 3h3v2h-3zM21 1h3v2h-3z"/>
+ <!-- 杯耳留空，外沿反光 -->
+ <path fill="#633833" d="M27 15h9v2h2v2h1v6h-2v3h-3v2h-8v-5h6v-2h2v-3h-7z"/>
+ <path fill="#e89046" d="M29 17h6v1h2v6h-2v2h-2v2h-5v-2h5v-2h2v-5h-6z"/>
+ <path fill="#fff0bf" d="M30 17h5v1h2v3h-2v-2h-5z"/>
+ <!-- 奶白釉面、橙色腰带与收窄的杯足 -->
+ <path fill="#583338" d="M9 11h15v1h4v2h3v8h-1v6h-2v4h-3v3h-3v2H11v-2H8v-2H5v-4H3v-7H2v-8h3v-2h4z"/>
+ <path fill="#da925d" d="M10 32h14v2h-3v1H12v-1h-2z"/>
+ <path fill="#ffe5b3" d="M12 33h8v2h-8z"/>
+ <path fill="#d29a76" d="M4 16h25v5h-1v6h-2v4h-3v2H10v-2H7v-3H5v-7H4z"/>
+ <path fill="#ffebc7" d="M5 18h20v8h-2v4h-3v2H10v-1H7v-3H5z"/>
+ <path fill="#fffdf0" d="M6 20h5v3h3v5h-4v-2H7v-3H6z"/>
+ <path fill="#ce612e" d="M5 25h3v2h5v1h8v-1h4v-2h3v2h-2v4h-3v2H10v-2H7v-3H5z"/>
+ <path fill="#ffa334" d="M5 25h3v2h5v1h8v-1h3v3h-3v2H10v-1H7v-3H5z"/>
+ <path fill="#ffda69" d="M7 27h4v1h4v2h-5v-1H7z"/>
+ <!-- 杯沿下的投影与深焙咖啡 -->
+ <path fill="#b7734c" d="M4 16h25v4h-2v2h-4v1H10v-1H6v-2H4z"/>
+ <path fill="#fff9dc" d="M10 13h13v1h4v1h2v3h-2v2h-4v1H10v-1H6v-2H4v-3h2v-1h4z"/>
+ <path fill="#532e32" d="M10 14h13v1h4v3h-4v1H10v-1H6v-3h4z"/>
+ <path fill="#9c482d" d="M9 16h12v1h4v1h-3v1H11v-1H8v-1h1z"/>
+ <path fill="#f3a553" d="M10 16h6v1h-4v1H9v-1h1zM20 16h2v1h-2z"/>
+</svg>

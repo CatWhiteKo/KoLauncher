@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- 蓝色徽章内的高亮升级箭头。 -->
+  <path fill="#487fd4" d="M5 0h5v1h-5zM3 1h1v1h-1zM10 1h2v1h-2zM2 2h1v1h-1zM12 2h2v1h-2zM1 3h1v2h-1zM14 3h1v2h-1zM10 4h1v1h-1zM0 5h1v6h-1zM4 5h1v1h-1zM11 5h1v1h-1zM3 6h1v1h-1zM12 6h1v1h-1zM3 8h3v2h-3zM10 8h3v2h-3zM4 10h2v1h-2zM10 10h2v1h-2zM14 10h1v1h-1zM1 11h1v1h-1zM5 11h1v1h-1zM10 11h1v1h-1zM13 11h1v1h-1zM1 12h2v1h-2zM11 12h2v1h-2zM2 13h10v1h-10z"/>
+  <path fill="#9fe5ff" d="M4 1h6v1h-6zM3 2h2v1h-2zM2 3h1v2h-1zM1 5h1v1h-1zM6 11h4v1h-4z"/>
+  <path fill="#6caff9" d="M5 2h7v1h-7zM3 3h4v1h-4zM9 3h5v1h-5zM3 4h3v1h-3zM11 4h3v1h-3zM2 5h2v1h-2zM12 5h3v1h-3zM1 6h2v4h-2zM13 6h2v4h-2zM1 10h3v1h-3zM12 10h2v1h-2zM2 11h3v1h-3zM11 11h2v1h-2zM3 12h8v1h-8z"/>
+  <path fill="#f1f7ff" d="M7 3h2v1h-2zM6 4h4v1h-4zM5 5h6v1h-6zM4 6h8v1h-8zM3 7h10v1h-10zM6 8h4v3h-4z"/>
+  <path fill="#2c628b" d="M15 5h1v6h-1zM14 11h1v1h-1zM13 12h2v1h-2zM12 13h2v1h-2zM4 14h8v1h-8zM6 15h4v1h-4z"/>
+</svg>

@@ -1,4 +1,5 @@
 //! 资源收藏只记录公开目录信息。按平台和类型分组，同一资源可在不同实例里重新选择兼容版本。
+mod groups;
 use super::{Kind, Page, Project, Query, Source, modrinth, valid_text};
 use crate::{game, io, job::Task, locale::english};
 use anyhow::{Context as _, Result, ensure};
@@ -13,6 +14,9 @@ use std::{
 // 明确列举可保存的字段，避免把已授权的附件、下载地址和账号信息带出当前会话。
 #[derive(Serialize, Deserialize)]
 struct Entry {
+    // 一个项目可以同时属于多个预设。没有分组的收藏也能直接浏览。
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    groups: std::collections::BTreeSet<String>,
     source: Source,
     kind: Kind,
     id: String,
@@ -27,6 +31,7 @@ struct Entry {
 impl From<&Project> for Entry {
     fn from(item: &Project) -> Self {
         Self {
+            groups: Default::default(),
             source: item.source,
             kind: item.kind,
             id: item.id.clone(),
@@ -53,6 +58,7 @@ impl Entry {
         ensure!(
             valid_id
                 && (self.source != Source::Ftb || self.kind == Kind::Pack)
+                && self.groups.iter().all(|s| valid_text(s, 48))
                 && valid_text(&self.name, 256)
                 && self.description.chars().count() <= 2048
                 && self.author.len() <= 16384
@@ -159,6 +165,10 @@ impl Items {
                 item.source != entry.source || item.kind != entry.kind || item.id != entry.id
             });
         }
+        self.write(root)
+    }
+
+    fn write(&self, root: &Path) -> Result<()> {
         let bytes = serde_json::to_vec(&self.rows)?;
         ensure!(
             bytes.len() as u64 <= io::MAX_CONFIG,
@@ -232,7 +242,7 @@ impl Shelf {
         }));
     }
 
-    pub(crate) fn page(&self, query: &mut Query) -> Page<Project> {
+    pub(crate) fn page(&self, query: &mut Query, group: &str) -> Page<Project> {
         // 只在收藏内容或筛选条件变化时搜索。末页删空后回退一页，不跳回列表开头。
         let keyword = query.term.trim().to_lowercase();
         let matches = self
@@ -240,8 +250,15 @@ impl Shelf {
             .iter()
             .flat_map(|items| items.rows.iter().rev())
             .filter(|row| row.kind == query.kind && row.source == query.source)
+            .filter(|row| group.is_empty() || row.groups.contains(group))
             .filter(|row| {
                 keyword.is_empty()
+                    || (row.kind == Kind::Mod
+                        && super::managed::labels::matches(&row.name, &keyword))
+                    || row
+                        .groups
+                        .iter()
+                        .any(|g| g.to_lowercase().contains(&keyword))
                     || [&row.name, &row.author, &row.id]
                         .iter()
                         .any(|field| field.to_lowercase().contains(&keyword))
@@ -268,6 +285,7 @@ fn favorites_persist_by_source_and_kind() -> Result<()> {
     let root = tmp.path();
     let mut items = Items::read(root)?;
     let entry = |kind| Entry {
+        groups: Default::default(),
         source: Source::CurseForge,
         kind,
         id: "123".into(),
@@ -289,11 +307,11 @@ fn favorites_persist_by_source_and_kind() -> Result<()> {
         term: "creator".into(),
         ..Default::default()
     };
-    assert_eq!(shelf.page(&mut query).total, 1);
+    assert_eq!(shelf.page(&mut query, "").total, 1);
     query.kind = Kind::Mod;
-    assert_eq!(shelf.page(&mut query).total, 0);
+    assert_eq!(shelf.page(&mut query, "").total, 0);
     query.kind = Kind::Pack;
     query.source = Source::Modrinth;
-    assert_eq!(shelf.page(&mut query).total, 0);
+    assert_eq!(shelf.page(&mut query, "").total, 0);
     Ok(())
 }

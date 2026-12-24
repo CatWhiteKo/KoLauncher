@@ -22,7 +22,8 @@ impl Launcher {
                         ui.push_id(id, |ui| {
                             let (_, row) = ui.allocate_space(vec2(
                                 ui.available_width(),
-                                if play.started.is_some() { 82. } else { 58. },
+                                // 给实际渲染器单独留一行，窄窗口也不会与日志和停止图标重叠。
+                                if play.started.is_some() { 104. } else { 58. },
                             ));
                             let width = (row.width() - 94.).max(1.);
                             let name = play.item.label();
@@ -35,8 +36,9 @@ impl Launcher {
                             if let Some(start) = play.started {
                                 // 进程读数与计时都按实例绑定；包装器可能派生 JVM，避免把包装器负载当成游戏。
                                 let en = crate::locale::english();
+                                let console = self.consoles.get(id);
                                 let metrics =
-                                    match self.consoles.get(id).and_then(game::Console::usage) {
+                                    match console.and_then(game::Console::usage) {
                                         Some((cpu, bytes)) => format!(
                                             "CPU  {}     ·     {}  {} MiB",
                                             cpu.map_or_else(|| "…".into(), |v| format!("{v:.1}%")),
@@ -68,6 +70,21 @@ impl Launcher {
                                             "CPU 按可用逻辑核心总量折算，内存为进程驻留集"
                                         }
                                     ));
+                                // 只显示本次进程的渲染器。偏好和硬件清单都不能用于填补缺失的日志。
+                                let renderer = console.and_then(game::Console::renderer);
+                                let name = renderer.as_deref().unwrap_or(if en { "Unknown" } else { "未知" });
+                                let gpu = rect(title.left(), usage.bottom(), width, 21.);
+                                let label = format!("GPU  {name}");
+                                middle_line(ui, gpu, &label, 13., false, if renderer.is_some() { MINT } else { MUTED });
+                                // 长型号保留首尾并提供完整悬浮文本，说明当前读数的来源或缺失原因。
+                                let source = match (renderer.is_some(), en) {
+                                    (true, true) => "OpenGL renderer reported by this game",
+                                    (true, false) => "本次游戏日志报告的 OpenGL 渲染器",
+                                    (false, true) => "No confirmed renderer in this game's output",
+                                    (false, false) => "本次游戏输出尚未提供可确认的渲染器",
+                                };
+                                ui.interact(gpu, ui.id().with("renderer"), Sense::hover())
+                                    .on_hover_text(format!("{label}\n{source}"));
                                 let seconds = start.elapsed().as_secs();
                                 status.push_str(&format!(
                                     "   ·   {:02}:{:02}:{:02}",

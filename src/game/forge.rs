@@ -1,6 +1,8 @@
 //! Forge 与 NeoForge 的官方安装器、隔离目录和客户端参数。安装前后使用相同的版本约束。
 mod libraries;
 mod neo;
+mod server;
+pub(crate) use server::install_forge_server;
 
 use super::{
     LoaderVersion, check_kind, checked_path, download, field, file_sha1,
@@ -81,6 +83,17 @@ fn valid_number(value: &str) -> bool {
             .expect("固定 Forge 版本格式")
     });
     VERSION.is_match(value)
+}
+
+impl Repository {
+    /// 下载和服务端入口必须共用仓库坐标，避免把同编号的两个加载器混用。
+    fn coordinate(self, mc: &str, version: &str) -> String {
+        if self.artifact == "forge" {
+            format!("{mc}-{version}")
+        } else {
+            version.to_owned()
+        }
+    }
 }
 
 /// Forge 构建包含完整游戏版本和连字符。NeoForge 的前缀按两代官方编号规则精确匹配。
@@ -390,7 +403,7 @@ async fn recommended(client: &Client, mc: &str, forge: bool) -> Result<String> {
 }
 
 /// 只读取已验摘要安装器根目录的固定清单，不把任意 ZIP 路径展开到磁盘。
-fn installer_profile(bytes: &[u8], name: &str) -> Result<Value> {
+fn installer_file(bytes: &[u8], name: &str) -> Result<Vec<u8>> {
     let mut archive = ZipArchive::new(Cursor::new(bytes)).context("无法打开 Forge 安装器。")?;
     let entry = archive
         .by_name(name)
@@ -398,12 +411,17 @@ fn installer_profile(bytes: &[u8], name: &str) -> Result<Value> {
     let size = entry.size();
     ensure!(
         entry.is_file() && (1..=PROFILE_LIMIT).contains(&size),
-        "加载器客户端配置异常。"
+        "安装器内配置异常。"
     );
     let mut raw = Vec::with_capacity(size as usize);
     entry.take(size + 1).read_to_end(&mut raw)?;
-    ensure!(raw.len() as u64 == size, "加载器客户端配置长度不符。");
-    Ok(serde_json::from_slice(&raw)?)
+    ensure!(raw.len() as u64 == size, "安装器内配置长度不符。");
+    Ok(raw)
+}
+
+/// JSON 和服务端启动参数都只从通过整包校验的安装器中读取。
+fn installer_profile(bytes: &[u8], name: &str) -> Result<Value> {
+    Ok(serde_json::from_slice(&installer_file(bytes, name)?)?)
 }
 
 /// 先从官方仓库取得摘要，再按所选 Maven 来源下载。整合包只能提供版本号。
@@ -423,7 +441,8 @@ async fn maven_installer(
     let progress = job.track_file(name, size.unwrap_or(0), FileAction::Download);
     let tracked = job.tracks_install().then_some(&progress);
     let installer = if let Some(size) = size
-        && super::network::preferred(super::DownloadKind::Maven, job.mirror()) {
+        && super::network::preferred(super::DownloadKind::Maven, job.mirror())
+    {
         match download::neo_maven(client, address, size, &expected, tracked, job).await {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -437,7 +456,14 @@ async fn maven_installer(
     } else if let Some(size) = size {
         download::loader_file(client, address, size, tracked, Some((job, &expected, true))).await?
     } else {
-        download_jar(client, address, 64 * 1024 * 1024, tracked, (job, &expected, false)).await?
+        download_jar(
+            client,
+            address,
+            64 * 1024 * 1024,
+            tracked,
+            (job, &expected, false),
+        )
+        .await?
     };
     ensure!(
         size.is_none_or(|n| installer.len() as u64 == n) && sha1(&installer)? == expected,
@@ -465,11 +491,7 @@ async fn fetch(
     ensure!(valid_number(&version), "加载器版本格式无效。");
     // MMC 组件只保存构建号。访问仓库时才补回属于 Maven 工件的游戏版本前缀。
     let repo = repository(mc, forge);
-    let coordinate = if repo.artifact == "forge" {
-        format!("{mc}-{version}")
-    } else {
-        version.clone()
-    };
+    let coordinate = repo.coordinate(mc, &version);
     let name = format!("{}-{coordinate}-installer.jar", repo.artifact);
     let address = format!("{}{coordinate}/{name}", repo.base);
     let integrity = if job.mirror() && !forge && repo.artifact == "neoforge" {
@@ -486,19 +508,17 @@ async fn fetch(
     };
     let installer = maven_installer(&client, &address, &name, integrity, job).await?;
     let profile = installer_profile(&installer, "version.json")?;
-    check_entry(&profile, mc, loader, &version)?;
     Ok((version, installer, profile))
 }
 
-/// 安装前验证嵌入的配置，启动前再验证同一份锁定配置。主类只能选用对应客户端的入口。
-fn check_entry<'a>(profile: &'a Value, mc: &str, loader: &str, version: &str) -> Result<&'a str> {
+/// 两种安装都校验安装包身份。服务端启动依据官方服务端文件，无需依赖某个客户端主类名。
+fn check_identity(profile: &Value, mc: &str, loader: &str, version: &str) -> Result<()> {
     // 1.20.1 的 NeoForge 使用 Forge 风格的客户端 ID，锁中的加载器类型则始终保持 neoforge。
     let expected = match (loader, mc) {
         ("forge", _) | ("neoforge", "1.20.1") => format!("{mc}-forge-{version}"),
         ("neoforge", _) => format!("neoforge-{version}"),
         _ => bail!("加载器名称无效。"),
     };
-    let main = field(profile, "mainClass")?;
     // 两家 1.20.1 客户端的 ID 和入口可能相同。以独立的 FancyModLoader 工件核对来源，
     // 确保被改过加载器标识的本地锁既不能冒充 Forge，也不能冒充 NeoForge。
     if mc == "1.20.1" {
@@ -516,6 +536,20 @@ fn check_entry<'a>(profile: &'a Value, mc: &str, loader: &str, version: &str) ->
             "1.20.1 的加载器组件与客户端依赖不一致。"
         );
     }
+    ensure!(
+        valid_number(mc)
+            && valid_number(version)
+            && profile["id"] == expected
+            && profile["inheritsFrom"] == mc,
+        "安装器版本与当前游戏或加载器不一致。"
+    );
+    Ok(())
+}
+
+/// 客户端安装和启动保留原有主类、依赖和参数约束。
+fn check_entry<'a>(profile: &'a Value, mc: &str, loader: &str, version: &str) -> Result<&'a str> {
+    check_identity(profile, mc, loader, version)?;
+    let main = field(profile, "mainClass")?;
     // 只有 1.13 至 1.16 的 Forge 使用独立 ModLauncher。要求官方客户端和 ModLauncher 同时在清单内，
     // 后续仍会按各自的 Maven 路径、字节数及 SHA-1 校验，不能仅凭一个可伪造的主类名放行。
     if main == MOD_LAUNCHER {
@@ -539,23 +573,25 @@ fn check_entry<'a>(profile: &'a Value, mc: &str, loader: &str, version: &str) ->
         game_arguments(&profile["arguments"], mc, version, true)?;
     }
     ensure!(
-        valid_number(mc)
-            && valid_number(version)
-            && profile["id"] == expected
-            && profile["inheritsFrom"] == mc
-            && (main == MOD_LAUNCHER
-                || main == "cpw.mods.bootstraplauncher.BootstrapLauncher"
-                || (loader == "forge" && main == "net.minecraftforge.bootstrap.ForgeBootstrap")
-                || (loader == "neoforge"
-                    && mc != "1.20.1"
-                    && main == "net.neoforged.fml.startup.Client")),
+        main == MOD_LAUNCHER
+            || main == "cpw.mods.bootstraplauncher.BootstrapLauncher"
+            || (loader == "forge" && main == "net.minecraftforge.bootstrap.ForgeBootstrap")
+            || (loader == "neoforge"
+                && mc != "1.20.1"
+                && main == "net.neoforged.fml.startup.Client"),
         "加载器版本、客户端入口与当前游戏不匹配。"
     );
     Ok(main)
 }
 
 /// 启动安装器前重新核验 Java 主版本和架构，避免长时间下载后执行已被替换的程序。
-fn run_installer(java: &Path, work: &Path, major: u32, job: &Job) -> Result<()> {
+fn run_installer(
+    java: &Path,
+    work: &Path,
+    major: u32,
+    server: Option<&Path>,
+    job: &Job,
+) -> Result<()> {
     let runtime = java::probe(java, job)?;
     ensure!(runtime.compatible(major), "所选 Java {major} 已不可用。");
     job.check()?;
@@ -563,15 +599,25 @@ fn run_installer(java: &Path, work: &Path, major: u32, job: &Job) -> Result<()> 
     for variable in ["HOME", "APPDATA", "LOCALAPPDATA", "USERPROFILE"] {
         command.env(variable, work);
     }
-    let mut child = command
+    command
         .current_dir(work)
         .arg("-Djava.awt.headless=true")
         .arg(format!("-Duser.home={}", native(work)?))
-        .args(["-jar", "installer.jar", "--installClient"])
-        .arg(work)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdin(Stdio::null());
+    if let Some(target) = server {
+        // 服务端任务的临时目录只承载安装器、临时文件和诊断输出，发布目录不带这些私有文件。
+        server::configure(&mut command, work)?;
+        command
+            .args(["-jar", "installer.jar", "--installServer"])
+            .arg(target);
+    } else {
+        command
+            .args(["-jar", "installer.jar", "--installClient"])
+            .arg(work)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+    }
+    let mut child = command
         .spawn()
         .context("无法启动加载器安装程序，请检查 Java 设置。")?;
 
@@ -580,6 +626,10 @@ fn run_installer(java: &Path, work: &Path, major: u32, job: &Job) -> Result<()> 
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
+                if server.is_some() && !status.success() {
+                    job.check()?;
+                    bail!("服务端安装器退出（{status}）。{}", server::diagnostic(work));
+                }
                 ensure!(
                     status.success(),
                     "官方加载器安装失败（{status}），请检查 Java 和 Maven 站点连接。"
@@ -647,6 +697,7 @@ pub(super) fn prepare(
     };
     job.progress(&format!("获取 {title} 安装器"), 0, 0);
     let (version, installer, profile) = run(job, fetch(mc, loader, version, job))?;
+    check_entry(&profile, mc, loader, &version)?;
     job.check()?;
 
     // 安装器和生成物使用同一磁盘上的独立目录，只有验证通过的依赖目录进入最终运行位置。
@@ -673,7 +724,7 @@ pub(super) fn prepare(
     }
     drop(installer);
     job.progress(&format!("安装 {title} {version} 并应用客户端补丁"), 0, 0);
-    run_installer(java, work, major, job)?;
+    run_installer(java, work, major, None, job)?;
 
     // 发布前按真正的启动规则验证所有依赖和参数。失败时保留先前的加载器配置。
     job.progress(&format!("校验 {title} 客户端依赖"), 0, 0);

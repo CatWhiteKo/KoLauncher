@@ -214,6 +214,45 @@ impl Launcher {
                 .is_none_or(|t| t.id != item.id)
     }
 
+    /// 仅唤醒不需要二次操作。休眠会在校验后释放原文件，确认框必须显示真实目标。
+    pub(super) fn request_hibernation(&mut self, item: &Instance) {
+        if item.sleeping() {
+            let result = self.start_hibernation(item.clone(), false);
+            self.report(result);
+        } else {
+            self.sleep_request = Some(item.clone());
+        }
+    }
+
+    pub(super) fn confirm_hibernation(&mut self, ctx: &Context) {
+        let Some(item) = self.sleep_request.take() else { return };
+        let mut confirm = false;
+        let mut cancel = false;
+        let response = dialogs::modal("hibernate-instance").show(ctx, |ui| {
+            ui.set_width((ctx.content_rect().width() - 72.).clamp(220., 396.));
+            dialogs::heading(ui, "moon", tr("休眠实例"), MINT);
+            ui.add(Label::new(RichText::new(item.label()).strong()).truncate())
+                .on_hover_text(item.path.display().to_string());
+            // 文件系统外部的进程无法由启动器统一加锁。提醒用户先停止其他启动器和同步工具。
+            ui.add(Label::new(if crate::locale::english() {
+                "Close other programs using this instance. Once verified, the archive replaces the original game folder, including worlds, mods and settings. Launching restores it automatically."
+            } else {
+                "请先关闭占用此实例的其他程序。压缩包校验通过后将替换原游戏目录，包含存档、模组和配置。下次启动时自动解压。"
+            }).wrap());
+            ui.add_space(6.);
+            ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
+                confirm = button(ui, "moon", tr("休眠实例"), true).clicked();
+                cancel = button(ui, "", tr("取消"), false).clicked();
+            });
+        });
+        if confirm {
+            let result = self.start_hibernation(item, false);
+            self.report(result);
+        } else if !cancel && !response.should_close() {
+            self.sleep_request = Some(item);
+        }
+    }
+
     pub(super) fn confirm_removal(&mut self, ctx: &Context) {
         let Some(request) = self.remove.as_ref() else {
             return;

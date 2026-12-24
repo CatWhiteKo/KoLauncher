@@ -491,7 +491,7 @@ impl Panel {
                     .hint_text(t("游戏版本", "Version"))
                     .desired_width(91.),
             );
-            ComboBox::from_id_salt("loader")
+            crate::design::combo("loader")
                 .selected_text(if plan.item.loader.is_empty() {
                     t("原版", "Vanilla")
                 } else {

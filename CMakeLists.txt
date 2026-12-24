@@ -65,6 +65,8 @@ add_custom_target(kolauncher ALL
 set(CMAKE_INSTALL_LIBDIR lib CACHE STRING "安装库目录")
 include(GNUInstallDirs)
 install(PROGRAMS "${KO_OUTPUT}/${KO_EXE}" DESTINATION ${CMAKE_INSTALL_BINDIR})
+# 单独执行安装时也提供软件许可与品牌条款。日常构建仍只更新预览目录的主程序。
+install(FILES LICENSE LICENSING.md DESTINATION "${CMAKE_INSTALL_DATADIR}/doc/kolauncher")
 if(UNIX AND NOT APPLE)
     install(FILES assets/ko.svg DESTINATION ${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps RENAME kolauncher.svg)
     install(FILES assets/kolauncher.desktop DESTINATION ${CMAKE_INSTALL_DATADIR}/applications)

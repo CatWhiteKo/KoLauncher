@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20">
+  <!-- 新实例使用草地方块。右下的加号带独立暗边，避免被土层遮住。 -->
+  <path fill="#835236" d="M1 7h15v10H1z"/>
+  <path fill="#be8151" d="M1 8h11v5H9v4H1z"/>
+  <path fill="#e9ad70" d="M3 10h2v2H3zM6 14h2v2H6z"/>
+  <path fill="#428659" d="M1 2h15v6h-5v2H8V8H5v1H1z"/>
+  <path fill="#86ce67" d="M1 2h15v4h-6v2H8V6H4v1H1z"/>
+  <path fill="#c4ef83" d="M1 2h15v2H1z"/>
+  <path fill="#245765" d="M12 8h5v3h3v6h-3v3h-5v-3H9v-6h3z"/>
+  <path fill="#8ef4cd" d="M13 9h3v3h3v3h-3v3h-3v-3h-3v-3h3z"/>
+</svg>

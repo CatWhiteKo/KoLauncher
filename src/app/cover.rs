@@ -2,7 +2,9 @@
 //! 自动缓存与个人图片分开保存，恢复自动时无需重新下载，也不会修改用户选择的原文件。
 use super::*;
 mod icons;
+mod previews;
 pub(super) use icons::{custom_icon, instance_icon};
+pub(super) use previews::refresh_previews;
 use crate::io;
 use crate::locale::tr;
 use sha2::{Digest, Sha256};
@@ -43,8 +45,12 @@ pub(super) struct Covers {
     failed: bool,
 }
 
-/// 缓存头为来源清单的摘要及一字节图片类型。清单被替换时不能沿用上个项目的图片。
-fn cached(path: &Path, hash: &[u8], job: &Job) -> Result<Picture> {
+/// 主封面和设置页横幅共用缓存头校验。先核对来源摘要与图片类型，再由调用方决定是否解码。
+fn cached<T>(
+    path: &Path,
+    hash: &[u8],
+    decode: impl FnOnce(&[u8], Origin) -> Result<T>,
+) -> Result<T> {
     let bytes = io::read_limited(path, MAX_BYTES)?;
     ensure!(
         bytes.len() > 33 && &bytes[..32] == hash,
@@ -55,11 +61,11 @@ fn cached(path: &Path, hash: &[u8], job: &Job) -> Result<Picture> {
         1 => Origin::Icon,
         _ => anyhow::bail!("整合包封面缓存格式无效。"),
     };
-    Ok((article::decode(&bytes[33..], false, job)?, origin))
+    decode(&bytes[33..], origin)
 }
 
 /// 本机资料和网络图片都在工作线程限量解码。没有项目编号的实例不会发出请求。
-fn load(item: &Instance, job: &Job) -> Result<Option<Picture>> {
+fn load(item: &Instance, job: &Job, ctx: &Context) -> Result<Option<Picture>> {
     let (record, hash) = {
         let _guard = item.cover_guard()?;
         let local = item.path.join(CUSTOM);
@@ -81,7 +87,9 @@ fn load(item: &Instance, job: &Job) -> Result<Option<Picture>> {
         let hash = Sha256::digest(&bytes);
         let path = item.path.join(CACHE);
         if path.try_exists()? {
-            match cached(&path, &hash, job) {
+            match cached(&path, &hash, |data, origin| {
+                Ok((article::decode(data, false, job)?, origin))
+            }) {
                 Ok(image) => return Ok(Some(image)),
                 Err(error) => eprintln!("将重新加载整合包封面，{error:#}"),
             }
@@ -114,6 +122,9 @@ fn load(item: &Instance, job: &Job) -> Result<Option<Picture>> {
     job.commit()?;
     if let Err(error) = io::write_atomic(&item.path.join(CACHE), &cache) {
         eprintln!("无法缓存整合包封面，{error:#}");
+    } else if !icon {
+        // 只在新画廊图写入成功后刷新同一实例的设置横幅，切换实例导致主面板丢弃结果也不影响刷新。
+        previews::invalidate(ctx, item);
     }
     Ok(Some((
         image,
@@ -187,15 +198,18 @@ impl Covers {
             match result? {
                 // 切到其他实例后仍更新原行，绝不把图标写到当前选中的实例上。
                 Saved::Icon(image) => icons::publish(ctx, &target, image),
-                Saved::Cover(picture) if self.selected.as_ref() == Some(&target) => {
-                    self.loading = None;
-                    self.failed = false;
-                    match picture {
-                        Some(image) => self.upload(ctx, image),
-                        None => self.refresh(),
+                Saved::Cover(picture) => {
+                    // 更换与恢复都使原实例的缩略图失效，主面板只接收当前实例的保存结果。
+                    previews::invalidate(ctx, &target);
+                    if self.selected.as_ref() == Some(&target) {
+                        self.loading = None;
+                        self.failed = false;
+                        match picture {
+                            Some(image) => self.upload(ctx, image),
+                            None => self.refresh(),
+                        }
                     }
                 }
-                Saved::Cover(_) => (),
             }
         }
         if let Some(result) = Task::take(&mut self.loading) {
@@ -211,10 +225,28 @@ impl Covers {
         Ok(())
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, area: Rect, item: &Instance, launch: Rect) {
+    /// 主界面已经有对应照片时直接复用纹理。方形徽标保留在主页，避免横向裁剪后只剩局部。
+    pub(super) fn settings_picture(&self, ui: &Ui, item: &Instance) -> Option<TextureHandle> {
+        if self.selected.as_ref() == Some(item) {
+            return match &self.texture {
+                Some((texture, Origin::Custom | Origin::Gallery)) => Some(texture.clone()),
+                _ => None,
+            };
+        }
+        previews::instance_preview(ui, item)
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        item: &Instance,
+        launch: Rect,
+        scene: &str,
+    ) {
         if !ui.is_enabled() && self.selected.as_ref() != Some(item) {
             // 目录操作尚未完成时不展示其他实例的缓存，也不启动会回写图片的任务。
-            postcard(ui, "starlight", area, None);
+            postcard(ui, scene, area, None);
             return;
         }
         if self.selected.as_ref() != Some(item) {
@@ -222,8 +254,10 @@ impl Covers {
             self.switching = liquid::blending_instance(ui.ctx()).then(|| ui.input(|i| i.time));
             self.selected = Some(item.clone());
             let instance = item.clone();
+            // 后台写入画廊缓存时，通过原窗口上下文通知设置页刷新。
+            let ctx = ui.ctx().clone();
             self.loading = Some(Task::start(ui.ctx(), "读取实例封面", move |job| {
-                load(&instance, job)
+                load(&instance, job, &ctx)
             }));
         }
         // 大图只调整 UV，窗口缩放不重新解码。方形徽标单独完整展示，不能横向拉伸或截掉文字。
@@ -241,10 +275,10 @@ impl Covers {
             // 上方为账号和换图入口留出 58 像素，下方与启动按钮之间至少留 15 像素。
             // 超矮窗口若连 32 像素的徽标也放不下，就只显示背景和侧栏中的实例图标。
             Some((_, Origin::Icon)) if launch.top() - area.top() < 105. => {
-                postcard(ui, "starlight", area, None);
+                postcard(ui, scene, area, None);
             }
             Some((texture, Origin::Icon)) => {
-                postcard(ui, "starlight", area, None);
+                postcard(ui, scene, area, None);
                 let side = (launch.top() - area.top() - 73.).min(launch.width()).min(136.);
                 let center = pos2(launch.center().x, area.top() + 58. + side * 0.5);
                 let badge = centered(center, side * (0.92 + 0.08 * reveal));
@@ -262,9 +296,9 @@ impl Covers {
                 let span = area.size() / texture.size_vec2();
                 let uv = Rect::from_center_size(pos2(0.5, 0.5), span / span.max_elem());
                 // 实例自定义封面与默认封面使用相同的圆角和文字保护层。
-                postcard(ui, "starlight", area, Some((texture, uv, reveal)));
+                postcard(ui, scene, area, Some((texture, uv, reveal)));
             }
-            None => postcard(ui, "starlight", area, None),
+            None => postcard(ui, scene, area, None),
         }
 
         // 图标位置与左侧时长标签对齐。只有存在个人图片时才提供恢复操作。
@@ -351,13 +385,13 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
             covers.poll(&ctx)?;
         }
-        assert!(covers.texture.is_none() && load(other, &job())?.is_none());
+        assert!(covers.texture.is_none() && load(other, &job(), &ctx)?.is_none());
         // 原图被修改不影响本地副本。无效图片不会替换已选封面，还原后直接命中离线项目图。
         io::write_atomic(&input, b"invalid")?;
         assert!(save(pack, Some(&input), &job()).is_err());
-        assert!(matches!(load(pack, &job())?, Some((_, Origin::Custom))));
+        assert!(matches!(load(pack, &job(), &ctx)?, Some((_, Origin::Custom))));
         save(pack, None, &job())?;
-        assert!(matches!(load(pack, &job())?, Some((_, Origin::Icon))));
+        assert!(matches!(load(pack, &job(), &ctx)?, Some((_, Origin::Icon))));
         Ok(())
     }
 }

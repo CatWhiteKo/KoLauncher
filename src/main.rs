@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 CatWhiteKo
+// SPDX-License-Identifier: AGPL-3.0-only
+// 软件许可全文见根目录 LICENSE，品牌与视觉素材授权范围见 LICENSING.md。
 //! KoLauncher 原生桌面入口。仅在 Windows 隐藏附加控制台，异常仍输出到调用者提供的标准错误流。
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
@@ -17,6 +20,7 @@ mod mmc;
 #[cfg(windows)]
 mod native;
 mod notification;
+mod rooms;
 mod packs;
 mod settings;
 mod shortcut;

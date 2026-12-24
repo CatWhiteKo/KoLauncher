@@ -1,0 +1,134 @@
+Sodium	钠	性能 渲染
+Sodium Extra	钠扩展 钠拓展	性能 渲染
+Sodium Options API	钠选项接口	前置
+Reese's Sodium Options	钠选项界面	渲染
+Lithium	锂	性能
+Phosphor	磷	性能
+Indium	铟	渲染
+Iris Shaders	鸢尾 光影	渲染	iris
+Oculus	光影加载器	渲染
+Embeddium	铷扩展 铷重制	性能 渲染
+Rubidium	铷	性能 渲染
+Starlight	星光	性能
+FerriteCore	铁氧体磁芯	性能
+ImmediatelyFast	即时渲染优化	性能
+ModernFix	现代化修复	性能
+Entity Culling	实体渲染剔除	性能
+More Culling	更多剔除	性能
+Dynamic FPS	动态帧率	性能
+BadOptimizations	坏优化	性能
+Distant Horizons	遥远的地平线 远景	渲染
+Continuity	连接纹理 无缝玻璃	渲染
+LambDynamicLights	动态光源	渲染
+OptiFine	高清修复	渲染
+Mod Menu	模组菜单	辅助
+Fabric API	织物接口	前置
+Fabric Language Kotlin	织物语言	前置
+Forge Config API Port	配置接口移植	前置
+Architectury API	建筑师接口	前置	architectury
+Cloth Config API	布料配置	前置	clothconfig,clothconfig2
+GeckoLib	壁虎动画库	前置
+Balm	香膏	前置
+Bookshelf	书架	前置
+Patchouli	帕秋莉	前置
+Clumps	经验球聚合	性能
+MaLiLib	麻辣粒笔	前置 生电 masa
+Litematica	投影	建筑 生电 masa
+Tweakeroo	灵活放置	辅助 生电 masa
+MiniHUD	迷你信息显示	辅助 生电 masa
+Item Scroller	物品滚动	辅助 生电 masa
+Carpet	地毯	生电	fabriccarpet
+Carpet Extra	地毯扩展	生电
+WorldEdit	创世神 世界编辑器	建筑
+Replay Mod	回放 录像	摄影
+Freecam	自由视角 灵魂出窍	辅助
+Zoomify	缩放 望远镜	辅助
+Shulker Box Tooltip	潜影盒预览	辅助
+Just Enough Items	JEI物品管理器 物品管理器	辅助	jei
+Roughly Enough Items	REI物品管理器	辅助	rei
+EMI	物品合成表	辅助
+Jade	玉	辅助
+WTHIT	这是什么	辅助
+AppleSkin	苹果皮	辅助
+Mouse Tweaks	鼠标手势	辅助
+Inventory Profiles Next	一键整理 背包整理	辅助
+Controlling	按键搜索	辅助
+BetterF3	更好的调试界面	辅助
+Xaero's Minimap	小地图	地图
+Xaero's World Map	世界地图 大地图	地图
+JourneyMap	旅行地图	地图
+Waystones	传送石碑	冒险
+Simple Voice Chat	简单语音聊天	联机	voicechat
+Create	机械动力	科技 机械
+Create Crafts & Additions	机械动力工艺与附加	科技	createaddition
+Create Steam 'n' Rails	机械动力汽鸣铁道	科技	railways
+Flywheel	飞轮	前置
+Applied Energistics 2	应用能源2 应用能源	科技	ae2
+Mekanism	通用机械	科技
+Immersive Engineering	沉浸工程	科技
+Industrial Craft 2	工业时代2	科技	ic2
+Thermal Foundation	热力基本	科技
+Refined Storage	精致存储	科技
+Storage Drawers	储物抽屉	存储
+Sophisticated Backpacks	精妙背包	存储
+Sophisticated Storage	精妙存储	存储
+Sophisticated Core	精妙核心	前置
+Tinkers' Construct	匠魂	工具	tconstruct
+Botania	植物魔法	魔法
+Ars Nouveau	新生魔艺	魔法
+Blood Magic	血魔法	魔法
+Thaumcraft	神秘时代	魔法
+Farmer's Delight	农夫乐事	农业
+Cooking for Blockheads	懒人厨房	农业
+Croptopia	作物盛景	农业
+Alex's Mobs	生物群系动物 Alex的生物	生物
+Alex's Caves	洞穴 Alex的洞穴	冒险
+Ice and Fire	冰火传说	冒险	iceandfiredragons
+Advent of Ascension	虚无世界	冒险	aoa3,nevermine
+The Twilight Forest	暮色森林	冒险	twilightforest
+The Aether	天境	冒险	aether
+The Lost Cities	失落的城市	世界生成	lostcities
+Terralith	大地之石	世界生成
+Biomes O' Plenty	超多生物群系	世界生成
+TerraBlender	地形混合器	前置 世界生成
+Regions Unexplored	未探之地	世界生成
+BetterEnd	更好的末地	世界生成
+BetterNether	更好的下界	世界生成
+When Dungeons Arise	当你走过地牢	世界生成
+Quark	夸克	扩展
+Supplementaries	锦致装饰	装饰
+Chipped	雕凿工艺	建筑
+FramedBlocks	框架方块	建筑
+Carry On	搬运	辅助
+Corpse	遗体 尸体	冒险
+KubeJS	魔改脚本	脚本
+CraftTweaker	合成修改	脚本
+FTB Quests	任务书	任务
+FTB Teams	队伍	联机
+FTB Library	前置库	前置
+FTB Chunks	区块认领	地图
+Cobblemon	宝可梦 方块宝可梦	冒险
+Pixelmon	精灵宝可梦 神奇宝贝	冒险
+Origins	起源	冒险
+Essential	联机模组	联机
+Entity Model Features	实体模型特性	渲染	emf
+Entity Texture Features	实体纹理特性	渲染	etf
+Not Enough Animations	更多动画	渲染
+Sound Physics Remastered	物理声效重制	声音
+Presence Footsteps	脚步声	声音
+AmbientSounds	环境音效	声音
+YUNG's API	结构生成接口	前置	yungsapi
+Curios API	饰品栏	前置	curios
+Trinkets	饰品	前置
+Puzzles Lib	拼图库	前置
+Moonlight Lib	月光库	前置	moonlight,selene
+Resourceful Lib	资源库	前置
+YACL	又一个配置库	前置	yetanotherconfiglib,yetanotherconfiglibv3
+Better Combat	更好的战斗	战斗
+Epic Fight	史诗战斗	战斗
+Draconic Evolution	龙之研究	科技
+Iron Chests	铁箱子	存储	ironchest
+Tom's Simple Storage Mod	简易存储	存储	tomsstorage
+Just Enough Resources	资源查询	辅助	jeresources
+Nature's Compass	自然罗盘	冒险
+Explorer's Compass	探险者指南针	冒险

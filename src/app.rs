@@ -5,11 +5,11 @@ mod cover;
 mod create;
 mod diagnose;
 mod running;
+mod lobby;
 mod dialogs;
 mod export;
 mod home;
 mod palette;
-mod quick_menu;
 mod pack_check;
 mod history;
 mod install_cart;
@@ -20,6 +20,7 @@ mod loaders;
 mod login;
 mod mods;
 mod preflight;
+mod update_review;
 mod progress;
 mod tasks;
 mod downloads;
@@ -50,6 +51,7 @@ pub(crate) use browser::Browser;
 pub(crate) use mods::ModCatalog;
 use login::Login;
 use tasks::{Confirmation, GameRequest, Hooks, Play, Prompt, Transfer};
+pub(crate) use tasks::ServerJava;
 // 实例侧栏和独立窗口共用相同的日志与模组管理组件，各自保留筛选和滚动位置。
 pub(crate) use installed::List as ModList;
 pub(crate) use installed::checkbox;
@@ -58,6 +60,10 @@ pub(crate) use instances::LogView;
 #[derive(PartialEq, Eq, Clone, Copy, Debug, Hash)]
 enum Page {
     Library,
+    // 服务端拥有自己的管理列表，切换这页不会改变当前游戏实例。
+    Servers,
+    // 公网联机独占主画布。离开此页不销毁当前会话。
+    Rooms,
     Vanilla,
     Packs(Source),
     // None 为本地模组列表，Some 为对应下载目录。
@@ -95,7 +101,6 @@ pub struct Launcher {
     // 收藏跨来源共享，搜索和快速启动各自持有短生命周期的只读查询。
     favorites: packs::favorites::Shelf,
     palette: Option<palette::Palette>,
-    quick_menu: quick_menu::Menu,
     // 选择框独占本轮版本查询。关闭时直接丢弃，不能影响已开始的下载任务。
     loader_picker: Option<loaders::Picker>,
     login: Option<Login>,
@@ -107,12 +112,15 @@ pub struct Launcher {
     runs: HashMap<String, Play>,
     // 并行运行的游戏可独立退出。按完成顺序展示诊断，保留每次崩溃的实例身份。
     diagnoses: VecDeque<diagnose::Report>,
+    review: Option<update_review::Review>,
     checks: VecDeque<preflight::Question>,
     running_open: bool,
     downloads: downloads::Queue,
     consoles: HashMap<String, game::Console>,
     log_view: Option<instances::LogView>,
     remove: Option<instances::Removal>,
+    // 休眠确认只绑定点击时的目标，切换列表后也不会误压缩其它实例。
+    sleep_request: Option<Instance>,
     // 导出对话框只持有本次实例和表单草稿，确认保存位置后才会启动后台任务。
     export: Option<export::Draft>,
     // 文件操作绑定发起时的实例，避免切换选中项后误覆盖其他存档。
@@ -132,6 +140,7 @@ pub struct Launcher {
     // 服务端与文件任务跟随启动器，关掉全局设置后仍可接收退出和发布结果。
     pub(crate) updater: crate::settings::online::Updater,
     pub(crate) studio: crate::settings::studio::Studio,
+    lobby: lobby::Lobby,
     settings: Settings,
     hooks: Hooks,
     events: Receiver<Prompt>,
@@ -175,7 +184,6 @@ impl Launcher {
             sources: HashMap::new(),
             favorites: Default::default(),
             palette: None,
-            quick_menu: Default::default(),
             loader_picker: None,
             login,
             player: None,
@@ -183,12 +191,14 @@ impl Launcher {
             authorizing: None,
             runs: HashMap::new(),
             diagnoses: VecDeque::new(),
+            review: None,
             checks: VecDeque::new(),
             running_open: false,
             downloads,
             consoles: HashMap::new(),
             log_view: None,
             remove: None,
+            sleep_request: None,
             export: None,
             history: None,
             doctor: None,
@@ -200,6 +210,7 @@ impl Launcher {
             hidden_for_games: false,
             transfer: None,
             studio,
+            lobby: lobby::Lobby::default(),
             updater,
             settings: Settings::default(),
             hooks,
@@ -259,8 +270,12 @@ impl Launcher {
         }
         // 实例库与添加实例可能使用不同栏宽，切页当帧重排以保护新页面工具栏。
         let width = self.ctx.content_rect().width();
-        if self.compact_index(page, width) != self.compact_index(self.page, width) {
-            self.ctx.request_discard("更新实例栏宽度");
+        if self.compact_index(page, width) != self.compact_index(self.page, width)
+            || matches!(page, Page::Servers | Page::Rooms)
+            || matches!(self.page, Page::Servers | Page::Rooms)
+        {
+            // 服务端列表独占左侧区域，切换时不能残留旧实例索引的命中区域。
+            self.ctx.request_discard("更新工作区侧栏");
         }
         // 合并到正文的创建面板不再是模态窗口，离开时释放它独有的查询与草稿。
         if self.page == Page::Vanilla {
@@ -273,6 +288,9 @@ impl Launcher {
                 // 从模组或下载页回来时保留实例索引和筛选位置。
                 self.sidebar.reveal = true;
             }
+            // 回到服务端时保留运行中的进程、控制台和未完成的创建任务。
+            Page::Servers => self.studio.reveal_server(),
+            Page::Rooms => (),
             Page::Vanilla => {
                 // 首次浏览游戏时后台刷新加载器索引，离线时仍可使用内置快照。
                 game::catalog::warm(&self.lib.root, &self.ctx);
@@ -361,17 +379,30 @@ impl Launcher {
     }
 
     fn instances_changed(&mut self) {
-        self.quick_menu = Default::default();
         // 保留仍然有效的选择和搜索。只剩一个实例时清空旧条件，确保唯一的实例可见。
         if self.lib.instances.len() <= 1 {
             self.filter.clear();
         }
-        if self.lib.instance(&self.current).is_none() {
+        let missing = self.lib.instance(&self.current).is_none();
+        let mut invalidated = missing && !self.current.is_empty();
+        if missing {
             self.current = self.lib.default_instance_id().to_owned();
             self.sidebar.reveal = true;
         }
         // 弹窗持有打开时的实例副本。同名目录被重新放入时也必须重新确认操作。
-        let stale = |item: &Instance| self.lib.instance(&item.id) != Some(item);
+        // 同时标记失效的画面，避免数据已经切到新实例，旧的删除确认还在退场。
+        let mut stale = |item: &Instance| {
+            let changed = self.lib.instance(&item.id) != Some(item);
+            invalidated |= changed;
+            changed
+        };
+        if self.sidebar.edit.as_ref().is_some_and(|(item, _, _)| stale(item)) {
+            self.sidebar.edit = None;
+        }
+        if self.sidebar.updates.as_ref().is_some_and(|check| stale(&check.item)) {
+            // 检查任务随句柄一起取消，不会将旧整合包的版本列表交给同名新实例。
+            self.sidebar.updates = None;
+        }
         if self
             .remove
             .as_ref()
@@ -381,6 +412,9 @@ impl Launcher {
         }
         if self.rename.as_ref().is_some_and(|draft| stale(&draft.item)) {
             self.rename = None;
+        }
+        if self.sleep_request.as_ref().is_some_and(&mut stale) {
+            self.sleep_request = None;
         }
         // 实例已被移走或替换时，不允许用之前填写的信息导出同名的新实例。
         if self.export.as_ref().is_some_and(|draft| stale(&draft.item)) {
@@ -406,6 +440,13 @@ impl Launcher {
             .is_some_and(|view| self.lib.instance(&view.id).is_none())
         {
             self.log_view = None;
+            invalidated = true;
+        }
+        if invalidated {
+            // 只处理本轮目录变更中已经消失的目标。正常手动切换仍然使用封面交叠。
+            liquid::invalidate_instance_frame(&self.ctx);
+            self.sidebar.last_click = None;
+            self.sidebar.landing = None;
         }
         // 对话框和工具栏处理点击时，本帧的布局已经确定，下一帧重新计算空库、单实例或列表。
         self.ctx.request_repaint();
@@ -418,6 +459,11 @@ impl Launcher {
 
     /// 首页、右键菜单与诊断共用同一入口，快捷跳转也必须检查目标目录的写入状态。
     fn open_settings(&mut self, id: &str, page: Option<crate::settings::Page>) {
+        // 命令面板和诊断页也能打开设置，统一拦截失去游戏目录的目标。
+        if self.lib.instance(id).is_some_and(Instance::sleeping) {
+            self.warn("请先唤醒实例再打开设置。");
+            return;
+        }
         if self.history_busy(id) {
             self.warn("正在复制或替换实例，请等任务完成后再打开实例设置。");
             return;
@@ -497,6 +543,10 @@ impl Launcher {
             Command::Version(Action::Change { .. }) if self.transfer.is_some() => {
                 self.warn("请等待当前安装任务完成。");
             }
+            Command::Version(Action::Migrate(plan)) => {
+                let result = self.migrate_mods(item, plan);
+                self.report(result);
+            }
             Command::Version(Action::Repair) => self.download(GameRequest::Repair(item)),
             Command::Version(Action::Change { mc, loader }) => {
                 self.download(GameRequest::Change {
@@ -533,9 +583,9 @@ impl Launcher {
 
     // 更新需要独占所有写入任务，设置管理器借出期间由调用页额外复核其 active 状态。
     pub(crate) fn can_update_launcher(&self) -> bool {
-        !self.closing && !self.downloads_busy() && self.runs.is_empty() && self.login.is_none()
+        !self.closing && !self.lobby.active() && !self.downloads_busy() && self.runs.is_empty() && self.login.is_none()
             && self.authorizing.is_none() && !self.settings.active() && !self.studio.busy()
-            && !self.covers.busy() && !self.wardrobe.writing() && self.doctor.is_none()
+            && !self.covers.busy() && !self.favorites.writing() && !self.wardrobe.writing() && self.doctor.is_none()
     }
 
     /// 只在首页和主页面设置停稳后交还闲置内存。下载、授权、游戏和文件写入期间不整理。
@@ -562,6 +612,10 @@ impl Launcher {
 
     pub(crate) fn frame(&mut self, ctx: &Context) {
         self.poll_tasks();
+        // 离开模组列表后仍接收预设写入结果，防止保存失败只能下次进入收藏页才看到。
+        if self.favorites.writing() && let Err(error)=self.favorites.poll(ctx,&self.lib.root) {
+            self.warn(error);
+        }
         self.tick_downloads();
         // 定时检查只在启动器运行中生效，退出时不再发起新的网络任务。
         if !self.closing {
@@ -579,13 +633,15 @@ impl Launcher {
             Ok(false) => (),
             Err(error) => self.warn(error),
         }
+        // 共享世界停服或玩家返回主菜单时立即撤销邀请，切换页面不影响检测。
+        self.poll_room(ctx);
         // 用户在更换图片后可以立即切换实例，保存结果仍由原实例接收。
         if let Err(error) = self.covers.poll(ctx) {
             self.warn(error);
         }
         // 应用内发布会同步替换列表并作废旧任务，再接收外部变动，确保本帧所有页面看到同一份数据。
         // 切换版本可能先发布完整副本，待组件事务结束才让轮询器把副本交给其他操作。
-        if !self.transfer.as_ref().is_some_and(|t| !t.repair.is_empty()) && self.lib.poll_instances(ctx) {
+        if !self.transfer.as_ref().is_some_and(|t| !t.repair.is_empty() || t.hibernate) && self.lib.poll_instances(ctx) {
             self.instances_changed();
         }
         self.poll_login();
@@ -644,7 +700,8 @@ impl Launcher {
                 {
                     self.switch(Page::Library);
                 }
-                let (workspace, visible_left) = if show_library {
+                // 服务端页使用完整画布，实例列表和游戏快捷键在该页均不参与交互。
+                let (workspace, visible_left) = if show_library && !matches!(self.page, Page::Servers | Page::Rooms) {
                     self.library_layout(ui, body)
                 } else {
                     (body, body.left())
@@ -662,6 +719,8 @@ impl Launcher {
                 let canvas = body.with_min_y(body.top() + 52.);
                 let shared = show_library.then(|| match self.page {
                     Page::Library => "library",
+                    Page::Servers => "servers",
+                    Page::Rooms => "rooms",
                     Page::Vanilla | Page::Packs(_) => "downloads",
                     Page::Mods(_) if self.sidebar.filtered_out => "mods-filtered",
                     Page::Mods(_) => "mods",
@@ -679,7 +738,7 @@ impl Launcher {
                     from.is_none() || (self.page == Page::Library && from != shared)
                 });
                 let canvas_bounds = if previous == Some(layout) && show_library {
-                    let top = if self.page == Page::Library { 52. } else { 100. };
+                    let top = if matches!(self.page, Page::Library | Page::Servers | Page::Rooms) { 52. } else { 100. };
                     workspace.with_min_y(body.top() + top)
                 } else {
                     canvas
@@ -706,6 +765,16 @@ impl Launcher {
                                 liquid::content(&mut content, "instance-detail", id, details, |ui| {
                                     self.home(ui, workspace);
                                 });
+                            }
+                            Page::Rooms => self.room_page(&mut content, canvas),
+                            Page::Servers => {
+                                // 仅主页直接绘制服务端工作区。创建时保护源实例，已开服的目录独立运行。
+                                let busy = self.settings.active() || self.authorizing.is_some()
+                                    || self.downloads.uses_java() || self.transfer.is_some()
+                                    || self.lib.instances.iter().any(|item| self.instance_busy(item));
+                                let java = self.server_java();
+                                let result = self.studio.servers(&mut content, canvas, &mut self.lib, busy, java);
+                                self.report(result);
                             }
                             Page::Vanilla => self.versions(&mut content, workspace),
                             Page::Packs(source) => self.pack_page(&mut content, workspace, source),

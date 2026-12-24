@@ -185,7 +185,7 @@ fn choices(
                 // 到达上限时仍允许取消选中的分类。
                 let enabled = on || selected.len() < limit;
                 if slot
-                    .add_enabled(enabled, Checkbox::new(&mut on, tr(label)))
+                    .add_enabled(enabled, crate::design::pixel_check(&mut on, tr(label)))
                     .on_disabled_hover_text(format!("最多选择 {limit} 项"))
                     .changed()
                 {
@@ -234,7 +234,7 @@ impl Panel {
                     && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
                 let mut reset = edit.changed();
                 reset |= ui
-                    .add(Checkbox::new(&mut self.snapshots, tr("显示全部版本")))
+                    .add(crate::design::pixel_check(&mut self.snapshots, tr("显示全部版本")))
                     .changed();
                 if ui
                     .add(Button::selectable(mc.is_empty(), tr("全部版本")))
@@ -384,13 +384,13 @@ impl Panel {
                 ui.colored_label(MUTED, tr("运行环境与许可"));
                 ui.horizontal(|ui| {
                     changed |= ui
-                        .add(Checkbox::new(&mut filters.client, tr("客户端")))
+                        .add(crate::design::pixel_check(&mut filters.client, tr("客户端")))
                         .changed();
                     changed |= ui
-                        .add(Checkbox::new(&mut filters.server, tr("服务端")))
+                        .add(crate::design::pixel_check(&mut filters.server, tr("服务端")))
                         .changed();
                     changed |= ui
-                        .add(Checkbox::new(&mut filters.open_source, tr("仅开源")))
+                        .add(crate::design::pixel_check(&mut filters.open_source, tr("仅开源")))
                         .changed();
                 });
                 ui.separator();

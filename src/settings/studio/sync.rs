@@ -346,6 +346,12 @@ impl Panel {
         })
     }
     pub(super) fn show(&mut self, ui: &mut Ui, lib: &Library, busy: bool) -> Result<()> {
+        // 实例在工具台关闭期间可能休眠，旧选择和比较结果不能继续用于同步。
+        if lib.instance(&self.instance).is_some_and(Instance::sleeping) {
+            self.instance.clear();
+            self.world.clear();
+            self.preview = None;
+        }
         self.visible = true;
         if let Some(task) = &self.task {
             working(ui, task);
@@ -450,7 +456,7 @@ impl Panel {
             return Ok(());
         }
         ui.horizontal_wrapped(|ui| {
-            ComboBox::from_id_salt("sync-instance")
+            crate::design::combo("sync-instance")
                 .width(192.)
                 .truncate()
                 .selected_text(
@@ -459,7 +465,7 @@ impl Panel {
                         .unwrap_or(t("选择实例", "Select instance")),
                 )
                 .show_ui(ui, |ui| {
-                    for item in &lib.instances {
+                    for item in lib.instances.iter().filter(|item| !item.sleeping()) {
                         if ui
                             .selectable_value(&mut self.instance, item.id.clone(), item.label())
                             .changed()

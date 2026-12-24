@@ -511,7 +511,11 @@ fn try_probe(path: &Path, job: &Job) -> Option<Runtime> {
 }
 
 /// 优先使用显式设置，其次从新到旧尝试启动器安装的同主版本构建，最后按稳定顺序从系统查找。
-pub fn select(required: u32, preferred: Option<&Path>, job: &Job) -> Result<Option<Runtime>> {
+pub fn select<'a>(
+    required: u32,
+    preferred: impl IntoIterator<Item = &'a Path>,
+    job: &Job,
+) -> Result<Option<Runtime>> {
     job.check()?;
     ensure!(
         required >= super::MIN_MAJOR,
@@ -524,11 +528,12 @@ pub fn select(required: u32, preferred: Option<&Path>, job: &Job) -> Result<Opti
         }
         try_probe(&path, job).filter(|runtime| runtime.compatible(required))
     };
-    if let Some(selected) = preferred
-        .and_then(|p| candidate(p, true))
-        .and_then(&mut attempt)
-    {
-        return Ok(Some(selected));
+    // 服务端可依次指定控制台和源实例的候选。路径去重后再探测，不重复启动同一份 Java。
+    for path in preferred {
+        job.check()?;
+        if let Some(selected) = candidate(path, true).and_then(&mut attempt) {
+            return Ok(Some(selected));
+        }
     }
     for managed in managed_versions(required, job) {
         job.check()?;

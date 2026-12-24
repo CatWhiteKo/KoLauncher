@@ -9,6 +9,7 @@ fn t(zh: &'static str, en: &'static str) -> &'static str {
 enum Command {
     Select(String),
     Start,
+    Hibernate,
     Folder,
     Add,
     Packs(Source),
@@ -16,6 +17,9 @@ enum Command {
     Mod(String),
     Profiles,
     Activity,
+    Worlds,
+    Server,
+    Rooms,
     Storage,
 }
 
@@ -35,7 +39,7 @@ pub(super) struct Palette {
     cursor: usize,
     focus: bool,
     composing: bool,
-    loading: Option<Task<Vec<(String, String)>>>,
+    loading: Option<Task<Vec<(String, String, String)>>>,
     searched: bool,
     failed: bool,
 }
@@ -63,7 +67,9 @@ impl Palette {
             focus: true,
             ..Self::default()
         };
-        if let Some(item) = &target {
+        // 休眠时只提供恢复相关操作，保留启动入口供键盘用户直接唤醒并进入游戏。
+        let editable = target.as_ref().filter(|item| !item.sleeping() && !app.history_busy(&item.id));
+        if let Some(item) = editable {
             panel.add(
                 "camera",
                 t("截图画廊", "Screenshot gallery"),
@@ -84,13 +90,19 @@ impl Palette {
                     Command::Profiles,
                 );
             }
+        }
+        if let Some(item) = &target {
             if app.can_launch(item) {
                 panel.add(
                     "play",
-                    t("启动游戏", "Launch game"),
+                    if item.sleeping() { crate::locale::tr("唤醒并启动") } else { t("启动游戏", "Launch game") },
                     item.label(),
                     Command::Start,
                 );
+            }
+            if app.can_hibernate(item) {
+                let (icon, label) = if item.sleeping() { ("sunrise", "仅唤醒") } else { ("moon", "休眠实例") };
+                panel.add(icon, crate::locale::tr(label), item.label(), Command::Hibernate);
             }
         }
         panel.add(
@@ -111,6 +123,12 @@ impl Palette {
             t("清理缓存", "Recycle cache"),
             Command::Storage,
         );
+        panel.add("world-map", t("全部世界", "All worlds"),
+            t("存档、地图预览与世界统计", "Saves, map and statistics"), Command::Worlds);
+        panel.add("server", t("本地服务端", "Local server"),
+            t("管理、创建与启动服务端", "Manage, create and start servers"), Command::Server);
+        panel.add("globe", t("邀请码联机", "Multiplayer"),
+            t("创建或加入公网房间", "Host or join a room"), Command::Rooms);
         for (source, name) in [
             (Source::Modrinth, "Modrinth"),
             (Source::CurseForge, "CurseForge"),
@@ -138,7 +156,7 @@ impl Palette {
             );
         }
         for local in [true, false] {
-            if local && target.is_none() {
+            if local && editable.is_none() {
                 continue;
             }
             for page in settings::pages(local) {
@@ -147,7 +165,9 @@ impl Palette {
                     continue;
                 }
                 let (icon, label) = page.item();
-                let hint = if local {
+                let hint = if page == Tab::Servers {
+                    t("实例设置 · 局域网", "Instance settings · LAN")
+                } else if local {
                     t("实例设置", "Instance settings")
                 } else {
                     t("全局设置", "Global settings")
@@ -223,6 +243,7 @@ impl Palette {
                 && !self.query.trim().is_empty()
                 && !self.searched
                 && let Some(item) = &self.target
+                && !item.sleeping()
             {
                 self.searched = true;
                 let root = root.to_owned();
@@ -234,8 +255,10 @@ impl Palette {
             if let Some(result) = Task::take(&mut self.loading) {
                 match result {
                     Ok(files) => {
-                        for (name, file) in files {
+                        for (name, file, search) in files {
                             self.add("mods", &name, &file, Command::Mod(file.clone()));
+                            // 隐藏的作者、拼音、标签只参与匹配，不影响跳转使用的真实文件名。
+                            if let Some(row)=self.rows.last_mut(){row.index.push(' ');row.index.push_str(&search);}
                         }
                     }
                     Err(e) => {
@@ -360,7 +383,7 @@ impl Palette {
 
 impl Launcher {
     pub(super) fn open_palette(&mut self) {
-        if self.login.is_some() || self.closing || self.wardrobe.writing() || self.palette.is_some()
+        if self.sleep_request.is_some() || self.login.is_some() || self.closing || self.wardrobe.writing() || self.palette.is_some()
         {
             return;
         }
@@ -402,6 +425,7 @@ impl Launcher {
                 .context("实例已变化，请重新搜索。")
         };
         match command {
+            Command::Hibernate => self.request_hibernation(item()?),
             Command::Folder => {
                 self.folder(&item()?.game_dir());
             }
@@ -419,6 +443,10 @@ impl Launcher {
             Command::Activity => {
                 self.studio
                     .open_activity(target.as_ref().map_or("", |i| &i.uuid));
+                self.open_settings("", Some(Tab::Studio));
+            }
+            Command::Worlds => {
+                self.studio.open_worlds();
                 self.open_settings("", Some(Tab::Studio));
             }
             Command::Storage => {
@@ -463,6 +491,11 @@ impl Launcher {
                     } else {
                         self.switch(Page::Library);
                     }
+                } else if matches!(action, Command::Rooms) {
+                    self.switch(Page::Rooms);
+                } else if matches!(action, Command::Server) {
+                    // 命令面板与主导航进入同一管理页，先提交可能打开的设置草稿。
+                    self.switch(Page::Servers);
                 } else if let Command::Packs(source) = action {
                     self.switch(Page::Packs(source));
                 } else {

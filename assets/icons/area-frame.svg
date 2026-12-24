@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- 四个靛紫取景角围住居中的金色选区。 -->
+  <path fill="#c6dbff" d="M0 0H6V1H0zM0 10H2V11H0zM10 0H16V1H10zM14 10H16V11H14z"/>
+  <path fill="#93a8fa" d="M0 1H5V2H1V5H0zM0 11H1V14H5V15H0zM10 1H15V5H14V2H10zM10 14H14V11H15V15H10z"/>
+  <path fill="#50649e" d="M0 5H1V2H2V6H0zM0 15H5V14H6V16H0zM1 11H2V14H1zM5 1H6V2H5zM10 15H15V11H16V16H10zM14 5H15V1H16V6H14z"/>
+  <path fill="#ffe4b0" d="M4 4H12V5H5V11H4z"/>
+  <path fill="#ffca77" d="M5 5H11V11H5z"/>
+  <path fill="#a15a38" d="M4 11H11V5H12V12H4z"/>
+</svg>

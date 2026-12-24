@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- 银钢锁梁向右打开，与青绿锁身之间留出空隙。 -->
+  <path fill="#44577c" d="M6 0H12V1H13V2H14V5H11V3H7V7H14V15H13V16H3V15H2V7H4V2H5V1H6z"/>
+  <path fill="#92add3" d="M7 1H13V4H12V3H11V2H7zM6 2H7V3H6zM5 3H6V7H4V5H5z"/>
+  <path fill="#d8e8ff" d="M6 0H12V1H7V2H6V3H5V5H4V2H5V1H6zM11 3H12V4H11z"/>
+  <path fill="#9aefbc" d="M2 7H14V8H3V12H2z"/>
+  <path fill="#54c5a2" d="M3 8H12V14H9V12H10V10H9V9H7V10H6V12H7V14H2V12H3z"/>
+  <path fill="#28776b" d="M12 8H13V15H2V14H12z"/>
+</svg>

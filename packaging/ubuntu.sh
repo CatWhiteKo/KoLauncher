@@ -59,6 +59,6 @@ dpkg-deb --root-owner-group --build "$stage" "$deb"
 # 确认最终归档中的架构、版本、入口、图标与许可，遗漏任意一项都不交给发布任务。
 [[ "$(dpkg-deb -f "$deb" Version)" == "$version" && "$(dpkg-deb -f "$deb" Architecture)" == amd64 ]]
 files=$(dpkg-deb --fsys-tarfile "$deb" | tar -tf -)
-for file in bin/kolauncher share/applications/kolauncher.desktop share/icons/hicolor/scalable/apps/kolauncher.svg share/doc/kolauncher/THIRD_PARTY_NOTICES.txt; do
+for file in bin/kolauncher share/applications/kolauncher.desktop share/icons/hicolor/scalable/apps/kolauncher.svg share/doc/kolauncher/{LICENSE,LICENSING.md,THIRD_PARTY_NOTICES.txt}; do
     grep -Fxq "./usr/$file" <<< "$files"
 done

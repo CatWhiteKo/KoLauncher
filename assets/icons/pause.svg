@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- 两根厚方柱之间留四格间距。 -->
+  <path fill="#ffffff" d="M2 2h4v11h-4zM10 2h4v11h-4z"/>
+  <path fill="#c0cce0" d="M2 13h4v1h-4zM10 13h4v1h-4z"/>
+</svg>

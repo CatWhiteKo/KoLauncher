@@ -1,4 +1,9 @@
 //! 全局和实例共用同一套游戏控件。实例只保存玩家明确修改的字段，每帧从最新全局值补齐其余项。
+mod preferences;
+#[cfg(windows)]
+mod adapters;
+pub(crate) use preferences::apply_game_preferences;
+
 use super::{Dialog, widgets};
 use crate::locale::tr;
 use crate::{
@@ -21,6 +26,7 @@ use std::{
 enum Section {
     #[default]
     General,
+    Preferences,
     Tweaks,
     Commands,
     Environment,
@@ -73,6 +79,8 @@ type LibraryPicker = Option<Task<Option<(LibraryKind, PathBuf)>>>;
 
 pub(super) struct Editor {
     section: Section,
+    // 游戏内字段只在主动打开子页时读取，普通窗口设置和启动参数不依赖 options.txt。
+    preferences: preferences::View,
     draft: Draft,
     picker: LibraryPicker,
     pending: bool,
@@ -93,6 +101,7 @@ impl Editor {
         };
         Self {
             section: Section::General,
+            preferences: preferences::View::default(),
             draft,
             picker: None,
             pending: false,
@@ -150,10 +159,8 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
         .get_or_insert_with(|| Editor::new(lib, &dialog.scope));
     let original = editor.draft.clone();
     let previous = editor.section;
-    // 四个子页共享固定标签栏，滚动只发生在下面的编辑区。实例继承状态一直留在右端。
+    // 子页共享固定标签栏。游戏内偏好单独存储，右端只显示当前分区对应的继承状态。
     let bar = rect(area.left(), area.top(), area.width(), 42.);
-    ui.painter()
-        .hline(bar.x_range(), bar.bottom(), Stroke::new(1_f32, DIVIDER));
     let available = if matches!(editor.draft, Draft::Instance(_)) {
         bar.width() - 126.
     } else {
@@ -161,6 +168,7 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
     };
     let sections = [
         (Section::General, "settings", tr("常规")),
+        (Section::Preferences, "inherit", preferences::title()),
         (Section::Tweaks, "repair", tr("微调")),
         (Section::Commands, "terminal", tr("自定义命令")),
         (Section::Environment, "variable", tr("环境变量")),
@@ -175,14 +183,16 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
     if let Some(next) = widgets::tab_strip(ui, strip, &tabs, index) {
         editor.section = sections[next].0;
     }
-    if let Draft::Instance(local) = &mut editor.draft {
-        let mode = rect(bar.right() - 117., bar.center().y - 17., 117., 34.);
+    let mode = rect(bar.right() - 117., bar.center().y - 17., 117., 34.);
+    if editor.section != Section::Preferences
+        && let Draft::Instance(local) = &mut editor.draft
+    {
         if inheritance_menu(ui, mode, local) {
             // 整组复位后忽略之前打开的文件选择器，防止旧路径再次覆盖当前值。
             editor.picker = None;
         }
     }
-    let body = Rect::from_min_max(pos2(area.left(), bar.bottom() + 2.), area.max);
+    let body = Rect::from_min_max(pos2(area.left(), bar.bottom() + 10.), area.max);
     // 内容区保持固定身份，切换分组时只让下方表单入场。滚动位置仍由各分组单独保存。
     let mut pane = widgets::pane(ui, body, "game-options");
     crate::design::liquid::page(&mut pane, "game-section", editor.section);
@@ -196,15 +206,23 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
             (&mut resolved, Some(local))
         }
     };
-    ScrollArea::vertical()
-        .id_salt(editor.section)
-        .auto_shrink([false, false])
-        .show(&mut pane, |ui| match editor.section {
-            Section::General => general(ui, value, local, body.height()),
-            Section::Tweaks => tweaks(ui, value, local, &mut editor.picker),
-            Section::Commands => commands(ui, value, local, &lib.root),
-            Section::Environment => environment(ui, value, local, lib.global()),
-        });
+    // 提取工具栏保持在列表上方。离开子页后释放来源快照，回来时重新读取磁盘内容。
+    let result = if editor.section == Section::Preferences {
+        editor.preferences.show(ui, mode, &mut pane, lib, &dialog.scope)
+    } else {
+        editor.preferences = preferences::View::default();
+        ScrollArea::vertical()
+            .id_salt(editor.section)
+            .auto_shrink([false, false])
+            .show(&mut pane, |ui| match editor.section {
+                Section::General => general::show(ui, value, local, body.height()),
+                Section::Tweaks => tweaks(ui, value, local, &mut editor.picker),
+                Section::Commands => commands(ui, value, local, &lib.root),
+                Section::Environment => environment(ui, value, local, lib.global()),
+                Section::Preferences => unreachable!(),
+            });
+        Ok(())
+    };
     let now = Instant::now();
     // 只比较真正要写入磁盘的部分。上游全局值变化不会触发实例写盘。
     let edited = original != editor.draft;
@@ -237,10 +255,10 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
         ui.ctx()
             .request_repaint_after(when.saturating_duration_since(now));
     }
-    Ok(())
+    result
 }
 
-/// 标签栏右侧的状态覆盖四个游戏页签。整组恢复需要先展开菜单，避免一次误点清空命令或变量。
+/// 此处仅复位启动器控制的四个页签，游戏内偏好使用自己的复位菜单。
 fn inheritance_menu(ui: &Ui, area: Rect, local: &mut Overrides) -> bool {
     if *local == Overrides::default() {
         glyph(
@@ -277,8 +295,8 @@ fn inheritance_menu(ui: &Ui, area: Rect, local: &mut Overrides) -> bool {
     );
     let mut reset = false;
     Popup::menu(&response).show(|ui| {
-        if ui.button(tr("全部游戏设置恢复跟随全局"))
-            .on_hover_text(tr("仅清除此实例在四个游戏页签的独立设置，包括自定义命令和环境变量。保留游戏时长、Java 和 JVM 设置。"))
+        if ui.button(preferences::launcher_reset_title())
+            .on_hover_text(preferences::launcher_reset_tip())
             .clicked() {
             *local = Overrides::default();
             reset = true;
@@ -451,230 +469,8 @@ fn switch(
     paint_switch(ui, response.id, track, *on, enabled);
 }
 
-/// 使用数值控件原有的拖动微调与点击输入，受约束的整数直接进入本机窗口参数。
-fn dimension(ui: &mut Ui, field: Rect, value: Field<'_, u16>, name: &str) {
-    value.edit(ui, field, name, |ui, area, number| {
-        let mut pane = widgets::pane(ui, area, name);
-        // 数字控件自带文字内边距。按 28 像素行框收紧上下留白，保留完整的圆角描边。
-        pane.spacing_mut().button_padding.y = 2.;
-        pane.spacing_mut().interact_size = area.size();
-        pane.put(area, DragValue::new(number).range(1..=u16::MAX).speed(1.0))
-            .on_hover_text(format!("{name}，点击输入或左右拖动"));
-    });
-}
-
-fn general(ui: &mut Ui, value: &mut Global, mut local: Option<&mut Overrides>, height: f32) {
-    // 按最长组名和两组尺寸控件计算分栏所需的最小宽度。实例的宽、高各自保留一个继承图标。
-    let instance = local.is_some();
-    let extra = if instance { 37. } else { 0. };
-    let column = [tr("游戏窗口"), tr("控制台"), tr("游戏时长")]
-        .map(|title| label_width(ui, title, 16.) + 42.)
-        .into_iter()
-        .fold(132., f32::max);
-    let needed = 243. + 2. * extra + label_width(ui, tr("窗口大小"), 15.) + 16.;
-    // 扣除右侧滚动条的预留空间后决定是否分栏，与实际的设置行宽度保持一致。
-    let usable = ui.available_width() - 8.;
-    let column = column.max((usable * 0.22).min(190.));
-    let stacked = usable < column + needed;
-    // 窄窗口把三个组名放到各自的设置行上方，输入框保持可完整编辑五位数的宽度。
-    let heading = if stacked { 31. } else { 0. };
-    // 三组开关在矮窗口中压缩组间留白，保证输入框和继承图标始终有独立高度。
-    let short = height < 460.;
-    let inset = if short { 3. } else { 6. };
-    let gap = if short { 9. } else { 14. };
-    let overhead = 2. * gap + 3. * (heading + inset * 2.) + 12.;
-    let h = ((height - overhead) / 11.).clamp(32., 44.).floor();
-    let body = |mut row: Rect| {
-        if !stacked {
-            row.min.x += column;
-        }
-        row
-    };
-    // 仅在可交互的字段列绘制连续底板，组名保留在左侧。空间不足时标题换到该组上方。
-    let first_row = |ui: &mut Ui, icon: &str, title: &str, count: usize| {
-        if stacked {
-            let title_row = widgets::slot(ui, heading);
-            group(ui, title_row, icon, title);
-        }
-        ui.add_space(inset);
-        let row = widgets::slot(ui, h);
-        if !stacked {
-            group(ui, rect(row.left(), row.top(), column - 8., h), icon, title);
-        }
-        // 底板与字段使用同一组坐标，滚动时依靠视口统一裁剪。
-        let field = body(row);
-        let panel = rect(
-            field.left(),
-            field.top() - inset,
-            field.width(),
-            h * count as f32 + 2. * inset,
-        );
-        ui.painter().rect_filled(panel, CORNER_RADIUS, PANEL);
-        field
-    };
-    ui.add_space(8.);
-    let field = first_row(ui, "screen", tr("游戏窗口"), 4);
-    line(
-        ui,
-        rect(
-            field.left() + 10.,
-            field.top(),
-            field.width() - 243. - 2. * extra,
-            h,
-        ),
-        tr("窗口大小"),
-        14.,
-        false,
-        TEXT,
-        Align::Min,
-    );
-    let right = field.right();
-    let y = field.center().y - 14.;
-    dimension(
-        ui,
-        rect(right - 225. - 2. * extra, y, 77. + extra, 28.),
-        field!(value, local, width),
-        tr("宽度（像素）"),
-    );
-    glyph(
-        ui,
-        "exit",
-        centered(pos2(right - 132. - extra, y + 14.), 14.),
-        MUTED,
-    );
-    dimension(
-        ui,
-        rect(right - 116. - extra, y, 77. + extra, 28.),
-        field!(value, local, height),
-        tr("高度（像素）"),
-    );
-    line(
-        ui,
-        rect(right - 33., y, 27., 28.),
-        "px",
-        13.,
-        false,
-        MUTED,
-        Align::Center,
-    );
-
-    // 依赖原生桌面能力的选项按平台开放，无法识别窗口时不把进程创建当作窗口出现。
-    let available = !cfg!(target_os = "linux") || std::env::var_os("DISPLAY").is_some();
-    let toggle =
-        |ui: &mut Ui, key: &str, title: &str, on: Field<'_, bool>, enabled: bool, tip: &str| {
-            let row = body(widgets::slot(ui, h));
-            on.edit(ui, row, title, |ui, area, on| {
-                switch(ui, area, key, title, on, enabled, tip)
-            });
-        };
-    toggle(
-        ui,
-        "maximize",
-        tr("启动时最大化游戏窗口"),
-        field!(value, local, maximize),
-        available && !cfg!(target_os = "macos"),
-        if cfg!(target_os = "macos") {
-            tr("macOS 不支持自动最大化")
-        } else if cfg!(target_os = "linux") {
-            tr("需要 X11 或 XWayland")
-        } else {
-            tr("还原后使用上方窗口大小")
-        },
-    );
-    toggle(
-        ui,
-        "hide-launcher",
-        tr("游戏窗口出现时隐藏启动器"),
-        field!(value, local, hide_launcher),
-        available,
-        if cfg!(target_os = "linux") {
-            tr("需要 X11 或 XWayland")
-        } else {
-            tr("游戏结束后恢复启动器")
-        },
-    );
-    toggle(
-        ui,
-        "quit-launcher",
-        tr("游戏关闭时退出启动器"),
-        field!(value, local, quit_launcher),
-        true,
-        tr("最后一个游戏正常结束并完成退出后命令后自动退出，崩溃时保留诊断"),
-    );
-    ui.add_space(inset + gap);
-    let row = first_row(ui, "terminal", tr("控制台"), 3);
-    let title = tr("游戏启动时显示控制台");
-    field!(value, local, show_console).edit(ui, row, title, |ui, area, on| {
-        switch(
-            ui,
-            area,
-            "console",
-            title,
-            on,
-            true,
-            tr("自动打开该实例的实时日志"),
-        );
-    });
-    toggle(
-        ui,
-        "crash",
-        tr("游戏崩溃时显示控制台"),
-        field!(value, local, crash_console),
-        true,
-        tr("崩溃时优先保留诊断日志"),
-    );
-    toggle(
-        ui,
-        "close-log",
-        tr("游戏退出时隐藏控制台"),
-        field!(value, local, hide_console),
-        true,
-        tr("只关闭对应实例的日志窗口"),
-    );
-    ui.add_space(inset + gap);
-    let row = first_row(ui, "clock", tr("游戏时长"), 4);
-    let title = if instance {
-        tr("显示此实例的游戏时长")
-    } else {
-        tr("显示单个实例的游戏时长")
-    };
-    field!(value, local, show_time).edit(ui, row, title, |ui, area, on| {
-        switch(ui, area, "show-time", title, on, true, "");
-    });
-    toggle(
-        ui,
-        "record",
-        if instance {
-            tr("记录此实例的游戏时长")
-        } else {
-            tr("记录每个实例的游戏时长")
-        },
-        field!(value, local, record_time),
-        true,
-        tr("关闭后保留已有记录，下次启动起生效"),
-    );
-    toggle(
-        ui,
-        "total",
-        tr("显示所有实例的总时长"),
-        field!(value, local, show_total),
-        true,
-        if instance {
-            tr("选中此实例时，显示整个实例库的总时长")
-        } else {
-            tr("包含实例库中的所有实例")
-        },
-    );
-    toggle(
-        ui,
-        "hours",
-        tr("始终以小时为单位显示"),
-        field!(value, local, hours_only),
-        value.show_time || value.show_total,
-        tr("小时数保留两位小数"),
-    );
-    ui.add_space(inset + 4.);
-}
+// 常规页复用上面的字段绑定宏，保持开关、尺寸编辑和显卡偏好的继承语义一致。
+mod general;
 
 /// 单行输入使用稳定的局部标识，路径和命令过长时在文本框内横向滚动。
 fn input(

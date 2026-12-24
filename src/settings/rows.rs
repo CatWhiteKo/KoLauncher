@@ -182,20 +182,10 @@ impl<'a> Local<'a> {
         } else if !self.enabled && !self.checked {
             glyph(ui, "notice", centered(circle, 18.0), AMBER);
         } else {
-            // 右侧标记始终占用相同空间，勾选图标只在实心圆足够大后显现。
+            // 空心方阶和实心勾选沿用原有动画进度，切换时不移动文字和操作热区。
             let edge = liquid::mix(MUTED.gamma_multiply(0.75), MINT, amount);
-            painter.circle_stroke(circle, 8.5, Stroke::new(1.5_f32, edge));
-            if amount > 0. {
-                painter.circle_filled(circle, 8.5 * amount, MINT);
-            }
-            if amount > 0.5 {
-                glyph(
-                    ui,
-                    "check",
-                    centered(circle, 14. * amount),
-                    crate::design::BG.gamma_multiply(amount * 2. - 1.),
-                );
-            }
+            let symbol = if self.checked { "check" } else { "choice" };
+            glyph(ui, symbol, centered(circle, 16. + 2. * amount), edge);
         }
 
         let mut right = area.right() - if self.removable { 90.0 } else { 49.0 };

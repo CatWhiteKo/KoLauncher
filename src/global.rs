@@ -55,10 +55,22 @@ fn variable_key(name: &str) -> Cow<'_, str> {
     }
 }
 
+/// 这里只保存玩家的启动意图。系统现有的 Java 图形设置和游戏实际选中的设备都不写入此字段。
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum GpuPreference {
+    // 未作选择时不访问 Windows 图形偏好，也允许实例显式绕过全局的节能或高性能偏好。
+    #[default]
+    System,
+    PowerSaving,
+    HighPerformance,
+}
+
 /// 开始启动时复制一次。多个实例同时运行时，各自遵守点击启动那一刻的进程及窗口策略。
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Global {
+    pub gpu_preference: GpuPreference,
     pub maximize: bool,
     pub width: u16,
     pub height: u16,
@@ -86,6 +98,7 @@ impl Default for Global {
     fn default() -> Self {
         // 采用常规页给出的初始状态。首次使用不执行命令，不更换游戏附带的原生库。
         Self {
+            gpu_preference: GpuPreference::System,
             maximize: false,
             width: 854,
             height: 480,
@@ -116,6 +129,9 @@ impl Default for Global {
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Overrides {
+    // 缺少字段才表示继承，显式选择“沿用系统”也要独立保存。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gpu_preference: Option<GpuPreference>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub maximize: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -215,6 +231,8 @@ impl Overrides {
     /// 实例编辑器和启动时都从当前全局值解析，不将合并结果写回，避免后续全局修改失效。
     pub fn effective(&self, global: &Global) -> Global {
         Global {
+            // 在启动快照和设置页采用相同的继承顺序，避免全局修改覆盖实例的明确选择。
+            gpu_preference: self.gpu_preference.unwrap_or(global.gpu_preference),
             maximize: self.maximize.unwrap_or(global.maximize),
             width: self.width.unwrap_or(global.width),
             height: self.height.unwrap_or(global.height),

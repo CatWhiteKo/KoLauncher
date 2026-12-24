@@ -1,6 +1,8 @@
 //! 每次游戏启动独占两条输出管道，界面只持有已脱敏的有界内存快照。
 //! 读取复用该实例已有的后台等待线程，不创建依赖其他进程关闭写端才能退出的阻塞线程。
 
+mod lan;
+
 use super::window::GameWindow;
 use crate::{account::Player, global::Global, job::Job};
 use anyhow::{Context, Result};
@@ -34,6 +36,10 @@ struct History {
     sequence: u64,
     // 每次启动独享采样快照，界面只读数值，无须重新打开进程。
     usage: Option<(Option<f64>, u64)>,
+    // 仅保留本轮游戏渲染线程明确报告的设备，与可清空、截断的可见日志分开存放。
+    renderer: Option<Arc<str>>,
+    // 当前世界的分享状态独立于可见日志和暂停显示状态，两个输出管道共同更新。
+    sharing: lan::Sharing,
     // 只保留一项驻留内存峰值，复用实时监控采样，不增加系统调用。
     peak: Option<u64>,
     measure_launch: bool,
@@ -63,14 +69,24 @@ impl Console {
         self.0.lock().expect("日志缓冲区锁异常").usage
     }
 
+    /// 运行列表仅读取已脱敏的短名称，不扫描历史行，也不从启动偏好或设备列表猜测。
+    pub(crate) fn renderer(&self) -> Option<Arc<str>> {
+        self.0.lock().expect("日志缓冲区锁异常").renderer.clone()
+    }
+
+    /// 仅返回本轮游戏管道确认的局域网分享。切换实例时由调用方选择对应进程的控制台。
+    pub(crate) fn shared_port(&self) -> Option<u16> {
+        self.0.lock().expect("日志缓冲区锁异常").sharing.port()
+    }
+
     /// 启动器的阶段和错误信息也经过脱敏。每行独立分配序号，便于界面按位置增量滚动。
     pub fn push(&self, line: &str, error: bool) {
         for part in line.split(['\r', '\n']) {
-            self.record(part, error, &[]);
+            self.record(part, error, &[], false);
         }
     }
 
-    fn record(&self, line: &str, error: bool, secrets: &[&str]) {
+    fn record(&self, line: &str, error: bool, secrets: &[&str], game_output: bool) {
         if line.is_empty() {
             return;
         }
@@ -109,9 +125,15 @@ impl Console {
                 clean
             };
 
-        // 所有文本处理都在锁外完成。锁内仅回收最早的记录，插入新行，不等待游戏或 UI。
+        // 只解析本次子进程管道中已通过脱敏的正文，排除启动器提示和磁盘诊断回放。
+        let renderer = if game_output { renderer_name(visible) } else { None };
+        // 所有文本处理都在锁外完成。锁内仅更新状态和有界队列，不等待游戏或 UI。
         let text: Arc<str> = Arc::from(visible);
         let mut history = self.0.lock().expect("日志缓冲区锁异常");
+        // 即使用户设置了到达上限停止显示，稍后才初始化的渲染器仍应更新到运行列表。
+        if renderer.is_some() {
+            history.renderer = renderer;
+        }
         // 放宽行数限制的同时仍给异常的大行保留独立内存保护。停止只冻结显示，管道持续排空。
         let (limit, stop) = history.limits.unwrap_or((MAX_LINES, false));
         let bytes = limit
@@ -154,6 +176,46 @@ impl Console {
         history.stopped = false;
         history.bytes = 0;
     }
+}
+
+/// 仅接受渲染线程给出的 OpenGL 渲染器字段。显卡枚举、驱动厂商、启动画面和聊天均不作证据。
+fn renderer_name(line: &str) -> Option<Arc<str>> {
+    // 普通游戏输出不进入正则匹配。兼顾 XML 转换后的前缀和 Fabric、Forge 文本日志的时间及来源。
+    if (!line.contains("Renderer") && !line.contains("GL_RENDERER") && !line.contains("[OptiFine] OpenGL:"))
+        || line.contains("[CHAT]")
+    {
+        return None;
+    }
+    static RENDER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?x)^\s*(?:\[[0-9a-zA-Z:.,\x20/-]{1,32}\]\s*)?
+            \[(?:Render\x20thread|Client\x20thread)/INFO\]
+            (?:\s+\[[a-zA-Z0-9_./$-]{1,128}\]:|:)?\s*
+            (?:\[OptiFine\]\s*)?
+            (OpenGL\x20Renderer|GL_RENDERER|OpenGL)\s*[:=]\s*(.{1,192})$",
+        ).expect("固定游戏渲染器字段格式")
+    });
+    let fields = RENDER.captures(line)?;
+    let mut name = fields.get(2)?.as_str().trim();
+    // OptiFine 在同一行依次打印渲染器、版本和厂商。没有完整分隔符时不能把版本当成型号。
+    if &fields[1] == "OpenGL" {
+        if !line.contains("[OptiFine] OpenGL:") {
+            return None;
+        }
+        name = name.split_once(", ")?.0.trim();
+    }
+    // 驱动返回的未知占位、损坏编码和无意义标点不应作为设备名进入 UI。
+    if name.contains('\u{fffd}')
+        || name.chars().any(char::is_control)
+        || !name.chars().any(char::is_alphabetic)
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            "unknown" | "null" | "none" | "n/a" | "unavailable" | "未知"
+        )
+    {
+        return None;
+    }
+    Some(Arc::from(name))
 }
 
 /// Mojang 的控制台使用 LegacyXMLLayout，普通模组也可能直接写纯文本。
@@ -219,6 +281,8 @@ struct Pending {
     bytes: Vec<u8>,
     overflow: bool,
     prefix: Option<String>,
+    // 两条管道各自维持 XML 事件边界，防止另一条管道的内容被拼进当前事件。
+    lan: lan::Input,
 }
 
 impl Pending {
@@ -243,8 +307,13 @@ impl Pending {
         if !self.bytes.is_empty() {
             // 旧 Java 或本地模组可能输出非 UTF-8 字节。坏字符使用替代符，继续处理后续行。
             let text = String::from_utf8_lossy(&self.bytes);
+            // 在展示层展开 XML、抹掉消息与异常栈的区别之前识别。启动器提示和诊断回放不走这里。
+            // 只在状态变化时取得锁，解析结果不改变下方的日志内容、脱敏规则和显示顺序。
+            if let Some(change) = self.lan.observe(&text) {
+                console.0.lock().expect("日志缓冲区锁异常").sharing.apply(change);
+            }
             if let Some(line) = event_text(&mut self.prefix, &text) {
-                console.record(&line, error, secrets);
+                console.record(&line, error, secrets, true);
             }
             self.bytes.clear();
         }
@@ -363,6 +432,9 @@ pub enum Stop {
 /// 过滤器只借用当前启动任务中的凭据，不能被界面快照或其他实例持有。
 pub struct GameProcess<'a> {
     child: Child,
+    // 只持有到窗口或渲染器就绪。中途错误返回时同样由析构逻辑恢复原偏好。
+    #[cfg(windows)]
+    gpu: Option<super::gpu::Startup>,
     // 日志的文件时间使用系统时钟，不能拿用于结算游戏时长的 Instant 对比。
     pub(crate) spawned_at: SystemTime,
     wrapped: bool,
@@ -381,7 +453,7 @@ impl<'a> GameProcess<'a> {
 
     /// 磁盘诊断和控制台使用同一套脱敏规则与本轮信息，凭据始终留在等待进程的线程内。
     pub(crate) fn diagnostic_line(&self, target: &Console, line: &str) {
-        target.record(line, false, &self.secrets);
+        target.record(line, false, &self.secrets, false);
     }
 
     pub(super) fn spawn(
@@ -429,9 +501,31 @@ impl<'a> GameProcess<'a> {
                 secrets.push(&entry.value);
             }
         }
+        // 包装器可能改用其他 Java，不能将其自身路径登记为游戏程序。普通启动按真实入口协调。
+        #[cfg(windows)]
+        let mut gpu = if options.wrapper.trim().is_empty() {
+            Some(super::gpu::Startup::reserve(
+                std::path::Path::new(command.get_program()),
+                options.gpu_preference,
+                job,
+                console,
+            )?)
+        } else {
+            if options.gpu_preference != crate::global::GpuPreference::System {
+                console.push("使用包装器时无法确认 Java 入口，未更改 Windows 显卡偏好。", true);
+            }
+            None
+        };
         // 只有真正创建 Java 进程才进入不可取消阶段。不打印 Command 或其参数。
         job.commit()?;
         job.progress("正在启动", 0, 0);
+        // 暂停和取消检查都已完成，尽量缩短影响同路径其他程序的时间。偏好不可用时继续启动游戏。
+        #[cfg(windows)]
+        if let Some(startup) = gpu.as_mut()
+            && let Err(error) = startup.apply()
+        {
+            console.push(&format!("未应用 Windows 显卡偏好，沿用系统设置。{error:#}"), true);
+        }
         let spawned_at = SystemTime::now();
         let child = command.stdout(out).stderr(err).spawn().context(
             if options.wrapper.trim().is_empty() {
@@ -443,8 +537,10 @@ impl<'a> GameProcess<'a> {
         // 仅统计时不追踪包装器的后代窗口；无窗口或无权限时最多观察两分钟。
         let control = options.maximize || options.hide_launcher || legacy_size.is_some();
         let measure = console.0.lock().expect("日志缓冲区锁异常").measure_launch && options.wrapper.trim().is_empty();
+        // Windows 还要在首次显示游戏窗口时释放 Java 路径，复用现有的窗口识别和轮询节流。
+        let observe_gpu = cfg!(windows) && options.wrapper.trim().is_empty();
         let window =
-            (control || measure).then(|| {
+            (control || measure || observe_gpu).then(|| {
                 GameWindow::new(
                     child.id(),
                     options.maximize,
@@ -454,6 +550,8 @@ impl<'a> GameProcess<'a> {
             });
         Ok(Self {
             child,
+            #[cfg(windows)]
+            gpu,
             spawned_at,
             wrapped: !options.wrapper.trim().is_empty(),
             window,
@@ -553,6 +651,16 @@ impl<'a> GameProcess<'a> {
             let mut active = false;
             for stream in &mut self.streams {
                 active |= stream.drain(&mut buffer, &self.console, &self.secrets);
+            }
+            // 最早在窗口出现或渲染器上报时还原。无可见窗口时沿用两分钟观察上限，退出时立即释放。
+            #[cfg(windows)]
+            if self.gpu.is_some()
+                && (exited.is_some()
+                    || self.window.is_none()
+                    || observed.elapsed() >= Duration::from_secs(120)
+                    || (active && self.console.renderer().is_some()))
+            {
+                self.gpu = None;
             }
             if let Some((status, when)) = exited {
                 if !active || when.elapsed() >= Duration::from_millis(250) {

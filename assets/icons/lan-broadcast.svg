@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- 两侧信号波与中心信号塔留出透明空隙。 -->
+  <path fill="#6caff9" d="M1 2h1v1h-1zM14 2h1v1h-1zM1 3h2v1h-2zM13 3h2v1h-2zM4 4h1v1h-1zM10 4h2v2h-2zM4 5h2v1h-2zM4 9h2v1h-2zM10 9h2v2h-2zM1 10h2v1h-2zM4 10h1v1h-1zM13 10h2v1h-2zM1 11h1v1h-1zM14 11h1v1h-1z"/>
+  <path fill="#9fe5ff" d="M2 2h2v1h-2zM12 2h2v1h-2zM5 4h1v1h-1zM9 4h1v1h-1zM5 10h1v1h-1zM9 10h1v1h-1zM2 11h2v1h-2zM12 11h2v1h-2z"/>
+  <path fill="#487fd4" d="M0 4h2v6h-2zM14 4h2v6h-2zM3 6h2v3h-2zM11 6h2v3h-2z"/>
+  <path fill="#ffe4b0" d="M7 5h2v1h-2z"/>
+  <path fill="#ffca77" d="M7 6h2v3h-2z"/>
+  <path fill="#a15a38" d="M7 9h2v4h-2z"/>
+  <path fill="#ee994d" d="M5 13h6v2h-6z"/>
+</svg>

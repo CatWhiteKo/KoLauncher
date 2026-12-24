@@ -305,14 +305,14 @@ fn origin(item: &Value) -> Result<Pending> {
             curse::Reference {
                 project: id(&curse["project"])?,
                 id: id(&curse["file"])?,
-                required: true,
+                required: item["optional"] != true,
             },
             restricted,
         ));
     }
     let mut urls = Vec::new();
     if !raw.is_empty() {
-        urls.push(asset(raw, false).context("FTB 必需文件的下载地址不受支持。")?);
+        urls.push(asset(raw, false).context("FTB 文件的下载地址不受支持。")?);
     }
     let mirrors = rows(&item["mirrors"]);
     ensure!(mirrors.len() <= 16, "FTB 文件镜像过多。");
@@ -328,6 +328,77 @@ fn origin(item: &Value) -> Result<Pending> {
         "FTB 未提供文件的公开下载地址或 CurseForge 双编号。"
     );
     Ok(Pending::Remote(urls))
+}
+
+/// 保留 FTB 指定的落盘位置和内容约束。同一份 CurseForge 文件可以对应多个不同位置。
+pub(super) struct Link {
+    pub(super) path: String,
+    pub(super) reference: curse::Reference,
+    size: Option<u64>,
+    hash: Option<String>,
+    restricted: bool,
+}
+
+impl Link {
+    /// 展开可选列表与正式安装均逐项核对双编号、长度和摘要，不依赖批量响应的次序。
+    pub(super) fn bind(&self, file: &curse::File) -> Result<Artifact> {
+        ensure!(
+            file.id == self.reference.id
+                && file.project == self.reference.project
+                && self.size.is_none_or(|size| size == file.size)
+                && self.hash.as_ref().is_none_or(|h| h.len() != 40 || h == &file.sha1),
+            "CurseForge 文件身份与 FTB 清单不符。"
+        );
+        // 任一来源禁止分发时都不能使用直链，交给统一的手动补齐流程。
+        let mut file = file.clone();
+        if self.restricted {
+            file.download = None;
+        }
+        // 保留 FTB 强摘要，安装器复制时还会核对官方 SHA-1。
+        Ok(Artifact {
+            path: self.path.clone(),
+            hash: self.hash.clone().unwrap_or_else(|| file.sha1.clone()),
+            size: file.size,
+            origin: Origin::Curse(file),
+        })
+    }
+}
+
+/// 将直链和待授权引用分开。只解析本行，不在这里发起任何目录或文件请求。
+enum Entry {
+    Direct(Artifact),
+    Linked(Link),
+}
+
+fn entry(item: &Value) -> Result<Entry> {
+    let path = path(item)?;
+    let hash = checksum(item)?;
+    let size = if item["size"].is_null() {
+        None
+    } else {
+        Some(
+            item["size"]
+                .as_u64()
+                .filter(|size| *size <= files::MAX_FILE)
+                .context("FTB 文件大小无效。")?,
+        )
+    };
+    // 直链必须自带完整身份，双编号引用可由目录补充缺少的长度和摘要。
+    Ok(match origin(item)? {
+        Pending::Remote(urls) => Entry::Direct(Artifact {
+            path,
+            hash: hash.context("FTB 直链文件缺少摘要。")?,
+            size: size.context("FTB 直链文件缺少大小。")?,
+            origin: Origin::Remote(urls),
+        }),
+        Pending::Curse(reference, restricted) => Entry::Linked(Link {
+            path,
+            reference,
+            size,
+            hash,
+            restricted,
+        }),
+    })
 }
 
 pub(super) fn resolve(
@@ -377,63 +448,32 @@ pub(super) fn resolve(
             continue;
         }
         if item["optional"] == true {
-            content.optional += 1;
+            // 可选引用不进入必需文件的查询批次。展开前不访问 CurseForge，错误只禁用本行。
+            match entry(item) {
+                Ok(Entry::Linked(link)) => content.optional.link(link),
+                Ok(Entry::Direct(file)) => content.optional.push(text(&item["name"]), Ok(file)),
+                Err(error) => content.optional.push(text(&item["name"]), Err(error)),
+            }
             continue;
         }
         ensure!(pending.len() < 20_000, "FTB 必需文件超过 20000 项。");
-        let origin = origin(item)?;
-        let size = if item["size"].is_null() {
-            None
-        } else {
-            Some(
-                item["size"]
-                    .as_u64()
-                    .filter(|size| *size <= files::MAX_FILE)
-                    .context("FTB 文件大小无效。")?,
-            )
-        };
-        if let Pending::Curse(reference, _) = &origin {
-            references.push(*reference);
+        // 必需文件仍严格检查，保留清单顺序并收集待核验的双编号。
+        let file = entry(item)?;
+        if let Entry::Linked(link) = &file {
+            references.push(link.reference);
         }
-        pending.push((path(item)?, size, checksum(item)?, origin));
+        pending.push(file);
     }
-    // 双编号按批查询并映射回原始路径，服务返回的数组顺序不能决定文件归属。
+    // 必需引用立即核对项目归属和授权，任何缺项均中止预览。
     let verified = curse::bind(&references, Source::Ftb, job)?;
-    for (path, size, hash, origin) in pending {
-        let (origin, size, hash) = match origin {
-            Pending::Remote(urls) => (
-                Origin::Remote(urls),
-                size.context("FTB 直链文件缺少大小。")?,
-                hash.context("FTB 直链文件缺少摘要。")?,
-            ),
-            Pending::Curse(reference, restricted) => {
-                let mut file = verified
-                    .get(&reference.id)
-                    .context("缺少已核对的 CurseForge 文件。")?
-                    .clone();
-                ensure!(
-                    file.project == reference.project
-                        && size.is_none_or(|size| size == file.size)
-                        && hash
-                            .as_ref()
-                            .is_none_or(|h| h.len() != 40 || h == &file.sha1),
-                    "CurseForge 文件身份与 FTB 清单不符。"
-                );
-                if restricted {
-                    // FTB 清单明确禁止分发时，即便目录返回地址，也不向官方或镜像发起文件请求。
-                    file.download = None;
-                }
-                // 同时保留强摘要与官方 SHA-1，复制到实例时做双重校验。
-                let hash = hash.unwrap_or_else(|| file.sha1.clone());
-                let size = file.size;
-                (Origin::Curse(file), size, hash)
-            }
-        };
-        content.files.push(Artifact {
-            path,
-            hash,
-            size,
-            origin,
+    for file in pending {
+        job.check()?;
+        content.files.push(match file {
+            Entry::Direct(file) => file,
+            Entry::Linked(link) => link.bind(
+                verified.get(&link.reference.id)
+                    .context("缺少已核对的 CurseForge 文件。")?,
+            )?,
         });
     }
     ensure!(!content.files.is_empty(), "FTB 清单没有必需的客户端文件。");

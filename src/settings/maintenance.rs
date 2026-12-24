@@ -1,4 +1,6 @@
 //! 全局维护区。展开行只触发所选检查，收起时取消只读工作，系统回收任务交给设置管理器持有。
+mod duplicates;
+
 use super::{Dialog, Page, Settings, about, connectivity, widgets};
 use crate::{
     app::Launcher,
@@ -18,6 +20,8 @@ pub(super) struct Panel {
     space: Option<storage::Report>,
     // 空间页面只保留当前展开的一项。重新扫描后，不复用旧排名对应的目录。
     storage_tab: usize,
+    // 重复文件扫描按需读取归档内容，独立于缓存查验；永远不能把归档传入回收清单。
+    duplicates: duplicates::Panel,
     expanded: Option<usize>,
     scope: storage::Scope,
     confirm: bool,
@@ -337,6 +341,48 @@ fn storage_ui(ui: &mut Ui, settings: &mut Settings, p: &mut Panel, app: &Launche
         ));
         return Ok(());
     }
+    // 共享期间隐藏刷新与切换入口。收起维护区仍可通过 Task 的取消开关停止后续区间。
+    if p.duplicates.applying() {
+        return p.duplicates.show(ui, app);
+    }
+    // 先展示导航，不让重复文件分析等待完整缓存和存档目录的遍历。
+    let mut refresh = false;
+    ui.horizontal_wrapped(|ui| {
+        for (index, title) in [
+            t("概览", "Overview"),
+            t("实例明细", "Instances"),
+            t("缓存清理", "Cache cleanup"),
+            t("重复文件", "Duplicates"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            widgets::choice(ui, &mut p.storage_tab, index, title, None);
+        }
+        refresh = design::icon(ui, "refresh", t("重新统计", "Rescan")).clicked();
+    });
+    if refresh {
+        p.duplicates = duplicates::Panel::default();
+        p.scanning = None;
+        p.space = None;
+        p.expanded = None;
+        p.moved = None;
+        p.confirm = false;
+        ui.ctx().request_repaint();
+        return Ok(());
+    }
+    if p.storage_tab == 3 {
+        p.confirm = false;
+        p.scanning = None;
+        p.duplicates.show(ui, app)?;
+        if p.duplicates.applying() {
+            // 逻辑文件大小不会变化，但概览中的磁盘剩余空间需要在下次打开时重新读取。
+            p.space = None;
+            p.expanded = None;
+        }
+        return Ok(());
+    }
+    p.duplicates.leave();
     if let Some(result) = Task::take(&mut p.scanning) {
         // 重新统计或回收结束后继续使用用户选择的范围，防止下一次操作意外扩大到全部文件。
         let mut report = result?;
@@ -367,28 +413,6 @@ fn storage_ui(ui: &mut Ui, settings: &mut Settings, p: &mut Panel, app: &Launche
             ),
         ));
     };
-    // 三个视图共享一次扫描，切换仅重排当前数据；小尺寸窗口允许筛选按钮自然换行。
-    let mut refresh = false;
-    ui.horizontal_wrapped(|ui| {
-        for (index, title) in [
-            t("概览", "Overview"),
-            t("实例明细", "Instances"),
-            t("缓存清理", "Cache cleanup"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            widgets::choice(ui, &mut p.storage_tab, index, title, None);
-        }
-        refresh = design::icon(ui, "refresh", t("重新统计", "Rescan")).clicked();
-    });
-    if refresh {
-        p.space = None;
-        p.expanded = None;
-        p.moved = None;
-        ui.ctx().request_repaint();
-        return Ok(());
-    }
     match p.storage_tab {
         0 => return Ok(space_rows(ui, report)),
         1 => return instance_rows(ui, report, &mut p.expanded, app),
@@ -729,8 +753,8 @@ pub(super) fn show(
             "folder",
             t("存储空间", "Storage"),
             t(
-                "查看实例占用，筛选并回收已核验的下载缓存",
-                "Inspect instance sizes and recycle verified downloads",
+                "查看实例占用，分析重复文件并回收已核验的缓存",
+                "Inspect instances, find duplicates and recycle verified downloads",
             ),
         ),
         (

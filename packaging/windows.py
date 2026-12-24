@@ -112,7 +112,8 @@ with tempfile.TemporaryDirectory(dir=target.parent) as stage:
     if not notices.is_file() or not notices.stat().st_size:
         parser.error("第三方许可全文缺失或为空。")
     selected["THIRD_PARTY_NOTICES.txt"] = notices
-    for name in ("PRIVACY.md", "THIRD_PARTY.md"):
+    # 安装程序与便携包共用授权文件，不依赖用户联网或手动获取许可原文。
+    for name in ("LICENSE", "LICENSING.md", "PRIVACY.md", "THIRD_PARTY.md"):
         selected[name] = root / name
 
     # 仅把白名单内的主程序、依赖与文档复制到全新的空目录，两种包都读取这份快照。

@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40">
+ <!-- 冷银支架与有厚度的底座 -->
+ <path fill="#343455" d="M15 27h10v5h4v2h2v3H9v-3h2v-2h4z"/>
+ <path fill="#797eaf" d="M17 29h6v4h5v2H12v-2h5z"/>
+ <path fill="#c1d7f5" d="M17 31h3v2h5v1H12v-1h5z"/>
+ <!-- 蓝紫搪瓷机壳与内凹的屏幕边沿 -->
+ <path fill="#303056" d="M4 4h31v2h3v2h1v19h-2v2h-2v1H4v-2H1V7h3z"/>
+ <path fill="#6669a5" d="M4 6h31v2h2v18h-2v2H4v-2H3V8h1z"/>
+ <path fill="#b2b9ec" d="M4 5h30v2h2v18h-2v2H4v-2H3V7h1z"/>
+ <path fill="#e4f3ff" d="M4 5h21v2H5v10H3V7h1z"/>
+ <path fill="#25264c" d="M5 7h29v18H5z"/>
+ <!-- 暮色天光、方日与远山 -->
+ <path fill="#6971de" d="M6 8h27v15H6z"/>
+ <path fill="#86b5ff" d="M6 11h10V9h9v2h8v12H6z"/>
+ <path fill="#f5b4c6" d="M6 16h13v-2h14v9H6z"/>
+ <path fill="#ffef9e" d="M25 10h5v5h-5z"/>
+ <path fill="#fffbd6" d="M25 10h5v2h-3v2h-2z"/>
+ <path fill="#836ac5" d="M17 19h3v-2h3v-2h2v2h3v2h5v4H17z"/>
+ <!-- 雪峰背光面与前景山脊 -->
+ <path fill="#434498" d="M6 18h3v-2h2v-2h2v-3h4v3h2v2h2v2h2v2h4v3H6z"/>
+ <path fill="#657ee0" d="M6 18h3v-2h2v-2h2v-2h2v5h-2v2h-3v2H6z"/>
+ <path fill="#e2f6ff" d="M13 11h4v3h2v2h-3v-2h-2v2h-3v-2h2z"/>
+ <path fill="#292d6a" d="M6 20h5v-2h3v2h4v2h4v-2h3v-2h3v-2h3v2h2v5H6z"/>
+ <path fill="#71f5ee" d="M29 25h4v2h-4z"/>
+</svg>

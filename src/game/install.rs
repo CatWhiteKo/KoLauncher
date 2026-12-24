@@ -234,8 +234,11 @@ async fn json(
         .await;
         match result {
             Ok(size) if expected.is_none_or(|n| n == size) => break,
-            Err(error) if attempt < retries && (download::transient(&error)
-                || (mirror && network::alternate_ready(kind, !via_mirror))) => {
+            Err(error)
+                if attempt < retries
+                    && (download::transient(&error)
+                        || (mirror && network::alternate_ready(kind, !via_mirror))) =>
+            {
                 eprintln!("游戏元数据下载失败，将重试，{error:#}")
             }
             Err(error) => return Err(error).with_context(|| format!("{phase}失败。")),
@@ -369,6 +372,61 @@ async fn resource(
     anyhow::bail!("文件重试次数已用尽。")
 }
 
+/// 服务端也需要 Mojang 声明的 Java 主版本和服务端摘要，未启动过的实例不必先下载安装客户端。
+pub(super) async fn version_metadata(
+    client: &Client,
+    root: &Path,
+    id: &str,
+    job: &Job,
+) -> Result<Value> {
+    let sources = job.download_sources();
+    let entry = trusted_entry(client, root, id, job).await?;
+    let descriptor = Artifact::metadata(&entry)?;
+    let version = json(
+        client,
+        root,
+        &descriptor,
+        sources.mirror(DownloadKind::Client),
+        DownloadKind::Client,
+        "获取版本信息",
+        job,
+    )
+    .await?;
+    ensure!(version["id"] == id, "实际游戏版本与所选版本不一致。");
+    Ok(version)
+}
+
+/// 按安装器声明的相对位置预置原版服务端。校验、换源和取消与正常资源下载共用同一套传输逻辑。
+pub(super) async fn server_jar(
+    client: &Client,
+    work: &Path,
+    metadata: &Value,
+    job: &Job,
+) -> Result<()> {
+    let jar = Artifact::from_json(&metadata["downloads"]["server"], "server.jar".into())?;
+    ensure!(
+        jar.url.host_str() == Some("piston-data.mojang.com")
+            && jar
+                .url
+                .path()
+                .starts_with(&format!("/v1/objects/{}/", jar.sha1)),
+        "原版服务端的来源或摘要无效。"
+    );
+    job.progress("下载原版服务端", 0, 0);
+    crate::io::space::require(work, jar.size.context("缺少原版服务端大小。")?)?;
+    resource(
+        client,
+        work,
+        &jar,
+        "server.jar",
+        job.download_sources().mirror(DownloadKind::Client),
+        &Cell::new(0),
+        DownloadKind::Client,
+        job,
+    )
+    .await
+}
+
 /// 下载和修复使用同一条路径。调用方完成加载器和整合包文件后再统一发布实例。
 pub fn install(root: &Path, entry: &Value, job: &Job) -> Result<Value> {
     let id = field(entry, "id")?;
@@ -379,19 +437,7 @@ pub fn install(root: &Path, entry: &Value, job: &Job) -> Result<Value> {
     run(job, async {
         let client = async_client()?;
         let sources = job.download_sources();
-        let entry = trusted_entry(&client, root, id, job).await?;
-        let descriptor = Artifact::metadata(&entry)?;
-        let version = json(
-            &client,
-            root,
-            &descriptor,
-            sources.mirror(DownloadKind::Client),
-            DownloadKind::Client,
-            "获取版本信息",
-            job,
-        )
-        .await?;
-        ensure!(version["id"] == id, "实际游戏版本与所选版本不一致。");
+        let version = version_metadata(&client, root, id, job).await?;
         let plan = Plan::parse(&version)?;
         let index = json(
             &client,

@@ -28,16 +28,19 @@ pub(crate) fn check_local(path: &Path) -> Result<()> {
     files::local_root(path)
 }
 mod ftb;
+mod optional;
 mod pack_check;
 pub(crate) mod preferences;
 pub(crate) use pack_check::pack_updates;
 mod install;
 mod jarinfo;
+mod links;
 pub(crate) mod doctor;
 pub mod managed;
 mod media_versions;
+pub(crate) mod migration;
 pub mod updates;
-pub(crate) use install::{publish_initial_runtime, update, update_media};
+pub(crate) use install::{publish_initial_runtime, switch_version, update, update_media};
 mod mmc_export;
 mod mmc_import;
 mod platform_export;
@@ -459,12 +462,14 @@ impl Preview {
     }
 }
 
-/// 可选项使用清单中精确的文件号。已下架项仍可显示，但不可勾选。
+/// CurseForge 沿用官方文件号，其他来源按已核验的目标路径和内容生成稳定编号。
 #[derive(Clone, Debug)]
 pub struct Choice {
     pub id: u64,
     pub name: String,
     pub available: bool,
+    // 仅在不可选行悬停时展示原因，队列不会持久化文件路径或错误信息。
+    pub reason: String,
 }
 
 /// 补齐窗口只显示文件身份和下载页。文件直链及用户本地路径不会随该结构传递。
@@ -523,6 +528,7 @@ struct Artifact {
     origin: Origin,
 }
 
+#[derive(Clone)]
 struct Overlay {
     archive: Artifact,
     prefixes: Vec<String>,
@@ -532,7 +538,7 @@ struct Overlay {
 struct Content {
     files: Vec<Artifact>,
     overlays: Vec<Overlay>,
-    optional: usize,
+    optional: optional::List,
 }
 
 /// 预览只保留本次安装需要的信息。
@@ -566,7 +572,7 @@ impl Plan {
         let (required, optional) = match &self.payload {
             Payload::Bundle(content) => {
                 install::validate(content)?;
-                (content.files.len(), content.optional)
+                (content.files.len(), content.optional.len())
             }
             Payload::Curse(manifest) => manifest.counts(),
             Payload::Mmc(manifest) => (manifest.count(), 0),
@@ -1000,6 +1006,8 @@ pub fn choices(preview: &Preview, job: &Job) -> Result<Vec<Choice>> {
     job.check()?;
     match &preview.plan.payload {
         Payload::Curse(manifest) => curse::choices(manifest, job),
+        // 普通整合包只在展开或后台恢复勾选时核对 FTB 的可选跨平台引用。
+        Payload::Bundle(content) => content.optional.choices(&preview.plan, &content.files, job),
         _ => Ok(Vec::new()),
     }
 }
@@ -1023,10 +1031,6 @@ pub fn install(
         preview.deferred == vanilla.is_none()
             && vanilla.is_none_or(|metadata| metadata["id"] == plan.profile.mc),
         "目标实例的运行记录已改变，请重新选择。"
-    );
-    ensure!(
-        selected.is_empty() || matches!(plan.payload, Payload::Curse(_)),
-        "此来源不支持选装文件。"
     );
     install::run(
         root, None, preview, selected, vanilla, java, options, prompt, job,
@@ -1065,10 +1069,6 @@ pub(crate) fn stage_upgrade(
             && preview.source.is_some()
             && !matches!(preview.plan.payload, Payload::Single { .. }),
         "请选择在线整合包。"
-    );
-    ensure!(
-        selected.is_empty() || matches!(preview.plan.payload, Payload::Curse(_)),
-        "此来源不支持选装文件。"
     );
     install::run(
         root,

@@ -106,6 +106,8 @@ struct Installer<'a> {
 /// 只有从模组管理页明确发起的更新拥有这一份替换许可。依赖项和普通下载不能借用它。
 struct Replacement<'a> {
     item: &'a managed::Item,
+    // 只有人工选择的旧发布需要全实例预检，批量升级不能对每个模组重扫整包。
+    downgrade: bool,
     old: String,
     next: String,
 }
@@ -412,7 +414,26 @@ impl Installer<'_> {
         crate::library::component_index(&profile.mc, kind.id(), &build.version)
     }
 
-    fn bundle(&self, content: &Content) -> Result<()> {
+    fn bundle(&self, base: &Content, selected: &[u64]) -> Result<()> {
+        // 未选择时直接借用必需清单，不触发可选目录查询，也不复制大包的全部镜像。
+        let merged;
+        let content = if selected.is_empty() {
+            base
+        } else {
+            // 新装与升级都按实际落盘数量检查平台上限，超限时不查询分发许可。
+            let limit = if self.plan.source == Some(Source::Modrinth) {
+                10_000
+            } else {
+                20_000
+            };
+            ensure!(
+                base.files.len().saturating_add(selected.len()) <= limit,
+                "勾选后的整合包文件超过 {limit} 项。"
+            );
+            merged = base.optional.selected(self.plan, base, selected, self.job)?;
+            &merged
+        };
+        // 对最终集合重新检查路径别名、目录冲突、摘要与总体积，再估算磁盘空间。
         validate(content)?;
         // 安装副本与下载缓存各自占用磁盘，先检查实例的已知总大小。
         crate::io::space::require(self.game, content.files.iter().map(|file| file.size).sum())?;
@@ -604,6 +625,12 @@ impl Installer<'_> {
                 || replacing.is_some_and(|update| update.item.source.is_some());
             if track {
                 record[&id] = json!({"file":file.name, "fileId":file.id, "sha1":file.sha1});
+                // 只跟踪由本次单模组安装新增的依赖，复用的玩家文件和包内文件不能误标。
+                if kind==Kind::Mod && self.plan.kind==Kind::Mod && (
+                    replacing.is_some_and(|r| r.item.automatic()) ||
+                    (id!=self.plan.project && (previous[&id]["autoDependency"]==true ||
+                      (previous.get(&id).is_none() && (!exists || !files::exists(&existing_game.join(&relative),false)?))))
+                ){record[&id]["autoDependency"]=json!(true);}
             }
             let destination = existing_game.join(&relative);
             if let Some(update) = replacing {
@@ -746,8 +773,10 @@ impl Installer<'_> {
                 if self.options.preferences.track_metadata || update.item.source.is_some() {
                     record[&item.project] = json!({
                         "file":name, "versionId":item.version, "hash":file.hash,
-                        "size":file.size, "incompatible":item.incompatible,
+                        "size":file.size, "incompatible":item.incompatible, "environment":item.environment,
                     });
+                    // 更新只继承已经核验的来源标志，手动导入的文件不由更新操作取得归属。
+                    if update.item.automatic(){record[&item.project]["autoDependency"]=json!(true);}
                     if !update.item.enabled {
                         record[&item.project]["disabled"] = json!(true);
                     }
@@ -829,8 +858,13 @@ impl Installer<'_> {
             // 记录实际生效的文件名和版本。声明的冲突供以后从相反的安装顺序核对。
             record[&item.project] = json!({
                 "file":selected.unwrap_or(name), "versionId":item.version, "hash":file.hash,
-                "size":file.size, "incompatible":item.incompatible,
+                "size":file.size, "incompatible":item.incompatible, "environment":item.environment,
             });
+            // 新下载的前置由启动器引入，已存在的手动安装项保持原归属。
+            if item.project!=self.plan.project && (previous[&item.project]["autoDependency"]==true ||
+                (old.is_none() && selected.is_none())) {
+                record[&item.project]["autoDependency"]=json!(true);
+            }
         }
         resources.protect_mods(game, self.replacement.as_ref(), self.job)?;
         // 更新时的目标名可能保留 .disabled。使用已检查过的实际目标，不用平台名覆盖它。
@@ -1026,6 +1060,11 @@ impl Installer<'_> {
         } else {
             None
         };
+        // 此时新 JAR 和必要前置已在暂存目录，尚未替换任何原件。只有降级才需验证反向依赖。
+        if let Some(change) = &self.replacement && change.downgrade {
+            super::updates::check_downgrade(self.root, target, change.item, &change.next,
+                self.game, &resources.pending, self.job)?;
+        }
         resources.recheck(&existing, self.game, self.replacement.as_ref(), self.job)?;
         // 长时间等待补齐或加载器安装后再验一次目标。不能拿旧快照覆盖期间修改的组件或安装记录。
         ensure!(
@@ -1461,6 +1500,21 @@ pub(crate) fn update(
     prompt: &dyn Fn(Manual),
     job: &Job,
 ) -> Result<PathBuf> {
+    switch_version(root, item, preview, vanilla, options, prompt, job, false)
+}
+
+/// 降级与升级使用同一份交换事务、历史记录和回退机制，只增加提交前的检查。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn switch_version(
+    root: &Path,
+    item: &managed::Item,
+    preview: &super::Preview,
+    vanilla: Option<&Value>,
+    options: &Options,
+    prompt: &dyn Fn(Manual),
+    job: &Job,
+    downgrade: bool,
+) -> Result<PathBuf> {
     job.check()?;
     let plan = &preview.plan;
     let Payload::Single { target, file } = &plan.payload else {
@@ -1481,6 +1535,7 @@ pub(crate) fn update(
     let suffix = if item.enabled { "" } else { ".disabled" };
     let replacement = Replacement {
         item,
+        downgrade,
         old: format!("mods/{}", item.file),
         next: format!("mods/{name}{suffix}"),
     };
@@ -1529,6 +1584,11 @@ pub(super) fn run(
     job: &Job,
 ) -> Result<PathBuf> {
     let plan = &preview.plan;
+    // 新装与升级共用这一道入口，禁止将选装编号传给单文件或 MMC 导入流程。
+    ensure!(
+        selected.is_empty() || matches!(&plan.payload, Payload::Curse(_) | Payload::Bundle(_)),
+        "此来源不支持选装文件。"
+    );
     // 确认后固定发布名称，后续始终用它写入显示名和分配目录。
     let title = preview.install_title()?;
     let parent = match (&plan.payload, upgrade) {
@@ -1554,7 +1614,7 @@ pub(super) fn run(
     };
     // 各平台只展开、校验并安装整合包自己的文件。运行清单、Java 和加载器在首次启动时准备。
     match &plan.payload {
-        Payload::Bundle(content) => installer.bundle(content)?,
+        Payload::Bundle(content) => installer.bundle(content, selected)?,
         Payload::Mmc(manifest) => manifest.install(&game, job)?,
         Payload::Curse(manifest) => installer.curse(manifest, selected)?,
         Payload::Single { target, file } => return installer.single(target, file, staging),

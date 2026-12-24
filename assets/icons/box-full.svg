@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- 勾选的像素方框，中心镂空显示勾选状态。 -->
+  <path fill="#ffffff" d="M1 1h14v1h-14zM1 2h13v3h-13zM1 5h10v1h-10zM13 5h1v2h-1zM1 6h9v1h-9zM1 7h2v2h-2zM5 7h4v1h-4zM12 7h2v1h-2zM6 8h2v1h-2zM11 8h3v1h-3zM1 9h3v1h-3zM10 9h4v1h-4zM1 10h4v1h-4zM9 10h5v1h-5zM1 11h5v1h-5zM8 11h6v1h-6zM1 12h13v2h-13z"/>
+  <path fill="#c0cce0" d="M14 2h1v12h-1zM1 14h14v1h-14z"/>
+</svg>

@@ -2,7 +2,7 @@
 use super::{Dialog, Page, widgets};
 use crate::{
     design::{
-        self, BG, CORNER_RADIUS, DIVIDER, MINT, MUTED, SELECTED, TEXT, centered, face, glyph, line,
+        self, SURFACE, CORNER_RADIUS, DIVIDER, MINT, MUTED, SELECTED, TEXT, centered, face, glyph, line,
         liquid, rect,
     },
     locale::tr,
@@ -17,23 +17,28 @@ const GLOBAL: &[&[Page]] = &[
     &[Page::Downloads, Page::Network, Page::Services],
     &[Page::Launcher, Page::Studio, Page::About],
 ];
+// 两个作用域让三项常用设置保持在相同位置；实例的实时日志和归档日志放在同一组。
 const INSTANCE: &[&[Page]] = &[
-    &[
-        Page::Live,
-        Page::Version,
-        Page::Mods,
-        Page::Resources,
-        Page::Shaders,
-    ],
-    &[
-        Page::Notes,
-        Page::Worlds,
-        Page::Servers,
-        Page::Screenshots,
-        Page::Logs,
-    ],
     GAME,
+    &[Page::Version, Page::Mods, Page::Resources, Page::Shaders],
+    &[Page::Worlds, Page::Servers, Page::Screenshots, Page::Notes],
+    &[Page::Live, Page::Logs],
 ];
+
+/// 直接根据组内首项取名，保证侧栏重新排序后标题仍跟着自己的栏目。
+fn section(first: Page) -> &'static str {
+    let (zh, en) = match first {
+        Page::Game => ("游戏运行", "Game runtime"),
+        Page::Behavior => ("实例与资源", "Instances & content"),
+        Page::Downloads => ("网络与服务", "Connections"),
+        Page::Launcher => ("应用", "Application"),
+        Page::Version => ("实例内容", "Content"),
+        Page::Worlds => ("世界与记录", "Worlds & media"),
+        Page::Live => ("日志", "Logs"),
+        _ => unreachable!("导航分组缺少标题"),
+    };
+    if crate::locale::english() { en } else { zh }
+}
 
 /// 命令面板沿用真实侧栏顺序与译名，新增设置只需要注册一次。
 pub(crate) fn pages(instance: bool) -> impl Iterator<Item = Page> {
@@ -138,7 +143,7 @@ fn valley(ui: &Ui, rail: Rect, free: f32) {
     }
     for (i, h) in [6, 5, 4, 3, 2, 1, 2, 3, 4, 5].into_iter().enumerate() {
         block(i as i32 * 4, 0, 4, h, SELECTED);
-        block(i as i32 * 4, 0, 4, h / 2, BG);
+        block(i as i32 * 4, 0, 4, h / 2, SURFACE);
     }
 }
 
@@ -221,7 +226,7 @@ pub(super) fn sidebar(ui: &mut Ui, body: &mut Rect, dialog: &mut Dialog) {
     let clip = ui.clip_rect();
     // 两种设置都与主标题栏直接相接，无需重复绘制标题、应用标识和窗口圆角。
     let global = dialog.scope.is_empty();
-    ui.painter().rect_filled(visible, 0, BG);
+    ui.painter().rect_filled(visible, 0, SURFACE);
     ui.painter().vline(
         visible.right(),
         visible.y_range(),
@@ -242,12 +247,19 @@ pub(super) fn sidebar(ui: &mut Ui, body: &mut Rect, dialog: &mut Dialog) {
         18.
     };
     let count = groups.iter().map(|group| group.len()).sum::<usize>() as f32;
-    let space = gap * (groups.len() - 1) as f32;
+    // 组名先于可点击行让出高度。只剩图标时使用分隔线，各组不占用额外的标题行。
+    let labels = !compact && list.height() >= count * 34. + groups.len() as f32 * 26.;
+    let label_height = (list.height() * 0.044).clamp(26., 34.);
+    let space = if labels {
+        label_height * groups.len() as f32
+    } else {
+        gap * (groups.len() - 1) as f32
+    };
     // 窄屏的图标行可以更紧凑，在 125% 缩放的最小窗口也能直接看到 Java 和内存入口。
     let minimum = if compact { 27. } else { 32. };
     let step = ((list.height() - space) / count).clamp(minimum, 43.);
     let free = list.height() - count * step - space;
-    if global {
+    if !compact {
         valley(ui, rail, free);
     }
     let mut pane = widgets::pane(ui, list, "settings-navigation");
@@ -264,7 +276,20 @@ pub(super) fn sidebar(ui: &mut Ui, body: &mut Rect, dialog: &mut Dialog) {
         .show(&mut pane, |ui| {
             ui.spacing_mut().item_spacing.y = 0.;
             for (i, group) in groups.iter().enumerate() {
-                if i > 0 {
+                if labels {
+                    // 以实际字宽为起点补一段分隔线，英文标题较长时仅保留文字。
+                    let (r, _) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), label_height), Sense::hover(),
+                    );
+                    let title = section(group[0]);
+                    let label = r.shrink2(vec2(14., 0.));
+                    let width = ui.painter().layout_no_wrap(title.into(), face(12., true), MUTED).size().x;
+                    line(ui, label, title, 12., true, MUTED, Align::Min);
+                    let from = label.left() + width + 10.;
+                    if from + 12. < label.right() {
+                        ui.painter().hline(from..=label.right(), label.center().y, Stroke::new(1_f32, DIVIDER));
+                    }
+                } else if i > 0 {
                     let (r, _) =
                         ui.allocate_exact_size(vec2(ui.available_width(), gap), Sense::hover());
                     ui.painter().hline(

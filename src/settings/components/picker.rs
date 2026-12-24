@@ -29,20 +29,24 @@ pub(super) struct Picker {
     reset: bool,
     // 外层表示是否已进入确认页，内层 None 表示用户明确点选了纯原版。
     confirm: Option<Option<LoaderSelection>>,
+    // 从独立入口进入时，选定加载器立即检查。普通切换向导只在用户明确选择迁移后查询。
+    migrating: bool,
+    review: Option<migration::Review>,
     pub(super) closed: bool,
 }
 
 impl Picker {
     // 仅把游戏版本、加载器和确认页的导航状态交给外层，搜索和版本数据变化不会触发整页切换。
-    pub(super) fn step(&self) -> (bool, bool) {
-        (self.select_game, self.confirm.is_some())
+    pub(super) fn step(&self) -> (bool, bool, bool) {
+        (self.select_game, self.confirm.is_some(), self.review.is_some())
     }
 
     pub(super) fn new(
         ctx: &Context,
         item: &Instance,
         select_game: bool,
-        mirror: bool,
+        lib: &Library,
+        migrating: bool,
     ) -> Result<Self> {
         let mut picker = Self {
             mc: item.version.clone(),
@@ -60,9 +64,11 @@ impl Picker {
             query: String::new(),
             reset: true,
             confirm: None,
+            migrating,
+            review: None,
             closed: false,
         };
-        picker.fetch(ctx, item, mirror)?;
+        picker.fetch(ctx, lib)?;
         Ok(picker)
     }
 
@@ -102,14 +108,14 @@ impl Picker {
     }
 
     /// 进入新列表时清理上个游戏的查询和结果。手动刷新保留当前列表，等待网络时仍能点选。
-    fn fetch(&mut self, ctx: &Context, item: &Instance, mirror: bool) -> Result<()> {
+    fn fetch(&mut self, ctx: &Context, lib: &Library) -> Result<()> {
         self.request = None;
         self.query.clear();
         self.rows.clear();
         self.error.clear();
         self.reset = true;
         if self.select_game {
-            match game::local_versions(root(item)?) {
+            match game::local_versions(&lib.root) {
                 Ok(entries) => self.rows = Self::game_rows(entries),
                 Err(error) => eprintln!("读取本地游戏清单失败，{error:#}"),
             }
@@ -120,14 +126,15 @@ impl Picker {
                 return Ok(());
             }
         }
-        self.refresh(ctx, item, mirror)
+        self.refresh(ctx, lib)
     }
 
     /// 用户主动刷新时仍可直接核对所选游戏的官方接口。失败时保留本地可浏览的版本。
-    fn refresh(&mut self, ctx: &Context, item: &Instance, mirror: bool) -> Result<()> {
+    fn refresh(&mut self, ctx: &Context, lib: &Library) -> Result<()> {
         self.error.clear();
         if self.select_game {
-            let root = root(item)?.to_path_buf();
+            let root = lib.root.clone();
+            let mirror = lib.download_sources().mirror(game::DownloadKind::Manifest);
             self.request = Some(Task::start(ctx, "查询 Minecraft 版本", move |job| {
                 game::versions(&root, mirror, job).map(Self::game_rows)
             }));
@@ -141,12 +148,17 @@ impl Picker {
         Ok(())
     }
 
-    fn back(&mut self, ui: &Ui, item: &Instance, mirror: bool) -> Result<()> {
-        if self.confirm.is_some() {
+    fn back(&mut self, ui: &Ui, lib: &Library) -> Result<()> {
+        if self.review.take().is_some() {
+            // 释放本轮接收端会取消后台请求，重新选择时不会展示上一个加载器的结果。
+            if self.migrating {
+                self.confirm = None;
+            }
+        } else if self.confirm.is_some() {
             self.confirm = None;
         } else if !self.select_game && self.from_game {
             self.select_game = true;
-            self.fetch(ui.ctx(), item, mirror)?;
+            self.fetch(ui.ctx(), lib)?;
         } else {
             self.closed = true;
         }
@@ -160,7 +172,7 @@ impl Picker {
         area: Rect,
         item: &Instance,
         busy: bool,
-        mirror: bool,
+        lib: &Library,
     ) -> Result<Option<Action>> {
         // 后台索引更新只替换正在浏览的列表，不打断手动刷新、搜索和确认操作。
         if !self.select_game && self.request.is_none() && self.revision != game::catalog::revision()
@@ -190,10 +202,16 @@ impl Picker {
                 && !ui.ctx().wants_keyboard_input()
                 && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)))
         {
-            self.back(ui, item, mirror)?;
+            self.back(ui, lib)?;
             return Ok(None);
         }
-        let title = if self.confirm.is_some() {
+        let title = if self.review.is_some() {
+            "模组迁移计划"
+        } else if self.migrating && self.select_game {
+            "迁移到 Minecraft 版本"
+        } else if self.migrating {
+            "选择目标加载器"
+        } else if self.confirm.is_some() {
             "确认切换组件"
         } else if self.select_game {
             "选择 Minecraft 版本"
@@ -209,8 +227,11 @@ impl Picker {
             TEXT,
             Align::Min,
         );
+        if let Some(review) = &mut self.review {
+            return Ok(review.show(ui, head, item, busy, lib));
+        }
         if self.confirm.is_some() {
-            return Ok(self.confirmation(ui, item, busy));
+            return Ok(self.confirmation(ui, item, busy, lib));
         }
         if !self.select_game {
             line(
@@ -233,10 +254,10 @@ impl Picker {
         )
         .clicked()
         {
-            self.refresh(ui.ctx(), item, mirror)?;
+            self.refresh(ui.ctx(), lib)?;
         }
         let tabs = widgets::slot(ui, 38.);
-        let width = tabs.width() / if self.select_game { 4. } else { 5. };
+        let width = tabs.width() / if self.select_game || self.migrating { 4. } else { 5. };
         let place = |i: usize| rect(tabs.left() + i as f32 * width, tabs.top(), width - 3., 35.);
         for (i, kind) in LOADERS.iter().enumerate() {
             let (title, icon, active) = if self.select_game {
@@ -261,13 +282,13 @@ impl Picker {
                     self.reset = true;
                 } else {
                     self.loader = i;
-                    self.fetch(ui.ctx(), item, mirror)?;
+                    self.fetch(ui.ctx(), lib)?;
                 }
                 ui.ctx().request_repaint();
             }
         }
         // 纯原版与具体构建一样必须进入确认页。如果当前已是同一原版，则不提供无效切换。
-        if !self.select_game {
+        if !self.select_game && !self.migrating {
             let mut plain = widgets::pane(ui, place(4), "choose-vanilla");
             if self.mc == item.version && item.loader.is_empty() {
                 plain.disable();
@@ -320,6 +341,8 @@ impl Picker {
                 &self.error
             } else if !query.is_empty() || self.select_game {
                 "没有匹配的版本"
+            } else if self.migrating {
+                "此版本没有可用构建，请选择其他加载器"
             } else {
                 "此版本没有可用构建，可选择其他加载器或纯原版"
             };
@@ -392,12 +415,16 @@ impl Picker {
                 if self.select_game {
                     self.mc = version;
                     self.select_game = false;
-                    self.fetch(ui.ctx(), item, mirror)?;
+                    self.fetch(ui.ctx(), lib)?;
                 } else {
-                    self.confirm = Some(Some(LoaderSelection {
+                    let target = LoaderSelection {
                         kind: LOADERS[self.loader],
                         version,
-                    }));
+                    };
+                    if self.migrating {
+                        self.review = Some(migration::Review::start(ui.ctx(), item, lib, &self.mc, &target));
+                    }
+                    self.confirm = Some(Some(target));
                 }
                 ui.ctx().request_repaint();
             }
@@ -406,7 +433,7 @@ impl Picker {
     }
 
     /// 确认页明确展示旧值、新值和受影响范围。下载任务仅由最后一次点击触发。
-    fn confirmation(&mut self, ui: &mut Ui, item: &Instance, busy: bool) -> Option<Action> {
+    fn confirmation(&mut self, ui: &mut Ui, item: &Instance, busy: bool, lib: &Library) -> Option<Action> {
         let target = self.confirm.as_ref()?.as_ref();
         let (kind, version) = target.map_or(("", ""), |loader| {
             (loader.kind.id(), loader.version.as_str())
@@ -501,6 +528,16 @@ impl Picker {
             152.,
             39.,
         );
+        // 复用已经选好的游戏和精确构建。检查本身不发布，返回后仍可沿用原来的组件切换流程。
+        if let Some(loader) = target {
+            let preview = rect(remaining.left(), area.top(), (remaining.width() - 164.).clamp(0., 196.), area.height());
+            if btn(ui, preview, "copy", if preview.width() >= 160. { "检查模组迁移" } else { "" },
+                "检查适配并迁移到新实例 · 未登记模组仅向 Modrinth 提交 SHA-1", Tone::Tab).clicked() {
+                self.review = Some(migration::Review::start(ui.ctx(), item, lib, &self.mc, loader));
+                ui.ctx().request_repaint();
+                return None;
+            }
+        }
         let mut actions = widgets::pane(ui, area, "confirm-switch");
         if busy {
             actions.disable();

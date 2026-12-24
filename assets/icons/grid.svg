@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <!-- 四个方块有相同的受光方向，分组时仍能看到均匀的十字缝。 -->
+  <path fill="#c6dbff" d="M1 1h5v1h-5zM9 1h5v1h-5zM1 2h1v4h-1zM9 2h1v4h-1zM1 9h5v1h-5zM9 9h5v1h-5zM1 10h1v4h-1zM9 10h1v4h-1z"/>
+  <path fill="#50649e" d="M6 1h1v5h-1zM14 1h1v5h-1zM1 6h6v1h-6zM9 6h6v1h-6zM6 9h1v5h-1zM14 9h1v5h-1zM1 14h6v1h-6zM9 14h6v1h-6z"/>
+  <path fill="#93a8fa" d="M2 2h4v4h-4zM10 2h4v4h-4zM2 10h4v4h-4zM10 10h4v4h-4z"/>
+</svg>

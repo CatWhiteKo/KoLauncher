@@ -37,7 +37,7 @@ pub(super) struct Artifact {
 
 impl Artifact {
     /// URL、散列和字节数均取自官方描述，保存路径由本地规则决定。
-    fn from_json(item: &Value, path: String) -> Result<Self> {
+    pub(super) fn from_json(item: &Value, path: String) -> Result<Self> {
         let url = Url::parse(field(item, "url")?)?;
         let sha1 = field(item, "sha1")?.to_ascii_lowercase();
         let size = item["size"].as_u64().context("游戏文件缺少大小。")?;

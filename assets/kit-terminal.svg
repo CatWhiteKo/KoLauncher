@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40">
+ <!-- 厚实的青绿机身，右侧和底面压暗 -->
+ <path fill="#173942" d="M5 4h29v2h3v2h2v24h-2v2h-2v2H5v-2H3v-2H1V8h2V6h2z"/>
+ <path fill="#207475" d="M5 6h29v2h3v23h-2v2H5v-2H3V8h2z"/>
+ <path fill="#35bb9b" d="M5 6h28v1h2v23h-2v2H5v-2H3V8h2z"/>
+ <path fill="#6ce8c2" d="M5 5h27v2h2v3H5v19H3V8h2z"/>
+ <path fill="#c2ffe0" d="M5 5h17v2H5zM3 8h2v9H3z"/>
+ <!-- 琥珀指示灯与散热口 -->
+ <path fill="#205460" d="M6 7h6v3H6zm18 0h3v2h-3zm5 0h3v2h-3z"/>
+ <path fill="#ffbf55" d="M7 7h4v2H7z"/>
+ <path fill="#fff0a3" d="M7 7h2v2H7z"/>
+ <!-- 内凹玻璃屏，左上角映出一片青光 -->
+ <path fill="#1a6466" d="M5 10h29v20H5z"/>
+ <path fill="#102634" d="M6 11h27v18H6z"/>
+ <path fill="#153844" d="M7 13h25v14H7z"/>
+ <path fill="#20505a" d="M7 13h16v2h-3v2h-3v2h-3v2h-3v2H7z"/>
+ <path fill="#7df0c1" d="M6 30h23v1H6z"/>
+ <!-- 阶梯形提示符与独立的块状光标 -->
+ <path fill="#41bf91" d="M9 15h5v2h2v2h2v5h-2v2h-2v2H9v-3h2v-2h2v-3h-2v-2H9z"/>
+ <path fill="#9bffb3" d="M9 14h5v2h2v2h2v5h-2v2h-2v2H9v-3h2v-2h2v-3h-2v-2H9z"/>
+ <path fill="#e1ffce" d="M9 14h5v2H9zm4 4h3v2h-3z"/>
+ <path fill="#ffce6a" d="M21 24h8v3h-8z"/>
+ <path fill="#fff4ae" d="M21 24h8v1h-8z"/>
+</svg>

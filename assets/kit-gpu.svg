@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" shape-rendering="crispEdges">
+  <!-- 固定挡板与带缺口的金手指，靠轮廓区分显卡和内存条 -->
+  <path fill="#192b47" d="M0 7h6v3h29v2h4v17h-9v3H12v-3H6v5H2V10H0z"/>
+  <path fill="#9eafd0" d="M1 8h4v25H3V10H1zm5 4h29v2H6z"/>
+  <path fill="#e8f4ff" d="M2 8h3v9H3v-7H2zM7 11h26v2H7z"/>
+  <path fill="#f6ad59" d="M13 28h4v3h-4zm6 0h10v3H19z"/>
+  <path fill="#ffe390" d="M13 28h3v2h-3zm6 0h8v2h-8z"/>
+  <!-- 靛蓝色散热罩、蓝绿色灯带和银灰色斜切外缘 -->
+  <path fill="#445c83" d="M6 13h31v2h1v12H6z"/>
+  <path fill="#859ec7" d="M6 13h14v2H9v3H6zm22 0h8v2h2v5h-2v-3h-3v-2h-5z"/>
+  <path fill="#4fd4c1" d="M7 25h5v2H7zm10 0h9v2h-9zm14 0h6v2h-6z"/>
+  <path fill="#afffe4" d="M17 25h6v1h-6zm-9-12h11v1H8z"/>
+  <!-- 两组深色风道和亮边扇叶，缩小到常用尺寸也能辨认两个转轴 -->
+  <g id="fan">
+    <path fill="#14213b" d="M11 14h6v2h2v2h1v5h-2v2h-8v-2H8v-5h1v-2h2z"/>
+    <path fill="#6084ad" d="M11 15h4v4h-2v-2h-2zm5 2h2v4h-3v-2h1zm-2 5h3v2h-4v-3h1zm-4-4h2v2h1v2h-3z"/>
+    <path fill="#b9d9ed" d="M13 15h2v2h-2zm4 4h1v2h-1zm-7 2h2v1h-2z"/>
+    <path fill="#8bf7dc" d="M13 19h2v2h-2z"/>
+  </g>
+  <use href="#fan" x="14"/>
+</svg>

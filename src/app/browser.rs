@@ -2,10 +2,13 @@
 use crate::locale::tr;
 mod filters;
 mod icons;
+mod links;
 use super::home::loader_title;
 use super::*;
 
 enum Results {
+    // 链接任务一次交回完整身份与可选的精确发布，避免先展示未经归属核验的项目。
+    Linked(Box<links::Resolved>),
     Projects(packs::Page<packs::Project>),
     Versions(packs::Page<packs::Release>),
 }
@@ -41,6 +44,11 @@ impl Request {
             // 在原请求线程先取一份本地展示页，避免首页预热和界面线程等待磁盘。
             // 收到快照即可浏览，真正的项目授权、附件和下载仍由后续在线请求确认。
             job.check()?;
+            // 地址在本地解析。即使解析失败也不走首页快照、关键词搜索或站外索引。
+            if project.is_none() && packs::Query::looks_like_link(&query.term) {
+                let resolved = query.resolve_link(job)?;
+                return Ok(Results::Linked(Box::new(resolved)));
+            }
             let cached = match &project {
                 Some(item) => packs::display_versions(&root, &query, item).map(Results::Versions),
                 None => packs::home_page(&root, &query, job).map(Results::Projects),
@@ -81,10 +89,14 @@ impl Request {
 
 pub(crate) struct Browser {
     query: packs::Query,
+    // 临时打开链接时保留原目录，退出详情即恢复原平台、类别与筛选。
+    link_origin: Option<packs::Query>,
     // 收藏页独立筛选，返回时恢复进入前的在线目录条件及页码。
     online_query: Option<packs::Query>,
     favorite_revision: u64,
-    // 嵌入实例窗口时，目标和类别由打开此目录的侧栏页固定，不能跟随主画布上的其他实例。
+    favorite_group: String,
+    group_rename: String,
+    // 嵌入实例窗口时，目标和原目录由打开此页的侧栏固定。临时详情不能跟随主画布切换实例。
     embedded: bool,
     filters: filters::Panel,
     target: String,
@@ -197,8 +209,11 @@ impl Browser {
         let query = packs::Query::packs(source);
         Self {
             query,
+            link_origin: None,
             online_query: None,
             favorite_revision: 0,
+            favorite_group: String::new(),
+            group_rename: String::new(),
             embedded: false,
             filters: Default::default(),
             target: String::new(),
@@ -229,7 +244,9 @@ impl Browser {
 
     // 切回实例内已访问的来源前核对兼容条件，避免复用其他游戏版本的下载入口。
     pub(super) fn compatible(&self, item: &Instance, loader: &str) -> bool {
-        self.target == item.id && self.query.mc == item.version && self.query.loader == loader
+        // 从模组目录临时查看资源包时，外层仍以原先选择的模组加载器判断目录是否可复用。
+        let catalog = self.link_origin.as_ref().unwrap_or(&self.query);
+        self.target == item.id && catalog.mc == item.version && catalog.loader == loader
     }
 
     // 实例页从固定目标开始，独立于添加实例页的项目、搜索词与加载器选项。
@@ -272,7 +289,11 @@ impl Browser {
     }
 
     pub fn loaded(&self) -> bool {
-        self.projects.is_some() || self.pending.is_some() || self.delayed.is_some()
+        // 链接直接进入详情，没有先前的项目列表，切回同一目录时仍可继续阅读。
+        self.project.is_some()
+            || self.projects.is_some()
+            || self.pending.is_some()
+            || self.delayed.is_some()
     }
 
     /// 只有整合包详情支持折叠版本栏，独立管理窗口保持原布局。
@@ -355,6 +376,17 @@ impl Browser {
         if self.online_query.is_some() && project.is_none() {
             return;
         }
+        // 在别名转换、预读和缓存查询之前接管链接；固定发布刷新也走同一套精确核验。
+        if self.link_request() {
+            if matches!(query.kind, Kind::Resource | Kind::Shader)
+                && let Some(instance) = lib.instance(&self.target)
+            {
+                // 媒体目录平时不使用加载器，仅供链接实际指向模组时读取当前实例的真实值。
+                query.loader.clone_from(&instance.loader);
+            }
+            self.pending = Some(Request::start(ctx, &lib.root, query, None));
+            return;
+        }
         // 版本页的筛选从空白开始，避免用项目标题误筛选具体发布版本。
         if let Some(item) = &project {
             query.term = self.version_filter.trim().to_owned();
@@ -377,6 +409,8 @@ impl Browser {
                 return;
             }
         } else {
+            // 只转换在线模组查询。保持输入框原文、收藏夹筛选和版本号搜索不变。
+            if query.kind==Kind::Mod{query.term=packs::managed::labels::online(&query.term);}
             // 内存中的最新结果直接展示。未命中时交给后台按页读取快照并联网核对。
             if let Some(page) = packs::cached_search(&query) {
                 self.receive(ctx, lib, Ok(Results::Projects(page)));
@@ -447,6 +481,7 @@ impl Browser {
         let mut next = self.query.clone();
         next.offset += next.limit;
         next.term = next.term.trim().to_owned();
+        if next.kind==Kind::Mod{next.term=packs::managed::labels::online(&next.term);}
         next.mc = next.mc.trim().to_owned();
         if next.offset >= total
             || packs::cached_search(&next).is_some()
@@ -472,6 +507,7 @@ impl Browser {
         }
         // 刷新期间作者可能撤下了版本。原页码已不存在时回到最后一页，避免空白且无法返回。
         let total = match &result {
+            Ok(Results::Linked(_)) => None,
             Ok(Results::Projects(page)) => Some(page.total),
             Ok(Results::Versions(page)) => Some(page.total),
             Err(_) => None,
@@ -485,6 +521,7 @@ impl Browser {
             return;
         }
         match result {
+            Ok(Results::Linked(resolved)) => self.open_link(ctx, lib, *resolved),
             Ok(Results::Projects(list)) => {
                 // 更新排序后按项目编号找回键盘光标，避免回车选中原序号下的其他项目。
                 self.cursor = self.cursor.and_then(|i| {
@@ -495,9 +532,20 @@ impl Browser {
                 self.icons.retain_page(&list.items);
                 self.projects = Some(list);
             }
-            Ok(Results::Versions(list)) => self.versions = Some(list),
+            Ok(Results::Versions(list)) => {
+                // 仅当整个项目确实没有兼容版本时提示；用户主动筛选无命中仍沿用正常的空列表。
+                if self.link_origin.is_some() && self.version_filter.trim().is_empty() && list.total == 0 {
+                    self.error = "该项目没有符合当前游戏版本和加载器条件的客户端发布。".into();
+                }
+                self.versions = Some(list);
+            }
             Err(e) => {
                 eprintln!("项目目录，{e:#}");
+                // 链接解析与请求均有面向用户的上下文，保留具体原因，避免把类型错误误报为断网。
+                if self.link_request() {
+                    self.error = e.to_string();
+                    return;
+                }
                 self.error = if self.project.is_some() {
                     "暂时无法核对版本，请联网后刷新。"
                 } else {
@@ -514,9 +562,18 @@ impl Browser {
             eprintln!("预读项目介绍失败，{error:#}");
         }
         // 按下与释放期间保持行位置，避免在同一次点击中途替换项目。
+        // 链接成功会直接改变布局。若本帧正在改词或重新粘贴，先让搜索框撤销旧任务，
+        // 也不能把原本点在列表上的释放事件传给刚出现的下载行。
+        let linking = self.pending.is_some() && self.link_request();
         let interacting = self.pending.is_some()
-            && (self.updating || self.versions.is_some())
-            && ctx.input(|i| i.pointer.any_down() || i.pointer.any_released());
+            && (self.updating || self.versions.is_some() || linking)
+            && ctx.input(|i| {
+                i.pointer.any_down() || i.pointer.any_released()
+                    || (linking && i.events.iter().any(|e| matches!(
+                        e, Event::Paste(_) | Event::Text(_) | Event::Ime(_)
+                            | Event::Key { pressed: true, .. }
+                    )))
+            });
         if interacting {
             ctx.request_repaint_after(Duration::from_millis(60));
         } else if let Some(request) = &mut self.pending {
@@ -526,6 +583,7 @@ impl Browser {
             // 先应用快照再处理同帧到达的在线结果，离线时保留可浏览内容。
             if let Ok(snapshot) = request.snapshot.try_recv() {
                 match snapshot {
+                    Results::Linked(_) => unreachable!("链接查询不会发送离线快照"),
                     Results::Projects(page) => {
                         self.icons.retain_page(&page.items);
                         self.projects = Some(page);
@@ -570,6 +628,10 @@ impl Browser {
         self.versions = None;
         self.cursor = self.project_cursor.take();
         self.query.offset = self.search_offset;
+        // 原查询不包含粘贴的地址，避免按返回键后再次自动打开同一链接。
+        if let Some(original) = self.link_origin.take() {
+            self.query = original;
+        }
         self.version_filter.clear();
         self.composition = None;
         // 项目页和版本页使用不同的滚动 ID，返回时保留原项目位置。
@@ -661,6 +723,8 @@ impl Browser {
 
     /// 当前页只有一个关键词输入框。分别返回有效文字变化与主动回车，输入法预编辑不触发任一操作。
     fn keyword(&mut self, ui: &mut Ui, area: Rect, key: &str, hint: &str) -> (bool, bool) {
+        // 只有在线项目搜索框接受资源链接，收藏搜索和详情中的版本筛选仍按原语义处理。
+        let online = self.project.is_none() && self.online_query.is_none();
         let value = if self.project.is_some() {
             &mut self.version_filter
         } else {
@@ -705,6 +769,25 @@ impl Browser {
             }
             *value = draft;
         }
+        if online {
+            // 用原搜索图标的悬浮说明提示粘贴操作，小窗口无需额外按钮或更长的占位文字。
+            let icon = rect(area.left(), area.top(), 32., area.height());
+            ui.interact(icon, ui.id().with((key, "link-tip")), Sense::hover())
+                .on_hover_text("可粘贴 Modrinth 或 CurseForge 项目、版本或文件链接");
+            // 只读取实际改变此控件的粘贴事件。覆盖原关键词，避免拼接后误把地址交给普通搜索。
+            if edit.changed() && edit.has_focus()
+                && let Some(address) = ui.input(|input| input.events.iter().find_map(|event| {
+                    if let Event::Paste(text) = event
+                        && packs::Query::looks_like_link(text)
+                    {
+                        return Some(text.trim().to_owned());
+                    }
+                    None
+                }))
+            {
+                *value = address;
+            }
+        }
         // 回车立即使用当前筛选并取消防抖，不能同时激活上一次的查询结果。
         let submit = edit.lost_focus()
             && edit
@@ -725,7 +808,31 @@ impl Browser {
         if !enabled || !app.favorites.ready() {
             controls.disable();
         }
-        if btn(&controls, bounds, icon, "", tip, if saved { Tone::Active } else { Tone::Tab }).clicked() {
+        let star=btn(&controls, bounds, icon, "", &format!("{tip} · 右键分组"), if saved { Tone::Active } else { Tone::Tab });
+        // 星标左键延续原有操作，右键直接管理分组，不在每行增加常驻按钮。
+        star.context_menu(|ui|{
+            ui.set_width(230.);
+            ui.strong(if item.kind==Kind::Mod{"收藏分组与预设"}else{"收藏分组"});
+            let key=star.id.with("new-group");
+            let mut name=ui.data_mut(|d|d.get_temp::<String>(key).unwrap_or_default());
+            ui.horizontal(|ui|{
+                let edit=ui.add(TextEdit::singleline(&mut name).desired_width(178.).char_limit(48).hint_text("新分组名称"));
+                if (crate::design::icon(ui,"add","加入新分组").clicked() || edit.lost_focus()&&ui.input(|i|i.key_pressed(Key::Enter)))&&!name.trim().is_empty(){
+                    app.favorites.assign(&app.ctx,&app.lib.root,item,name.trim().to_owned(),true);
+                    name.clear();ui.close();
+                }
+            });
+            ui.data_mut(|d|d.insert_temp(key,name));
+            ScrollArea::vertical().max_height(230.).show(ui,|ui|{
+                for group in app.favorites.groups(item.kind,None){
+                    let mut member=app.favorites.member(item,&group);
+                    if ui.add(crate::design::pixel_check(&mut member,&group)).changed(){
+                        app.favorites.assign(&app.ctx,&app.lib.root,item,group,member);ui.close();
+                    }
+                }
+            });
+        });
+        if star.clicked() {
             app.favorites.toggle(&app.ctx, &app.lib.root, item);
         }
     }
@@ -735,10 +842,37 @@ impl Browser {
         let (x, y, right) = (area.left(), area.top(), area.right());
         let back = btn(ui, rect(x, y, 36., 36.), "back", "", tr("返回项目列表"), Tone::Tab);
         let english = crate::locale::english();
-        let title = if english { "Favorites" } else { "收藏夹" };
-        let title_width = ui.painter().layout_no_wrap(title.into(), face(19., true), TEXT).size().x.ceil();
-        line(ui, rect(x + 46., y, title_width, 36.), title, 19., true, TEXT, Align::Min);
-        let start = x + 62. + title_width;
+        // 分组标题本身就是下拉选择器，切换时保持平台和目标实例不变。
+        let title=if !self.favorite_group.is_empty(){&self.favorite_group}else if english{"Favorites"}else{"收藏夹"};
+        let w=(area.width()*0.31).clamp(90.,186.);
+        let switch=btn(ui,rect(x+42.,y,w,36.),"down",title,"切换分组 · 右键项目星标分组",Tone::Active);
+        let mut change=None;
+        Popup::menu(&switch).show(|ui|{
+            ui.set_width(244.);
+            if ui.selectable_label(self.favorite_group.is_empty(),"全部收藏").clicked(){change=Some(String::new());ui.close();}
+            ScrollArea::vertical().max_height(220.).show(ui,|ui|{
+                for name in app.favorites.groups(self.query.kind,Some(self.query.source)){
+                    if ui.selectable_label(self.favorite_group==name,&name).clicked(){change=Some(name);ui.close();}
+                }
+            });
+            if !self.favorite_group.is_empty(){
+                ui.separator();
+                ui.horizontal(|ui|{
+                    let edit=ui.add(TextEdit::singleline(&mut self.group_rename).desired_width(190.).char_limit(48).hint_text("重命名当前分组"));
+                    if (crate::design::icon(ui,"check","重命名").clicked()||edit.lost_focus()&&ui.input(|i|i.key_pressed(Key::Enter)))&&!self.group_rename.trim().is_empty(){
+                        let name=self.group_rename.trim().to_owned();
+                        app.favorites.rename(&app.ctx,&app.lib.root,self.query.kind,self.favorite_group.clone(),name.clone());
+                        change=Some(name);ui.close();
+                    }
+                });
+            }
+        });
+        if let Some(name)=change{
+            self.favorite_group=name;
+            self.group_rename.clear();self.query.offset=0;
+            self.fetch(&app.ctx,&app.lib);
+        }
+        let start=x+50.+w;
         let hint = if english { "Search by title, author or ID" } else { "搜索名称、作者或编号" };
         let (edited, submitted) = self.keyword(ui, rect(start, y, right - start - 46., 36.), "favorite-search", hint);
         let refresh = btn(ui, rect(right - 36., y, 36., 36.), "refresh", "", tr("刷新列表"), Tone::Tab);
@@ -782,7 +916,14 @@ impl Browser {
                         || (!ui.ctx().wants_keyboard_input()
                             && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))))))
         {
+            let from_link = self.link_origin.is_some();
             self.back();
+            if from_link {
+                // 平台和类别可能已切换，先重建原目录，再按恢复后的布局绘制工具栏。
+                self.fetch(&app.ctx, &app.lib);
+                ui.ctx().request_discard("返回链接打开前的目录");
+                return next_y;
+            }
             // 避免详情的返回按键在同一帧同时命中收藏夹的返回入口。
             if self.online_query.is_some() {
                 ui.ctx().request_discard("从项目详情返回收藏夹");
@@ -794,7 +935,8 @@ impl Browser {
         }
         // 目录页将「官网查看」和刷新并排放置。筛选控件统一按操作区左沿留白，
         // 详情页已有项目主页入口，保留完整的版本栏宽度。
-        let show_site = cf && self.project.is_none();
+        // 输入地址后腾出官网搜索图标的空间给搜索框，窄窗口中仍能看到更多路径信息。
+        let show_site = cf && self.project.is_none() && !self.link_request();
         let actions = right - if show_site { 138. } else { 92. };
         // 列表或版本请求失败时突出当前页面的官网入口，不自动跳转或丢弃筛选。
         let site_tone = if cf && !self.error.is_empty() {
@@ -852,13 +994,14 @@ impl Browser {
                 ui.interact(byline, ui.id().with("project-meta"), Sense::hover())
                     .on_hover_text(&meta);
             }
+            let (homepage_icon, homepage_tip) = self.link_button(project);
             if !project.website.is_empty()
                 && btn(
                     ui,
                     rect(left_end - 38., y, 38., 39.),
-                    "link",
+                    homepage_icon,
                     "",
-                    tr("打开项目主页"),
+                    &homepage_tip,
                     site_tone,
                 )
                 .clicked()
@@ -893,22 +1036,40 @@ impl Browser {
             }
             // 版本筛选只影响右栏，翻页和按回车不打断左边的阅读进度。
             let end = right - 48.;
-            let field_width = (end - right_start - 54.).clamp(146., 245.);
+            // 精确发布复用筛选区的清除图标。短栏只留图标，完整操作含义由悬浮提示提供。
+            let pinned = self.link_request();
+            let field_width = if pinned {
+                42.
+            } else if cf {
+                0.
+            } else {
+                (end - right_start - 54.).clamp(0., 245.)
+            };
             line(
                 ui,
                 rect(
                     right_start + 3.,
                     y,
-                    end - right_start - 6. - if cf { 0. } else { field_width },
+                    (end - right_start - 6. - field_width).max(1.),
                     39.,
                 ),
-                tr("版本"),
+                if pinned { "指定版本" } else { tr("版本") },
                 16.,
                 true,
                 TEXT,
                 Align::Min,
             );
-            if !cf {
+            if pinned {
+                if btn(
+                    ui, rect(end - 36., y, 36., 36.), "close", "",
+                    "取消版本限定，显示全部兼容版本", Tone::Plain,
+                ).clicked() {
+                    // 明确解除指定发布后，刷新和翻页恢复为普通项目版本查询。
+                    self.query.term.clear();
+                    self.query.offset = 0;
+                    refresh = true;
+                }
+            } else if !cf && field_width >= 80. {
                 (edited, refresh) = self.keyword(
                     ui,
                     rect(end - field_width, y, field_width, 39.),
@@ -1001,6 +1162,8 @@ impl Browser {
         }
         // 搜索和回车始终留在启动器内，只有主动点击官网图标才打开浏览器。
         if show_site
+            // 禁止把地址（包括伪造域名、查询参数和页面片段）当作搜索词发给官网。
+            && !packs::Query::looks_like_link(&self.query.term)
             && btn(
                 ui,
                 rect(right - 82., refresh_y, 36., 36.),
@@ -1064,7 +1227,12 @@ impl Browser {
             self.ahead = None;
             self.error.clear();
             self.query.offset = 0;
-            let delay = if self.query.kind == Kind::Pack {
+            // 粘贴完整地址后直接核对；普通搜索词延续原有防抖，输入法候选仍由页面拦截。
+            let delay = if self.link_request() && ui.input(|input| {
+                input.events.iter().any(|event| matches!(event, Event::Paste(_)))
+            }) {
+                0
+            } else if self.query.kind == Kind::Pack {
                 260
             } else {
                 380
@@ -1086,8 +1254,10 @@ impl Browser {
                 |item| {
                     item.version != self.query.mc
                         || (self.query.kind == Kind::Mod
-                            && !item.loader.is_empty()
-                            && item.loader != self.query.loader)
+                            && item.loader != self.query.loader
+                            // 媒体目录没有手选加载器，临时打开模组后若实例卸载了加载器也要退出详情。
+                            && (!item.loader.is_empty() || self.link_origin.as_ref()
+                                .is_some_and(|origin| origin.kind != Kind::Mod)))
                 },
             );
             if stale {
@@ -1153,7 +1323,11 @@ impl Browser {
             self.cursor = None;
             self.stop_prefetch();
             self.favorite_revision = app.favorites.revision;
-            let page = app.favorites.page(&mut self.query);
+            if !self.favorite_group.is_empty() && app.favorites.ready()
+                && !app.favorites.groups(self.query.kind,Some(self.query.source)).contains(&self.favorite_group) {
+                self.favorite_group.clear();
+            }
+            let page = app.favorites.page(&mut self.query,&self.favorite_group);
             self.icons.retain_page(&page.items);
             self.projects = Some(page);
         }
@@ -1534,7 +1708,7 @@ impl Browser {
                         };
                         let hint = format!("{}\n{}", project.name, project.description);
                         (
-                            project.name.clone(),
+                            if project.kind==Kind::Mod {packs::managed::labels::display(&project.name)}else{project.name.clone()},
                             project.description.clone(),
                             caption,
                             hint,

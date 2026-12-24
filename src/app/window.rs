@@ -10,6 +10,159 @@ const SOURCES: [(Page, &str, &str); 4] = [
     (Page::Packs(Source::Ftb), "FTB 官方", "flame"),
 ];
 
+/// 主导航按实际图文宽度排版。左右各算一次占用范围，空余部分才用于导航与拖动。
+struct MastLayout {
+    brand: bool,
+    running: Rect,
+    tabs: [Rect; 4],
+    stacked: bool,
+    account: Rect,
+    gear: Rect,
+    divider: f32,
+    caption: f32,
+}
+
+impl MastLayout {
+    fn measure(ui: &Ui, bar: Rect, names: [&str; 4], user: &str, count: usize) -> Self {
+        let width = bar.width();
+        let measure = |text: &str, size| {
+            ui.painter()
+                .layout_no_wrap(text.into(), face(size, true), TEXT)
+                .size()
+                .x
+                .ceil()
+        };
+        // 窄窗口逐步收紧操作间距。设置和窗口按钮分组，中间留一段能拖动窗口的空白。
+        let density = ((width - 650.) / 360.).clamp(0., 1.);
+        let caption = (31. + 7. * density).round();
+        let space = (6. + 7. * density).round();
+        let divider = bar.right() - 12. - 3. * caption - space;
+        let gear = rect(divider - space - 34., bar.top() + 9., 34., 34.);
+        // 始终保留昵称。长名字在两端保留字符，全名可悬停查看，不占用导航的空间。
+        let nick = measure(user, 14.).min((44. + 96. * density).round());
+        let account = rect(
+            gear.left() - space - 48. - nick,
+            bar.top() + 8.,
+            48. + nick,
+            36.,
+        );
+        // 用户名和运行数量各有独立预算。运行数越多就按实际数字位宽扩展。
+        let run_width = if count == 0 {
+            0.
+        } else {
+            40. + measure(&count.to_string(), 14.)
+        };
+        let brand_right = bar.left() + 56. + measure("KoLauncher", 18.);
+        let budget = account.left() - 2. * (space + 6.) - run_width;
+        let labels = names.map(|s| measure(s, 15.));
+        let horizontal = labels.map(|w| w + 27.);
+        let minimum = horizontal.iter().sum::<f32>() + 4. * 14.;
+        // 优先保住横排图文。剩余空间确实不够时把图标放到文字上方，仍然保留四个名称。
+        let brand = budget - brand_right - 12. >= minimum;
+        let start = if brand {
+            brand_right + 12.
+        } else {
+            bar.left() + 56.
+        };
+        let running = rect(start, bar.top() + 10., run_width, 32.);
+        let available = budget - start;
+        let stacked = available < minimum;
+        let spans = if stacked {
+            names.map(|s| measure(s, 13.).max(22.))
+        } else {
+            horizontal
+        };
+        // 只把剩余空间均分到每个标签两侧，短标题不再按照最长标题占位。
+        let padding = ((available - spans.iter().sum::<f32>()) * 0.25).min(30. + 6. * density);
+        let total = spans.iter().sum::<f32>() + 4. * padding;
+        // 基于品牌、活动入口和账号之间的可用区域居中。宽屏下也为右侧操作保留呼吸空间。
+        let mut left = ((running.right() + account.left() - total) * 0.5).round();
+        let tabs = spans.map(|span| {
+            let w = span + padding;
+            let area = rect(
+                left + 2.,
+                bar.top() + if stacked { 4. } else { 8. },
+                w - 4.,
+                if stacked { 44. } else { 36. },
+            );
+            left += w;
+            area
+        });
+        Self {
+            brand,
+            running,
+            tabs,
+            stacked,
+            account,
+            gear,
+            divider,
+            caption,
+        }
+    }
+}
+
+/// 一整项响应鼠标与键盘操作，图标、文字和在线圆点不单独抢占焦点。
+fn main_tab(
+    ui: &Ui,
+    area: Rect,
+    page: Page,
+    key: &str,
+    name: &str,
+    stacked: bool,
+    selected: bool,
+    live: bool,
+) -> bool {
+    let response = hit(ui, area, ("main-page", page), "");
+    response.widget_info(|| {
+        WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), selected, name)
+    });
+    let heat = liquid::ease(
+        ui.ctx(),
+        response.id.with("heat"),
+        response.hovered() || response.has_focus(),
+    );
+    let on = liquid::ease(ui.ctx(), response.id.with("selected"), selected);
+    let press = liquid::feedback(ui, &response);
+    let color = liquid::mix(liquid::mix(MUTED, TEXT, heat), ACCENT_TEXT, on);
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            area,
+            CORNER_RADIUS,
+            Stroke::new(1.5_f32, MINT),
+            StrokeKind::Inside,
+        );
+    }
+    // 指针按下时统一微移，图标的整数像素边缘不因缩放而模糊。
+    let center = area.center() + vec2(0., press);
+    let size = if stacked { 13. } else { 15. };
+    let span = ui
+        .painter()
+        .layout_no_wrap(name.into(), face(size, true), TEXT)
+        .size()
+        .x
+        .ceil();
+    let (icon, label) = if stacked {
+        (
+            centered(center - vec2(0., 9.), 17.),
+            Rect::from_center_size(center + vec2(0., 10.), vec2(area.width(), 20.)),
+        )
+    } else {
+        let x = (center.x - (span + 27.) * 0.5).round();
+        (
+            rect(x, center.y - 10., 20., 20.),
+            rect(x + 26., center.y - 12., span + 2., 24.),
+        )
+    };
+    glyph(ui, key, icon, Color32::WHITE);
+    line(ui, label, name, size, true, color, Align::Center);
+    if live && !selected {
+        let dot = icon.right_top() + vec2(0., 2.);
+        ui.painter().circle_filled(dot, 4.5, SURFACE);
+        ui.painter().circle_filled(dot, 3., MINT);
+    }
+    response.clicked()
+}
+
 impl Launcher {
     pub(super) fn drag_region(&self, ui: &Ui, area: Rect, key: &str) {
         // 先注册插画空白区，再由上层按钮占据各自的命中区域，避免拖动抢走按钮点击。
@@ -66,11 +219,21 @@ impl Launcher {
         } else {
             let logo = rect(x + 19., y + 12., 28., 28.);
             if self.login.is_none() {
-                let tip = if crate::locale::english() { "Command palette" } else { "命令面板" };
-                let key = if cfg!(target_os = "macos") { "⌘ K" } else { "Ctrl + K" };
+                let tip = if crate::locale::english() {
+                    "Command palette"
+                } else {
+                    "命令面板"
+                };
+                let key = if cfg!(target_os = "macos") {
+                    "⌘ K"
+                } else {
+                    "Ctrl + K"
+                };
                 let r = hit(ui, logo.expand(5.), "commands", &format!("{tip}  {key}"));
                 row_highlight(ui, r.id, r.rect, r.hovered(), HOVER);
-                if r.clicked() { self.open_palette(); }
+                if r.clicked() {
+                    self.open_palette();
+                }
             }
             glyph(ui, "ko", logo, TEXT);
         }
@@ -81,19 +244,48 @@ impl Launcher {
             None if center => tr("账号中心"),
             None => "KoLauncher",
         };
-        // 先为右侧头像、设置和窗口控制留出固定空间。窄窗只隐藏品牌文字，保留标志和运行入口。
+        // 先测量整排的内容，再绘制品牌和窗口控制。非主页保留返回按钮与原有标题。
+        let pages = [
+            (Page::Library, "nav-library", tr("实例库")),
+            (Page::Vanilla, "nav-add", tr("添加实例")),
+            (Page::Servers, "nav-server", tr("服务端")),
+            (
+                Page::Rooms,
+                "nav-rooms",
+                crate::rooms::t("联机", "Multiplayer"),
+            ),
+        ];
         let main = self.login.is_none() && !center && settings.is_none();
-        let small = main && body.width() < 674.;
+        let layout = self.lib.accounts.first().filter(|_| main).map(|user| {
+            MastLayout::measure(
+                ui,
+                bar,
+                pages.map(|(_, _, name)| name),
+                &user.name,
+                self.runs.len(),
+            )
+        });
+        let caption = layout.as_ref().map_or(38., |plan| plan.caption);
+        let small = layout.as_ref().is_some_and(|plan| !plan.brand);
         let span = if small {
             0.
         } else {
-            line(ui, rect(x + 56., y, 200., 52.), title, 18., true, TEXT, Align::Min)
+            line(
+                ui,
+                rect(x + 56., y, 200., 52.),
+                title,
+                18.,
+                true,
+                TEXT,
+                Align::Min,
+            )
         };
         // 名称跟随绑定目录，右键编辑其他实例时不读取实例库的当前选择。
         if let Some(item) = settings.and_then(|id| self.lib.instance(id)) {
             let name = item.label();
             let divider = x + 56. + span + 16.;
-            ui.painter().vline(divider, y + 17. ..=y + 35., Stroke::new(1_f32, OUTLINE));
+            ui.painter()
+                .vline(divider, y + 17. ..=y + 35., Stroke::new(1_f32, OUTLINE));
             let left = divider + 16.;
             let label = rect(left, y, right - 126. - left, 52.);
             if middle_line(ui, label, name, 15., true, MINT) {
@@ -102,18 +294,18 @@ impl Launcher {
             }
         }
         for (index, (key, tip, command)) in [
-            ("minimize", tr("最小化"), ViewportCommand::Minimized(true)),
+            ("nav-minimize", tr("最小化"), ViewportCommand::Minimized(true)),
             (
-                if large { "restore" } else { "maximize" },
+                if large { "nav-restore" } else { "nav-maximize" },
                 if large { tr("还原") } else { tr("最大化") },
                 ViewportCommand::Maximized(!large),
             ),
-            ("exit", tr("关闭"), ViewportCommand::Close),
+            ("nav-close", tr("关闭"), ViewportCommand::Close),
         ]
         .into_iter()
         .enumerate()
         {
-            let box_ = rect(right - (3 - index) as f32 * 38., y + 10., 38., 32.);
+            let box_ = rect(right - (3 - index) as f32 * caption, y + 10., caption, 32.);
             if btn(
                 ui,
                 box_,
@@ -131,103 +323,83 @@ impl Launcher {
                 ui.ctx().send_viewport_cmd(command);
             }
         }
-        if self.login.is_some() || center || settings.is_some() {
-            return;
-        }
-        // 运行入口紧随品牌文字，未运行游戏时将这部分宽度交还给导航。
-        let running_x = x + 56. + if small { 0. } else { span.ceil() + 12. };
-        let end = right - 167. - 6.;
-        let safe_left = running_x + if self.runs.is_empty() { 0. } else { 42. };
-        let safe_right = end - 40. - 12.;
-        let labels = safe_right - safe_left >= 218.;
-        let step = if labels { 108. } else { 56. };
-        // 可用空间足够时保留两项文字。若右边头像逼近，整组平移到最近的安全位置。
-        let half = step + 1.;
-        let center_x = bar.center().x.min(safe_right - half).max(safe_left + half);
-        let navigation = Rect::from_center_size(pos2(center_x, bar.center().y), vec2(half * 2., 40.));
-        // 标题右侧与居中导航之间单独保留运行入口，不挤占昵称与窗口控制区。
+        let Some(layout) = layout else { return };
+        // 运行中的实例入口始终显示数量，切换页面时不改变位置。
         if self.runs.is_empty() {
             self.running_open = false;
-        } else {
-            let space = navigation.left() - running_x - 8.;
-            let count = self.runs.len().to_string();
-            if btn(
-                ui,
-                rect(running_x, y + 9., space.clamp(34., 76.), 34.),
-                "screen",
-                if space >= 64. { &count } else { "" },
-                tr("运行中的实例"),
-                Tone::Active,
-            )
-            .clicked()
-            {
-                self.running_open = true;
-                ui.ctx().request_repaint();
-            }
+        } else if btn(
+            ui,
+            layout.running,
+            "screen",
+            &self.runs.len().to_string(),
+            tr("运行中的实例"),
+            Tone::Active,
+        )
+        .clicked()
+        {
+            self.running_open = true;
+            ui.ctx().request_repaint();
         }
-        let account = self.lib.accounts.first().cloned();
-        if let Some(account) = account {
-            // 实例设置属于选中项，标题栏齿轮只负责全局默认值。
-            let gear = rect(right - 167., y + 9., 34., 34.);
-            ui.painter().vline(
-                right - 124.,
-                y + 17. ..=y + 35.,
-                Stroke::new(1.0_f32, OUTLINE),
-            );
-            let tip = self.settings.hint();
-            if btn(
+        // 账号和设置共用一组，分隔线只隔开窗口操作，保留原有拖动空间。
+        ui.painter()
+            .vline(layout.divider, y + 17. ..=y + 35., Stroke::new(1_f32, DIVIDER));
+        let tip = self.settings.hint();
+        if btn(
+            ui,
+            layout.gear,
+            "nav-settings",
+            "",
+            &tip,
+            if self.settings.active() {
+                Tone::Active
+            } else {
+                Tone::Tab
+            },
+        )
+        .clicked()
+        {
+            self.open_settings("", None);
+        }
+        if let Some(account) = self.lib.accounts.first().cloned() {
+            self.account_entry(ui, layout.account, &account);
+        }
+
+        // 模组归入实例库，下载来源归入添加实例。滑动底板跟随各自的实际宽度。
+        let active = match self.page {
+            Page::Library | Page::Mods(_) => 0,
+            Page::Vanilla | Page::Packs(_) => 1,
+            Page::Servers => 2,
+            Page::Rooms => 3,
+        };
+        let nav = layout.tabs[0].union(layout.tabs[3]);
+        let nav_clip = ui.clip_rect();
+        ui.shrink_clip_rect(nav.expand(1.));
+        liquid::selection(
+            ui,
+            ui.id().with((
+                "main-navigation",
+                nav.left().round() as i32,
+                nav.right().round() as i32,
+                layout.stacked,
+            )),
+            layout.tabs[active],
+            SELECTED,
+        );
+        ui.set_clip_rect(nav_clip);
+        for (index, (page, key, title)) in pages.into_iter().enumerate() {
+            let live = (page == Page::Servers && self.studio.running())
+                || (page == Page::Rooms && self.lobby.active());
+            if main_tab(
                 ui,
-                gear,
-                "gear",
-                "",
-                &tip,
-                if self.settings.active() {
-                    Tone::Active
-                } else {
-                    Tone::Tab
-                },
-            )
-            .clicked()
-            {
-                self.open_settings("", None);
-            }
-            // 账号入口与主导航等高，给设置按钮和导航右边缘各留一段独立间距。
-            let available = (end - navigation.right() - 12.).min(200.);
-            self.account_entry(ui, pos2(end, bar.center().y), available, &account);
-            // 主导航仅含实例和添加两条路径，返回实例库不会重新扫描磁盘。
-            let library = matches!(self.page, Page::Library | Page::Mods(_));
-            let start = navigation.left() + 3.;
-            // 顶部只保留一个选中底板，去掉双层边框；导航移动不改变两侧命中位置。
-            liquid::selection(
-                ui,
-                ui.id().with("main-navigation"),
-                rect(start + if library { 0. } else { step }, y + 8., step - 4., 36.),
-                SELECTED,
-            );
-            for (index, (page, key, title)) in [
-                (Page::Library, "grid", tr("实例库")),
-                (Page::Vanilla, "add", tr("添加实例")),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let target = rect(start + index as f32 * step, y + 8., step - 4., 36.);
-                if btn(
-                    ui,
-                    target,
-                    key,
-                    if labels { title } else { "" },
-                    if labels { "" } else { title },
-                    if (index == 0) == library {
-                        Tone::NavOn
-                    } else {
-                        Tone::Nav
-                    },
-                )
-                .clicked()
-                {
-                    self.switch(page);
-                }
+                layout.tabs[index],
+                page,
+                key,
+                title,
+                layout.stacked,
+                index == active,
+                live,
+            ) {
+                self.switch(page);
             }
         }
         // 只有第二层来源栏跟随侧栏裁剪，窗口标题和全局按钮始终占满原宽度。
@@ -235,7 +407,7 @@ impl Launcher {
         ui.shrink_clip_rect(body.with_min_x(visible_left));
         if let Page::Mods(source) = self.page {
             self.mod_sources(ui, workspace, source);
-        } else if self.page != Page::Library {
+        } else if matches!(self.page, Page::Vanilla | Page::Packs(_)) {
             // 在线来源与本地导入属于同一层级，所有添加页面都可直接选择本地文件。
             let strip = rect(workspace.left(), y + 52., workspace.width(), 48.);
             ui.painter().rect_filled(strip, 0, SURFACE);
@@ -338,37 +510,24 @@ impl Launcher {
         ui.set_clip_rect(original_clip);
     }
 
-    fn account_entry(&mut self, ui: &mut Ui, end: Pos2, available: f32, account: &Account) {
-        // 按实际绘制的粗体测量昵称。头像占 40 像素的方形区域，昵称右侧固定保留 12 像素。
-        const HEAD: f32 = 40.;
-        const PADDING: f32 = 12.;
-        let name_width = ui.painter()
-            .layout_no_wrap(account.name.clone(), face(14., true), TEXT)
-            .size()
-            .x
-            .ceil();
-        let room = available - HEAD - PADDING;
-        let show_name = room >= name_width.min(48.);
-        let width = if show_name {
-            HEAD + name_width.min(room) + PADDING
-        } else {
-            HEAD
-        };
-        let area = rect(end.x - width, end.y - HEAD * 0.5, width, HEAD);
-        // 整块背景共用同一个命中区域，截断或隐藏昵称时悬停仍然能查看全名。
+    fn account_entry(&mut self, ui: &Ui, area: Rect, account: &Account) {
         let response = hit(
             ui,
             area,
             "account",
             &format!("{} · {}", account.name, tr("账号中心与角色衣柜")),
         );
-        // 常态也显示底色。悬停与键盘焦点渐变到主题强调色，按下只收缩外观，保持命中范围稳定。
+        response.widget_info(|| {
+            WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), &account.name)
+        });
+        // 头像和昵称共用常驻底板，绘制在已有点击区内，保持上一版顶栏的间距与点击范围。
         let heat = liquid::ease(
             ui.ctx(),
-            response.id.with("heat"),
+            response.id.with("account-hover"),
             response.hovered() || response.has_focus(),
         );
         let down = liquid::feedback(ui, &response);
+        // 浅色主题也使用对应的面板和描边色。键盘聚焦时加亮轮廓，按下时轻微内收。
         let edge = if response.has_focus() {
             MINT
         } else {
@@ -381,23 +540,15 @@ impl Launcher {
             Stroke::new(1_f32, edge),
             StrokeKind::Inside,
         );
-        // 窄窗只保留居中的头像，展开后头像与昵称之间保持 8 像素间距。
         self.wardrobe.portrait(
             ui,
-            centered(area.left_center() + vec2(HEAD * 0.5, 0.), 24. - 3. * down),
+            centered(area.left_center() + vec2(19., 0.), 24. - down * 2.),
             &account.uuid,
         );
-        if show_name {
-            line(
-                ui,
-                rect(area.left() + HEAD, area.top(), width - HEAD - PADDING, HEAD),
-                &account.name,
-                14.,
-                true,
-                TEXT,
-                Align::Min,
-            );
-        }
+        let label = area
+            .with_min_x(area.left() + 39.)
+            .with_max_x(area.right() - 8.);
+        middle_line(ui, label, &account.name, 14., true, TEXT);
         // 头像直达账号中心，左栏可直接切换角色或添加账号。
         if response.clicked() {
             self.open_wardrobe();

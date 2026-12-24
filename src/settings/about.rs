@@ -12,7 +12,26 @@ use pulldown_cmark::{Event, Parser, Tag};
 pub(super) struct About {
     checking: Option<Task<Option<String>>>,
     verified: Option<String>,
-    document: Option<(&'static str, &'static str)>,
+    document: Option<Document>,
+}
+
+// 页面只保存所选文档的身份。切换语言时重新取得标题，无需复制整份许可内容。
+#[derive(Clone, Copy, Hash)]
+enum Document {
+    Privacy,
+    Project,
+    ThirdParty,
+}
+
+impl Document {
+    fn content(self) -> (&'static str, &'static str) {
+        // 直接嵌入仓库与发行包共用的文件，单独运行可执行文件时也可离线查看。
+        match self {
+            Self::Privacy => (tr("隐私说明"), include_str!("../../PRIVACY.md")),
+            Self::Project => (tr("项目许可"), include_str!("../../LICENSING.md")),
+            Self::ThirdParty => (tr("第三方许可"), include_str!("../../THIRD_PARTY.md")),
+        }
+    }
 }
 
 // 整行响应点击。两边图标占固定宽度，文件名过长时在中间省略，悬停可读全文。
@@ -118,7 +137,8 @@ fn paragraph(ui: &mut Ui, text: &str) {
 }
 
 // 文档编进程序。离线显示章节和表格，允许用户直接选中需要的内容。
-fn document_view(ui: &mut Ui, title: &str, text: &str) -> bool {
+fn document_view(ui: &mut Ui, document: Document) -> bool {
+    let (title, text) = document.content();
     let bar = widgets::slot(ui, 44.);
     let back = btn(
         ui,
@@ -139,6 +159,14 @@ fn document_view(ui: &mut Ui, title: &str, text: &str) -> bool {
     );
     ScrollArea::vertical().id_salt(title).show(ui, |ui| {
         ui.set_max_width((ui.available_width() - 10.).max(1.));
+        if matches!(document, Document::Project) {
+            // 英文原文按纯文本显示，避免 Markdown 把编号、占位符和缩进解释为排版指令。
+            // 默认收起长文，使中文授权范围与源码入口在首次进入时即可阅读。
+            crate::design::disclosure(tr("查看 AGPLv3 英文全文")).show(ui, |ui| {
+                ui.add(Label::new(include_str!("../../LICENSE")).selectable(true).wrap());
+            });
+            ui.separator();
+        }
         for (index, raw) in text.lines().enumerate() {
             if raw.is_empty() || raw.starts_with("# ") || raw.starts_with("| ---") {
                 continue;
@@ -184,11 +212,10 @@ impl About {
         writes: bool,
     ) -> Result<()> {
         let mut pane = widgets::pane(ui, area, "about");
-        // 概览和两份文档各有独立身份，只用标题识别页面，避免每帧遍历许可全文。
-        let document = self.document.map(|(title, _)| title);
-        liquid::page(&mut pane, "about-document", document);
-        if let Some((title, text)) = self.document {
-            if document_view(&mut pane, title, text) {
+        // 用枚举区分概览和各份文档，页面动画无需每帧遍历许可全文。
+        liquid::page(&mut pane, "about-document", self.document);
+        if let Some(document) = self.document {
+            if document_view(&mut pane, document) {
                 self.document = None;
             }
             return Ok(());
@@ -271,7 +298,18 @@ impl About {
                     "forward",
                     true,
                 ) {
-                    self.document = Some((tr("隐私说明"), include_str!("../../PRIVACY.md")));
+                    self.document = Some(Document::Privacy);
+                }
+                // 项目授权与第三方声明各自独立，避免把上游组件的许可误认为项目许可。
+                if entry(
+                    ui,
+                    "shield",
+                    tr("项目许可"),
+                    tr("AGPL-3.0-only · 品牌与原创素材授权"),
+                    "forward",
+                    true,
+                ) {
+                    self.document = Some(Document::Project);
                 }
                 if entry(
                     ui,
@@ -281,7 +319,7 @@ impl About {
                     "forward",
                     true,
                 ) {
-                    self.document = Some((tr("第三方许可"), include_str!("../../THIRD_PARTY.md")));
+                    self.document = Some(Document::ThirdParty);
                 }
                 Ok(())
             })

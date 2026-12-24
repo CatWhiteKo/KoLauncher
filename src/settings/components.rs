@@ -1,6 +1,7 @@
 //! 每个实例一份组件页。列表直接来自当前原版清单和加载器锁，切换时重新查询官方版本。
 use crate::locale::tr;
 mod change;
+mod migration;
 mod picker;
 
 use super::widgets;
@@ -12,7 +13,7 @@ use crate::{
     game::{self, LoaderSelection, ModLoader},
     io,
     job::{Job, Task},
-    library::{self, Instance},
+    library::{self, Instance, Library},
     mmc,
 };
 use anyhow::{Context as _, Result, ensure};
@@ -23,6 +24,8 @@ use std::path::Path;
 /// 版本页仅返回已确认的操作。Java 补选、取消、任务互斥与进度由主窗口统一管理。
 pub(crate) enum Action {
     Repair,
+    // 新实例发布有独立的操作类型，不能落入原实例备份或组件替换流程。
+    Migrate(Box<crate::packs::migration::Request>),
     Java,
     Change {
         mc: String,
@@ -49,13 +52,6 @@ fn loader_label(id: &str) -> (&'static str, &'static str) {
     }
 }
 
-fn root(item: &Instance) -> Result<&Path> {
-    item.path
-        .parent()
-        .and_then(Path::parent)
-        .context("实例库目录无效。")
-}
-
 struct Dependency {
     owner: &'static str,
     path: String,
@@ -72,8 +68,7 @@ struct Report {
 
 impl Report {
     /// 文件检查放在工作线程。这里只标识存在性，实际摘要校验使用“校验并修复”流程。
-    fn scan(item: &Instance, job: &Job) -> Result<Option<Self>> {
-        let root = root(item)?;
+    fn scan(root: &Path, item: &Instance, job: &Job) -> Result<Option<Self>> {
         let _guard = item.cover_guard()?;
         item.check_repair_target(root)?;
         // 整合包先发布 MMC 组件，首次准备后才有原版清单与加载器锁。只缺其中一份仍按损坏上报。
@@ -165,11 +160,13 @@ pub(super) struct Components {
 }
 
 impl Components {
-    fn reload(&mut self, ctx: &Context, item: &Instance) {
+    fn reload(&mut self, ctx: &Context, item: &Instance, lib: &Library) {
+        // 自定义实例库可以位于另一块磁盘，不能从实例路径反推游戏缓存根目录。
+        let root = lib.root.clone();
         self.report = None;
         let target = item.clone();
         self.scan = Some(Task::start(ctx, "读取实例组件", move |job| {
-            Report::scan(&target, job)
+            Report::scan(&root, &target, job)
         }));
     }
 
@@ -179,16 +176,16 @@ impl Components {
         area: Rect,
         item: &Instance,
         busy: bool,
-        mirror: bool,
+        lib: &Library,
     ) -> Result<Option<Action>> {
         // 同名实例被替换或切换成功时，连同旧的确认草稿一起作废。原版本修复完成也需重读文件状态。
         if self.item.as_ref() != Some(item) {
             self.item = Some(item.clone());
             self.filter.clear();
             self.picker = None;
-            self.reload(ui.ctx(), item);
+            self.reload(ui.ctx(), item, lib);
         } else if self.busy && !busy {
-            self.reload(ui.ctx(), item);
+            self.reload(ui.ctx(), item, lib);
         }
         self.busy = busy;
         if let Some(result) = Task::take(&mut self.scan) {
@@ -201,7 +198,7 @@ impl Components {
         let step = self.picker.as_ref().map(picker::Picker::step);
         design::liquid::page(ui, "component-step", step);
         if let Some(picker) = &mut self.picker {
-            let action = picker.show(ui, area, item, busy, mirror)?;
+            let action = picker.show(ui, area, item, busy, lib)?;
             if picker.closed || action.is_some() {
                 self.picker = None;
                 ui.ctx().request_repaint();
@@ -219,7 +216,7 @@ impl Components {
         let toolbar = widgets::slot(&mut body, 48.);
         line(
             ui,
-            toolbar,
+            rect(toolbar.left(), toolbar.top(), toolbar.width() - 190., toolbar.height()),
             if deferred {
                 tr("实例组件")
             } else {
@@ -259,10 +256,26 @@ impl Components {
             let _guard = item.cover_guard()?;
             open::that_detached(&item.path)?;
         }
+        // 从独立的复制入口开始迁移，尚未首次启动的整合包也能使用已登记的 MMC 组件。
+        // 进入该流程后隐藏纯原版选项，避免用户误入原实例的组件切换。
+        if (ready.is_some() || deferred)
+            && widgets::tool(
+                &mut body,
+                tool(128.),
+                "copy",
+                "跨版本迁移模组到新实例 · 未登记模组仅向 Modrinth 提交 SHA-1",
+                Tone::Tab,
+                !busy,
+            )
+        {
+            self.picker = Some(picker::Picker::new(ui.ctx(), item, true, lib, true)?);
+            ui.ctx().request_repaint();
+            return Ok(None);
+        }
         if ready.is_some_and(|r| r.backup)
             && btn(
                 ui,
-                tool(128.),
+                tool(165.),
                 "history",
                 "",
                 tr("查看切换前的组件清单备份"),
@@ -276,7 +289,7 @@ impl Components {
             open::that_detached(dir)?;
         }
         if reload {
-            self.reload(ui.ctx(), item);
+            self.reload(ui.ctx(), item, lib);
             ui.ctx().request_repaint();
             return Ok(None);
         }
@@ -390,13 +403,13 @@ impl Components {
                 if index == 2 {
                     return Ok(Some(Action::Java));
                 }
-                self.picker = Some(picker::Picker::new(ui.ctx(), item, index == 0, mirror)?);
+                self.picker = Some(picker::Picker::new(ui.ctx(), item, index == 0, lib, false)?);
                 ui.ctx().request_repaint();
             }
         }
         body.add_space(12.);
         match &self.report {
-            Some(Ok(Some(report))) => dependencies(&mut body, item, report, &mut self.filter)?,
+            Some(Ok(Some(report))) => dependencies(&mut body, &lib.root, report, &mut self.filter)?,
             Some(Ok(None)) => {
                 // 待准备时不展示空的依赖列表，也不允许用不存在的锁文件发起版本切换。
                 let info = widgets::slot(&mut body, 42.);
@@ -426,7 +439,7 @@ impl Components {
 }
 
 /// 每行可以复制相对路径或定位文件夹。永远不直接启动下载的 JAR。
-fn dependencies(ui: &mut Ui, item: &Instance, report: &Report, filter: &mut String) -> Result<()> {
+fn dependencies(ui: &mut Ui, root: &Path, report: &Report, filter: &mut String) -> Result<()> {
     let header = widgets::slot(ui, 42.);
     let count = report.dependencies.len();
     line(
@@ -549,7 +562,7 @@ fn dependencies(ui: &mut Ui, item: &Instance, report: &Report, filter: &mut Stri
     });
     // 在点击时重新检查每级目录，避免扫描后用户更换了文件夹或插入了重解析点。
     if let Some(path) = open {
-        let file = game::checked_path(root(item)?, path, false)?;
+        let file = game::checked_path(root, path, false)?;
         let folder = file.parent().context("无法定位依赖目录。")?;
         let _guard = library::identify_directory(folder)?;
         open::that_detached(folder)?;

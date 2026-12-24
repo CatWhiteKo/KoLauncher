@@ -82,13 +82,45 @@ fn palette(index: u8) -> Colors {
     colors
 }
 
-pub(crate) fn swatch(index: u8) -> Color32 {
-    // 浅色主题直接展示白色，星夜色样与强调色相差一个通道单位，避免被二次替换。
-    match index {
-        SNOW => Color32::WHITE,
-        0 => Color32::from_rgb(MINT.r(), MINT.g() + 1, MINT.b()),
-        _ => palette(index)[6],
-    }
+/// 将真实主题的侧栏、选中态、内容和启动按钮画成微缩窗口，选择前就能看出各色板的对比度。
+pub(crate) fn swatch(ui: &Ui, area: Rect, index: u8) {
+    // 色样只随内置色板变化，缓存为小纹理，避免整帧换色时把其他主题再染成当前主题。
+    let preview = texture(ui.ctx(), &format!("theme-sample-{index}"), || {
+        let colors = palette(index);
+        let mut sample = ColorImage::filled([144, 72], colors[0]);
+        let mut fill = |x, y, w, h, color: usize| {
+            for row in y..y + h {
+                for col in x..x + w {
+                    sample[(col, row)] = colors[color];
+                }
+            }
+        };
+        // 标题栏和左栏同色，列表中的当前行使用实际选中色和强调色。
+        fill(0, 0, 144, 11, 1);
+        fill(0, 11, 38, 61, 1);
+        fill(5, 16, 28, 11, 4);
+        fill(8, 20, 15, 3, 6);
+        fill(8, 34, 21, 3, 9);
+        fill(8, 47, 15, 3, 9);
+        fill(8, 60, 19, 3, 9);
+        // 用阶梯山峰显示前景层次，右下角保留该主题真正的主操作色。
+        fill(45, 17, 92, 34, 2);
+        for (i, h) in [4, 7, 13, 10, 6, 11, 18, 24, 18, 14, 7, 11, 9]
+            .into_iter()
+            .enumerate()
+        {
+            fill(46 + i * 7, 51 - h, 7, h, 5);
+        }
+        fill(61, 23, 7, 7, 6);
+        fill(45, 58, 32, 4, 12);
+        fill(101, 55, 36, 11, 14);
+        sample
+    });
+    Image::new((preview.id(), area.size()))
+        .corner_radius(6)
+        .paint_at(ui, area);
+    ui.painter()
+        .rect_stroke(area, 6, Stroke::new(1_f32, OUTLINE), StrokeKind::Inside);
 }
 
 // 同一帧的悬停、开关和单色图标使用同一份只读色板，避免每个控件反复访问上下文锁。
@@ -298,6 +330,11 @@ impl Look {
     }
 }
 pub(crate) fn background(ui: &Ui, key: &str) -> TextureHandle {
+    background_for(ui, key, "sky")
+}
+
+/// 实例封面和设置页已经选好浅色、深色下的具体世界。手动设置的全景或自选图片仍具有更高优先级。
+pub(crate) fn background_for(ui: &Ui, key: &str, light: &str) -> TextureHandle {
     let bg = ui
         .ctx()
         .data(|d| d.get_temp::<Background>(Id::new("ko-background")))
@@ -307,7 +344,7 @@ pub(crate) fn background(ui: &Ui, key: &str) -> TextureHandle {
         2 => scenery(ui, "sky"),
         3 => bg.image.unwrap_or_else(|| scenery(ui, key)),
         // 仅在自动背景下跟随主题，用户指定的全景和图片始终优先。
-        _ if bg.light => scenery(ui, "sky"),
+        _ if bg.light => scenery(ui, light),
         _ => scenery(ui, key),
     }
 }

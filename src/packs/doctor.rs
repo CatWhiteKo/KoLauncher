@@ -133,10 +133,15 @@ pub(crate) fn plan(root: &Path, target: &Target, job: &Job) -> Result<Plan> {
         .map(|i| i.declarations.clone())
         .collect();
     let mut plan = Plan::default();
-    let present: HashSet<_> = active
+    let mut present: HashSet<_> = active
         .iter()
         .flat_map(|d| d.providers.iter().map(|(id, _, _)| id.clone()))
         .collect();
+    // 已启用的容器声明了内嵌前置时，不再自动补装同 ID 的独立文件。版本是否合适
+    // 由关系页单独核对。禁用文件不能凭内嵌 ID 自动启用，远端候选也必须直接提供目标。
+    for item in items.iter().filter(|item| item.enabled && !item.declarations.server) {
+        present.extend(item.embedded_providers().map(|entry| entry.id.clone()));
+    }
     for data in &active {
         plan.unresolved.extend(
             data.rules
@@ -247,7 +252,8 @@ pub(crate) fn plan(root: &Path, target: &Target, job: &Job) -> Result<Plan> {
             }
             remaining -= candidate.file.size;
             let path = network::download(root, Source::Modrinth, &candidate.file, job)?;
-            let Some((desc, _)) = jarinfo::read(&path, &target.loader) else {
+            // 下载候选只读顶层声明，不能把携带目标库的任意外层模组推荐给用户。
+            let Some(desc) = jarinfo::title(&path, &target.loader) else {
                 continue;
             };
             let data = desc.declarations;
@@ -292,8 +298,18 @@ impl Trial {
         let active: Vec<_> = items.iter().filter(|i| i.enabled).collect();
         let mut providers: HashMap<&str, Vec<usize>> = HashMap::new();
         for (i, item) in active.iter().enumerate() {
+            // 客户端排错只保留可在客户端提供依赖的文件，内嵌前置随所属容器一起启停。
+            if item.declarations.server {
+                continue;
+            }
             for (id, _, _) in &item.declarations.providers {
                 providers.entry(id).or_default().push(i);
+            }
+            for entry in item.embedded_providers() {
+                let owners = providers.entry(entry.id.as_str()).or_default();
+                if owners.last() != Some(&i) {
+                    owners.push(i);
+                }
             }
         }
         let edges = active

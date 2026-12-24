@@ -16,7 +16,7 @@ trap 'rm -rf -- "$stage"' EXIT
 bundle="$stage/KoLauncher"
 install -d "$bundle"
 install -m 0755 "$build/kolauncher" "$bundle/kolauncher"
-install -m 0644 PRIVACY.md THIRD_PARTY.md "$bundle/"
+install -m 0644 LICENSE LICENSING.md PRIVACY.md THIRD_PARTY.md "$bundle/"
 
 # CI 提供该平台依赖的许可全文。独立打包时使用同一生成器，不允许发布空白许可文件。
 notices="$bundle/THIRD_PARTY_NOTICES.txt"

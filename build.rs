@@ -1,7 +1,27 @@
 //! 通过 Cargo 直接构建时也校验公开登录配置，并在 Windows 嵌入应用图标。
 use std::env;
 
+/// 缩略图跟随当前构建写入 Cargo 的输出目录。程序只从可执行文件读取，无需用户安装资源包。
+fn scenery_previews() {
+    let output = std::path::PathBuf::from(env::var_os("OUT_DIR").expect("找不到构建输出目录"));
+    // 资源名单由画面键与文件名共同确定。只在插画或构建脚本改变时才重新生成。
+    for key in [
+        "starlight", "valley", "sky", "relay", "blossom", "aurora", "mesa", "windmill",
+    ] {
+        let source = format!("assets/{key}.png");
+        println!("cargo:rerun-if-changed={source}");
+        let original = image::open(&source).unwrap_or_else(|e| panic!("无法读取插画 {source}，{e}"));
+        // 小图与正文都走 RGB8 解码。保留完整构图，实际展示时再根据卡片宽高取景。
+        let picture = original.thumbnail(480, 240).into_rgb8();
+        picture
+            .save(output.join(format!("scene-{key}.png")))
+            .unwrap_or_else(|e| panic!("无法生成插画缩略图 {key}，{e}"));
+    }
+}
+
 fn main() {
+    scenery_previews();
+
     // 发布公钥只能由构建环境指定，绝不接受下载目录中的密钥。开发版允许留空并禁用验签。
     println!("cargo:rerun-if-env-changed=KO_UPDATE_PUBLIC_KEY");
     let public = env::var("KO_UPDATE_PUBLIC_KEY").unwrap_or_default();

@@ -7,7 +7,7 @@ use crate::{
     packs::preferences::Channel,
 };
 use anyhow::Result;
-use egui::{ComboBox, RichText, Ui};
+use egui::{RichText, Ui};
 
 /// 选择当前界面语言；设置值只保存枚举，切换语言后无需重新选择。
 fn t(zh: &'static str, en: &'static str) -> &'static str {
@@ -89,7 +89,7 @@ pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
             .find(|(channel, _)| *channel == prefs.channel)
             .expect("更新渠道选项完整")
             .1;
-        ComboBox::from_id_salt("mod-update-channel")
+        crate::design::combo("mod-update-channel")
             .selected_text(selected)
             .width(238.)
             .show_ui(ui, |ui| {
