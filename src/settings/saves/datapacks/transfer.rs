@@ -2,9 +2,10 @@
 use super::*;
 use crate::packs::{check_local, open_local, safe_relative};
 use inspect::{MAX_EXPANDED, MAX_FILES, MAX_ZIP};
+use reqwest::{StatusCode, header};
 use serde::Deserialize;
 use sha2::{Digest, Sha512};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use tempfile::NamedTempFile;
 use url::Url;
 
@@ -261,6 +262,88 @@ pub(super) enum Source {
     Remote(Release),
 }
 
+/// 只接收已经核对过来源的 Modrinth 附件。分段和单路回退共用一个客户端及同一暂存文件。
+async fn download(
+    url: Url,
+    size: u64,
+    expected: &[u8],
+    file: &mut NamedTempFile,
+    job: &Job,
+) -> Result<()> {
+    // 在发请求和计算区间之前检查声明大小，无 Content-Length 时也必须遵守此上限。
+    ensure!(
+        (1..=MAX_ZIP).contains(&size),
+        "数据包 ZIP 为空或超过 256 MiB。"
+    );
+    let client = io::async_client()?;
+    let mut allow_segments = true;
+    loop {
+        // 每次请求单独获取名额，直到响应处理完毕才释放。客户端禁用跳转，始终请求同一地址。
+        let _slot = crate::packs::game_slot(job).await?;
+        let mut response = client
+            .get(url.clone())
+            .header(header::ACCEPT_ENCODING, "identity")
+            .send()
+            .await?
+            .error_for_status()?;
+        ensure!(
+            response.status() == StatusCode::OK
+                && !response.headers().contains_key(header::CONTENT_RANGE)
+                && response.content_length().is_none_or(|len| len == size),
+            "Modrinth 附件响应、区间或长度无效。"
+        );
+        let mut done = 0u64;
+        if allow_segments
+            && let Some(parts) =
+                crate::packs::segments::prepare(&client, &response, size, file.path(), job).await?
+        {
+            // 公共接收器负责计量实际流量。各段可能乱序到达，合并后复用本地 ZIP 的有界校验。
+            let result = parts
+                .write(response, file, size, job, |count| {
+                    done += count as u64;
+                    job.download_progress("正在下载数据包", done, size);
+                })
+                .await;
+            match result {
+                Ok(())
+                    if done == size
+                        && file.as_file().metadata()?.len() == size
+                        && copy(file.reopen()?, std::io::sink(), size, job)? == expected =>
+                {
+                    return Ok(());
+                }
+                Ok(()) => eprintln!("数据包分段长度或 SHA-512 不符，改用单路下载。"),
+                Err(error) => {
+                    job.check()?;
+                    eprintln!("数据包分段下载失败，改用单路下载，{error:#}");
+                }
+            }
+            // 首个响应已被消费，截断并归零后只允许再发一次完整请求，避免混入旧区间。
+            file.as_file().set_len(0)?;
+            file.rewind()?;
+            allow_segments = false;
+            continue;
+        }
+
+        // 未启用分段或探测不支持时直接读取原响应，按接收顺序写盘并计算摘要，无需再回读。
+        let mut hash = Sha512::new();
+        while let Some(chunk) = response.chunk().await? {
+            job.received(chunk.len() as u64)?;
+            ensure!(chunk.len() as u64 <= size - done, "数据包超过声明长度。");
+            file.write_all(&chunk)?;
+            hash.update(&chunk);
+            done += chunk.len() as u64;
+            job.download_progress("传输与校验数据包", done, size);
+        }
+        ensure!(done == size, "数据包传输不完整。");
+        ensure!(
+            &hash.finalize()[..] == expected,
+            "数据包 SHA-512 与 Modrinth 声明不一致。"
+        );
+        return Ok(());
+    }
+}
+
 pub(super) fn stage(model: &Model, source: Source, job: &Job) -> Result<Ready> {
     let mut file = {
         let _guard = model.target.check()?;
@@ -296,17 +379,9 @@ pub(super) fn stage(model: &Model, source: Source, job: &Job) -> Result<Ready> {
             );
             let expected = hex::decode(remote.hashes.sha512)?;
             ensure!(expected.len() == 64, "附件缺少有效 SHA-512。");
-            let response = io::client()?.get(url).send()?.error_for_status()?;
-            ensure!(
-                response.status() == reqwest::StatusCode::OK,
-                "Modrinth 附件响应无效。"
-            );
-            let digest = copy(response, &mut file, remote.size, job)?;
-            ensure!(
-                digest == expected,
-                "数据包 SHA-512 与 Modrinth 声明不一致。"
-            );
-            (remote.filename, digest, release.required)
+            // 暂存任务在同步后台线程中运行，仅为附件创建一次运行时。预览提交前仍复核同一摘要。
+            io::run(job, download(url, remote.size, &expected, &mut file, job))?;
+            (remote.filename, expected, release.required)
         }
     };
     ensure!(valid_name(&name), "数据包名称不安全。");

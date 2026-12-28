@@ -92,38 +92,87 @@ impl Endpoint {
                 saves::archive::unzip(path, stage.path(), job)?;
             }
             Self::Dav { .. } => {
-                let mut response = self
-                    .request(false, "")?
-                    .send()
-                    .map_err(|_| anyhow::anyhow!("WebDAV 连接失败。"))?;
-                if response.status() == StatusCode::NOT_FOUND {
-                    return Ok(None);
-                }
-                ensure!(
-                    response.status() == StatusCode::OK,
-                    "WebDAV HTTP {}",
-                    response.status().as_u16()
-                );
-                let mut zip = NamedTempFile::new_in(&item.path)?;
-                let mut buf = [0; 65536];
-                let mut received = 0;
-                loop {
-                    job.check()?;
-                    let n = response
-                        .read(&mut buf)
-                        .map_err(|_| anyhow::anyhow!("WebDAV 下载中断。"))?;
-                    if n == 0 {
-                        break;
+                let Some(zip) = crate::io::run(job, async {
+                    let Self::Dav {
+                        url,
+                        user,
+                        password,
+                    } = self
+                    else {
+                        anyhow::bail!("未指定 WebDAV 文件。")
+                    };
+                    let client = io::async_client()?;
+                    let request = client
+                        .get(url.clone())
+                        .timeout(crate::library::network::bounded(Duration::from_secs(900)));
+                    let request = if user.is_empty() {
+                        request
+                    } else {
+                        request.basic_auth(user, Some(password))
+                    };
+                    let _slot = crate::packs::game_slot(job).await?;
+                    let mut response = request
+                        .send()
+                        .await
+                        .map_err(|_| anyhow::anyhow!("WebDAV 连接失败。"))?;
+                    if response.status() == StatusCode::NOT_FOUND {
+                        return Ok(None);
                     }
-                    received += n as u64;
-                    ensure!(received <= MAX, "WebDAV 文件过大。");
-                    zip.write_all(&buf[..n])?;
-                    job.download_progress(
-                        "WebDAV",
-                        received,
-                        response.content_length().unwrap_or(0),
+                    ensure!(
+                        response.status() == StatusCode::OK
+                            && !response
+                                .headers()
+                                .contains_key(reqwest::header::CONTENT_RANGE),
+                        "WebDAV HTTP {}",
+                        response.status().as_u16()
                     );
-                }
+                    let size = response.content_length().filter(|size| *size <= MAX);
+                    let mut zip = NamedTempFile::new_in(&item.path)?;
+                    let mut received = 0u64;
+                    if let Some(size) = size
+                        && let Some(parts) = crate::packs::segments::prepare(
+                            &client,
+                            &response,
+                            size,
+                            zip.path(),
+                            job,
+                        )
+                        .await?
+                    {
+                        parts
+                            .write(response, &mut zip, size, job, |count| {
+                                received += count as u64;
+                                job.download_progress("WebDAV", received, size);
+                            })
+                            .await?;
+                        ensure!(
+                            received == size && zip.as_file().metadata()?.len() == size,
+                            "WebDAV 文件长度不完整。"
+                        );
+                        return Ok(Some(zip));
+                    }
+                    ensure!(
+                        response.content_length().is_none_or(|length| length <= MAX),
+                        "WebDAV 文件过大。"
+                    );
+                    let total = response.content_length().unwrap_or(0);
+                    while let Some(chunk) = response.chunk().await? {
+                        job.check()?;
+                        received += chunk.len() as u64;
+                        ensure!(
+                            received <= MAX && (total == 0 || received <= total),
+                            "WebDAV 文件过大。"
+                        );
+                        job.received(chunk.len() as u64)?;
+                        zip.write_all(&chunk)?;
+                        job.download_progress("WebDAV", received, total);
+                    }
+                    ensure!(total == 0 || received == total, "WebDAV 下载不完整。");
+                    Ok(Some(zip))
+                })?
+                else {
+                    return Ok(None);
+                };
                 saves::archive::unzip(zip.path(), stage.path(), job)?;
             }
         }

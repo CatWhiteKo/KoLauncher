@@ -4,6 +4,7 @@ use reqwest::Client;
 use serde_json::Value;
 use sha1::{Digest, Sha1};
 use sha2::Sha256;
+use tempfile::NamedTempFile;
 use url::Url;
 use zip::{ZipWriter, write::SimpleFileOptions};
 
@@ -112,12 +113,57 @@ async fn vanilla(client: &Client, item: &Instance, stage: &Path, job: &Job) -> R
         .filter(|n| *n > 0)
         .context("没有有效的服务端大小。")?;
     io::space::require(stage, bytes)?;
-    let file = File::create_new(stage.join("server.jar"))?;
+    let mut file = NamedTempFile::new_in(stage)?;
+    let _slot = crate::packs::game_slot(job).await?;
+    let mut response = client.get(url.as_str()).send().await?.error_for_status()?;
     ensure!(
-        fetch(client, url.as_str(), bytes, true, &file, job).await? == hash,
-        "原版服务端 SHA-1 校验失败。"
+        response.status() == reqwest::StatusCode::OK
+            && response
+                .content_length()
+                .is_none_or(|length| length == bytes),
+        "服务端下载响应异常。"
     );
-    file.sync_all()?;
+    let mut done = 0u64;
+    if let Some(parts) =
+        crate::packs::segments::prepare(client, &response, bytes, file.path(), job).await?
+    {
+        parts
+            .write(response, &mut file, bytes, job, |count| {
+                done += count as u64;
+                job.download_progress(
+                    t("下载原版服务端", "Downloading vanilla server"),
+                    done,
+                    bytes,
+                );
+            })
+            .await?;
+    } else {
+        let mut hash_state = Sha1::new();
+        while let Some(chunk) = response.chunk().await? {
+            job.check()?;
+            done += chunk.len() as u64;
+            ensure!(done <= bytes, "官方文件超过声明大小。");
+            job.received(chunk.len() as u64)?;
+            file.write_all(&chunk)?;
+            hash_state.update(&chunk);
+            job.download_progress(
+                t("下载原版服务端", "Downloading vanilla server"),
+                done,
+                bytes,
+            );
+        }
+        ensure!(
+            done == bytes && hex::encode(hash_state.finalize()) == hash,
+            "原版服务端 SHA-1 校验失败。"
+        );
+    }
+    job.check()?;
+    ensure!(
+        done == bytes && file.as_file().metadata()?.len() == bytes,
+        "服务端下载不完整。"
+    );
+    file.as_file().sync_all()?;
+    drop(file.persist_noclobber(stage.join("server.jar"))?);
     Ok("server.jar".into())
 }
 

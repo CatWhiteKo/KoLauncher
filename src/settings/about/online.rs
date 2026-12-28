@@ -10,14 +10,13 @@ use crate::{
 use anyhow::{Context as _, Result, ensure};
 use egui::{Context, Ui, ViewportCommand};
 use reqwest::{
-    StatusCode,
-    blocking::Response,
-    header::{HeaderMap, LOCATION, RETRY_AFTER},
+    Client, Response, StatusCode,
+    header::{ACCEPT_ENCODING, CONTENT_RANGE, HeaderMap, LOCATION, RETRY_AFTER},
 };
 use semver::Version;
 use std::{
     fs::File,
-    io::{Read, Write},
+    io::Write,
     sync::{
         Mutex,
         atomic::{AtomicU64, Ordering},
@@ -109,8 +108,8 @@ fn http_error(status: StatusCode, headers: &HeaderMap) -> anyhow::Error {
 }
 
 /// 只对固定的只读发布请求重试；保留限流、权限错误和重定向的原有检查。
-fn release_get(
-    client: &reqwest::blocking::Client,
+async fn release_get(
+    client: &Client,
     address: &str,
     job: &Job,
     timeout: Duration,
@@ -120,8 +119,11 @@ fn release_get(
         job.check()?;
         let response = client
             .get(address)
+            // 各跳均请求原始字节，确保安装包长度、分段偏移和签名摘要指向同一份内容。
+            .header(ACCEPT_ENCODING, "identity")
             .timeout(crate::library::network::bounded(timeout))
-            .send();
+            .send()
+            .await;
         let temporary = match &response {
             Ok(reply) => {
                 matches!(reply.status().as_u16(), 408 | 502 | 503 | 504)
@@ -137,17 +139,13 @@ fn release_get(
         }
         remaining -= 1;
         drop(response);
-        // 短间隔检查取消，避免关窗时额外等完全部重试。
-        for _ in 0..6 {
-            job.check()?;
-            std::thread::sleep(Duration::from_millis(100));
-        }
+        // 保留原有退避时长，等待期间由 io::run 响应取消，也让并行的签名请求继续推进。
+        tokio::time::sleep(Duration::from_millis(600)).await;
     }
 }
 
 /// 不使用发布说明或上游返回的任意链接。仅允许 GitHub 自身及固定的发行资产域名跳转。
-fn fetch(address: &str, job: &Job, timeout: Duration) -> Result<Response> {
-    let client = io::client()?;
+async fn fetch(client: &Client, address: &str, job: &Job, timeout: Duration) -> Result<Response> {
     let mut url = Url::parse(address)?;
     for _ in 0..5 {
         job.check()?;
@@ -167,7 +165,7 @@ fn fetch(address: &str, job: &Job, timeout: Duration) -> Result<Response> {
                 ),
             "发布下载地址无效。"
         );
-        let response = release_get(&client, url.as_str(), job, timeout)?;
+        let response = release_get(client, url.as_str(), job, timeout).await?;
         if response.status().is_redirection() {
             url = url.join(
                 response
@@ -188,13 +186,21 @@ fn fetch(address: &str, job: &Job, timeout: Duration) -> Result<Response> {
 fn asset(version: &Version, name: &str) -> String {
     format!("https://github.com/CatWhiteKo/KoLauncher/releases/download/v{version}/{name}")
 }
-fn small(address: &str, limit: u64, job: &Job) -> Result<Vec<u8>> {
-    read_small(fetch(address, job, METADATA_TIMEOUT)?, limit)
+async fn small(client: &Client, address: &str, limit: usize, job: &Job) -> Result<Vec<u8>> {
+    let response = fetch(client, address, job, METADATA_TIMEOUT).await?;
+    read_small(response, limit).await
 }
-fn read_small(response: Response, limit: u64) -> Result<Vec<u8>> {
+async fn read_small(mut response: Response, limit: usize) -> Result<Vec<u8>> {
+    // 逐块检查剩余额度后再扩充缓冲区，缺少长度头时也不能无限读取发布元数据。
     let mut data = Vec::new();
-    response.take(limit + 1).read_to_end(&mut data)?;
-    ensure!(data.len() as u64 <= limit, "发布元数据过大。");
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
+        ensure!(chunk.len() <= limit - data.len(), "发布元数据过大。");
+        data.extend_from_slice(&chunk);
+    }
     Ok(data)
 }
 /// 只解读固定仓库正式版入口的第一跳，不跟随返回的地址，也不抓取页面正文。
@@ -282,10 +288,9 @@ mod tests {
     }
 }
 
-fn latest(job: &Job) -> Result<(Version, Option<serde_json::Value>)> {
-    let client = io::client()?;
+async fn latest(client: &Client, job: &Job) -> Result<(Version, Option<serde_json::Value>)> {
     // 公共客户端关闭自动跳转，两个请求都只访问编译时固定的 HTTPS 地址。
-    let request = |address: &str| release_get(&client, address, job, METADATA_TIMEOUT);
+    let request = |address: &'static str| release_get(client, address, job, METADATA_TIMEOUT);
     job.check()?;
     let now = || UNIX_EPOCH.elapsed().unwrap_or_default().as_secs();
     let primary = if now() < API_RETRY_AT.load(Ordering::Relaxed) {
@@ -294,9 +299,9 @@ fn latest(job: &Job) -> Result<(Version, Option<serde_json::Value>)> {
             t("GitHub 接口仍在限流", "GitHub API rate limit still active")
         )
     } else {
-        match request(LATEST_API) {
+        match request(LATEST_API).await {
             Ok(response) if response.status() == StatusCode::OK => {
-                let data = read_small(response, 1024 * 1024)?;
+                let data = read_small(response, 1024 * 1024).await?;
                 return api_version(&data);
             }
             Ok(response) if !use_page(response.status()) => {
@@ -322,6 +327,7 @@ fn latest(job: &Job) -> Result<(Version, Option<serde_json::Value>)> {
     eprintln!("更新接口不可用，改查 GitHub 发布页，{primary:#}");
     // 两个入口都失败时保留首个错误供界面提示，日志同时显示备用入口失败原因。
     let version = request(LATEST_PAGE)
+        .await
         .and_then(|response| page_version(response.status(), response.headers()))
         .with_context(|| {
             format!(
@@ -346,8 +352,14 @@ fn api_version(data: &[u8]) -> Result<(Version, Option<serde_json::Value>)> {
 }
 
 fn check(job: &Job) -> Result<Outcome> {
+    // 同一检查任务只进入一次运行时，版本查询和签名元数据共用连接池，不占大文件名额。
+    io::run(job, check_release(job))
+}
+
+async fn check_release(job: &Job) -> Result<Outcome> {
+    let client = io::async_client()?;
     // 两个来源只负责选择目标。新版必须通过同一套独立签名检查才能显示下载操作。
-    let (version, doc) = latest(job)?;
+    let (version, doc) = latest(&client, job).await?;
     job.check()?;
     if !newer(&version)? {
         return Ok(Outcome::Checked(None));
@@ -364,8 +376,13 @@ fn check(job: &Job) -> Result<Outcome> {
     } else {
         None
     };
-    let sums = small(&asset(&version, "SHA256SUMS"), 16384, job)?;
-    let sig = small(&asset(&version, "SHA256SUMS.sig"), 64, job)?;
+    // 清单与签名互不依赖，并行读取各自限定的字节数。任一失败立即停止另一项请求。
+    let sums_url = asset(&version, "SHA256SUMS");
+    let sig_url = asset(&version, "SHA256SUMS.sig");
+    let (sums, sig) = tokio::try_join!(
+        small(&client, &sums_url, 16384, job),
+        small(&client, &sig_url, 64, job),
+    )?;
     verify::expected(
         &hex::decode(verify::PUBLIC_KEY)?,
         &sums,
@@ -390,14 +407,29 @@ fn check(job: &Job) -> Result<Outcome> {
     })))
 }
 fn download(release: Release, job: &Job) -> Result<Outcome> {
+    // 由后台任务统一驱动网络请求，分段探测和单路回退都在同一个运行时内完成。
+    io::run(job, download_package(release, job))
+}
+
+async fn download_package(release: Release, job: &Job) -> Result<Outcome> {
     // 系统安装目录可能只读，下载位置与当前程序目录无关。
     let base = install::download_directory()?;
     let name = filename(&release.version)?;
-    let mut response = fetch(
+    let client = io::async_client()?;
+    // 主请求从首次访问到正文接收完毕始终占用一个名额，额外分段由公共下载器按需申请。
+    let _slot = crate::packs::game_slot(job).await?;
+    let response = fetch(
+        &client,
         &asset(&release.version, &name),
         job,
         Duration::from_secs(300),
-    )?;
+    )
+    .await?;
+    // fetch 已限定 HTTP 200，额外拒绝携带区间头的响应，避免把局部内容当作完整安装包。
+    ensure!(
+        !response.headers().contains_key(CONTENT_RANGE),
+        "安装包响应包含异常下载区间。"
+    );
     // 备用入口无包大小时要求下载响应提供长度。写入之前统一检查上下限和可用空间。
     let size = release
         .size
@@ -426,23 +458,43 @@ fn download(release: Release, job: &Job) -> Result<Outcome> {
     let path = folder.path().join(&name);
     File::create_new(folder.path().join("SHA256SUMS"))?.write_all(&release.sums)?;
     File::create_new(folder.path().join("SHA256SUMS.sig"))?.write_all(&release.sig)?;
-    let mut file = File::create_new(&path)?;
-    let mut buf = [0; 65536];
+    // 同目录暂存便于分段合并，下载中断时不会留下使用正式文件名的残缺安装包。
+    let mut file = tempfile::NamedTempFile::new_in(folder.path())?;
     let mut total = 0u64;
-    loop {
-        job.check()?;
-        let n = response.read(&mut buf)?;
-        if n == 0 {
-            break;
+    if let Some(parts) =
+        crate::packs::segments::prepare(&client, &response, size, file.path(), job).await?
+    {
+        // 首个完整响应提供前缀，其余区间只累计新收到的字节，合并时不重复计算进度。
+        parts
+            .write(response, &mut file, size, job, |count: usize| {
+                total += count as u64;
+                job.download_progress(&name, total, size);
+            })
+            .await?;
+    } else {
+        // 无可用分段时直接消费原响应，逐块检查上限后再落盘，不重新发起整包请求。
+        let mut response = response;
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(reqwest::Error::without_url)?
+        {
+            job.check()?;
+            total += chunk.len() as u64;
+            ensure!(total <= size, "安装包超过声明大小。");
+            file.write_all(&chunk)?;
+            job.download_progress(&name, total, size);
         }
-        total += n as u64;
-        ensure!(total <= size, "安装包超过声明大小。");
-        file.write_all(&buf[..n])?;
-        job.download_progress(&name, total, size);
     }
-    ensure!(total == size, "安装包下载不完整。");
-    file.sync_all()?;
-    drop(file);
+    // 网络接收结束即归还名额，核对传输总量和合并后的实际长度，再按签名清单中的原名验签。
+    drop(_slot);
+    job.check()?;
+    ensure!(
+        total == size && file.as_file().metadata()?.len() == size,
+        "安装包下载不完整。"
+    );
+    file.as_file().sync_all()?;
+    drop(file.persist_noclobber(&path)?);
     job.progress(t("正在验证安装包", "Verifying installer"), 0, 0);
     verify::check(&path, job)?;
     Ok(Outcome::Downloaded(Package {

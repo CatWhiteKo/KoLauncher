@@ -216,7 +216,10 @@ async fn receive(
     let limit = if download { MAX_ARCHIVE } else { MAX_JSON };
     let wait = Duration::from_secs(if download { 45 } else { 15 });
     let retries = crate::library::network::retries();
-    'request: for attempt in 0..=retries {
+    // 仅无断点的归档允许分段。回退时重用本轮序号，即使网络重试设为零也能走一次单路。
+    let mut allow_segments = download;
+    let mut attempts = 0..=retries;
+    'request: while let Some(attempt) = attempts.next() {
         if attempt > 0 {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
@@ -234,6 +237,8 @@ async fn receive(
             }
             // 网络中断可能发生在最后一块落盘之后，已校验完整的包无需再次请求。
             if offset > 0 {
+                // 即使服务忽略 Range 返回 200，本轮及后续重试仍沿用原有的单路续传流程。
+                allow_segments = false;
                 if part.digest(256, job)?.finish() == *expected {
                     return Ok(Received {
                         body: vec![],
@@ -243,9 +248,20 @@ async fn receive(
                 request = request.header(header::RANGE, format!("bytes={offset}-"));
             }
         }
+        // 命中完整缓存时无需排队。归档的每次实际请求独立持有名额，分页清单不占用名额。
+        let _slot = if download {
+            Some(crate::packs::game_slot(job).await?)
+        } else {
+            None
+        };
         let mut response = match timeout(wait, request.send()).await {
             Ok(Ok(response)) if response.status() == StatusCode::OK => {
                 if let Some((part, _)) = &mut target {
+                    // 只有完整响应可以替换本地断点，不能将带区间的正文当作整件归档。
+                    ensure!(
+                        !response.headers().contains_key(header::CONTENT_RANGE),
+                        "Java 完整响应包含异常下载区间。"
+                    );
                     part.reset()?;
                     offset = 0;
                 }
@@ -270,7 +286,9 @@ async fn receive(
                 }
                 response
             }
-            Ok(Ok(response)) if attempt < retries && response.status().is_server_error() => continue,
+            Ok(Ok(response)) if attempt < retries && response.status().is_server_error() => {
+                continue;
+            }
             Ok(Ok(response)) => bail!("Java 服务返回 HTTP {}。", response.status().as_u16()),
             _ if attempt < retries => continue,
             Ok(Err(reason)) => return Err(reason.without_url()).context("无法连接 Java 服务。"),
@@ -287,6 +305,48 @@ async fn receive(
                 runtime::root().context("无法定位 Java 安装目录。")?,
                 bytes - offset,
             )?;
+        }
+        // 只有长度已知的完整包才能计算各段边界。探测未取得分段时，继续消费当前响应。
+        if allow_segments
+            && offset == 0
+            && let Some(bytes) = size
+            && let Some((part, expected)) = &mut target
+            && let Some(parts) =
+                crate::packs::segments::prepare(client, &response, bytes, part.file.path(), job)
+                    .await?
+        {
+            // 各段可能乱序到达，公共接收器已经计量网络流量，回调只累加进度。
+            let mut done = 0u64;
+            let result = parts
+                .write(response, &mut part.file, bytes, job, |count| {
+                    done += count as u64;
+                    job.download_progress("正在下载 Java", done, bytes);
+                })
+                .await;
+            // 合并后从同一独占句柄按文件顺序核验，禁止仅凭进度或分段长度发布归档。
+            match result {
+                Ok(())
+                    if done == bytes
+                        && part.file.as_file().metadata()?.len() == bytes
+                        && part.digest(256, job)?.finish() == *expected =>
+                {
+                    return Ok(Received {
+                        body: vec![],
+                        pagination: vec![],
+                    });
+                }
+                Ok(()) => eprintln!("Java 分段包长度或 SHA-256 不符，改用单路下载。"),
+                Err(error) => {
+                    // 用户取消时保留公共写入器留下的连续前缀，下一次安装可正常续传。
+                    job.check()?;
+                    eprintln!("Java 分段下载失败，改用单路下载，{error:#}");
+                }
+            }
+            // 已消费的响应无法重读。清空本次分段内容并禁用分段，避免错误数据参与续传。
+            part.reset()?;
+            allow_segments = false;
+            attempts = attempt..=retries;
+            continue;
         }
         let pagination = response
             .headers()

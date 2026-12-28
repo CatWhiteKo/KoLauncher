@@ -1,9 +1,9 @@
 //! 所有目录和文件传输都经过这里。工作线程复用 HTTPS 客户端，认证头由各来源独立附加。
 mod curseforge;
 mod partial;
-mod segments;
-pub(crate) use segments::game_slot;
+pub(crate) mod segments;
 pub(super) use curseforge::{authorized, curse_api, file_source, official_api};
+pub(crate) use segments::game_slot;
 
 use super::{Artifact, Origin, Project, Source, files};
 use crate::{

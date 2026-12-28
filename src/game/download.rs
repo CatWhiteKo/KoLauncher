@@ -24,8 +24,8 @@ use url::Url;
 const MIRROR: &str = "bmclapi2.bangbang93.com";
 
 // 在完整窗口内每路不足 64 KiB/s 才考虑换源，避免刚握手或偶尔抖动就切换。
-const SAMPLE: Duration = Duration::from_secs(8);
-const SLOW_RATE: u64 = 64 * 1024;
+const SAMPLE: Duration = Duration::from_secs(3);
+const SLOW_RATE: u64 = 2 * 1024 * 1024;
 
 /// 原版文件与加载器共用可调队列。只在存在空闲名额时才开始下一个文件，不提前打开临时文件。
 pub(super) async fn queue<T, F: Future<Output = Result<T>>>(

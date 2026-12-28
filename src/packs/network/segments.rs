@@ -11,8 +11,8 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
-// 小文件的额外握手和整文件回读成本较高。即使只有一个大包，也最多发出四路请求。
-const MIN_SIZE: u64 = 16 * files::MIB;
+// 至少 8 MiB 才分段，避免连接开销超过收益。主动限速时不额外争用连接。
+const MIN_SIZE: u64 = 8 * files::MIB;
 const MAX_PARTS: usize = 4;
 
 pub(crate) struct ExtraSlots(usize);
@@ -25,7 +25,13 @@ impl ExtraSlots {
         let free = job
             .download_parallelism()
             .saturating_sub(state.active.len() + state.extra);
-        if free == 0 || !state.waiting.is_empty() {
+        // 等待同一缓存路径的请求无法立即执行，不应让其他空闲名额一起闲置。
+        if free == 0
+            || state
+                .waiting
+                .iter()
+                .any(|path| !state.active.contains(path))
+        {
             return None;
         }
         let count = free.min(wanted);
@@ -56,14 +62,12 @@ pub(crate) async fn game_slot(job: &Job) -> Result<ExtraSlots> {
         if let Some(slot) = ExtraSlots::borrow(job, 1) {
             return Ok(slot);
         }
-        let _ = tokio::time::timeout(
-            Duration::from_millis(100),
-            super::GAME_AVAILABLE.notified(),
-        ).await;
+        let _ = tokio::time::timeout(Duration::from_millis(100), super::GAME_AVAILABLE.notified())
+            .await;
     }
 }
 
-pub(super) struct Parts {
+pub(crate) struct Parts {
     responses: Vec<Response>,
     slots: ExtraSlots,
 }
@@ -81,7 +85,7 @@ fn identity(response: &Response) -> bool {
         .all(|value| value.as_bytes().eq_ignore_ascii_case(b"identity"))
 }
 
-pub(super) async fn prepare(
+pub(crate) async fn prepare(
     client: &Client,
     first: &Response,
     size: u64,
@@ -90,6 +94,10 @@ pub(super) async fn prepare(
 ) -> Result<Option<Parts>> {
     // 首个响应已通过来源和重定向检查。官方密钥只允许用于原始首跳，不在该域名上追加请求。
     if size < MIN_SIZE
+        || job.rate_limited()
+        || first.status() != StatusCode::OK
+        || first.headers().contains_key(header::CONTENT_RANGE)
+        || first.content_length().is_some_and(|n| n != size)
         || first.url().host_str() == Some(curseforge::EDGE)
         || !identity(first)
         || !first
@@ -100,7 +108,8 @@ pub(super) async fn prepare(
         return Ok(None);
     }
     job.check()?;
-    let Some(slots) = ExtraSlots::borrow(job, MAX_PARTS - 1) else {
+    let wanted = (size / (4 * files::MIB)).min(MAX_PARTS as u64) as usize;
+    let Some(slots) = ExtraSlots::borrow(job, wanted - 1) else {
         return Ok(None);
     };
     let count = slots.0 as u64 + 1;
@@ -196,7 +205,7 @@ pub(super) async fn resume(
 }
 
 impl Parts {
-    pub(super) async fn write(
+    pub(crate) async fn write(
         self,
         first: Response,
         temp: &mut NamedTempFile,
@@ -271,7 +280,7 @@ fn parallel_ranges_and_fallback() -> Result<()> {
     };
 
     // 只访问回环地址，故意让文件长度不能整除分段数。不同位置使用不同内容，错位写入会破坏摘要。
-    let body: Vec<_> = (0..MIN_SIZE + 3).map(|i| (i % 251) as u8).collect();
+    let body: Vec<_> = (0..16 * files::MIB + 3).map(|i| (i % 251) as u8).collect();
     let size = body.len() as u64;
     let mut hash = super::Digest::new(160)?;
     hash.update(&body);

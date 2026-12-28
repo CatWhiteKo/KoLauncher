@@ -54,7 +54,7 @@ mod modrinth_media;
 mod modrinth_mod;
 mod network;
 // 原版及加载器与整合包附件共用下载连接上限。
-pub(crate) use network::game_slot;
+pub(crate) use network::{game_slot, segments};
 mod transfer;
 mod ticket;
 pub(crate) use ticket::Ticket;

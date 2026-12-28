@@ -427,6 +427,7 @@ fn installer_profile(bytes: &[u8], name: &str) -> Result<Value> {
 /// 先从官方仓库取得摘要，再按所选 Maven 来源下载。整合包只能提供版本号。
 async fn maven_installer(
     client: &Client,
+    neo_root: Option<&Path>,
     address: &str,
     name: &str,
     integrity: Option<(u64, String)>,
@@ -438,23 +439,23 @@ async fn maven_installer(
     } else {
         (None, download::maven_sha1(client, address).await?)
     };
+    // 先从可信来源取得本次摘要，再检查本机安装器。不同构建即使文件名相同也不能混用。
+    if let Some(root) = neo_root {
+        match neo::cached_installer(root, size, &expected) {
+            Ok(Some(bytes)) => {
+                job.check()?;
+                job.track_file(name, bytes.len() as u64, FileAction::Reuse)
+                    .finish();
+                return Ok(bytes);
+            }
+            Ok(None) => (),
+            Err(error) => eprintln!("无法读取 NeoForge 安装器缓存，将重新下载，{error:#}"),
+        }
+    }
     let progress = job.track_file(name, size.unwrap_or(0), FileAction::Download);
     let tracked = job.tracks_install().then_some(&progress);
-    let installer = if let Some(size) = size
-        && super::network::preferred(super::DownloadKind::Maven, job.mirror())
-    {
-        match download::neo_maven(client, address, size, &expected, tracked, job).await {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                job.check()?;
-                progress.received(0);
-                eprintln!("NeoForge 安装器镜像不可用，尝试官方仓库，{error:#}");
-                download::loader_file(client, address, size, tracked, Some((job, &expected, true)))
-                    .await?
-            }
-        }
-    } else if let Some(size) = size {
-        download::loader_file(client, address, size, tracked, Some((job, &expected, true))).await?
+    let installer = if let Some(size) = size {
+        neo::download_verified(client, address, size, &expected, tracked, job).await?
     } else {
         download_jar(
             client,
@@ -469,6 +470,13 @@ async fn maven_installer(
         size.is_none_or(|n| installer.len() as u64 == n) && sha1(&installer)? == expected,
         "加载器安装器大小或 SHA-1 校验失败。"
     );
+    // 缓存只用于下一次安装。空间不足或缓存目录不可用时仍可使用本次校验通过的正文。
+    job.check()?;
+    if let Some(root) = neo_root
+        && let Err(error) = neo::cache_installer(root, &expected, &installer)
+    {
+        eprintln!("无法缓存 NeoForge 安装器，{error:#}");
+    }
     progress.received(installer.len() as u64);
     progress.finish();
     Ok(installer)
@@ -476,6 +484,7 @@ async fn maven_installer(
 
 /// 先按游戏版本重建官方坐标。NeoForge 优先用 Prism 核对镜像用的大小与摘要。
 async fn fetch(
+    root: &Path,
     mc: &str,
     loader: &str,
     version: &str,
@@ -506,7 +515,10 @@ async fn fetch(
     } else {
         None
     };
-    let installer = maven_installer(&client, &address, &name, integrity, job).await?;
+    let installer = maven_installer(
+        &client, (!forge).then_some(root), &address, &name, integrity, job,
+    )
+    .await?;
     let profile = installer_profile(&installer, "version.json")?;
     Ok((version, installer, profile))
 }
@@ -696,7 +708,7 @@ pub(super) fn prepare(
         "NeoForge"
     };
     job.progress(&format!("获取 {title} 安装器"), 0, 0);
-    let (version, installer, profile) = run(job, fetch(mc, loader, version, job))?;
+    let (version, installer, profile) = run(job, fetch(root, mc, loader, version, job))?;
     check_entry(&profile, mc, loader, &version)?;
     job.check()?;
 
@@ -714,7 +726,8 @@ pub(super) fn prepare(
         "原版客户端校验失败，请修复实例。"
     );
     write_atomic(&work.join("installer.jar"), &installer)?;
-    if job.mirror() {
+    // NeoForge 的官方源也通过并发队列预取。是否允许向镜像发起请求仍由 Maven 偏好决定。
+    if loader == "neoforge" || job.mirror() {
         // 两份依赖表均来自刚刚核实的安装器，预下载仅写入本次独占的暂存目录。
         let installation = installer_profile(&installer, "install_profile.json")?;
         run(
@@ -1046,12 +1059,7 @@ pub(super) fn apply(
     job: &Job,
 ) -> Result<()> {
     let runtime = field(lock, "runtime")?;
-    ensure!(
-        runtime
-            .strip_prefix("ko-")
-            .is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric())),
-        "加载器运行目录标识无效。"
-    );
+    ensure!(libraries::runtime_name(runtime), "加载器运行目录标识无效。");
     let profile = &lock["profile"];
     let version = field(lock, "version")?;
     let main = check_entry(profile, mc, field(lock, "loader")?, version)?;

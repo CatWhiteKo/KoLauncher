@@ -4,7 +4,7 @@ use super::{
     download_jar, ensure, mmc, write_atomic,
 };
 use crate::{game::valid_sha1, io::MAX_DOWNLOAD_PARALLELISM};
-use std::collections::HashMap;
+use std::{collections::HashMap, fs};
 
 const FORGE: &str = "https://maven.minecraftforge.net/";
 const NEOFORGE: &str = "https://maven.neoforged.net/releases/";
@@ -47,11 +47,74 @@ fn library(entry: &Value, forge: bool) -> Option<Library<'_>> {
     })
 }
 
+/// 与启动阶段使用同一条规则，只接受已发布的运行目录，不读取正在安装的暂存目录。
+pub(super) fn runtime_name(name: &str) -> bool {
+    name.strip_prefix("ko-")
+        .is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// 每次安装只枚举一次运行目录的第一层。优先检查包含同一构建的目录，再看近期的相邻版本。
+fn previous_runtimes(root: &Path, profile: &Value) -> Vec<String> {
+    let Ok(base) = checked_path(root, "forge", true) else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(base) else {
+        return Vec::new();
+    };
+    // 只使用安装器中通过坐标检查的主库路径作为排序依据，文件内容仍需逐个校验。
+    let marker = profile["libraries"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|entry| {
+            let lib = library(entry, false)?;
+            lib.path
+                .starts_with("net/neoforged/neoforge/")
+                .then_some(lib.path)
+        });
+    let mut candidates = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !runtime_name(&name) {
+            continue;
+        }
+        let prefix = format!("forge/{name}/libraries");
+        let Ok(dir) = checked_path(root, &prefix, true) else {
+            continue;
+        };
+        let Ok(meta) = dir.metadata() else { continue };
+        let same = marker
+            .as_ref()
+            .is_some_and(|path| checked_path(&dir, path, false).is_ok_and(|file| file.is_file()));
+        candidates.push((same, meta.modified().ok(), prefix));
+    }
+    // 限制每个缺失文件的探测次数，避免实例很多时在机械盘上反复遍历整个库。
+    candidates.sort_unstable_by(|a, b| b.cmp(a));
+    candidates
+        .into_iter()
+        .take(3)
+        .map(|(_, _, prefix)| prefix)
+        .collect()
+}
+
+/// 原版库和已安装实例都只读一次正文。缓存消失、内容损坏或目录被替换时跳过该候选。
+fn verified_copy(root: &Path, relative: &str, lib: &Library<'_>) -> Option<Vec<u8>> {
+    let path = checked_path(root, relative, false).ok()?;
+    if path.metadata().ok()?.len() != lib.size {
+        return None;
+    }
+    let data = super::read_limited(&path, lib.size).ok()?;
+    (data.len() as u64 == lib.size && super::sha1(&data).ok()? == lib.sha1).then_some(data)
+}
+
 /// 优先复用已下载的原版库，不用硬链接，以免外部安装器写入时影响共享目录。
 async fn prepare_one(
     client: &Client,
     root: &Path,
     work: &Path,
+    previous: &[String],
     lib: Library<'_>,
     forge: bool,
     job: &Job,
@@ -59,16 +122,18 @@ async fn prepare_one(
     job.check()?;
     let relative = format!("libraries/{}", lib.path);
     let target = checked_path(work, &relative, false)?;
-    let cached = checked_path(root, &relative, false)?;
-    if cached.try_exists()? && cached.metadata()?.len() == lib.size {
-        let reuse = job.track_file(&lib.path, lib.size, FileAction::Reuse);
-        let data = super::read_limited(&cached, lib.size)?;
-        // 同一份字节只读一次。大小相同的损坏文件不复用，也不覆盖共享目录。
-        if data.len() as u64 == lib.size && super::sha1(&data)? == lib.sha1 {
-            write_atomic(&target, &data)?;
-            reuse.finish();
-            return Ok(());
-        }
+    // 先检查共享库，再按本次安装清单限定的相对路径查找。绝不复制旧实例的补丁或配置。
+    let cached = verified_copy(root, &relative, &lib).or_else(|| {
+        previous
+            .iter()
+            .find_map(|base| verified_copy(root, &format!("{base}/{}", lib.path), &lib))
+    });
+    if let Some(data) = cached {
+        job.check()?;
+        write_atomic(&target, &data)?;
+        job.track_file(&lib.path, lib.size, FileAction::Reuse)
+            .finish();
+        return Ok(());
     }
     let file = job.track_file(&lib.path, lib.size, FileAction::Download);
     // Forge 依赖直接复用经审核的 Maven 传输。NeoForge 沿用独立仓库规则。
@@ -81,10 +146,8 @@ async fn prepare_one(
             (job, lib.sha1, true),
         )
         .await
-    } else if super::super::network::preferred(super::super::DownloadKind::Maven, job.mirror()) {
-        download::neo_maven(client, lib.url, lib.size, lib.sha1, Some(&file), job).await
     } else {
-        download::loader_file(client, lib.url, lib.size, Some(&file), Some((job, lib.sha1, true))).await
+        super::neo::download_verified(client, lib.url, lib.size, lib.sha1, Some(&file), job).await
     };
     match result {
         Ok(data) => {
@@ -100,7 +163,7 @@ async fn prepare_one(
             // 未通过验证时不落任何临时正文，官方安装器会从自身清单重试缺失的这一项。
             job.check()?;
             eprintln!(
-                "加载器依赖镜像不可用，交由官方安装器获取 {}，{error:#}",
+                "加载器依赖预取失败，交由官方安装器获取 {}，{error:#}",
                 lib.path
             );
         }
@@ -142,16 +205,68 @@ pub(super) async fn prepare(
     let mut libs: Vec<_> = unique.into_values().collect();
     libs.sort_unstable_by_key(|lib| std::cmp::Reverse(lib.size));
     let client = async_client()?;
+    // 只为 NeoForge 查找旧运行库，客户端和独立服务端共用相同的只读候选列表。
+    let previous = if forge {
+        Vec::new()
+    } else {
+        previous_runtimes(root, profile)
+    };
     let total = libs.len();
     let mut done = 0;
     let phase = format!("准备 {title} 安装和运行依赖");
     job.progress(&phase, done, total);
     let tasks = libs
         .into_iter()
-        .map(|lib| prepare_one(&client, root, work, lib, forge, job));
+        .map(|lib| prepare_one(&client, root, work, &previous, lib, forge, job));
     download::queue(job, tasks, [], MAX_DOWNLOAD_PARALLELISM, |()| {
         done += 1;
         job.progress(&phase, done, total);
     })
     .await
+}
+
+#[test]
+fn neo_reuse_checks_content_and_isolates_installs() -> Result<()> {
+    // 构造等长的损坏共享库和正确的历史副本，确保不会凭大小直接复用。
+    let root = tempfile::tempdir()?;
+    let work = tempfile::tempdir()?;
+    let hash = super::sha1(b"abc")?;
+    let path = "net/neoforged/neoforge/1.0/neoforge-1.0-universal.jar";
+    let entry = serde_json::json!({
+        "name": "net.neoforged:neoforge:1.0:universal",
+        "downloads": {"artifact": {"path": path, "size": 3, "sha1": hash,
+            "url": format!("{NEOFORGE}{path}")}}
+    });
+    let profile = serde_json::json!({"libraries": [entry]});
+    let old = root.path().join("forge/ko-abc123/libraries").join(path);
+    write_atomic(&old, b"abc")?;
+    write_atomic(&root.path().join("libraries").join(path), b"bad")?;
+    let job = Job::new(&egui::Context::default(), "核对 NeoForge 本地复用");
+    crate::io::run(
+        &job,
+        prepare(
+            root.path(),
+            work.path(),
+            &profile,
+            &profile,
+            "NeoForge",
+            &job,
+        ),
+    )?;
+    // 安装器在暂存区改写文件时，不能通过硬链接影响原实例。
+    let copy = work.path().join("libraries").join(path);
+    assert_eq!(fs::read(&copy)?, b"abc");
+    fs::write(copy, b"xyz")?;
+    assert_eq!(fs::read(old)?, b"abc");
+    // 验证安装器命中、长度错误、等长损坏三种分支，所有样本仅存在于临时目录。
+    use super::neo::{cache_installer, cached_installer};
+    cache_installer(root.path(), &hash, b"abc")?;
+    assert_eq!(
+        cached_installer(root.path(), None, &hash)?,
+        Some(b"abc".to_vec())
+    );
+    assert!(cached_installer(root.path(), Some(4), &hash)?.is_none());
+    cache_installer(root.path(), &hash, b"bad")?;
+    assert!(cached_installer(root.path(), Some(3), &hash)?.is_none());
+    Ok(())
 }

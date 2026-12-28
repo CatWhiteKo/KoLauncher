@@ -208,7 +208,8 @@ pub(super) struct Concurrency {
 impl Concurrency {
     pub(super) fn new(now: Instant, totals: (u64, u64, u64)) -> Self {
         Self {
-            target: 4,
+            // 低于用户并发上限且没有最近失败时，首次队列直接尝试填满链路。
+            target: 8,
             baseline: None,
             last: now,
             totals,
@@ -253,7 +254,7 @@ impl Concurrency {
                 return;
             }
             self.baseline = Some((rate, self.target));
-            self.target = (self.target + 2).min(maximum);
+            self.target = (self.target + 8).min(maximum);
         }
     }
 
@@ -290,11 +291,11 @@ fn concurrency_responds_to_network_without_exceeding_user_limit() {
     let mut cap = Concurrency::new(start, (0, 0, 0));
     assert_eq!(cap.limit(1), 1);
     cap.sample(start + OBSERVE, (1000, 0, 0), 12, true);
-    assert_eq!(cap.limit(12), 6);
+    assert_eq!(cap.limit(12), 12);
     cap.sample(start + OBSERVE * 2, (1200, 0, 0), 12, true);
-    assert_eq!(cap.limit(12), 4);
+    assert_eq!(cap.limit(12), 8);
     cap.sample(start + OBSERVE * 3, (1500, 0, 1), 12, true);
-    assert_eq!(cap.limit(12), 2);
+    assert_eq!(cap.limit(12), 4);
     cap.sample(start + OBSERVE * 4, (1600, 0, 1), 12, false);
-    assert_eq!(cap.limit(12), 2);
+    assert_eq!(cap.limit(12), 4);
 }

@@ -1,8 +1,8 @@
 # KoLauncher
 
-跨平台 Minecraft Java 版启动器。每个实例独立保存模组、配置和存档，可同时运行多个实例。
+跨平台 Minecraft Java 版启动器。每个实例独立保存模组、配置和存档。你可以同时运行多个实例，也可以从现有实例开服，或用邀请码和好友联机。
 
-**[下载最新版](https://github.com/CatWhiteKo/KoLauncher/releases/latest)** · [使用指南](docs/guide.md) · [构建与发布](docs/build.md) · [隐私说明](PRIVACY.md) · [项目许可](#项目许可) · [第三方许可](THIRD_PARTY.md)
+**[下载最新版](https://github.com/CatWhiteKo/KoLauncher/releases/latest)** · [快速上手](#快速上手) · [开服与联机](#开服与联机) · [使用指南](docs/guide.md) · [构建与发布](docs/build.md) · [隐私说明](PRIVACY.md) · [项目许可](#项目许可) · [第三方许可](THIRD_PARTY.md)
 
 <picture>
   <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/library-light.png">
@@ -18,19 +18,38 @@
 | macOS（Apple 芯片） | 打开 DMG，将 KoLauncher 拖入「应用程序」 | ZIP 中的 `KoLauncher.app` |
 
 1. 登录微软账号，或创建离线角色。微软账号每次启动游戏都需联网验证许可。
-2. 在「添加实例」选择游戏版本和加载器，或导入[整合包](docs/guide.md#整合包与模组)。
-3. 双击实例启动，按提示选择或下载 Java。再次双击可查看日志。
+2. 在「添加实例 → 游戏下载」选择版本和加载器，或点「导入实例」导入[整合包](docs/guide.md#整合包与模组)。
+3. 双击实例启动游戏，按提示选择或下载 Java。游戏运行时再次双击可查看日志。
 
-| 创建实例 | 角色衣柜 |
+| [创建实例](docs/guide.md#快速上手) | [角色衣柜](docs/guide.md#账号中心与角色衣柜) |
 | :---: | :---: |
 | [![选择 Minecraft 版本和模组加载器](docs/screenshots/create-instance.png)](docs/screenshots/create-instance.png) | [![在角色衣柜中试穿山谷信使皮肤](docs/screenshots/wardrobe.png)](docs/screenshots/wardrobe.png) |
 
+## 开服与联机
+
+| [添加服务端](docs/guide.md#服务端) | [邀请码联机](docs/guide.md#公网邀请码联机) |
+| :---: | :---: |
+| [![从实例创建服务端或导入已有目录](docs/screenshots/servers.png)](docs/screenshots/servers.png) | [![房主生成邀请码，好友粘贴邀请码连接房主](docs/screenshots/rooms.png)](docs/screenshots/rooms.png) |
+
+- **开放单人世界**　在游戏中按 Esc，选择「对局域网开放」并开始共享。回到「联机」，选中世界，点「生成邀请码」，私下发给好友。
+- **加入好友的世界**　在「联机」粘贴邀请码，点「连接房主」。选择版本和模组匹配的实例，点「启动并加入」。联机期间双方都要保持启动器运行。
+- **运行独立服务端**　在「服务端」选择「[从实例创建](docs/guide.md#从实例创建)」，或拖入已有服务端目录。停服时可以编辑白名单，启动后可以查看实时控制台，也能在「联机」里生成邀请码。
+
 ## 常用入口
 
-- **实例库**　右键实例可分组、绑定账号、[备份和恢复](docs/guide.md#实例历史备份中心与整合包回退)。
+- **命令面板**　按 `Ctrl+K`（macOS 用 `⌘K`）搜索实例、模组、设置或操作。
+- **实例库**　右键实例可分组、绑定账号、[备份和恢复](docs/guide.md#实例历史备份中心与整合包回退)。暂时不玩的实例可以[休眠](docs/guide.md#实例休眠)以节省磁盘空间。
 - **实例设置**　调整 Java 和内存，管理模组、资源包、光影、存档和服务器。
-- **全局设置**　在「启动器 → 常规」调整外观，在「下载」设置[限速、并发](docs/guide.md#下载设置)和[下载源](docs/guide.md#下载源与文件校验)。
+- **全局设置 → 下载**　点击「[测速并自动选源](docs/guide.md#下载源与文件校验)」，分别为版本清单、客户端、Maven 依赖和游戏资源选择下载源。也可以手动调整[并发数和限速](docs/guide.md#下载设置)。
+- **全局设置 → 启动器**　在「常规」调整主题、背景和界面缩放。
 - **全局设置 → 关于**　[下载并验证新版安装包](docs/guide.md#更新验证与诊断)，确认后退出并打开安装向导。
+
+<details>
+<summary>查看下载设置截图</summary>
+
+[![下载并发数、限速和官方源与 BMCLAPI 的分类选择](docs/screenshots/downloads.png)](docs/screenshots/downloads.png)
+
+</details>
 
 **迁移或手动升级前**，退出游戏和启动器，备份 `data/`、`config/` 和 `java/`。安装版和便携版的[数据位置](docs/guide.md#实例与数据)可能不同。
 

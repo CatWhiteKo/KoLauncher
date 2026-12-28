@@ -309,7 +309,7 @@ pub(crate) fn install_forge_server(
 
     // 完整坐标、仓库来源和摘要均由客户端安装路径统一处理。再核对服务端安装清单与客户端是否同一构建。
     job.progress(&format!("下载 {title} {version} 官方安装器"), 0, 0);
-    let (_, installer, profile) = run(job, fetch(mc, loader, version, job))
+    let (_, installer, profile) = run(job, fetch(root, mc, loader, version, job))
         .with_context(|| format!("无法获取 Minecraft {mc} 对应的 {title} {version} 安装器。"))?;
     check_identity(&profile, mc, loader, version)?;
     let installation = installer_profile(&installer, "install_profile.json")?;
