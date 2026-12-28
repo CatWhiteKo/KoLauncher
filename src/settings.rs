@@ -387,6 +387,21 @@ impl Settings {
 
     /// 更换原版或加载器后重新读取 Java 要求，丢弃旧组件和旧核验结果，保留该实例其他编辑。
     pub(crate) fn refresh_version(&mut self, lib: &Library, id: &str) {
+        self.refresh_runtime(lib, id);
+        for dialog in &mut self.dialogs {
+            if dialog.scope == id
+                && dialog.request.is_none()
+                && let Some(tools) = &mut dialog.tools
+            {
+                tools.mods = None;
+                tools.media.version_changed();
+                tools.catalog = None;
+            }
+        }
+    }
+
+    /// 首次启动补齐运行记录时组件选择未变，保留当前下载来源和待发布的本地文件。
+    pub(crate) fn refresh_runtime(&mut self, lib: &Library, id: &str) {
         let Some(item) = lib.instance(id) else {
             return;
         };
@@ -396,9 +411,6 @@ impl Settings {
             }
             if let Some(tools) = &mut dialog.tools {
                 tools.components = components::Components::default();
-                tools.mods = None;
-                tools.media.version_changed();
-                tools.catalog = None;
             }
             dialog.clear_input();
             dialog.downloads = false;

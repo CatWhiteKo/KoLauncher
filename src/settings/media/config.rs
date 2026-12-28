@@ -308,6 +308,11 @@ pub(super) fn configs(game: &Path, kind: Kind) -> Result<Vec<Config>> {
                 let exists = (format == Format::Optifine || config)
                     && game.join(format.path()).try_exists()?;
                 let installed = names.iter().any(|name| {
+                    let name = if format == Format::Optifine {
+                        name.strip_prefix("preview_").unwrap_or(name)
+                    } else {
+                        name
+                    };
                     name.strip_prefix(prefix)
                         .is_some_and(|tail| tail.starts_with(['-', '_', '.']))
                 });
@@ -365,5 +370,8 @@ fn resource_priority_and_shader_names() -> Result<()> {
     let shader = "云层 光影🌤.zip";
     Config::load(&game, Format::Iris)?.change(item, shader, None)?;
     assert_eq!(Config::load(&game, Format::Iris)?.rank(shader), Some(0));
+    fs::create_dir_all(game.join("mods"))?;
+    fs::write(game.join("mods/preview_OptiFine_1.8.9_HD_U_M6_pre2.jar"), [])?;
+    assert!(configs(&game, Kind::Shaders)?[0].format == Format::Optifine);
     Ok(())
 }

@@ -1,4 +1,4 @@
-//! 本地模组导入。后台只复制到本次专用暂存区，回到原实例且仍空闲时才发布模组。
+//! 本地模组导入。后台只复制到本次专用暂存区，回到原实例且仍允许新增时才发布模组。
 use crate::{
     design::{MINT, MUTED, Tone, btn, centered, glyph},
     job::{Job, Task},
@@ -171,12 +171,12 @@ impl Import {
         area: Rect,
         item: &Instance,
         root: &Path,
-        busy: bool,
+        can_add: bool,
     ) -> Result<bool> {
         if let Some(result) = Task::take(&mut self.task)
             && let Some(batch) = result?
         {
-            ensure!(!busy, "此实例正在使用，已取消本地模组导入。");
+            ensure!(can_add, "实例文件正在处理，已取消本地模组导入。");
             batch.publish(item)?;
             ui.ctx().request_repaint();
             return Ok(true);
@@ -191,7 +191,7 @@ impl Import {
             glyph(ui, "clock", centered(area.center(), 18.), MINT);
             ui.interact(area, ui.id().with("import-progress"), Sense::hover())
                 .on_hover_text(hint);
-        } else if busy {
+        } else if !can_add {
             glyph(
                 ui,
                 "add",
@@ -199,7 +199,7 @@ impl Import {
                 MUTED.gamma_multiply(0.5),
             );
             ui.interact(area, ui.id().with("import-busy"), Sense::hover())
-                .on_hover_text("实例空闲后可导入本地模组");
+                .on_hover_text("当前文件操作完成后可导入本地模组");
         } else if btn(ui, area, "add", "", "导入本地 JAR，可多选", Tone::Tab).clicked() {
             let item = item.clone();
             let mut start = crate::library::folders::active(root).mods;

@@ -191,7 +191,7 @@ impl Launcher {
         let Some(target) = self.carts.get(key).and_then(|cart| cart.target.clone()) else {
             return;
         };
-        let busy = self.in_use(&target.id);
+        let blocked = self.install_blocker(&target, key.1);
         let cart = self.carts.get_mut(key).expect("已绑定目标实例");
         // 本帧刚移除最后一项时，立即隐藏按钮，下一帧列表恢复原始布局。
         if cart.items.is_empty() {
@@ -225,11 +225,11 @@ impl Launcher {
                 .max_rect(area)
                 .id_salt(("install-selection", key)),
         );
-        if busy || cart.items.is_empty() {
+        if blocked.is_some() || cart.items.is_empty() {
             controls.disable();
         }
-        let tip = if busy {
-            tr("请先退出游戏或等待当前任务完成")
+        let tip = if let Some(reason) = blocked {
+            reason
         } else if key.1 == Kind::Shader {
             tr("按游戏版本安装所选光影包，需自行启用并配置光影加载器")
         } else if key.1 == Kind::Resource {

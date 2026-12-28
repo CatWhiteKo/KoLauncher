@@ -89,6 +89,10 @@ impl LocalJar {
         files::read(source, size, job, |block| Ok(copy.write_all(block)?))?;
         copy.sync_all()?;
         drop(copy);
+        Self::checked(target)
+    }
+
+    pub(crate) fn checked(target: &Path) -> Result<Self> {
         let identity = files::identity(target)?;
         ensure!(jarinfo::valid(target), "文件不是可读取的 JAR 压缩包。");
         Ok(Self(identity))
@@ -560,6 +564,16 @@ struct Plan {
 }
 
 impl Plan {
+    /// 首启可能在预览、下载或确认期间补齐运行记录。只追加文件时允许这一次变化，
+    /// 组件版本仍由 verify_target 核对。安装加载器、记录消失均须重新预览。
+    fn runtime_matches(&self, was_deferred: bool, deferred: bool) -> bool {
+        was_deferred == deferred
+            || (was_deferred
+                && matches!(&self.payload, Payload::Single { target, .. }
+                    if matches!(self.kind, Kind::Resource | Kind::Shader)
+                        || (self.kind == Kind::Mod && !target.loader.is_empty())))
+    }
+
     fn preview(self, name: String) -> Result<Preview> {
         let first_mod = matches!(&self.payload, Payload::Single {target,..}
             if self.kind == Kind::Mod && target.loader.is_empty());
@@ -1028,7 +1042,7 @@ pub fn install(
     job.check()?;
     let plan = &preview.plan;
     ensure!(
-        preview.deferred == vanilla.is_none()
+        plan.runtime_matches(preview.deferred, vanilla.is_none())
             && vanilla.is_none_or(|metadata| metadata["id"] == plan.profile.mc),
         "目标实例的运行记录已改变，请重新选择。"
     );

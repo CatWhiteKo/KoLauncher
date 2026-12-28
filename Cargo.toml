@@ -75,6 +75,8 @@ wgpu = "27"
 libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# 在仅注册了 KWallet 兼容入口的桌面上按需启动系统密钥服务。
+dbus = "0.9"
 # 复用原生窗口后端已使用的 X11 客户端，只对本次运行的游戏窗口发送最大化请求。
 x11rb = "0.13"
 

@@ -29,6 +29,7 @@ pub(super) struct Picker {
     reset: bool,
     // 外层表示是否已进入确认页，内层 None 表示用户明确点选了纯原版。
     confirm: Option<Option<LoaderSelection>>,
+    optifine: crate::app::OptiFinePicker,
     // 从独立入口进入时，选定加载器立即检查。普通切换向导只在用户明确选择迁移后查询。
     migrating: bool,
     review: Option<migration::Review>,
@@ -64,6 +65,7 @@ impl Picker {
             query: String::new(),
             reset: true,
             confirm: None,
+            optifine: Default::default(),
             migrating,
             review: None,
             closed: false,
@@ -155,6 +157,7 @@ impl Picker {
                 self.confirm = None;
             }
         } else if self.confirm.is_some() {
+            self.optifine = Default::default();
             self.confirm = None;
         } else if !self.select_game && self.from_game {
             self.select_game = true;
@@ -417,9 +420,11 @@ impl Picker {
                     self.select_game = false;
                     self.fetch(ui.ctx(), lib)?;
                 } else {
+                    self.optifine = Default::default();
                     let target = LoaderSelection {
                         kind: LOADERS[self.loader],
                         version,
+                        optifine: None,
                     };
                     if self.migrating {
                         self.review = Some(migration::Review::start(ui.ctx(), item, lib, &self.mc, &target));
@@ -494,7 +499,12 @@ impl Picker {
                 MUTED,
             );
         }
-        ui.add_space(20.);
+        if let Some(loader) = target.filter(|l| l.kind == ModLoader::Forge) {
+            let row = widgets::slot(ui, 40.);
+            self.optifine.show(ui, row, &self.mc, &loader.version);
+        } else {
+            ui.add_space(20.);
+        }
         let note = widgets::slot(ui, 30.);
         glyph(
             ui,
@@ -539,16 +549,23 @@ impl Picker {
             }
         }
         let mut actions = widgets::pane(ui, area, "confirm-switch");
-        if busy {
+        if busy || !self.optifine.ready() {
             actions.disable();
         }
         if btn(&actions, area, "download", "切换版本", "", Tone::Primary)
-            .on_disabled_hover_text("请等待游戏或其他安装任务结束")
+            .on_disabled_hover_text(if !self.optifine.ready() {
+                "请选择可用的 OptiFine 版本或取消勾选。"
+            } else {
+                "请等待游戏或其他安装任务结束"
+            })
             .clicked()
         {
             return Some(Action::Change {
                 mc: self.mc.clone(),
-                loader: self.confirm.take().flatten(),
+                loader: self.confirm.take().flatten().map(|mut loader| {
+                    loader.optifine = self.optifine.file();
+                    loader
+                }),
             });
         }
         None

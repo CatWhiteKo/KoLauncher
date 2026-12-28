@@ -306,7 +306,10 @@ impl Launcher {
         let GameRequest::Install { mc, name, loader } = &request else {
             return Ok(());
         };
-        let title = Instance::creation_name(name, &format!("Minecraft {mc}"))?.to_owned();
+        let mut title = Instance::creation_name(name, &format!("Minecraft {mc}"))?.to_owned();
+        if loader.as_ref().is_some_and(|l| l.optifine.is_some()) {
+            title.push_str(" · Forge + OptiFine");
+        }
         if self.submit(
             title,
             Request::Game {

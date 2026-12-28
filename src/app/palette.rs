@@ -464,8 +464,13 @@ impl Launcher {
                     ),
                     Command::Mod(_) | Command::Profiles => {
                         let instance = item()?.clone();
+                        let access = self.instance_access(&instance);
+                        let allowed = match action {
+                            Command::Mod(_) => access.can_add(),
+                            _ => !access.busy(),
+                        };
                         ensure!(
-                            !self.instance_busy(&instance) && !self.history_busy(&instance.id),
+                            allowed && !self.history_busy(&instance.id),
                             "实例正在使用中。"
                         );
                         Some(instance)

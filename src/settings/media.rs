@@ -9,6 +9,7 @@ use self::{
 };
 use super::widgets;
 use crate::{
+    app::InstanceAccess,
     design::{
         self, AMBER, BG, CORNER_RADIUS, ERROR, HOVER, MINT, MUTED, PANEL, TEXT, Tone, btn,
         centered, glyph, hit, line, rect,
@@ -164,28 +165,28 @@ impl Media {
         ui: &mut Ui,
         area: Rect,
         item: &Instance,
-        busy: bool,
+        access: InstanceAccess,
     ) -> Result<Option<MediaBatch>> {
         let format = *self.formats.get_or_insert_with(|| Format::resources(item));
-        self.packs.show(ui, area, item, busy, Kind::Pack(format))
+        self.packs.show(ui, area, item, access, Kind::Pack(format))
     }
     pub(super) fn shaders(
         &mut self,
         ui: &mut Ui,
         area: Rect,
         item: &Instance,
-        busy: bool,
+        access: InstanceAccess,
     ) -> Result<Option<MediaBatch>> {
-        self.shaders.show(ui, area, item, busy, Kind::Shaders)
+        self.shaders.show(ui, area, item, access, Kind::Shaders)
     }
     pub(super) fn screenshots(
         &mut self,
         ui: &mut Ui,
         area: Rect,
         item: &Instance,
-        busy: bool,
+        access: InstanceAccess,
     ) -> Result<()> {
-        self.photos.show(ui, area, item, busy, Kind::Photo)?;
+        self.photos.show(ui, area, item, access, Kind::Photo)?;
         Ok(())
     }
 }
@@ -239,11 +240,11 @@ impl Panel {
     }
 
     /// 后台不直接覆盖游戏配置。文件选择器关闭时重新判断占用状态，再发布已验证的副本。
-    fn poll(&mut self, ui: &Ui, item: &Instance, busy: bool, kind: Kind) -> Result<()> {
-        if !self.loaded || (!busy && self.was_busy) {
+    fn poll(&mut self, ui: &Ui, item: &Instance, access: InstanceAccess, kind: Kind) -> Result<()> {
+        if !self.loaded || (!access.busy() && self.was_busy) {
             self.reload(ui, item, kind);
         }
-        self.was_busy = busy;
+        self.was_busy = access.busy();
         if let Some(result) = Task::take(&mut self.scan) {
             let data = result?;
             if self.engine >= data.config.len() {
@@ -261,7 +262,7 @@ impl Panel {
         if let Some(result) = Task::take(&mut self.picker)
             && let Some(staged) = result.context("无法准备导入，请检查实例目录后重试。")?
         {
-            ensure!(!busy, "实例使用中，已取消导入。");
+            ensure!(access.can_add(), "实例文件正在处理，已取消导入。");
             let (added, problem) = staged
                 .publish(item, kind)
                 .context("无法导入，请检查实例目录和写入权限。")?;
@@ -296,11 +297,11 @@ impl Panel {
         ui: &mut Ui,
         area: Rect,
         item: &Instance,
-        busy: bool,
+        access: InstanceAccess,
         kind: Kind,
     ) -> Result<Option<MediaBatch>> {
         let ui = &mut widgets::pane(ui, area, ("instance-media", kind.folder()));
-        if let Err(error) = self.poll(ui, item, busy, kind) {
+        if let Err(error) = self.poll(ui, item, access, kind) {
             eprintln!("处理实例媒体文件失败，{error:#}");
             self.error = Some(error.to_string());
         }
@@ -311,7 +312,7 @@ impl Panel {
         }
         // 临时移出清单，绘制中不锁定任务状态。刷新的结果下一帧才替换现有索引。
         let inventory = self.inventory.take();
-        let result = self.content(ui, area, item, busy, kind, inventory.as_ref());
+        let result = self.content(ui, area, item, access, kind, inventory.as_ref());
         if self.scan.is_none() {
             self.inventory = inventory;
         }
@@ -323,10 +324,11 @@ impl Panel {
         ui: &mut Ui,
         area: Rect,
         item: &Instance,
-        busy: bool,
+        access: InstanceAccess,
         kind: Kind,
         data: Option<&Inventory>,
     ) -> Result<Option<MediaBatch>> {
+        let busy = access.busy();
         let top = rect(area.left(), area.top() + 7., area.width(), 35.);
         let mut body =
             Rect::from_min_max(pos2(area.left(), top.bottom() + 9.), area.right_bottom());
@@ -358,7 +360,7 @@ impl Panel {
         if let Some(data) = data {
             // 先接收本帧搜索输入，批量操作不能误用刚被筛选隐藏的行。
             if self.preview.is_none() {
-                self.toolbar(ui, top, item, busy, kind, Some(data))?;
+                self.toolbar(ui, top, item, access, kind, Some(data))?;
             }
             let needle = self.query.trim().to_lowercase();
             let mut indices: Vec<usize> = data
@@ -394,7 +396,7 @@ impl Panel {
                 }
             }
         } else {
-            self.toolbar(ui, top, item, busy, kind, None)?;
+            self.toolbar(ui, top, item, access, kind, None)?;
             if self.scan.is_some() {
                 ui.put(centered(body.center(), 28.), Spinner::new().color(MINT));
             }
@@ -408,7 +410,7 @@ impl Panel {
         ui: &mut Ui,
         top: Rect,
         item: &Instance,
-        busy: bool,
+        access: InstanceAccess,
         kind: Kind,
         data: Option<&Inventory>,
     ) -> Result<()> {
@@ -427,7 +429,7 @@ impl Panel {
         ) {
             let _guard = item.cover_guard()?;
             ensure!(dir(&base)?, "游戏目录已变化。");
-            if busy {
+            if access.busy() {
                 ensure!(dir(&folder)?, "实例正在使用，无法新建目录。");
             } else {
                 ensure_dir(&folder)?;
@@ -455,7 +457,7 @@ impl Panel {
                 "add",
                 &format!("从 ZIP 导入{title}，可多选"),
                 Tone::Plain,
-                !busy,
+                access.can_add(),
             ) {
                 let item = item.clone();
                 self.picker = Some(Task::start(ui.ctx(), tr("导入压缩包"), move |job| {

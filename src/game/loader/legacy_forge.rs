@@ -233,7 +233,16 @@ fn source<'a>(lib: &'a Value, name: &str, relative: &str) -> Result<(&'a Value, 
             Some(value) => value.as_str().context("Forge 依赖仓库格式错误。")?,
         };
         ensure!(matches!(base, FORGE | MOJANG), "不允许的 Forge 依赖仓库。");
-        (lib, format!("{base}{relative}"))
+        // 部分 1.8.9 清单仍沿用旧组名，Forge 仓库只在 modules 下提供这两个版本及其摘要。
+        // 保留原坐标作为本地锁和类路径，仅修正已知缺失的远端路径。
+        let url = match (base, name) {
+            (FORGE, "org.scala-lang:scala-parser-combinators_2.11:1.0.1"
+                | "org.scala-lang:scala-xml_2.11:1.0.2") => {
+                format!("{FORGE}{}", relative.replacen("org/scala-lang/", "org/scala-lang/modules/", 1))
+            }
+            _ => format!("{base}{relative}"),
+        };
+        (lib, url)
     };
     ensure!(
         (!name.starts_with(UNIVERSAL) || url.starts_with(FORGE))

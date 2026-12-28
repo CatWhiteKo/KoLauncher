@@ -16,7 +16,10 @@ use std::{
 use url::Url;
 use uuid::Uuid;
 
+mod credentials;
 pub mod profile;
+
+pub use credentials::forget;
 
 const OAUTH: &str = "https://login.microsoftonline.com/consumers/oauth2/v2.0/";
 const MC: &str = "https://api.minecraftservices.com";
@@ -40,6 +43,15 @@ pub struct Player {
     pub account: Account,
     pub access_token: String,
     pub xuid: String,
+}
+
+impl Player {
+    /// 昵称可以变更，登录身份由当前应用注册和玩家 UUID 共同确定。
+    pub(crate) fn belongs_to(&self, account: &Account) -> bool {
+        self.account.client_id == client_id()
+            && account.client_id == self.account.client_id
+            && account.uuid.eq_ignore_ascii_case(&self.account.uuid)
+    }
 }
 
 impl Account {
@@ -89,6 +101,18 @@ pub enum Method {
     Resume,
 }
 
+/// 静默恢复没有可用授权时，由界面提供手动入口，不主动打开浏览器。
+#[derive(Debug)]
+pub struct AuthorizationRequired;
+
+impl std::fmt::Display for AuthorizationRequired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(crate::locale::tr("此账号没有可用的微软授权。"))
+    }
+}
+
+impl std::error::Error for AuthorizationRequired {}
+
 pub enum AuthEvent {
     // 设备授权仅公开 user_code，轮询所用的 device_code 从不离开当前线程。
     Open { url: String, code: String },
@@ -100,31 +124,6 @@ fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
         .as_str()
         .filter(|s| !s.is_empty() && !s.contains(char::is_control))
         .context("登录服务返回的身份资料不完整。")
-}
-
-// 本机明确移除账号时会先取消该账号的刷新任务。让最后一次取消检查和凭据写入在同一
-// 临界区完成，防止先前尚未结束的刷新任务在移除完成后重新写回凭据。网络请求不持锁。
-static CREDENTIAL_WRITE: Mutex<()> = Mutex::new(());
-
-fn token_storage(app: &str, uuid: &str) -> keyring::Result<keyring::Entry> {
-    // 一个角色配一个应用注册，系统密钥环不可用时不回退到磁盘明文。
-    keyring::Entry::new("KoLauncher", &format!("{app}/{uuid}"))
-}
-
-/// 只在用户确认移除本地记录后调用。离线角色没有密钥环记录，重复清除也视为成功。
-pub fn forget(account: &Account) -> Result<()> {
-    if account.offline() {
-        return Ok(());
-    }
-    // 以待移除记录上的注册 ID 为准，避免切换构建时误删其他应用注册下的同一玩家。
-    ensure!(account.valid(), "账号资料无效，无法确定要移除的凭据。");
-    let _guard = CREDENTIAL_WRITE.lock().expect("凭据写入锁异常");
-    match token_storage(&account.client_id, &account.uuid).and_then(|e| e.delete_credential()) {
-        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-        Err(_) => Err(anyhow!(
-            "无法从系统密钥环移除微软凭据，请解锁密钥环后重试。"
-        )),
-    }
 }
 
 fn failure(label: &str, status: u16, body: &Value) -> anyhow::Error {
@@ -468,19 +467,39 @@ impl Session<'_> {
     }
 }
 
+pub struct Authorized {
+    pub player: Player,
+    pub warning: Option<&'static str>,
+    profile: Option<Value>,
+}
+
+fn authorized(
+    player: Player,
+    profile: Option<Value>,
+    refresh: Option<&str>,
+    job: &Job,
+) -> Result<Authorized> {
+    let persisted = credentials::save(&player.account, refresh, job)?;
+    Ok(Authorized {
+        player,
+        warning: (!persisted).then_some(credentials::WARNING),
+        profile,
+    })
+}
+
 pub fn authenticate(
     method: Method,
     expected: Option<Account>,
     cached: Option<Player>,
     notify: impl Fn(AuthEvent),
     job: &Job,
-) -> Result<Player> {
+) -> Result<Authorized> {
     let session = Session {
         client: io::client()?,
         job,
         notify: Some(&notify),
     };
-    authorize(&session, method, expected, cached).map(|(player, _)| player)
+    authorize(&session, method, expected, cached)
 }
 
 /// 登录界面与账号中心复用同一个凭据续期入口，只有实际换票时才附带刚读取的角色资料。
@@ -489,71 +508,111 @@ fn authorize(
     method: Method,
     expected: Option<Account>,
     cached: Option<Player>,
-) -> Result<(Player, Option<Value>)> {
+) -> Result<Authorized> {
     session.job.check()?;
-    // 可用的内存会话只需重新确认许可。其他情况优先尝试系统密钥环中的刷新令牌。
-    let mut previous = None;
     if matches!(method, Method::Resume) {
         let selected = expected.as_ref().context("启动时未指定微软玩家。")?;
-        ensure!(!selected.offline(), "离线玩家不能使用微软续期。");
-        if let Some(player) =
-            cached.filter(|p| p.account == *selected && p.account.client_id == client_id())
+        ensure!(
+            selected.valid() && !selected.offline(),
+            "微软玩家资料无效。"
+        );
+        if let Some(player) = cached.filter(|p| p.belongs_to(selected))
             && session.license(&player.access_token)?
         {
-            return Ok((player, None));
+            // 许可仍有效时也重试之前未能持久化的刷新凭据。
+            return authorized(player, None, None, session.job);
         }
-        previous = token_storage(client_id(), &selected.uuid)
-            .and_then(|e| e.get_password())
-            .ok()
-            .filter(|s| !s.is_empty());
+        if selected.client_id.eq_ignore_ascii_case(client_id()) {
+            // 启动与账号中心的续期串行，后到的任务读取最新凭据。等待浏览器时释放锁。
+            static REFRESH: Mutex<()> = Mutex::new(());
+            let _guard = REFRESH.lock().expect("微软续期锁异常");
+            session.job.check()?;
+            if let Some(secret) = credentials::load(selected)? {
+                let (status, data) = session.request(
+                    session.client.post(format!("{OAUTH}token")).form(&[
+                        ("client_id", client_id()),
+                        ("scope", SCOPES),
+                        ("grant_type", "refresh_token"),
+                        ("refresh_token", &secret),
+                    ]),
+                    "刷新微软授权",
+                )?;
+                if let Some(token) = refresh_response(status, data)? {
+                    return finish(session, Some(selected), &token, Some(&secret));
+                }
+            }
+        }
     }
-    let token = if let Some(secret) = previous.as_deref() {
-        let (status, data) = session.request(
-            session.client.post(format!("{OAUTH}token")).form(&[
-                ("client_id", client_id()),
-                ("scope", SCOPES),
-                ("grant_type", "refresh_token"),
-                ("refresh_token", secret),
-            ]),
-            "刷新微软授权",
-        )?;
-        if status == 200 {
-            data
-        } else if matches!(
-            data["error"].as_str(),
-            Some("invalid_grant" | "interaction_required")
-        ) {
-            previous = None;
-            session.browser()?
-        } else {
-            return Err(failure("刷新微软授权", status, &data));
-        }
-    } else if matches!(method, Method::Device) {
-        session.device()?
-    } else {
-        session.browser()?
+    let token = match method {
+        Method::Device => session.device()?,
+        Method::Browser => session.browser()?,
+        Method::Resume => return Err(AuthorizationRequired.into()),
     };
+    finish(session, expected.as_ref(), &token, None)
+}
+
+fn refresh_response(status: u16, data: Value) -> Result<Option<Value>> {
+    match (status, data["error"].as_str()) {
+        (200, _) => Ok(Some(data)),
+        (400 | 401, Some("invalid_grant" | "interaction_required")) => Ok(None),
+        _ => Err(failure("刷新微软授权", status, &data)),
+    }
+}
+
+fn finish(
+    session: &Session<'_>,
+    expected: Option<&Account>,
+    token: &Value,
+    previous: Option<&str>,
+) -> Result<Authorized> {
     // 交互式授权需要完整的刷新凭据。静默刷新没有轮换时，继续保留同一玩家原来的刷新令牌。
-    let refresh = token["refresh_token"]
-        .as_str()
-        .filter(|s| !s.is_empty() && !s.contains(char::is_control))
-        .or(previous.as_deref())
-        .context("微软未返回完整授权，请重新登录。")?;
-    let (player, profile) = session.exchange(&token)?;
+    let refresh = refresh_token(token, previous)?;
+    let (player, profile) = session.exchange(token)?;
     ensure!(
-        expected
-            .as_ref()
-            .is_none_or(|a| a.uuid.eq_ignore_ascii_case(&player.account.uuid)),
+        expected.is_none_or(|a| a.uuid.eq_ignore_ascii_case(&player.account.uuid)),
         "登录的玩家不一致，请返回后添加新账号。"
     );
-    let _guard = CREDENTIAL_WRITE.lock().expect("凭据写入锁异常");
-    session.job.check()?;
-    // 刷新令牌与玩家身份严格对应，绝不把密钥环错误原文、令牌或完整地址送入日志。
-    if token_storage(&player.account.client_id, &player.account.uuid)
-        .and_then(|e| e.set_password(refresh))
-        .is_err()
-    {
-        eprintln!("系统密钥环不可用，微软凭据仅在本次运行有效。");
+    authorized(player, Some(profile), Some(refresh), session.job)
+}
+
+fn refresh_token<'a>(token: &'a Value, previous: Option<&'a str>) -> Result<&'a str> {
+    token["refresh_token"]
+        .as_str()
+        .filter(|s| !s.is_empty() && !s.contains(char::is_control))
+        .or(previous)
+        .context("微软未返回完整授权，请重新登录。")
+}
+
+#[test]
+fn refresh_uses_rotation_and_only_reauthorizes_on_explicit_expiry() -> Result<()> {
+    let old = Some("previous");
+    let data = refresh_response(200, json!({"refresh_token": "rotated"}))?.unwrap();
+    assert_eq!(refresh_token(&data, old)?, "rotated");
+    assert_eq!(refresh_token(&json!({}), old)?, "previous");
+    assert!(refresh_token(&json!({}), None).is_err());
+    for reason in ["invalid_grant", "interaction_required"] {
+        assert!(refresh_response(400, json!({"error": reason}))?.is_none());
     }
-    Ok((player, Some(profile)))
+    for status in [429, 500, 503] {
+        assert!(refresh_response(status, json!({"error":"invalid_grant"})).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn resume_never_opens_browser_when_authorization_unavailable() {
+    let account = Account {
+        name: "Test_User".into(),
+        uuid: Uuid::new_v4().simple().to_string(),
+        client_id: Uuid::new_v4().to_string(),
+    };
+    let job = Job::new(&egui::Context::default(), "验证账号");
+    let result = authenticate(
+        Method::Resume,
+        Some(account),
+        None,
+        |_| panic!("自动恢复不应触发交互登录"),
+        &job,
+    );
+    assert!(result.is_err_and(|error| error.is::<AuthorizationRequired>()));
 }

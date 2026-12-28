@@ -119,6 +119,8 @@ pub(crate) fn publish_deferred(
     if loader.is_some() {
         fs::create_dir_all(game.join("mods"))?;
     }
+    let optifine = game::optifine::prepare(&stage, mc, loader, job)?;
+    game::optifine::publish(optifine, &game, || Ok(()))?;
     // 临时目录中回读 MMC 清单，校验完成再一次性发布，取消不会留下半成品。
     stage_mmc(&stage, title, &document)?;
     publish_directory(&folder, &stage, title, job)

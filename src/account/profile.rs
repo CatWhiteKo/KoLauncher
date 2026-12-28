@@ -84,7 +84,7 @@ fn api(
     match status {
         200 => return Ok(body),
         204 if writing => return Ok(Value::Null),
-        401 => bail!("Minecraft 授权已过期，请刷新资料或重新登录。"),
+        401 => bail!("Minecraft 授权已过期，请刷新资料。"),
         404 if label == "读取角色" => bail!("请先在 minecraft.net 创建 Java 版角色。"),
         429 => bail!("{label}过于频繁，请稍后重试。"),
         _ => {}
@@ -271,16 +271,16 @@ fn apply(
 
 /// 在后台任务中同步资料或提交一次更改。读取和写入都要求核验过游戏许可的当前应用会话。
 pub fn run(account: Account, cached: Option<Player>, action: Action, job: &Job) -> Result<Profile> {
-    ensure!(
-        account.valid() && account.client_id == client_id(),
-        "请使用此启动器重新登录正版账号。"
-    );
+    if !account.valid() || account.client_id != client_id() {
+        return Err(super::AuthorizationRequired.into());
+    }
     job.progress("验证游戏许可", 0, 0);
     let session = session(job)?;
-    let (mut player, latest) = authorize(&session, Method::Resume, Some(account), cached)?;
+    let auth = authorize(&session, Method::Resume, Some(account), cached)?;
+    let mut player = auth.player;
     // 静默续期已读过最新档案；复用内存会话时另行查询一次，保证写请求前校验令牌归属。
     job.progress("读取角色", 0, 0);
-    let mut body = match latest {
+    let mut body = match auth.profile {
         Some(v) => v,
         None => read_profile(&session, &player)?,
     };
@@ -298,7 +298,11 @@ pub fn run(account: Account, cached: Option<Player>, action: Action, job: &Job) 
     // 改名资格与纹理读取相互独立，同时查询避免逐项等待超时。只有资料查询任务接收令牌。
     job.progress("读取皮肤和披风", 0, 0);
     let client = &session.client;
-    let mut warnings = Vec::new();
+    let mut warnings = auth
+        .warning
+        .into_iter()
+        .map(|message| crate::locale::tr(message).to_owned())
+        .collect::<Vec<_>>();
     let (change, textures) = rayon::join(
         || {
             let quiet = Session {

@@ -45,7 +45,7 @@ impl Launcher {
             &mut sidebar_ui,
             sidebar,
             &self.lib.accounts,
-            self.player.as_ref(),
+            self.sessions.get(user),
         );
         let offline = user.offline();
         if action.is_none()
@@ -317,7 +317,7 @@ impl Wardrobe {
         }
         row = row.translate(vec2(0., 32.));
         if let Some(detail) = &p.error {
-            // 失败时提供完整的可复制说明与显式重登入口，不自动打开网页。
+            // 资料或网络错误只重试同步。仅缺少有效授权时才提供手动授权入口。
             let r = hit(ui, row, "sync-error", detail);
             glyph(
                 ui,
@@ -340,14 +340,18 @@ impl Wardrobe {
             if btn(
                 ui,
                 row.translate(vec2(0., 41.)),
-                "microsoft",
-                tr("重新登录"),
+                if p.needs_authorization { "microsoft" } else { "refresh" },
+                if p.needs_authorization { tr("授权账号") } else { tr("重试") },
                 "",
                 Tone::Plain,
             )
             .clicked()
             {
-                out = Some(Command::Reauthorize);
+                out = Some(if p.needs_authorization {
+                    Command::Reauthorize
+                } else {
+                    Command::Submit(Action::Refresh)
+                });
             }
         } else if let Some(task) = &p.request
             && !p.writing

@@ -17,6 +17,8 @@ mod installed;
 mod mod_doctor;
 mod instances;
 mod loaders;
+mod optifine;
+pub(crate) use optifine::OptiFinePicker;
 mod login;
 mod mods;
 mod preflight;
@@ -49,13 +51,31 @@ use std::{
 
 pub(crate) use browser::Browser;
 pub(crate) use mods::ModCatalog;
-use login::Login;
+use login::{Login, Sessions};
 use tasks::{Confirmation, GameRequest, Hooks, Play, Prompt, Transfer};
 pub(crate) use tasks::ServerJava;
 // 实例侧栏和独立窗口共用相同的日志与模组管理组件，各自保留筛选和滚动位置。
 pub(crate) use installed::List as ModList;
 pub(crate) use installed::checkbox;
 pub(crate) use instances::LogView;
+
+/// 游戏启动和运行期间只允许新增文件。其他写入任务仍独占目标实例。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum InstanceAccess {
+    Editable,
+    AddOnly,
+    ReadOnly,
+}
+
+impl InstanceAccess {
+    pub(crate) fn can_add(self) -> bool {
+        self != Self::ReadOnly
+    }
+
+    pub(crate) fn busy(self) -> bool {
+        self != Self::Editable
+    }
+}
 
 #[derive(PartialEq, Eq, Clone, Copy, Debug, Hash)]
 enum Page {
@@ -104,7 +124,7 @@ pub struct Launcher {
     // 选择框独占本轮版本查询。关闭时直接丢弃，不能影响已开始的下载任务。
     loader_picker: Option<loaders::Picker>,
     login: Option<Login>,
-    player: Option<Player>,
+    sessions: Sessions,
     // 账号中心覆盖当前工作区，返回时保留原页面、搜索词、滚动位置和任务。
     wardrobe: wardrobe::Wardrobe,
     // 只有登录界面独占授权流程。获得身份后，每个实例分别持有进程任务和内存输出。
@@ -186,7 +206,7 @@ impl Launcher {
             palette: None,
             loader_picker: None,
             login,
-            player: None,
+            sessions: Sessions::default(),
             wardrobe,
             authorizing: None,
             runs: HashMap::new(),
@@ -508,18 +528,26 @@ impl Launcher {
         }
     }
 
-    /// 仅限制当前目标的文件写入。另一个实例正在游戏时，仍允许管理这里的文件。
-    pub(crate) fn instance_busy(&self, item: &Instance) -> bool {
-        self.in_use(&item.id)
-            || self
-                .transfer
-                .as_ref()
-                .is_some_and(|t| t.target == item.id || t.repair == item.version)
+    /// 前台安装、修复或待确认的预览优先于游戏状态，避免本地导入与其同时提交。
+    pub(crate) fn instance_access(&self, item: &Instance) -> InstanceAccess {
+        if self
+            .transfer
+            .as_ref()
+            .is_some_and(|t| t.target == item.id || t.repair == item.version)
             || self
                 .preview
                 .as_ref()
                 .and_then(|v| v.target.as_ref())
                 .is_some_and(|t| t.id == item.id)
+        {
+            InstanceAccess::ReadOnly
+        } else {
+            self.target_access(&item.id)
+        }
+    }
+
+    pub(crate) fn instance_busy(&self, item: &Instance) -> bool {
+        self.instance_access(item).busy()
     }
 
     /// 窗口绘制结束后才能发起下载和版本切换。此时草稿已提交，任务能看到完整的设置状态。

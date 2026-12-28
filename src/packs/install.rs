@@ -964,9 +964,17 @@ impl Installer<'_> {
     fn single(&self, target: &Target, row: &Value, staging: TempDir) -> Result<PathBuf> {
         let existing = target.game_dir();
         let index = verify_target(self.root, target)?;
-        let deferred = self.vanilla.is_none();
+        // 替换已有模组仍要求运行记录状态完全一致。
+        let runtime_matches = |before, after| {
+            if self.replacement.is_some() {
+                before == after
+            } else {
+                self.plan.runtime_matches(before, after)
+            }
+        };
+        let deferred = crate::library::needs_preparation_at(&target.path)?;
         ensure!(
-            crate::library::needs_preparation_at(&target.path)? == deferred,
+            runtime_matches(self.vanilla.is_none(), deferred),
             "目标实例运行记录已改变，请重新选择。"
         );
         // 两个平台的项目编号互不通用。分开保存安装记录，共用下方临时目录和原子提交。
@@ -1068,8 +1076,10 @@ impl Installer<'_> {
         resources.recheck(&existing, self.game, self.replacement.as_ref(), self.job)?;
         // 长时间等待补齐或加载器安装后再验一次目标。不能拿旧快照覆盖期间修改的组件或安装记录。
         ensure!(
-            verify_target(self.root, target)? == index
-                && crate::library::needs_preparation_at(&target.path)? == deferred
+            runtime_matches(
+                deferred,
+                crate::library::needs_preparation_at(&target.path)?
+            ) && verify_target(self.root, target)? == index
                 && record(&lock, self.job)? == original,
             "实例组件或安装记录已改变，请重新安装。"
         );

@@ -414,7 +414,7 @@ impl Import {
         Ok((name, staged))
     }
 
-    /// 临时文件仅在页面确认实例仍空闲后发布，重名时拒绝覆盖。
+    /// 临时文件仅在页面确认仍允许新增后发布，重名时拒绝覆盖。
     pub fn publish(mut self, item: &Instance, kind: Kind) -> Result<(usize, Option<String>)> {
         let _guard = item.cover_guard()?;
         let game = item.game_dir();

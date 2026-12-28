@@ -8,7 +8,7 @@ KoLauncher 自身的软件、品牌和原创素材授权见[项目许可](LICENS
 
 | 许可 | crate |
 | --- | --- |
-| MIT OR Apache-2.0 | anyhow、arboard、base64、crc32fast、dirs、eframe、egui、egui-winit、flate2、futures-util、hex、image、iroh、keyring、libc、md-5、percent-encoding、png、rand、rayon、regex、reqwest、resvg、semver、serde、serde_json、sha1、sha2、simd_cesu8、tar、tempfile、toml、toml_edit、url、uuid、wgpu、windows、windows-sys、x11rb |
+| MIT OR Apache-2.0 | anyhow、arboard、base64、crc32fast、dbus、dirs、eframe、egui、egui-winit、flate2、futures-util、hex、image、iroh、keyring、libc、md-5、percent-encoding、png、rand、rayon、regex、reqwest、resvg、semver、serde、serde_json、sha1、sha2、simd_cesu8、tar、tempfile、toml、toml_edit、url、uuid、wgpu、windows、windows-sys、x11rb |
 | MIT | open、pinyin、pulldown-cmark、quick-xml、rfd、serde_yaml_ng、tokio、trash、webview2-com、winreg、winresource、zip |
 | Apache-2.0 | winit |
 | Apache-2.0 AND ISC | ring，另见随附的 BoringSSL 等来源声明 |

@@ -500,6 +500,8 @@ pub fn publish_game(
     };
 
     folders::apply_template(root, &game, job)?;
+    let optifine = game::optifine::prepare(&stage, id, loader, job)?;
+    game::optifine::publish(optifine, &game, || Ok(()))?;
     // 发布前写入标准 MMC 实例配置，并回读检查组件与锁定文件。
     job.check()?;
     job.progress("登记实例", 0, 0);
@@ -1593,6 +1595,7 @@ mod tests {
         let selected = LoaderSelection {
             kind: game::ModLoader::Forge,
             version: "52.1.20".to_owned(),
+            optifine: None,
         };
         let result = publish_game(
             root,

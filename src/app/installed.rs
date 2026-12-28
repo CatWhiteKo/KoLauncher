@@ -398,15 +398,15 @@ impl List {
         self.items.is_empty() && self.error.is_empty()
     }
 
-    /// 导入结果只在原列表可见且实例仍空闲时提交，两个来源切换入口都遵循同一互斥条件。
+    /// 导入结果只在原列表可见且仍允许新增文件时提交，两个来源切换入口都遵循同一互斥条件。
     pub(crate) fn importing(&self) -> bool {
         self.import.pending()
     }
 
     /// 两种布局均在历史图标之前提供本地导入，已有实例的名称冲突、路径校验沿用同一流程。
     fn import_button(&mut self, app: &mut Launcher, ui: &Ui, area: Rect, instance: &Instance) {
-        let busy = app.instance_busy(instance);
-        let result = self.import.show(ui, area, instance, &app.lib.root, busy);
+        let can_add = app.instance_access(instance).can_add();
+        let result = self.import.show(ui, area, instance, &app.lib.root, can_add);
         if app.report(result) == Some(true) {
             self.after_change(ui.ctx(), &app.lib.root, instance);
             // 在设置中导入成功时，同时通知后台保留的同实例独立列表更新。

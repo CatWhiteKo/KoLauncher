@@ -9,7 +9,7 @@ Windows 安装版和各平台便携版把数据放在程序旁（macOS 与应用
 | 位置 | 保存内容 |
 | --- | --- |
 | `config/launcher.json` | 角色名、UUID、客户端 ID、实例分组、置顶、排序、账号绑定、最近启动时间、Java 路径、命令、变量、启动和外观设置、本机背景路径。配置未加密，勿填写密码或令牌 |
-| 系统凭据管理器或密钥环 | 微软刷新凭据用于续期，换电脑需重新授权。游戏令牌仅在内存中使用 |
+| 系统凭据管理器或密钥环 | 微软刷新凭据用于续期，写入失败时只暂存在内存中等待重试。Linux 没有默认钱包时可创建 KoLauncher 专用集合。换电脑需重新授权。游戏令牌仅在内存中使用 |
 | `data/instances/` | 模组、世界、服务器地址、日志、截图、配置、备注及游戏和模组写入的文件。`.kolauncher-id` 保存 UUID，`last-run-mods.json` 记录实例 UUID、启用的 JAR 和 SHA-1 |
 | 实例内的 `mod-ignored-versions.json` | 当前实例忽略的模组平台、项目和发布编号 |
 | `data/snapshot-retention/`、快照中的 `pinned.json` | 按实例 UUID 保存的完整快照数量或容量上限、自动回收开关和单份快照的固定状态。默认不自动回收 |
@@ -50,7 +50,7 @@ Windows 安装版和各平台便携版把数据放在程序旁（macOS 与应用
 | --- | --- |
 | 登录、续期、启动正版游戏 | 微软处理浏览器或设备码登录。浏览器通过本机 `localhost` 临时回调返回授权码。启动器与 Microsoft、Xbox、Minecraft 交换凭据，验证许可并读取档案。离线 UUID 在本机生成 |
 | 账号中心 | 向官方读取档案、皮肤和披风。确认改名、上传皮肤或更换披风时向 Minecraft 发送名称、图片或选项 |
-| 启动、选版本、安装与修复 | 可后台刷新加载器目录。按需向 Mojang、Fabric、Quilt、Forge、NeoForge、Prism、LiteLoader、Maven 仓库和 Azul 等查询版本、系统、架构和文件。部分请求可经 BMCLAPI。启用旧版在线服务后可从 GitHub 下载 LegacyFix |
+| 启动、选版本、安装与修复 | 可后台刷新加载器目录。勾选 OptiFine 后会向 optifine.net 查询版本并下载所选模组。按需向 Mojang、Fabric、Quilt、Forge、NeoForge、Prism、LiteLoader、Maven 仓库和 Azul 等查询版本、系统、架构和文件。部分请求可经 BMCLAPI。启用旧版在线服务后可从 GitHub 下载 LegacyFix |
 | 浏览、检索与下载 | Modrinth、CurseForge、FTB、MCIM、Modpack Index、CFWidget 及分发服务可收到搜索词、筛选条件、项目和文件编号、游戏或加载器版本。滚动、悬停、预读、封面和整合包图标加载也可联网。自定义图标仅在本机处理 |
 | 识别文件、查依赖、更新、预设、跨版本迁移与导出 | 向 Modrinth 查询模组、资源或父模组的 SHA-1，用于同文件匹配、识别、补齐依赖和生成导出清单。摘要可能暴露所用公开文件，查询不上传文件本身 |
 | 续传与测速 | 向原平台核对项目和发布编号，续传发送偏移量。测速向 Mojang、BMCLAPI 及分发节点请求清单、客户端、Maven 库和资源的公开样本 |

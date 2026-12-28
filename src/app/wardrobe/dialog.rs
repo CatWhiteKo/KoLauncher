@@ -36,7 +36,7 @@ impl Launcher {
         let result = modal("wardrobe-dialog").show(ctx, |ui| {
             ui.set_width(372.);
             if let Prompt::Rename(form) = &mut prompt {
-                form.show(ui, &user, self.player.as_ref(), &mut cancel, &mut submit);
+                form.show(ui, &user, self.sessions.get(&user), &mut cancel, &mut submit);
                 return;
             }
             let (key, title, description, action) = match &prompt {

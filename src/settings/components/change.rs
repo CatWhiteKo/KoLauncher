@@ -155,6 +155,7 @@ pub(crate) fn publish_change(
         "组件记录超过大小限制。"
     );
 
+    let optifine = game::optifine::prepare(stage, mc, loader, job)?;
     // 重新核对目录身份与所有旧文件，安装期间若有外部编辑则放弃本次提交。
     let _guard_again = item.cover_guard()?;
     item.check_repair_target(root)?;
@@ -167,9 +168,11 @@ pub(crate) fn publish_change(
     let backup = before
         .backup(&item.path)
         .context("无法备份现有组件，未切换版本。")?;
-    before
-        .replace(&item.path, stage, &next)
-        .with_context(|| format!("切换组件失败，原清单位于 {}。", backup.display()))?;
+    game::optifine::publish(optifine, &item.game_dir(), || {
+        before
+            .replace(&item.path, stage, &next)
+            .with_context(|| format!("切换组件失败，原清单位于 {}。", backup.display()))
+    })?;
     if let Some(runtime) = runtime {
         // 仅当 MMC 已成功切换，才将这次生成的 Forge 运行目录交给实例长期使用。
         let _path = runtime.keep();

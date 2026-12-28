@@ -603,6 +603,8 @@ pub(crate) fn tr(source: &'static str) -> &'static str {
         "账号中心与角色衣柜" => "Accounts and wardrobe",
         "登录微软" => "Sign in with Microsoft",
         "返回启动器" => "Back to launcher",
+        "重试自动登录" => "Retry sign-in",
+        "未能保存微软登录。请启用并解锁系统密钥环，然后在账号中心刷新资料，否则重启后可能需要重新登录。" => "Microsoft sign-in could not be saved. Enable and unlock your system keyring, then refresh your account. Otherwise you may need to sign in again after restarting.",
         "验证微软账号" => "Verify account",
         "添加账号" => "Add account",
         "登录游戏" => "Sign in",
@@ -644,7 +646,8 @@ pub(crate) fn tr(source: &'static str) -> &'static str {
         "角色资料" => "Profile",
         "从本机移除此账号" => "Remove account from this device",
         "刷新资料  F5" => "Refresh profile  F5",
-        "重新登录" => "Sign in again",
+        "授权账号" => "Authorize account",
+        "此账号没有可用的微软授权。" => "No valid Microsoft authorization is available for this account.",
         "Java 版许可已验证" => "Java Edition verified",
         "更改玩家名" => "Rename",
         "请刷新改名资格" => "Refresh profile",
@@ -900,11 +903,24 @@ pub(crate) fn tr(source: &'static str) -> &'static str {
         "更多筛选" => "More filters",
         "重置筛选和排序" => "Reset filters and sort order",
         "查看待安装列表" => "View queue",
+        "可选" => "Optional",
+        "获取失败，点击重试" => "Couldn't load. Retry",
+        "从 OptiFine 官网下载并作为 Forge 模组安装" => "Download from OptiFine and install as a Forge mod",
+        "显示官网标注的 Forge 版本，橙色表示与所选构建不同，可能不兼容。" => {
+            "Orange means the Forge build listed by OptiFine differs from your selection and may be incompatible."
+        }
         "最新兼容正式版" => "Latest release",
         "移出待安装列表" => "Remove from queue",
         "清空选择 · Esc" => "Clear selection · Esc",
-        "请先退出游戏或等待当前任务完成" => {
-            "Close the game or wait for the current task to finish"
+        "请先唤醒目标实例。" => "Wake the target instance first.",
+        "请等待当前实例的文件操作完成。" => {
+            "Wait for file operations on this instance to finish."
+        }
+        "请先退出目标实例，再更新整合包。" => {
+            "Close the game before updating the modpack."
+        }
+        "首次安装模组加载器需要修改实例组件，请先退出游戏。" => {
+            "Close the game before installing a mod loader for the first time."
         }
         "按游戏版本安装所选光影包，需自行启用并配置光影加载器" => {
             "Install compatible shaders. Enable and configure the shader loader separately."

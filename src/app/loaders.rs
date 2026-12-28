@@ -66,6 +66,7 @@ impl Channel {
         Action::Select(Some(LoaderSelection {
             kind: self.kind,
             version: build.version.clone(),
+            optifine: None,
         }))
     }
 }
@@ -77,6 +78,7 @@ pub(super) struct Picker {
     channels: [Channel; 4],
     // 选择与安装分开，点选不同构建时只修改草稿，不提前发起下载。空值明确表示纯原版。
     selected: Option<LoaderSelection>,
+    optifine: OptiFinePicker,
     // 展开版本号可以查找其他构建。
     detail: Option<usize>,
     filter: String,
@@ -114,6 +116,7 @@ impl Picker {
             channels: kinds.map(|kind| Channel::fetch(ctx, mc, kind)),
             detail: None,
             selected: None,
+            optifine: OptiFinePicker::default(),
             filter: String::new(),
             reset: true,
         }
@@ -235,6 +238,9 @@ impl Picker {
                 self.channels[index] = Channel::fetch(&ctx, &self.mc, kind);
             }
             Action::Select(loader) => {
+                if self.selected != loader {
+                    self.optifine = OptiFinePicker::default();
+                }
                 self.selected = loader;
                 self.detail = None;
             }
@@ -243,7 +249,10 @@ impl Picker {
                 return Some(GameRequest::Install {
                     mc: self.mc.clone(),
                     name: self.instance_name.trim().to_owned(),
-                    loader: self.selected.clone(),
+                    loader: self.selected.clone().map(|mut loader| {
+                        loader.optifine = self.optifine.file();
+                        loader
+                    }),
                 });
             }
         }
@@ -263,18 +272,20 @@ impl Picker {
         let h = if short { 38. } else { 46. };
         let action = rect(bounds.left(), bounds.bottom() - h, bounds.width(), h);
         let available = action.top() - bounds.top() - if short { 8. } else { 14. };
-        // 根据当前可见空间等分五行；最低行高仍给版本下拉框两侧留出点击间隙。
+        // Forge 选中时在其下方为可选模组保留一行。
+        let forge = self.selected.as_ref().filter(|l| l.kind == ModLoader::Forge);
+        let rows = if forge.is_some() { 6. } else { 5. };
         let compact = available < 290.;
         let heading = if compact { 28. } else { 40. };
         let preamble = 36. + heading;
-        let row_height = ((available - preamble - 2.) / 5.).clamp(36., if narrow { 52. } else { 56. });
+        let row_height = ((available - preamble - 2.) / rows).clamp(36., if narrow { 52. } else { 56. });
         let (valid, pending) = ScrollArea::vertical()
             .id_salt("loader-options")
             .max_height(available)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 // 仅在确实需要滚动时给滚动条留白，常规高度使名称、列表和安装按钮同宽。
-                let reserve = if available < preamble + row_height * 5. {
+                let reserve = if available < preamble + row_height * rows {
                     6.
                 } else {
                     0.
@@ -308,12 +319,17 @@ impl Picker {
                     ) {
                         pending = Some(action);
                     }
+                    if channel.kind == ModLoader::Forge && let Some(loader) = forge {
+                        let (_, row) = ui.allocate_space(vec2(w, row_height));
+                        self.optifine.show(ui, row, &self.mc, &loader.version);
+                    }
                 }
                 (valid, pending)
             })
             .inner;
         // 目录刷新后禁止提交已经消失的构建，等待用户明确选择。
         let allowed = valid
+            && self.optifine.ready()
             && self.selected.as_ref().is_none_or(|loader| {
                 !(removing && game::installer_needs_java(&self.mc, loader.kind.id()))
                     && self.channels.iter().any(|channel| {
@@ -331,7 +347,11 @@ impl Picker {
         let label = self.selected.as_ref().map_or_else(
             || tr("安装原版").to_owned(),
             |loader| {
-                let name = loader_title(loader.kind.id());
+                let name = if self.optifine.file().is_some() {
+                    "Forge + OptiFine"
+                } else {
+                    loader_title(loader.kind.id())
+                };
                 if crate::locale::english() {
                     format!("Install {name}")
                 } else {

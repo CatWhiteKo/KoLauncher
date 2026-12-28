@@ -149,7 +149,8 @@ impl Launcher {
         }
         // 设置页与独立工作区共用同一条来源选择器，来源只在本地导入完成后才允许改变。
         let track = rect(center - width * 0.5, y + 5., width, 38.);
-        let enabled = source.is_some() || (!work.installed.importing() && !self.instance_busy(item));
+        let enabled = source.is_some()
+            || (!work.installed.importing() && self.instance_access(item).can_add());
         let next = ModCatalog::sources(ui, track, source, enabled);
         if next != source {
             self.switch(Page::Mods(next));
@@ -179,7 +180,8 @@ impl Launcher {
         }
         // 来源切换同步初始化目录；先放回工作区，避免切页时查不到实际安装目标。
         let chosen = if source.is_none() {
-            work.installed.offer_sources(ui, area, false, !self.instance_busy(&item))
+            work.installed
+                .offer_sources(ui, area, false, self.instance_access(&item).can_add())
         } else {
             None
         };

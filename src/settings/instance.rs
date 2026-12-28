@@ -195,7 +195,8 @@ pub(super) fn header_action(
     let track = rect(right - width, top.center().y - 19., width, 38.);
     if !empty {
         let enabled = current.is_some()
-            || (!app.instance_busy(&item) && !tools.mods.as_ref().is_some_and(ModList::importing));
+            || (app.instance_access(&item).can_add()
+                && !tools.mods.as_ref().is_some_and(ModList::importing));
         let next = ModCatalog::sources(ui, track, current, enabled);
         if next != current {
             if let Some(source) = next {
@@ -256,7 +257,8 @@ pub(super) fn show(
         .instance(&dialog.scope)
         .context("找不到此实例。")?
         .clone();
-    let busy = app.instance_busy(&item);
+    let access = app.instance_access(&item);
+    let busy = access.busy();
     let page = dialog.page;
     let mut pane = widgets::pane(ui, area, ("instance-content", page));
     let ui = &mut pane;
@@ -305,7 +307,7 @@ pub(super) fn show(
             list.show(app, ui, area, &item, true);
             app.mod_dialog_for(ui.ctx(), list);
             // 空列表也可直达任一平台。仍由设置容器接管安装与返回，不改变主页面。
-            if let Some(source) = list.offer_sources(ui, area, true, !busy) {
+            if let Some(source) = list.offer_sources(ui, area, true, access.can_add()) {
                 browse_mods(ui.ctx(), tools, app, &item, source);
             }
         }
@@ -326,15 +328,15 @@ pub(super) fn show(
         Page::Resources | Page::Shaders => {
             // 文件选择和确认留在当前页面，后台只接收这一刻核对过的清单。
             let request = if page == Page::Resources {
-                tools.media.resources(ui, area, &item, busy)?
+                tools.media.resources(ui, area, &item, access)?
             } else {
-                tools.media.shaders(ui, area, &item, busy)?
+                tools.media.shaders(ui, area, &item, access)?
             };
             if let Some(batch) = request {
                 *next = Some((item, Command::Media(batch)));
             }
         }
-        Page::Screenshots => tools.media.screenshots(ui, area, &item, busy)?,
+        Page::Screenshots => tools.media.screenshots(ui, area, &item, access)?,
         Page::Notes => notes::show(ui, area, dialog, &app.lib)?,
         Page::Worlds | Page::Servers => {
             if page == Page::Worlds {

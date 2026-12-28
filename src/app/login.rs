@@ -2,6 +2,26 @@
 use crate::locale::tr;
 use super::*;
 
+/// 每个已登录的微软账号独立保留游戏会话。只在本次启动器进程中使用。
+#[derive(Default)]
+pub(super) struct Sessions(HashMap<String, Player>);
+
+impl Sessions {
+    pub(super) fn get(&self, account: &Account) -> Option<&Player> {
+        self.0
+            .get(&account.uuid.to_ascii_lowercase())
+            .filter(|player| player.belongs_to(account))
+    }
+
+    pub(super) fn remember(&mut self, player: Player) {
+        self.0.insert(player.account.uuid.to_ascii_lowercase(), player);
+    }
+
+    pub(super) fn remove(&mut self, account: &Account) {
+        self.0.remove(&account.uuid.to_ascii_lowercase());
+    }
+}
+
 /// 只记录当前会话已成功写入的短码，设备长码从未进入此模块。
 struct CopiedCode {
     clipboard: arboard::Clipboard,
@@ -69,7 +89,7 @@ pub(super) struct Login {
     offline: bool,
     input: String,
     focus: bool,
-    task: Option<Task<Player>>,
+    task: Option<Task<account::Authorized>>,
     events: Option<Receiver<AuthEvent>>,
     link: Option<(String, String)>,
     device: bool,
@@ -152,34 +172,39 @@ impl Launcher {
         }
         if let Some(result) = Task::take(&mut login.task) {
             login.stop();
-            let verifying = login.expected.is_some();
-            match result {
-                // 续期独立绑定的玩家仅刷新该账号，保持当前全局身份和衣柜缓存一致。
-                Ok(player) if verifying && self.authorizing.is_some() && self.lib.accounts.first().is_some_and(|a|!a.uuid.eq_ignore_ascii_case(&player.account.uuid)) => {
-                    match self.lib.refresh_bound(&player.account){
-                        Ok(())=>{self.login=None; self.launch_verified(player);}
-                        Err(e)=>login.error=format!("{e:#}"),
+            let launching = login.expected.is_some() && self.authorizing.is_some();
+            let warning = result.as_ref().ok().and_then(|auth| auth.warning);
+            match result.map(|auth| auth.player) {
+                Ok(player) => {
+                    // 实例绑定的副账号也缓存自己的会话，但不改变全局账号顺序。
+                    let bound = launching && self.lib.accounts.first().is_some_and(|a| {
+                        !a.uuid.eq_ignore_ascii_case(&player.account.uuid)
+                    });
+                    let saved = if bound {
+                        self.lib.refresh_bound(&player.account)
+                    } else {
+                        self.lib.choose(player.account.clone())
+                    };
+                    match saved {
+                        Ok(()) => {
+                            self.login = None;
+                            self.sessions.remember(player.clone());
+                            if launching {
+                                self.launch_verified(player);
+                            } else {
+                                self.wardrobe.logged_in();
+                            }
+                        }
+                        Err(e) => login.error = format!("{e:#}"),
                     }
                 }
-                Ok(player) => match self.lib.choose(player.account.clone()) {
-                    Ok(()) => {
-                        self.login = None;
-                        self.player = Some(player.clone());
-                        if self.authorizing.is_none() {
-                            // 启动游戏的自动续期已经检查过许可，不需要再次下载完整衣柜。
-                            self.wardrobe.logged_in();
-                        }
-                        // 账号中心也会定向重新验证某个 UUID，只有启动流程具有待执行的游戏任务。
-                        if verifying && self.authorizing.is_some() {
-                            self.launch_verified(player);
-                        }
-                    }
-                    Err(e) => login.error = format!("{e:#}"),
-                },
                 Err(e) => {
                     eprintln!("微软登录未完成，{e:#}");
                     login.error = format!("{e:#}");
                 }
+            }
+            if let Some(message) = warning {
+                self.warn(tr(message));
             }
         }
     }
@@ -436,17 +461,32 @@ impl Launcher {
                 if btn(ui, rect(x, y, w, 40.), "", tr("取消验证"), "", Tone::Plain).clicked() {
                     login.stop();
                 }
-            } else if btn(
-                ui,
-                rect(x, y, w, 44.),
-                "microsoft",
-                tr("在浏览器中登录"),
-                "",
-                Tone::Login,
-            )
-            .clicked()
-            {
-                login.begin(ui.ctx(), Method::Browser, None);
+            } else {
+                let retry = verifying && !login.error.is_empty() && self.authorizing.is_some();
+                let width = if retry { (w - 8.) * 0.5 } else { w };
+                if retry
+                    && btn(
+                        ui,
+                        rect(x, y, width, 44.),
+                        "",
+                        tr("重试自动登录"),
+                        "",
+                        Tone::Primary,
+                    ).clicked()
+                {
+                    let cached = login.expected.as_ref().and_then(|a| self.sessions.get(a)).cloned();
+                    login.begin(ui.ctx(), Method::Resume, cached);
+                }
+                if btn(
+                    ui,
+                    rect(x + w - width, y, width, 44.),
+                    if retry { "" } else { "microsoft" },
+                    tr("在浏览器中登录"),
+                    "",
+                    Tone::Login,
+                ).clicked() {
+                    login.begin(ui.ctx(), Method::Browser, None);
+                }
             }
             if !busy || (!login.device && login.link.is_some()) {
                 let device = if busy {
@@ -470,7 +510,6 @@ impl Launcher {
         });
         if selected {
             self.login = None;
-            self.player = None;
         }
     }
 }

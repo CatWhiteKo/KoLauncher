@@ -401,7 +401,7 @@ impl Launcher {
             Action::Hibernate => self.can_hibernate(item),
             Action::Launch => self.can_launch(item) || self.runs.contains_key(&item.id),
             Action::Stop => self.runs.get(&item.id).and_then(Play::stop_label).is_some(),
-            Action::Mods => !self.in_use(&item.id) && !self.history_busy(&item.id),
+            Action::Mods => self.target_access(&item.id).can_add() && !self.history_busy(&item.id),
             Action::Settings | Action::Folder => !self.history_busy(&item.id),
             Action::Icon | Action::ResetIcon => !self.covers.busy() && !self.history_busy(&item.id),
             Action::Repair => self.can_repair(item),

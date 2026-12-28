@@ -416,9 +416,42 @@ impl Launcher {
         Task::spawn(job, work)
     }
 
-    /// 同一目录仍然互斥，避免两份客户端同时写入存档。不同实例各自解析账号、Java 与 JVM 参数。
+    /// 下载队列和工作台可能替换文件，退出命令也可能整理目录，均不能同时导入。
+    pub(super) fn target_access(&self, id: &str) -> InstanceAccess {
+        if self.downloads.uses_target(id) || self.studio.uses(id) {
+            return InstanceAccess::ReadOnly;
+        }
+        match self
+            .runs
+            .get(id)
+            .or_else(|| self.authorizing.as_ref().filter(|p| p.item.id == id))
+        {
+            Some(play) if play.finishing => InstanceAccess::ReadOnly,
+            Some(_) => InstanceAccess::AddOnly,
+            None => InstanceAccess::Editable,
+        }
+    }
+
     pub(super) fn in_use(&self, id: &str) -> bool {
-        self.downloads.uses_target(id) || self.studio.uses(id) || self.runs.contains_key(id) || self.authorizing.as_ref().is_some_and(|p| p.item.id == id)
+        self.target_access(id).busy()
+    }
+
+    /// 单项、批量和队列恢复共用。原版首次在线安装模组还会改写加载器和组件索引。
+    pub(super) fn install_blocker(&self, item: &Instance, kind: Kind) -> Option<&'static str> {
+        if item.sleeping() {
+            return Some(tr("请先唤醒目标实例。"));
+        }
+        match self.target_access(&item.id) {
+            InstanceAccess::ReadOnly => Some(tr("请等待当前实例的文件操作完成。")),
+            InstanceAccess::AddOnly => match kind {
+                Kind::Pack => Some(tr("请先退出目标实例，再更新整合包。")),
+                Kind::Mod if item.loader.is_empty() => {
+                    Some(tr("首次安装模组加载器需要修改实例组件，请先退出游戏。"))
+                }
+                Kind::Mod | Kind::Resource | Kind::Shader => None,
+            },
+            InstanceAccess::Editable => None,
+        }
     }
 
     pub(super) fn can_launch(&self, item: &Instance) -> bool {
@@ -494,8 +527,9 @@ impl Launcher {
                 xuid: String::new(),
             });
         } else {
+            let cached = self.sessions.get(&account).cloned();
             let mut login = Login::for_account(account);
-            login.begin(&self.ctx, Method::Resume, self.player.clone());
+            login.begin(&self.ctx, Method::Resume, cached);
             self.login = Some(login);
         }
         Ok(())
@@ -688,6 +722,9 @@ impl Launcher {
                         home::loader_title(selected.kind.id()),
                         selected.version
                     ));
+                    if selected.optifine.is_some() {
+                        title.push_str(" + OptiFine");
+                    }
                 }
                 (mc.clone(), title, String::new(), uses_java)
             }
@@ -1000,8 +1037,11 @@ impl Launcher {
         let hooks = self.hooks.clone();
         let title = project.name.clone();
         let target_id = target.as_ref().map(|v| v.id.clone()).unwrap_or_default();
-        if self.in_use(&target_id) {
-            self.warn("请先退出目标实例，再安装模组或资源。");
+        if let Some(error) = target
+            .as_ref()
+            .and_then(|item| self.install_blocker(item, project.kind))
+        {
+            self.warn(error);
             return;
         }
         // 在后台检查来源，避免安装弹窗每一帧读取所有实例的项目文件。
@@ -1064,10 +1104,12 @@ impl Launcher {
                 .is_none_or(|item| self.lib.instance(&item.id) == Some(item)),
             "实例已变化，请重新选择下载项目。"
         );
-        ensure!(
-            target.is_none() || !self.in_use(&target_id),
-            "目标实例正在启动或运行。"
-        );
+        if let Some(reason) = target
+            .as_ref()
+            .and_then(|item| self.install_blocker(item, pack.kind))
+        {
+            anyhow::bail!(reason);
+        }
         if pack.kind == Kind::Pack
             && let Some(item) = &target
         {
@@ -1493,11 +1535,14 @@ impl Launcher {
         picks: Vec<Arc<install_cart::Pick>>,
     ) -> Result<()> {
         ensure!(
-            !picks.is_empty() && self.transfer.is_none() && !self.instance_busy(&item),
-            "请先退出游戏或等待当前任务完成。"
+            self.transfer.is_none() && self.preview.is_none(),
+            "请等待当前任务完成。"
         );
         // 整批只写入一种内容，ZIP 不要求实例安装模组加载器。
-        let kind = picks[0].project.kind;
+        let kind = picks.first().context("未选择待安装项目。")?.project.kind;
+        if let Some(reason) = self.install_blocker(&item, kind) {
+            anyhow::bail!(reason);
+        }
         let label = match kind {
             Kind::Mod => "模组",
             Kind::Resource => "资源包",
@@ -1902,7 +1947,7 @@ impl Launcher {
                         .request(&self.ctx, &self.lib, &id, major, reply, job);
                 }
                 Prompt::Prepared(id) => {
-                    self.settings.refresh_version(&self.lib, &id);
+                    self.settings.refresh_runtime(&self.lib, &id);
                 }
                 Prompt::Playing(job, started, stop) => {
                     if let Some(play) = self
@@ -2247,4 +2292,117 @@ impl Launcher {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
     }
+}
+
+#[test]
+fn add_content_during_launch_and_play() -> Result<()> {
+    fn wait(app: &mut Launcher) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while app.transfer.is_some() {
+            ensure!(Instant::now() < deadline, "安装超时");
+            app.poll_tasks();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        ensure!(app.warnings.is_empty(), "安装异常：{:?}", app.warnings);
+        Ok(())
+    }
+
+    for (kind, folder, ext) in [
+        (Kind::Mod, "mods", "jar"),
+        (Kind::Resource, "resourcepacks", "zip"),
+        (Kind::Shader, "shaderpacks", "zip"),
+    ] {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let path = root.join("instances/launch");
+        let game = path.join(".minecraft");
+        std::fs::create_dir_all(&game)?;
+        let (loader, build) = if kind == Kind::Mod {
+            ("fabric", "0.16.14")
+        } else {
+            ("", "")
+        };
+        let index = library::component_index("1.21.1", loader, build)?;
+        library::stage_mmc(&path, "启动测试", &index)?;
+        let mut app = Launcher::new(Context::default(), Library::open(root.clone())?, None);
+        let item = app.lib.instance("launch").unwrap().clone();
+
+        // 只模拟授权、启动与运行状态，内容安装走真实队列、缓存和文件提交。
+        app.authorizing = Some(Play {
+            requested: None,
+            item: item.clone(),
+            quick: None,
+            started: None,
+            stop: None,
+            stop_state: StopState::Ready,
+            options: Arc::new(Global::default()),
+            finishing: false,
+            quit: false,
+            jvm: Vec::new(),
+            selection: Selection::new(&app, &item.id),
+            task: None,
+        });
+        assert_eq!(app.instance_access(&item), InstanceAccess::AddOnly);
+        app.runs
+            .insert(item.id.clone(), app.authorizing.take().unwrap());
+        assert!(app.instance_busy(&item) && !app.can_launch(&item));
+        assert!(app.instance_access(&item).can_add());
+        assert!(app.install_blocker(&item, Kind::Pack).is_some());
+        assert_eq!(
+            app.install_blocker(&item, Kind::Mod).is_none(),
+            !loader.is_empty()
+        );
+
+        let (project, release) = packs::cached_test_project(&root, 1, kind)?;
+        app.queue_online(project, release, Some(item.clone()), loader.into())?;
+        assert_eq!(app.instance_access(&item), InstanceAccess::ReadOnly);
+        wait(&mut app)?;
+        assert_eq!(app.instance_access(&item), InstanceAccess::ReadOnly);
+        // 首启在预览与确认之间写入运行记录，原组件、目录和安装目标均未变化。
+        let lock = (kind == Kind::Mod).then(|| {
+            json!({
+                "loader":loader, "minecraft":"1.21.1", "version":build
+            })
+        });
+        packs::publish_initial_runtime(&path, &json!({"id":"1.21.1"}), lock.as_ref())?;
+        app.hooks.send(Prompt::Prepared(item.id.clone()));
+        app.poll_tasks();
+        let confirmation = app.preview.take().context("缺少安装预览")?;
+        // 运行记录已补齐也不能接受其他版本的组件，校验失败时不得写入文件。
+        let changed = library::component_index("1.21", loader, build)?;
+        crate::io::write_json(&path.join("mmc-pack.json"), &changed)?;
+        let job = Job::new(&app.ctx, "校验组件变化");
+        let result = packs::install(
+            &root,
+            &confirmation.pack,
+            &[],
+            Some(&json!({"id":"1.21.1"})),
+            None,
+            &app.lib.options(),
+            &|_| unreachable!(),
+            &job,
+        );
+        assert!(result.is_err() && !game.join(folder).join(format!("test1.{ext}")).exists());
+        crate::io::write_json(&path.join("mmc-pack.json"), &index)?;
+        app.install_pack(confirmation)?;
+        wait(&mut app)?;
+        assert!(game.join(folder).join(format!("test1.{ext}")).is_file());
+
+        app.runs.get_mut(&item.id).unwrap().started = Some(Instant::now());
+        let (project, release) = packs::cached_test_project(&root, 2, kind)?;
+        let pick = Arc::new(install_cart::Pick {
+            project,
+            release: Some(release),
+        });
+        app.install_batch(item.clone(), loader.into(), vec![pick])?;
+        wait(&mut app)?;
+        assert!(game.join(folder).join(format!("test2.{ext}")).is_file());
+        assert_eq!(crate::io::read_json(&path.join("mmc-pack.json"))?, index);
+        assert_eq!(app.instance_access(&item), InstanceAccess::AddOnly);
+        app.runs.get_mut(&item.id).unwrap().finishing = true;
+        assert_eq!(app.instance_access(&item), InstanceAccess::ReadOnly);
+        app.runs.remove(&item.id);
+        assert_eq!(app.instance_access(&item), InstanceAccess::Editable);
+    }
+    Ok(())
 }

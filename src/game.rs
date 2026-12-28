@@ -17,6 +17,7 @@ pub(crate) mod network;
 mod legacy_files;
 mod loader;
 mod online;
+pub(crate) mod optifine;
 mod plan;
 mod repair;
 mod sources;
@@ -107,6 +108,8 @@ pub struct LoaderVersion {
 pub struct LoaderSelection {
     pub kind: ModLoader,
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optifine: Option<String>,
 }
 
 use crate::{

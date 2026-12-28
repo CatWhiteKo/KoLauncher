@@ -29,6 +29,7 @@ struct Person {
     verified: bool,
     warning: Option<String>,
     error: Option<String>,
+    needs_authorization: bool,
     // 以单独的通道接收本次操作，异步结果只能更新发起操作的账号。
     request: Option<Task<Profile>>,
     writing: bool,
@@ -249,8 +250,9 @@ impl Launcher {
         p.writing = writing;
         p.updating_skin = matches!(action, Action::Upload { .. } | Action::Reset);
         p.error = None;
+        p.needs_authorization = false;
         p.warning = None;
-        let cached = self.player.clone();
+        let cached = self.sessions.get(&user).cloned();
         p.request = Some(Task::start(&self.ctx, "同步角色资料", move |job| {
             profile::run(user, cached, action, job)
         }));
@@ -288,12 +290,13 @@ impl Launcher {
                         self.warn(format!("云端角色已更新，本机资料无法写入。{e:#}"));
                         self.wardrobe.person.owner = self.lib.accounts.first().cloned();
                     }
-                    self.player = Some(player);
+                    self.sessions.remember(player);
                 }
                 Ok(_) => self.warn("返回的角色与当前账号不一致，未更新本机资料。"),
                 Err(e) => {
                     let message = format!("{e:#}");
                     eprintln!("同步 Minecraft 角色失败，{message}");
+                    p.needs_authorization = e.is::<account::AuthorizationRequired>();
                     p.error = Some(message.clone());
                     p.verified = false;
                     if writing {
@@ -310,8 +313,8 @@ impl Launcher {
         }
         let result = self.lib.choose(account);
         if self.report(result).is_some() {
-            self.player = None;
-            self.sync_person();
+            // 即刻丢弃旧角色的资料请求。下一帧由 poll_wardrobe 读取新角色自己的会话。
+            self.wardrobe.logged_in();
             self.ctx.request_repaint();
         }
     }
@@ -324,7 +327,7 @@ impl Launcher {
         self.wardrobe.person.request = None;
         // 凭据清除失败时保留本机条目供重试。不会注销微软账号，也不影响正在运行的实例。
         account::forget(user)?;
-        self.player = None;
+        self.sessions.remove(user);
         self.lib.forget_account(user)?;
         self.wardrobe.person = Person::default();
         if self.lib.accounts.is_empty() {
@@ -354,4 +357,44 @@ impl Launcher {
             self.ctx.request_repaint();
         }
     }
+}
+
+#[test]
+fn switch_accounts_reuses_each_session() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut lib = Library::open_portable(temp.path())?;
+    let account = |name: &str| Account {
+        name: name.to_owned(),
+        uuid: uuid::Uuid::new_v4().simple().to_string(),
+        client_id: account::client_id().to_owned(),
+    };
+    let a = account("Player_A");
+    let b = account("Player_B");
+    let offline = Account::local("Local_Test")?;
+    for user in [&offline, &b, &a] {
+        lib.choose(user.clone())?;
+    }
+    let mut app = Launcher::new(Context::default(), lib, None);
+    for (user, xuid) in [(&a, "123"), (&b, "456")] {
+        app.sessions.remember(Player {
+            account: user.clone(),
+            access_token: format!("test-session-{xuid}"),
+            xuid: xuid.to_owned(),
+        });
+    }
+
+    // 在下一帧的后台资料查询发起前检查切换结果，不访问微软或系统凭据。
+    for (user, expected) in [(&b, Some("456")), (&offline, None), (&a, Some("123"))] {
+        app.switch_user(user.clone());
+        assert!(app.login.is_none() && app.lib.accounts.first() == Some(user));
+        assert_eq!(app.sessions.get(user).map(|p| p.xuid.as_str()), expected);
+    }
+    let mut renamed = b.clone();
+    renamed.name = "Renamed".into();
+    assert_eq!(app.sessions.get(&renamed).unwrap().xuid, "456");
+    renamed.client_id = uuid::Uuid::new_v4().to_string();
+    assert!(app.sessions.get(&renamed).is_none());
+    app.sessions.remove(&a);
+    assert!(app.sessions.get(&a).is_none() && app.sessions.get(&b).is_some());
+    Ok(())
 }
