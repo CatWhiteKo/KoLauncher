@@ -342,7 +342,7 @@ fn verified_paths(root: &Path, files: &[Artifact], job: &Job) -> Result<Vec<Path
 
 /// 启动任务完成运行时探测和账号验证后，再核对一次快照与实例是否匹配，防止错用其他实例的结果。
 #[allow(clippy::too_many_arguments)]
-pub fn launch<'a>(
+pub fn launch<'a, Session>(
     root: &Path,
     instance: &crate::library::Instance,
     metadata: &Value,
@@ -350,11 +350,13 @@ pub fn launch<'a>(
     player: &'a Player,
     jvm: &'a [String],
     options: &'a Global,
+    profile: &crate::settings::GameProfile,
     commands: &mut Commands,
     quick: Option<crate::settings::saves::Quick>,
     job: &Job,
     console: &Console,
-) -> Result<GameProcess<'a>> {
+    prepare_session: impl FnOnce() -> Result<Session>,
+) -> Result<(GameProcess<'a>, Session)> {
     job.check()?;
     // 参数、工作目录和游戏内偏好始终指向任务启动时绑定的同一个实例。
     let game_dir = &instance.game_dir();
@@ -467,8 +469,6 @@ pub fn launch<'a>(
         fs::create_dir_all(checked_path(&natives, dir, true)?)?;
     }
 
-    // 文件与参数已验证，游戏目录也已就绪。启动前命令仍可取消，此时只在内存中合并偏好。
-    let preferences = crate::settings::GamePreferences::prepare(root, instance)?;
     // 参数始终按独立项传入，不拼接命令行。进程运行期间仅借用会话字段过滤输出，不写入日志对象。
     commands.before_launch(
         &java.path,
@@ -483,6 +483,10 @@ pub fn launch<'a>(
     if !options.pre_launch.trim().is_empty() {
         crate::settings::saves::protect_for_launch(root, instance, job)?;
     }
+    // 脚本可能刚刚同步模组、写入日志或修改游戏选项。此时再取诊断基线并按最新原文合并，
+    // 实际发布前仍会复核文件身份及内容，创建进程失败时回退到脚本完成后的状态。
+    let session = prepare_session()?;
+    let preferences = crate::settings::GamePreferences::prepare(root, instance, profile)?;
     // 重新检查原世界身份、服务器地址或房间会话；绝不把过期的参数交给游戏。
     if let Some(target) = quick {
         ensure!(
@@ -494,7 +498,8 @@ pub fn launch<'a>(
     let command = commands.game(&java.path, &args, game_dir)?;
     // 位置参数时代的窗口通常忽略宽高选项，Windows 可在首次显示时再校正客户区。
     let legacy_size = (cfg!(windows) && positional).then_some((options.width, options.height));
-    GameProcess::spawn(command, player, jvm, options, legacy_size, preferences, job, console)
+    let process = GameProcess::spawn(command, player, jvm, options, legacy_size, preferences, job, console)?;
+    Ok((process, session))
 }
 
 #[cfg(test)]

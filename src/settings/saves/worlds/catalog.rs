@@ -68,6 +68,11 @@ fn text(zh: &'static str, en: &'static str) -> &'static str {
 }
 
 impl Catalog {
+    /// 隐藏工具页不会解除窗口与原世界的绑定，上层退出检查也要能看到这份草稿。
+    pub(in crate::settings) fn pending_blocks(&self) -> bool {
+        self.inspector.as_ref().is_some_and(Inspector::pending_blocks)
+    }
+
     /// 只读扫描无需阻挡启动和退出，只有跨实例复制需要工具台等待提交或取消收尾。
     pub(crate) fn job(&self) -> Option<&Job> {
         self.transfer.as_ref().map(|task| &task.job)
@@ -170,18 +175,28 @@ impl Catalog {
         });
     }
 
-    /// 离开页面就释放地形、缩略图和未确认的目标选择。后台复制独立存活，仍由工具台轮询。
+    /// 离开页面释放列表缓存和未确认的目标选择，保留草稿和仍在接收写入结果的窗口。
     pub(in crate::settings) fn finish_frame(&mut self) {
-        if !std::mem::take(&mut self.shown) && (!self.items.is_empty() || self.inspector.is_some())
+        if std::mem::take(&mut self.shown)
+            || (self.items.is_empty() && self.loading.is_none() && self.inspector.is_none())
         {
-            self.loading = None;
-            self.thumbnails = None;
-            self.inspector = None;
-            self.picker = None;
-            self.items = Arc::default();
-            self.index = Index::default();
-            self.visible.clear();
+            return;
         }
+        // 页面重新出现时即使实例库已经变空，也必须重新扫描，不能继续用隐藏前的状态提交。
+        if self.pending_blocks() || self.inspector.as_ref().is_some_and(Inspector::writing) {
+            self.refresh_needed = true;
+            if self.items.is_empty() && self.loading.is_none() {
+                return;
+            }
+        } else {
+            self.inspector = None;
+        }
+        self.loading = None;
+        self.thumbnails = None;
+        self.picker = None;
+        self.items = Arc::default();
+        self.index = Index::default();
+        self.visible.clear();
     }
 
     pub(in crate::settings) fn show(

@@ -8,7 +8,8 @@ pub(crate) use quick::Quick;
 use crate::locale::tr;
 mod worlds;
 pub(super) use worlds::{Catalog, Edits};
-pub(crate) use worlds::downgrade_risks;
+pub(crate) use worlds::{RecentWorld, downgrade_risks, recent_worlds};
+pub(crate) use worlds::timeline::continuity;
 
 /// 初次检查和玩家的启动前命令执行后共用。同步工具可能保留目录名、替换世界内容。
 pub(crate) fn protect_for_launch(root: &Path, item: &Instance, job: &Job) -> Result<()> {
@@ -32,7 +33,7 @@ pub(crate) fn protect_for_launch(root: &Path, item: &Instance, job: &Job) -> Res
 }
 
 /// 由退出任务在游戏进程释放存档后调用，独立于整实例快照开关。
-pub(crate) fn auto_backup(game: &Path, job: &Job) -> Result<()> {
+pub(crate) fn auto_backup(game: &Path, job: &Job) -> Result<Vec<String>> {
     worlds::timeline::auto_backup(game, job)
 }
 
@@ -118,6 +119,11 @@ pub(super) struct Saves {
 }
 
 impl Saves {
+    // 草稿尚未启动写盘任务，不能仅根据工作台是否忙碌决定能否退出。
+    pub(super) fn pending_blocks(&self) -> bool {
+        self.worlds.pending_blocks()
+    }
+
     // 设置窗口完成本帧编辑后，主窗口接收一次性的目标并负责完整启动流程。
     pub(super) fn take_quick(&mut self)->Option<Quick>{self.worlds.quick.take().or_else(||self.servers.quick.take())}
     pub(super) fn worlds(
@@ -205,6 +211,17 @@ fn empty(ui: &Ui, area: Rect, icon: &str, caption: &str) {
     );
 }
 
+/// 首页和列表共用 PNG 校验、解码上限和缩略尺寸；后台只返回像素，不创建界面纹理。
+fn decode_icon(data: &[u8]) -> Option<ColorImage> {
+    // 不接受仅改了扩展名的其他图片格式，损坏或超限的图标不影响条目本身。
+    if !data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let img = io::decode_image(data, true).ok()?.thumbnail(80, 80).to_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    Some(ColorImage::from_rgba_unmultiplied(size, &img))
+}
+
 /// 图片不可信。只解码可见行的有限大小 PNG，源图异常时仍能管理该条目。
 #[derive(Default)]
 struct Picture {
@@ -221,15 +238,10 @@ impl Picture {
     ) {
         if !self.tried {
             self.tried = true;
-            if let Some(data) = bytes()
-                && data.starts_with(b"\x89PNG\r\n\x1a\n")
-                && let Ok(img) = io::decode_image(&data, true)
-            {
-                let img = img.thumbnail(80, 80).to_rgba8();
-                let size = [img.width() as usize, img.height() as usize];
+            if let Some(image) = bytes().as_deref().and_then(decode_icon) {
                 self.texture = Some(ui.ctx().load_texture(
                     "列表图标",
-                    ColorImage::from_rgba_unmultiplied(size, &img),
+                    image,
                     TextureOptions::NEAREST,
                 ));
             }

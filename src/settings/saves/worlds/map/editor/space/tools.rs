@@ -250,7 +250,7 @@ impl Editor {
         }
     }
 
-    /// 局部历史与上一次已经落盘的撤销互斥。先撤回未提交的笔划，再允许进入磁盘历史。
+    /// 两个方向固定占位，分别按当前草稿和已应用记录决定是否可用。
     pub(in crate::settings::saves::worlds::map::editor) fn direct_bar(
         &mut self,
         ui: &mut Ui,
@@ -258,8 +258,6 @@ impl Editor {
         map: &mut Panel,
         viewport: Rect,
     ) {
-        let local = self.space.draft.can_undo() || self.space.draft.can_redo();
-        let plan = if !local { self.history.clone() } else { None };
         let size = (row.width() * 0.16).min(31.);
         let place = |n: f32| {
             centered(
@@ -294,35 +292,9 @@ impl Editor {
                     format!("共 {count} 格，涉及 {chunks} 个区块")
                 });
         }
-        for (redo, n) in [(false, 3.), (true, 2.)] {
-            let historic = plan
-                .as_ref()
-                .is_some_and(|plan| (plan.action == Action::Redo) == redo);
-            let enabled = historic
-                || if redo {
-                    self.space.draft.can_redo()
-                } else {
-                    self.space.draft.can_undo()
-                };
-            let tip = match (historic, redo) {
-                (true, false) => t("撤销上次已应用的编辑", "Undo applied edit"),
-                (true, true) => t("重做上次已应用的编辑", "Redo applied edit"),
-                (_, false) => t("撤销   Ctrl + Z", "Undo   Ctrl + Z"),
-                (_, true) => t("重做   Ctrl + Shift + Z", "Redo   Ctrl + Shift + Z"),
-            };
-            if widgets::tool(
-                ui,
-                place(n),
-                if redo { "area-redo" } else { "area-undo" },
-                tip,
-                Tone::Tab,
-                enabled,
-            ) {
-                if let Some(p) = plan.clone() {
-                    self.open_history(ui.ctx(), map, viewport, p);
-                } else {
-                    self.local_step(redo);
-                }
+        for (redo, position) in [(false, 3.), (true, 2.)] {
+            if self.history_button(ui, place(position), map, viewport, redo) {
+                return;
             }
         }
         if widgets::tool(

@@ -31,7 +31,7 @@ enum Cause {
 }
 
 pub(super) struct Report {
-    item: Instance,
+    pub(super) item: Instance,
     status: String,
     cause: Cause,
     evidence: Option<(String, String)>,
@@ -348,8 +348,9 @@ impl Launcher {
         // 与实例历史入口保持相同的互斥规则，避免覆盖尚未处理的另一个弹窗。
         let can_recover = current
             && self.history.is_none()
+            && self.history_change.is_none()
             && self.transfer.is_none()
-            && self.can_move_instance(item);
+            && self.can_move_after_settings(item);
         let action = match report.cause {
             Cause::Heap | Cause::Reservation | Cause::NativeMemory | Cause::Jvm => {
                 Some(("memory", tr("内存与 JVM"), Some(SettingsPage::Jvm)))
@@ -452,8 +453,8 @@ impl Launcher {
                         })
                         .inner
                         .on_disabled_hover_text(text(
-                            "请先关闭实例设置并等待相关任务结束。",
-                            "Close instance settings and wait for pending tasks.",
+                            "请等待相关任务结束，可从实时日志重新打开本次诊断。",
+                            "Wait for pending tasks. Reopen this report from the live log.",
                         ))
                         .clicked();
                     ui.add(Label::new(RichText::new(summary).color(MUTED)).wrap());
@@ -488,8 +489,8 @@ impl Launcher {
                         })
                         .response
                         .on_disabled_hover_text(text(
-                            "请先关闭实例设置并等待相关任务结束。",
-                            "Close instance settings and wait for pending tasks.",
+                            "请等待相关任务结束，可从实时日志重新打开本次诊断。",
+                            "Wait for pending tasks. Reopen this report from the live log.",
                         ));
                     }
                     if current && self.consoles.contains_key(&item.id) {
@@ -503,12 +504,26 @@ impl Launcher {
             let Some(report) = self.diagnoses.pop_front() else {
                 return;
             };
-            let item = report.item;
+            let item = report.item.clone();
             if can_recover && (recover || test) {
+                // 只退出目标实例的普通设置，走与用户返回相同的草稿校验；失败时回到编辑器，
+                // 报告和测试计划仍能从本轮日志找回。独立 Java 补选不会被强制关闭。
+                if self.settings.page_scope() == Some(item.id.as_str())
+                    && let Err(error) = self.settings.leave_page(&mut self.lib)
+                {
+                    self.saved_reports.insert(item.id.clone(), report);
+                    self.warn(error);
+                    return;
+                }
+                if !self.can_move_instance(&item) || self.lib.instance(&item.id) != Some(&item) {
+                    self.saved_reports.insert(item.id.clone(), report);
+                    self.warn("实例状态已变化，请从实时日志重新打开诊断。");
+                    return;
+                }
                 self.leave_transfer();
                 if recover {
-                    self.open_recovery(&item, report.comparison.stable);
-                } else if let Some(plan) = report.comparison.test {
+                    self.open_recovery(&item, report.comparison.stable.clone());
+                } else if let Some(plan) = report.comparison.test.clone() {
                     let result =
                         self.start_history(item.clone(), history::Operation::StableTest(plan));
                     self.report(result);
@@ -522,7 +537,7 @@ impl Launcher {
                 if let Some((_, _, Some(page))) = action {
                     self.open_settings(&item.id, Some(page));
                 } else if report.cause == Cause::Files && self.can_repair(&item) {
-                    self.download(GameRequest::Repair(item));
+                    self.download(GameRequest::Repair(item.clone()));
                 } else if report.cause == Cause::Glfw && can_restore && !self.instance_busy(&item) {
                     // 保留原始路径，用户可以随时在「微调」里重新启用。全局和其他实例不受影响。
                     let mut local = self
@@ -534,6 +549,10 @@ impl Launcher {
                     let result = self.lib.set_game_overrides(&item.id, &local);
                     self.report(result);
                 }
+            }
+            // 保留最近一轮脱敏报告，不额外落盘，也不允许同名替换的实例接管该计划。
+            if current {
+                self.saved_reports.insert(item.id, report);
             }
             ctx.request_repaint();
         }

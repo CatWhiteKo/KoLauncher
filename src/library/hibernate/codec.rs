@@ -118,7 +118,7 @@ fn decode<T>(
     archive: &Path,
     job: &Job,
     consume: impl FnOnce(&mut dyn Read, u64) -> Result<T>,
-) -> Result<T> {
+) -> Result<(T, [u8; 32])> {
     let file = packs::open_local(archive)?;
     let before = file.metadata()?;
     let size = before.len().checked_sub(32).context("休眠包被截断。")?;
@@ -154,7 +154,8 @@ fn decode<T>(
         "休眠包在读取期间发生变化。"
     );
     job.check()?;
-    Ok(value)
+    // 将本次完整读取已经校验的摘要交给时间线，不重新打开归档或再扫描一次压缩文件。
+    Ok((value, digest))
 }
 
 // 每条记录为类型、相对 Unix 纪元的有符号纳秒、权限和正文长度。目录长度固定为零。
@@ -556,10 +557,10 @@ pub(super) fn pack(source: &Path, archive: &Path, job: &Job) -> Result<u64> {
 
 /// 先完整解压并与磁盘逐字节比较，再复查先前已比对的条目，缩小长时间验证的变化窗口。
 /// 调用方仍需保证实例停用并在清理前禁止其他写入，普通文件系统遍历不能提供原子快照。
-pub(super) fn verify(source: &Path, archive: &Path, job: &Job) -> Result<()> {
+pub(super) fn verify(source: &Path, archive: &Path, job: &Job) -> Result<[u8; 32]> {
     job.check()?;
     check_paths(source, archive)?;
-    let verified = decode(archive, job, |input, total| {
+    let (verified, digest) = decode(archive, job, |input, total| {
         walk(source, job, Pass::Verify(input), total)
     })?;
     ensure!(
@@ -567,7 +568,7 @@ pub(super) fn verify(source: &Path, archive: &Path, job: &Job) -> Result<()> {
         "验证期间源目录又发生变化。"
     );
 
-    Ok(())
+    Ok(digest)
 }
 
 // Windows 保留每一级目录的禁止删除共享句柄，直到其所有子项和时间写完。
@@ -744,7 +745,8 @@ pub(super) fn unpack(archive: &Path, dest: &Path, expected: u64, job: &Job) -> R
         restore.directory(dest, &root, 0)?;
         ensure!(restore.done == expected, "恢复文件总量不足。");
         restore_meta(&root, &entry)
-    })
+    })?;
+    Ok(())
 }
 
 #[cfg(test)]

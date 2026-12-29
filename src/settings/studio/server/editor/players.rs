@@ -212,6 +212,14 @@ fn token(source: &str, at: &mut usize) -> Result<Range<usize>> {
     Ok(start..*at)
 }
 
+impl FileModel for Players {
+    fn has_draft(&self) -> bool {
+        // 新玩家表单切回已有成员后仍然保留，待确认的权限也属于尚未落盘的输入。
+        self.new != Form::default()
+            || self.records.iter().any(|record| record.draft != record.original)
+    }
+}
+
 impl Players {
     pub(super) fn parse(source: &str, ops: bool) -> Result<Self> {
         let json = source.strip_prefix('\u{feff}').unwrap_or(source);

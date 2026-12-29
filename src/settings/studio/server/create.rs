@@ -10,12 +10,17 @@ mod template;
 
 #[derive(Default)]
 pub(super) struct Creator {
-    id: String,
+    // 本地核心授权绑定库和完整实例身份。复核会临时取走清单，不能依赖清单辨认同名替换。
+    origin: Option<(PathBuf, Instance)>,
     scanning: Option<Task<review::Plan>>,
     creating: Option<Task<Created>>,
     plan: Option<review::Plan>,
+    // 离开工作区时源实例可被模组管理修改。重返时先等待文件任务结束，不在每帧读盘。
+    recheck: bool,
     core: Option<Core>,
     destination: Option<PathBuf>,
+    // 只在选择父目录或来源变化时计算预计路径，实际发布前再核实磁盘占用。
+    preview: Option<PathBuf>,
     // 实例选择与文件审核使用独立的搜索词，切换实例时不把名称误用作模组过滤条件。
     instance_filter: String,
     // 切换来源时借用整块画廊。关闭画廊不会丢弃已核对的文件、核心路径或目录选择。
@@ -44,6 +49,44 @@ fn automatic(item: &Instance) -> bool {
 
 fn forge(item: &Instance) -> bool {
     matches!(item.loader.as_str(), "forge" | "neoforge")
+}
+
+#[cfg(test)]
+#[test]
+fn server_regression_creator_cancelled_recheck() -> Result<()> {
+    // 只在临时库中创建两个同名、同版本的实例，区分它们的只有 UUID 和物理目录身份。
+    let temporary = tempfile::tempdir()?;
+    let root = temporary.path();
+    let folder = root.join("instances/demo");
+    let components = library::component_index("1.20.1", "fabric", "0.15.11")?;
+    let stage = || -> Result<Instance> {
+        fs::create_dir_all(folder.join(".minecraft"))?;
+        library::stage_mmc(&folder, "demo", &components)
+    };
+    let first = stage()?;
+    let job = Job::new(&Context::default(), "核对实例模组");
+    let mut creator = Creator::default();
+    creator.prepare_scan(root, &first);
+    creator.plan = Some(review::scan(root.to_owned(), first.clone(), &job)?);
+    creator.core = Some(Core::Jar(root.join("local.jar")));
+
+    // 模拟后台已取走清单但复核被取消。原实例手动重扫仍应保留已经选择的核心。
+    let plan = creator.plan.take().expect("复核前应有清单");
+    job.cancel();
+    assert!(plan.recheck(&job).is_err());
+    assert!(!creator.source_changed(root, &first));
+    creator.prepare_scan(root, &first);
+    assert!(matches!(creator.core, Some(Core::Jar(_))));
+
+    // 同一路径重新登记另一实例时，即使没有可供比较的清单，也必须撤销旧的本地核心授权。
+    fs::rename(&folder, root.join("previous"))?;
+    let replacement = stage()?;
+    assert_eq!(first.id, replacement.id);
+    assert_ne!(first.uuid, replacement.uuid);
+    assert!(creator.source_changed(root, &replacement));
+    creator.prepare_scan(root, &replacement);
+    assert!(matches!(creator.core, Some(Core::Official)));
+    Ok(())
 }
 
 /// 候选、已选实例和任务进度沿用同一处风景。画面缓存由场景模块负责，搜索、滚动均不读取实例文件。
@@ -302,6 +345,14 @@ fn progress<T>(ui: &mut Ui, area: Rect, current: Option<(usize, &Instance)>, tas
 }
 
 impl Creator {
+    pub(super) fn revisit(&mut self) {
+        self.preview = None;
+        self.recheck = self
+            .plan
+            .as_ref()
+            .is_some_and(|plan| !plan.item.loader.is_empty());
+    }
+
     /// 从提交创建到取回结果，安装器或即将登记的 Java 快照都不能被并发回收。
     pub(super) fn uses_java(&self) -> bool {
         self.creating.is_some()
@@ -315,7 +366,7 @@ impl Creator {
     }
 
     pub(super) fn uses(&self, id: &str) -> bool {
-        self.job().is_some() && self.id == id
+        self.job().is_some() && self.origin.as_ref().is_some_and(|(_, item)| item.id == id)
     }
 
     pub(super) fn poll(&mut self) -> Result<Option<Created>> {
@@ -325,18 +376,37 @@ impl Creator {
             self.group = plan.initial_group();
             self.plan = Some(plan);
         }
-        Task::take(&mut self.creating).transpose()
+        let result = Task::take(&mut self.creating);
+        if matches!(result, Some(Err(_))) {
+            // 安装前或安装期间源文件可能变化。任务失败后不能让下一次点击直接复用旧清单。
+            self.revisit();
+        }
+        result.transpose()
     }
 
-    /// 选择新实例时立即丢弃前一个实例的本地核心授权，重新读取则保留本次已经选好的来源。
-    fn rescan(&mut self, ui: &Ui, lib: &Library, item: &Instance, switched: bool) {
-        if switched {
-            self.id.clone_from(&item.id);
+    /// 目录名只负责定位。即使上次扫描失败，也要核对库、物理目录、UUID 和实例配置。
+    fn source_changed(&self, root: &Path, item: &Instance) -> bool {
+        self.origin
+            .as_ref()
+            .is_none_or(|(previous_root, previous)| previous_root != root || previous != item)
+    }
+
+    /// 手动重扫和自动切换走同一个授权检查，仅原实例可以继续使用已选的本地核心。
+    fn prepare_scan(&mut self, root: &Path, item: &Instance) {
+        if self.source_changed(root, item) {
+            self.origin = Some((root.to_owned(), item.clone()));
+            self.preview = None;
             self.core = automatic(item).then_some(Core::Official);
         }
+        // 在移交后台前撤下旧清单，取消或失败也不会丢失核对此次来源所需的身份。
+        self.recheck = false;
         self.plan = None;
         self.filter.clear();
         self.instance_filter.clear();
+    }
+
+    fn rescan(&mut self, ui: &Ui, lib: &Library, item: &Instance) {
+        self.prepare_scan(&lib.root, item);
         let root = lib.root.clone();
         let source = item.clone();
         self.scanning = Some(Task::start(
@@ -403,7 +473,7 @@ impl Creator {
         )
         .clicked()
         {
-            self.rescan(ui, lib, item, false);
+            self.rescan(ui, lib, item);
             return true;
         }
         false
@@ -608,7 +678,14 @@ impl Creator {
     }
 
     /// 固定底栏的左侧整行都是目标目录选择器。展示预计生成位置，最终名称仍由无覆盖发布函数分配。
-    fn footer(&mut self, ui: &mut Ui, area: Rect, item: &Instance, tip: &str) -> bool {
+    fn footer(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        item: &Instance,
+        tip: &str,
+        lib: &Library,
+    ) -> Result<bool> {
         ui.painter()
             .hline(area.x_range(), area.top(), Stroke::new(1_f32, DIVIDER));
         let width = if area.width() < 530. { 110. } else { 150. };
@@ -643,11 +720,16 @@ impl Creator {
             .shrink2(vec2(0., 4.))
             .translate(vec2(0., 2.));
         let choose = t("选择上级目录", "Choose parent folder");
-        let preview = self.destination.as_ref().map(|path| {
-            path.join(packs::instance_stem(&publish::title(item)))
-                .display()
-                .to_string()
-        });
+        // 读取失败后仍显示可重新选择的父目录，不在后续每帧重复尝试失败的磁盘访问。
+        if self.preview.is_none()
+            && let Some(parent) = self.destination.clone()
+        {
+            self.preview = Some(parent.clone());
+            let target = publish::destination(lib, parent);
+            packs::check_local(&target.parent)?;
+            self.preview = Some(target.available(&publish::title(item))?);
+        }
+        let preview = self.preview.as_ref().map(|path| path.display().to_string());
         let hover = preview
             .as_ref()
             .map_or_else(|| choose.to_owned(), |path| format!("{choose}\n{path}"));
@@ -680,6 +762,7 @@ impl Creator {
             && let Some(path) = rfd::FileDialog::new().set_title(choose).pick_folder()
         {
             self.destination = Some(path);
+            self.preview = None;
         }
         // 禁用状态仍显示具体缺项的悬浮提示，不额外增加说明行。
         let missing = if self.core.is_none() {
@@ -701,9 +784,9 @@ impl Creator {
         } else {
             t("创建", "Create")
         };
-        btn(&action, button, "add", label, tip, Tone::Primary)
+        Ok(btn(&action, button, "add", label, tip, Tone::Primary)
             .on_disabled_hover_text(missing.unwrap_or(tip))
-            .clicked()
+            .clicked())
     }
 
     pub(super) fn show(
@@ -716,11 +799,12 @@ impl Creator {
         // 外层只负责标题和返回。先占用完整工作区，让滚动区和底部操作区拥有各自的剪裁边界。
         let (area, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
         // 每帧只定位一次当前来源，画廊、审核和安装进度都使用筛选之前的同一序号。
-        let current = lib
-            .instances
-            .iter()
-            .enumerate()
-            .find(|(_, item)| item.id == self.id && !item.sleeping());
+        let current = self.origin.as_ref().and_then(|(_, source)| {
+            lib.instances
+                .iter()
+                .enumerate()
+                .find(|(_, item)| item.id == source.id && !item.sleeping())
+        });
         if let Some(task) = &self.scanning {
             progress(ui, area, current, task);
             return Ok(());
@@ -729,12 +813,16 @@ impl Creator {
             progress(ui, area, current, task);
             return Ok(());
         }
-        if lib.instances.iter().all(Instance::sleeping) {
-            // 实例库清空后解除来源绑定，避免同名实例重新出现时恢复旧的本地核心授权。
+        if current.is_none() {
+            // 来源消失或休眠时一并解除授权，保留用户选择的上级目录，不再保留旧服的预计路径。
             self.plan = None;
-            self.id.clear();
+            self.origin = None;
             self.core = None;
+            self.preview = None;
+            self.recheck = false;
             self.choosing = false;
+        }
+        if lib.instances.iter().all(Instance::sleeping) {
             self.instance_filter.clear();
             glyph(
                 ui,
@@ -760,37 +848,27 @@ impl Creator {
             pane.disable();
         }
         let ui = &mut pane;
-        if current.is_none() {
-            self.plan = None;
-            self.core = None;
-            self.id.clear();
-            self.choosing = false;
-        }
         if current.is_none() || self.choosing {
             // 只有明确改选其它实例才触发后台扫描；点回当前封面或关闭选择器保持原有审核结果。
-            if let Some(id) = picker(ui, area, lib, &self.id, &mut self.instance_filter) {
+            let selected = current.map_or("", |(_, item)| item.id.as_str());
+            if let Some(id) = picker(ui, area, lib, selected, &mut self.instance_filter) {
                 self.choosing = false;
                 self.instance_filter.clear();
-                if id != self.id
+                if id != selected
                     && let Some(source) = lib.instance(&id)
                 {
-                    self.rescan(ui, lib, source, true);
+                    self.rescan(ui, lib, source);
                 }
                 ui.ctx().request_repaint();
             }
             return Ok(());
         }
         let (index, item) = current.context("源实例已变化，请重新选择。")?;
-        // 同名目录被替换时废弃旧审核结果与本地文件授权。
-        if self
-            .plan
-            .as_ref()
-            .is_some_and(|plan| plan.item != *item || plan.root != lib.root)
-        {
+        // 同名目录被替换时废弃旧审核结果与本地文件授权；只改模组则保留核心和目标目录。
+        let switched = self.source_changed(&lib.root, item);
+        if switched || (self.recheck && self.plan.is_some()) {
             // 其他文件任务占用工作区时等到解除互斥再扫描，也不允许继续使用过期清单。
-            if !busy {
-                self.rescan(ui, lib, item, true);
-            } else {
+            if busy {
                 line(
                     ui,
                     area,
@@ -800,6 +878,18 @@ impl Creator {
                     MUTED,
                     Align::Center,
                 );
+            } else if switched {
+                self.rescan(ui, lib, item);
+            } else if let Some(plan) = self.plan.take() {
+                // 复核期间移走清单，取消或读取失败时只允许手动重扫，不会回退到旧授权。
+                self.recheck = false;
+                self.filter.clear();
+                self.scanning = Some(Task::start(
+                    ui.ctx(),
+                    t("核对实例模组", "Checking instance mods"),
+                    move |job| plan.recheck(job),
+                ));
+                ui.ctx().request_repaint();
             }
             return Ok(());
         }
@@ -884,12 +974,13 @@ impl Creator {
             t("创建独立服务端", "Create a standalone server")
         };
         let footer = area.with_min_y(area.bottom() - bar);
-        if self.footer(ui, footer, item, tip) {
+        if self.footer(ui, footer, item, tip, lib)? {
             // 在读取源实例和全局偏好、启动后台安装之前再次核对，避免固化即将失效的 Java。
             lib.ensure_server_java_idle()?;
             let plan = self.plan.as_ref().context("请先重新读取实例。")?;
             let core = self.core.clone().context("请选择核心来源。")?;
-            let target = self.destination.clone().context("请选择上级目录。")?;
+            let parent = self.destination.clone().context("请选择上级目录。")?;
+            let target = publish::destination(lib, parent);
             let selected = plan.selected();
             let root = lib.root.clone();
             let source = item.clone();

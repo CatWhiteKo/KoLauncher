@@ -189,7 +189,7 @@ fn publish(dir: &Path, plan: &Plan, writes: Vec<Write>, job: &Job) -> Result<()>
     Ok(())
 }
 
-pub(super) fn apply(plan: &Plan, job: &Job) -> Result<Arc<Plan>> {
+pub(super) fn apply(plan: &Plan, job: &Job) -> Result<Applied> {
     ensure!(
         plan.changed > 0 && plan.chunks > 0,
         "当前预览没有需要写入的方块。"
@@ -200,7 +200,7 @@ pub(super) fn apply(plan: &Plan, job: &Job) -> Result<Arc<Plan>> {
         // 先排除已过时的预览，再申请独占会话并生成可恢复的完整世界快照。
         job.progress("复核选区", 0, plan.regions.len());
         check_all(&dir, plan, job)?;
-        let _guard = timeline::before_edit(&plan.world.item, root, plan.world.identity, job)?;
+        let guard = timeline::before_edit(&plan.world.item, root, plan.world.identity, job)?;
         let game = plan.world.item.game_dir();
         check_world(&dir, plan)?;
         let mut writes = Vec::new();
@@ -236,6 +236,9 @@ pub(super) fn apply(plan: &Plan, job: &Job) -> Result<Arc<Plan>> {
         job.commit()?;
         publish(&dir, plan, writes, job)?;
         // 反向计划仅在所有区域都已安全发布后交回窗口，关闭窗口即释放，长期恢复仍走时间线。
-        Ok(Arc::new(reverse))
+        Ok(Applied {
+            reverse: Arc::new(reverse),
+            rotation_warning: guard.rotation_warning,
+        })
     })
 }

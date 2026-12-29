@@ -47,6 +47,8 @@ pub(crate) struct Plan {
     choices: BTreeMap<usize, Option<bool>>,
     // 改名冲突在预览中只有一行，两份真实路径必须始终作为同一次选择处理。
     replacements: BTreeMap<String, String>,
+    // 借用同内容的停用副本时，保留本地这一选项必须同时保留原来的两个版本。
+    reactivate: BTreeMap<String, String>,
     // 仅 CurseForge 整合包会生成候选来源表，其他来源不能接管玩家的独立安装记录。
     merge_curse: bool,
 }
@@ -94,6 +96,14 @@ impl Plan {
         let replacement = self.replacements.get(path);
         self.use_new.remove(replacement.unwrap_or(path));
         self.omit.remove(path);
+        // 两份本地文件共用同一行选择。反复切换时只在采用新版的一侧合并相同字节。
+        if let Some(copy) = replacement.and_then(|target| self.reactivate.get(target)) {
+            if remote {
+                self.omit.insert(copy.clone());
+            } else {
+                self.omit.remove(copy);
+            }
+        }
         *kind = if !remote {
             Change::Keep
         } else if let Some(next) = replacement {
@@ -149,8 +159,9 @@ impl Plan {
             .map(|file| mods::lock_key(&format!(".minecraft/mods/{file}")))
             .collect();
         // 先识别改名和禁用状态，再做路径差异；配对的新路径不能另建一个无条件新增项。
-        let replacements = mods::reconcile(&item, &next, &before, &mut base, &mut incoming, &pins, job)?;
-        let paired: BTreeSet<_> = replacements.values().cloned().collect();
+        let mods::Matches { replacements, reactivate } =
+            mods::reconcile(&item, &next, &before, &mut base, &mut incoming, &pins, job)?;
+        let paired: BTreeSet<_> = replacements.values().chain(reactivate.values()).cloned().collect();
         let merge_curse = new["source"] == "curseforge"
             && (before.contains_key(curseforge::FILE) || incoming.contains_key(curseforge::FILE));
         let mut plan = Self {
@@ -165,6 +176,7 @@ impl Plan {
             omit: BTreeSet::new(),
             choices: BTreeMap::new(),
             replacements,
+            reactivate,
             merge_curse,
         };
         let paths: BTreeSet<_> = plan
@@ -186,8 +198,9 @@ impl Plan {
                 continue;
             }
             // 即使旧文件不在原始包内，同 ID 的新文件也不能越过锁或与玩家的副本并存。
-            let change = if plan.replacements.contains_key(&path) {
-                if pins.contains(&mods::lock_key(&path)) {
+            let change = if let Some(target) = plan.replacements.get(&path) {
+                // 启用旧件或待复用的停用件任一被锁，都不能通过选择整合包绕开锁定。
+                if pins.contains(&mods::lock_key(&path)) || pins.contains(&mods::lock_key(target)) {
                     Change::Locked
                 } else {
                     Change::Conflict
@@ -348,6 +361,15 @@ impl Plan {
             scan(&item.path, None, job)? == self.before,
             "比较后实例文件已变化，请重新比较。"
         );
+        // 只有存档整树逐项相同的受管更新才能延续时间线，普通恢复、另建实例不经过此入口。
+        let subtree = ".minecraft/saves/";
+        let saves = |path: &str| path.get(..subtree.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(subtree));
+        ensure!(
+            self.before.iter().filter(|(path, _)| saves(path))
+                .eq(expected.iter().filter(|(path, _)| saves(path))),
+            "整合包更新不能替换现有存档。"
+        );
+        crate::settings::saves::continuity::upgrade(&item.game_dir(), &stage.join(item.game_folder), job)?;
         replace(root, item, &stage, self.before, "整合包更新前", job)
     }
 }
@@ -454,6 +476,50 @@ fn history_upgrade_and_rollback() -> Result<()> {
     fs::write(saved.join("instance/.minecraft/mods/main.jar"), b"corrupt")?;
     assert!(restore(root, &previous, &backup, &job()).is_err());
     verify(root, &previous)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn history_upgrade_active_mod_with_disabled_candidate() -> Result<()> {
+    // 旧包提供启用的 A1，玩家另存的 A2 已停用。两侧 A2 使用同一份真实 JAR，排除压缩时间差异。
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let job = || Job::new(&egui::Context::default(), "核对同名停用副本");
+    let pack = |dir: &Path, release: &str| -> Result<Instance> {
+        let mods = dir.join(".minecraft/mods");
+        fs::create_dir_all(&mods)?;
+        let item = stage_mmc(dir, "Demo", &component_index("1.21.1", "fabric", "0.16.0")?)?;
+        io::write_json(&dir.join("modpack.json"), &json!({
+            "source":"modrinth", "project":"Demo", "release":release
+        }))?;
+        let mut writer = zip::ZipWriter::new(fs::File::create(mods.join(format!("A-{release}.jar")))?);
+        writer.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())?;
+        writer.write_all(&serde_json::to_vec(&json!({"id":"example", "version":release}))?)?;
+        drop(writer.finish()?);
+        record(dir, &job())?;
+        Ok(item)
+    };
+    let item = pack(&root.join("instances/Demo"), "1")?;
+    let work = Builder::new().tempdir_in(root)?;
+    let next = pack(&work.path().join("candidate"), "2")?;
+    let mods = item.game_dir().join("mods");
+    let copy = mods.join("A-2.jar.disabled");
+    fs::copy(next.game_dir().join("mods/A-2.jar"), &copy)?;
+    let mut plan = Plan::compare(root, item.clone(), work, &job())?;
+    let index = plan.changes.iter().position(|(kind, path)|
+        *kind == Change::Conflict && path.ends_with("/A-1.jar")
+    ).context("缺少启用版本的升级选择。")?;
+    assert_eq!(plan.replacement(&plan.changes[index].1), Some(".minecraft/mods/A-2.jar"));
+    // 保留本地时不能自动移除 A1；采用新版后只应有一份 A2，后续仍能正常启停。
+    plan.choose(index, true);
+    plan.choose(index, false);
+    assert!(!plan.omit.contains(".minecraft/mods/A-1.jar"));
+    assert!(!plan.omit.contains(".minecraft/mods/A-2.jar.disabled"));
+    assert!(!plan.use_new.contains(".minecraft/mods/A-2.jar"));
+    plan.choose(index, true);
+    plan.apply(root, &item, &job())?;
+    assert!(mods.join("A-2.jar").is_file() && !copy.exists() && !mods.join("A-1.jar").exists());
     Ok(())
 }
 

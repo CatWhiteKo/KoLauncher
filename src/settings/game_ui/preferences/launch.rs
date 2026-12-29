@@ -1,5 +1,5 @@
 //! 准备阶段只保存本次差异。拿到进程创建的提交权后才发布，失败时只撤回自己写入的文件。
-use super::{Store, merge, options_path};
+use super::{Profile, merge, options_path};
 use crate::{
     io,
     library::{DirectoryId, Instance, identify_directory},
@@ -74,9 +74,8 @@ struct Change<'a> {
 pub(crate) struct GamePreferences<'a>(Option<Change<'a>>);
 
 impl<'a> GamePreferences<'a> {
-    pub(crate) fn prepare(root: &'a Path, instance: &'a Instance) -> Result<Self> {
-        // 只保留目标实例实际需要的差异，不把整个偏好库带过启动前命令。
-        let profile = Store::load(root)?.resolve(Some(&instance.uuid));
+    pub(crate) fn prepare(root: &'a Path, instance: &'a Instance, profile: &Profile) -> Result<Self> {
+        // 启动前命令已经完成，用点击时确认的字段和脚本执行后的原文计算这次差异。
         if profile.enabled != Some(true) || !profile.fields.values().any(|entry| entry.enabled) {
             return Ok(Self(None));
         }
@@ -88,7 +87,7 @@ impl<'a> GamePreferences<'a> {
             .map_or(&[][..], |original| original.bytes.as_slice());
         let text = std::str::from_utf8(bytes)
             .context("options.txt 不是有效的 UTF-8 文本，未修改原文件。")?;
-        let Some(output) = merge(text, &profile) else {
+        let Some(output) = merge(text, profile) else {
             return Ok(Self(None));
         };
         ensure!(

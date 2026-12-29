@@ -3,7 +3,7 @@ use super::{
     Artifact, files, fixed_version, install, minecraft_version, modrinth, network, numeric_id,
     rows, supported_loader, text, valid_text, valid_version,
 };
-use crate::{job::Job, library::Instance, mmc::Digest};
+use crate::{job::Job, library::Instance, mmc::Digest, settings::MediaBatch};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -93,12 +93,48 @@ pub(super) struct Manifest {
     pub bytes: Vec<u8>,
     pub referenced: HashSet<String>,
     // 仅用于改写本次导出的游戏设置，不序列化进平台清单。
-    pub resource_names: HashMap<String, String>,
+    names: MediaNames,
+}
+
+// 两个目录可以各有一个同名 ZIP；资源包标识和光影属性必须分别查找，不能互相改写。
+#[derive(Default)]
+struct MediaNames {
+    resources: HashMap<String, String>,
+    shaders: HashMap<String, String>,
 }
 
 impl Manifest {
+    pub(super) fn has_renames(&self) -> bool {
+        !self.names.resources.is_empty() || !self.names.shaders.is_empty()
+    }
+
+    /// 只对平台实际引用的一级 ZIP 换名；其余路径仍以玩家选择的原拼写参加冲突检查。
+    pub(super) fn renamed_path(&self, path: &str) -> Option<String> {
+        let (folder, name) = path.split_once('/')?;
+        let official = match folder {
+            "resourcepacks" => self.names.resources.get(name)?,
+            "shaderpacks" => self.names.shaders.get(name)?,
+            _ => return None,
+        };
+        Some(format!("{folder}/{official}"))
+    }
+
+    /// 由已选清单驱动，不主动读取配置目录，也不把其他目录下同名的文件当作游戏设置。
+    pub(super) fn rewrites(&self, path: &str) -> bool {
+        (path == "options.txt" && !self.names.resources.is_empty())
+            || (!self.names.shaders.is_empty() && MediaBatch::is_shader_config(path))
+    }
+
+    pub(super) fn rewrite_config(&self, path: &str, bytes: &[u8]) -> Result<String> {
+        if path == "options.txt" {
+            self.rewrite_options(bytes)
+        } else {
+            MediaBatch::rewrite_shader_config(path, bytes, &self.names.shaders)
+        }
+    }
+
     /// 仅处理导出副本的两组资源包标识。按原顺序单次查表，避免 A→B、B→C 发生连锁替换。
-    pub(super) fn rewrite_options(&self, bytes: &[u8]) -> Result<String> {
+    fn rewrite_options(&self, bytes: &[u8]) -> Result<String> {
         let input = std::str::from_utf8(bytes).context("无法解析所选 options.txt 的编码。")?;
         let mut output = String::with_capacity(input.len());
         let mut replaced = 0u64;
@@ -117,7 +153,7 @@ impl Manifest {
                     let (prefix, name) = id
                         .strip_prefix("file/")
                         .map_or(("", id.as_str()), |name| ("file/", name));
-                    if let Some(official) = self.resource_names.get(name) {
+                    if let Some(official) = self.names.resources.get(name) {
                         // 对重复出现的标识也累计限制，防止短名称大量替换为长名称时内存膨胀。
                         replaced += official.len() as u64;
                         ensure!(replaced <= crate::io::MAX_CONFIG, "资源包列表过大。");
@@ -145,7 +181,7 @@ fn curse_files(
     item: &Instance,
     items: &[Artifact],
     hashes: &Fingerprints,
-    resource_names: &mut HashMap<String, String>,
+    names: &mut MediaNames,
     job: &Job,
 ) -> Result<Vec<(String, Value)>> {
     // 只关心这次选中的文件。没有候选项时无需读取本机记录，其他项目的重复关联不影响本次分享。
@@ -205,15 +241,20 @@ fn curse_files(
                 used.insert(id),
                 "同一 CurseForge 文件对应多个路径，请检查重复的模组和资源。"
             );
-            // 只对本次命中的资源包建立映射。未记录官方名时不猜测，也不把受限 ZIP 放入覆盖目录。
-            if folder == "resourcepacks" && let Some(platform) = platform {
+            // 本地名和实际摘要都命中才采信官方名；没有记录时不猜测，也不把受限 ZIP 放入覆盖目录。
+            let mapping = match folder {
+                "resourcepacks" => Some((super::Kind::Resource, &mut names.resources)),
+                "shaderpacks" => Some((super::Kind::Shader, &mut names.shaders)),
+                _ => None,
+            };
+            if let (Some((kind, mapping)), Some(platform)) = (mapping, platform) {
                 let official = text(platform);
                 ensure!(
-                    super::curse::safe_name(official, super::Kind::Resource),
-                    "资源包 {name} 的 CurseForge 文件名无效，请检查安装记录。"
+                    super::curse::safe_name(official, kind),
+                    "{folder}/{name} 的 CurseForge 文件名无效，请检查安装记录。"
                 );
                 if official != name {
-                    resource_names.insert(name.to_owned(), official.to_owned());
+                    mapping.insert(name.to_owned(), official.to_owned());
                 }
             }
             references.push((
@@ -310,10 +351,10 @@ pub(super) fn manifest(
     hashes: &Fingerprints,
     job: &Job,
 ) -> Result<Option<Manifest>> {
-    let mut resource_names = HashMap::new();
+    let mut names = MediaNames::default();
     let refs = match format {
         ExportFormat::Mmc => return Ok(None),
-        ExportFormat::CurseForge => curse_files(item, items, hashes, &mut resource_names, job)?,
+        ExportFormat::CurseForge => curse_files(item, items, hashes, &mut names, job)?,
         ExportFormat::Modrinth => modrinth_files(items, hashes, job)?,
     };
     ensure!(
@@ -359,7 +400,7 @@ pub(super) fn manifest(
         name: entry,
         bytes,
         referenced,
-        resource_names,
+        names,
     }))
 }
 

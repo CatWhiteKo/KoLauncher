@@ -334,19 +334,15 @@ impl Editor {
             }
             K::Z | K::Y if ctrl => {
                 let redo = key == K::Y || m.shift;
-                let local = if redo {
-                    self.space.draft.can_redo()
-                } else {
-                    self.space.draft.can_undo()
-                };
-                if local {
-                    self.local_step(redo);
-                } else if !self.pending_blocks()
-                    && let Some(plan) = self.history.clone()
-                    && (plan.action == Action::Redo) == redo
-                {
-                    self.open_history(ui.ctx(), map, area, plan.clone());
-                    camera.focus(plan.brush.bounds, area);
+                // 与按钮共用同方向的草稿优先级；键盘路径还需同步本帧借出的三维相机。
+                match self.history_step(redo) {
+                    Some(HistoryStep::Draft) => self.local_step(redo),
+                    Some(HistoryStep::Applied(plan)) => {
+                        let bounds = plan.brush.bounds;
+                        self.open_history(ui.ctx(), map, area, plan);
+                        camera.focus(bounds, area);
+                    }
+                    None => (),
                 }
             }
             _ if ctrl || m.shift => return Ok(()),

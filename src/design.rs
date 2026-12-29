@@ -582,11 +582,18 @@ pub(crate) fn settings_banner(ui: &Ui, area: Rect, picture: TextureHandle, reser
         .image(fade.id(), view, rect(0., 0., 1., 1.), theme::resolve(BG));
 }
 
-/// 实例封面使用圆角图像与同轮廓的暗部遮罩。异步图片只需重新提交纹理，切换时不会抹掉画框。
-pub fn postcard(ui: &Ui, key: &str, area: Rect, picture: Option<(&TextureHandle, Rect, f32)>) {
+/// 首页与独立封面共用取景和异步图片的交叠，绘制完底图后再分别处理边缘。
+fn panorama(
+    ui: &Ui,
+    key: &str,
+    area: Rect,
+    picture: Option<(&TextureHandle, Rect, f32)>,
+    corners: CornerRadius,
+) {
     let image = |texture: &TextureHandle, uv: Rect, opacity: f32| {
-        Image::new((texture.id(), area.size())).uv(uv)
-            .corner_radius(CORNER_RADIUS)
+        Image::new((texture.id(), area.size()))
+            .uv(uv)
+            .corner_radius(corners)
             .tint(Color32::WHITE.gamma_multiply(opacity))
             .paint_at(ui, area);
     };
@@ -599,22 +606,65 @@ pub fn postcard(ui: &Ui, key: &str, area: Rect, picture: Option<(&TextureHandle,
     if let Some((texture, uv, opacity)) = picture {
         image(texture, uv, opacity);
     }
-    theme::shade(ui, area, CORNER_RADIUS);
+    theme::shade(ui, area, corners);
+}
+
+/// 首页风景从右上方延伸到画布，左缘留给实例名称，下缘回到运行参数所在的实色背景。
+pub(crate) fn home_landscape(
+    ui: &Ui,
+    key: &str,
+    area: Rect,
+    picture: Option<(&TextureHandle, Rect, f32)>,
+) {
+    // 自选图、整合包和内置风景使用同一幅遮罩。窗口变化时只改变绘制位置，不再解码或逐帧生成渐变。
+    panorama(ui, key, area, picture, CornerRadius::ZERO);
+    let fade = texture(ui.ctx(), "home-landscape-fade", || {
+        let mut mask = ColorImage::filled([192, 112], Color32::TRANSPARENT);
+        // 两端斜率为零，实色区和透图区的连接处不留下笔直的接缝。
+        let smooth = |value: f32| {
+            let unit = value.clamp(0., 1.);
+            unit * unit * (3. - 2. * unit)
+        };
+        for row in 0..112 {
+            let height = row as f32 / 111.;
+            // 上半段保留天空和建筑，越靠近下方操作区越早收起左侧亮部。
+            for column in 0..192 {
+                let width = column as f32 / 191.;
+                let side = smooth((width - 0.10 - 0.12 * height) / 0.55);
+                // 窄窗口的更多菜单会移到山脚，提前淡出这一带；最右侧仍能看见远处的水面。
+                let reach = smooth((width - 0.56) / 0.40);
+                let bottom = 1. - smooth((height - 0.33 - 0.15 * reach) / (0.56 - 0.04 * reach));
+                let alpha = (255. * (1. - side * bottom)).round() as u8;
+                mask[(column, row)] = Color32::from_white_alpha(alpha);
+            }
+        }
+        mask
+    });
+    // 纹理只存透明度，实际底色跟随主题动画。浅色主题和高亮自选图也不需要黑色标题底板。
+    ui.painter()
+        .image(fade.id(), area, rect(0., 0., 1., 1.), theme::resolve(BG));
+}
+
+/// 联机和版本页的独立封面仍使用四角圆框与深色文字保护层。
+pub fn postcard(ui: &Ui, key: &str, area: Rect, picture: Option<(&TextureHandle, Rect, f32)>) {
+    panorama(ui, key, area, picture, CORNER_RADIUS);
     // 左下角保证标题可读，保留上部天空和右侧主体的颜色。遮罩只生成一次，缩放时复用。
     let shade = texture(ui.ctx(), "postcard-shade", || {
         let mut mask = ColorImage::filled([64, 96], Color32::TRANSPARENT);
         for y in 0..96 {
-            let t = y as f32 / 95.;
-            let base = 0.07 + 0.84 * t.powf(3.4);
+            let height = y as f32 / 95.;
+            let base = 0.07 + 0.84 * height.powf(3.4);
             for x in 0..64 {
                 let left = (1. - x as f32 / 63.).powi(2);
-                let alpha = base + (1. - base) * left * (0.22 + 0.58 * t);
+                let alpha = base + (1. - base) * left * (0.22 + 0.58 * height);
                 mask[(x, y)] = Color32::from_rgba_unmultiplied(5, 12, 30, (255. * alpha) as u8);
             }
         }
         mask
     });
-    image(&shade, Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)), 1.);
+    Image::new((shade.id(), area.size()))
+        .corner_radius(CORNER_RADIUS)
+        .paint_at(ui, area);
 }
 
 /// 角色预览与实例封面共享同一份夜景纹理，各自为不同宽高比选择画面和光照。

@@ -1,7 +1,7 @@
 //! 模组、资源包和光影包共用待安装列表。每类按来源和项目编号去重，详情页可指定版本。
 use crate::locale::tr;
 use super::*;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub(super) struct Pick {
     pub project: packs::Project,
@@ -11,6 +11,29 @@ pub(super) struct Pick {
 impl Pick {
     fn matches(&self, project: &packs::Project) -> bool {
         self.project.source == project.source && self.project.id == project.id
+    }
+}
+
+/// 队列与工作线程共用每一项的提交凭据。重启后只信任票据中的平台编号，不能复用旧下载地址。
+pub(super) struct BatchItem {
+    pub ticket: packs::Ticket,
+    pub selected: Option<Arc<Pick>>,
+    // 安装通知和线程结果走不同通道。即使结果先到，结算也能排除已经成功发布的项目。
+    pub installed: OnceLock<Arc<Pick>>,
+}
+
+impl BatchItem {
+    pub fn new(ticket: packs::Ticket, selected: Option<Arc<Pick>>) -> Self {
+        Self { ticket, selected, installed: OnceLock::new() }
+    }
+
+    pub fn resolve(&self, mc: &str, loader: &str, job: &Job) -> Result<Arc<Pick>> {
+        // 本次会话沿用原引用，安装成功时只取消这一次勾选；恢复时逐项核对原发布，不降级为最新版。
+        if let Some(pick) = &self.selected {
+            return Ok(pick.clone());
+        }
+        let (project, release) = self.ticket.resolve(mc, loader, job)?;
+        Ok(Arc::new(Pick { project, release }))
     }
 }
 

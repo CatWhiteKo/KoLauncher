@@ -55,7 +55,7 @@ impl Scenes {
     }
 }
 
-/// 右侧大封面与实例设置都通过同一入口选择主题，手动选择的图片有更高优先级。
+/// 首页风景与实例设置都通过同一入口选择主题，手动选择的图片有更高优先级。
 pub(super) fn scenery_key(ui: &Ui, index: usize) -> &'static str {
     if ui.visuals().dark_mode {
         return SCENES[index];
@@ -133,8 +133,54 @@ pub(super) fn title_parts(
     if let Some((_, first, second)) = best {
         return (first, second);
     }
+    // 两行都装不下时仍尽量保留首行的完整单词，把省略号集中在第二行。
+    // 只在切点确实位于西文单词内部时回退，连续中文和很长的单个词仍可按字换行。
+    if name
+        .as_bytes()
+        .get(cut)
+        .is_some_and(u8::is_ascii_alphanumeric)
+        && name[..cut].ends_with(|letter: char| letter.is_ascii_alphanumeric())
+        && let Some(gap) = before
+        && measure(name[..gap].trim_end()) >= limit * 0.55
+    {
+        return (name[..gap].trim_end(), name[gap..].trim_start());
+    }
     // 连续中文、没有空格的长单词或极长标题按字符宽度断行，末行再由调用处处理中间省略。
     (name[..cut].trim_end(), name[cut..].trim_start())
+}
+
+/// 标题末行仍然过长时，尽量保留完整的项目名和最后的版本或分组词，不在英文单词中间拼接两段残词。
+pub(super) fn title_tail(
+    name: &str,
+    width: f32,
+    measure: impl Fn(&str) -> f32,
+) -> std::borrow::Cow<'_, str> {
+    if measure(name) <= width {
+        return std::borrow::Cow::Borrowed(name);
+    }
+    // 只尝试前几个词界，超长单词、连续中文或末词本身过长时沿用通用的首尾省略。
+    if let Some((prefix, suffix)) = name.rsplit_once(char::is_whitespace) {
+        let mut best = None;
+        for (gap, _) in prefix.match_indices(char::is_whitespace).take(12) {
+            let start = prefix[..gap].trim_end_matches([' ', '·', ':', '：']);
+            if start.is_empty() || suffix.is_empty() {
+                continue;
+            }
+            let candidate = format!("{start}…{suffix}");
+            let size = measure(&candidate);
+            if size > width {
+                break;
+            }
+            // 不为了保留词界牺牲大半行可用空间，例如以单个数字开头的整合包名称。
+            if size >= width * 0.58 {
+                best = Some(candidate);
+            }
+        }
+        if let Some(best) = best {
+            return std::borrow::Cow::Owned(best);
+        }
+    }
+    fit_middle(name, width, measure)
 }
 
 /// 侧栏与封面共用一枚像素月亮。深蓝底隔开明暗不同的实例图片，月牙内缘留出星光。
@@ -225,64 +271,32 @@ pub(super) fn sleep_summary(ui: &Ui, area: Rect, item: &Instance, color: Color32
     }
 }
 
-/// 工具停在全景底部。图标、标签一起命中，按压和悬停只移动图标，不让相邻入口跳动。
-pub(super) fn tool(ui: &Ui, area: Rect, key: &str, title: &str, text: bool) -> Response {
-    let response = hit(ui, area, ("scene-tool", key), if text { "" } else { title });
+/// 操作栏使用主题前景色。文字说明始终对应同一个命中区，鼠标按压只改变图标，不让相邻入口跳动。
+pub(super) fn tool(ui: &Ui, area: Rect, key: &str, title: &str) -> Response {
+    let response = hit(ui, area, ("scene-tool", key), title);
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), title));
-    let hot = response.hovered() || response.has_focus();
-    let heat = liquid::ease(ui.ctx(), response.id.with("lift"), hot && ui.is_enabled());
+    let hot = ui.is_enabled() && (response.hovered() || response.has_focus());
+    let heat = liquid::ease(ui.ctx(), response.id.with("lift"), hot);
     let down = liquid::feedback(ui, &response);
-    if heat > 0. {
-        ui.painter().rect_filled(
-            area.shrink2(vec2(1., 2.) * down),
-            9,
-            Color32::from_white_alpha((29. * heat) as u8),
-        );
-    }
+    row_highlight(ui, response.id, area.shrink(down), hot, HOVER);
     if response.has_focus() {
         ui.painter().rect_stroke(
             area,
-            9,
-            Stroke::new(1_f32, Color32::WHITE),
+            CORNER_RADIUS,
+            Stroke::new(1_f32, MINT),
             StrokeKind::Inside,
         );
     }
-    // 矮窗保持至少一枚完整物品。文字只在量过宽度并确认可以完整容纳时出现。
-    let icon = (area.height() * 0.68).clamp(22., 32.);
-    let caption = if text {
-        ui.painter()
-            .layout_no_wrap(title.to_owned(), face(15., true), Color32::WHITE)
-            .size()
-            .x
-            .ceil()
-    } else {
-        0.
-    };
-    let gap = if text { 9. } else { 0. };
-    let center = area.center() - vec2((caption + gap) * 0.5, 2.5 * heat - down);
-    let tint = if ui.is_enabled() {
-        Color32::WHITE
-    } else {
-        Color32::from_gray(180)
-    };
+    // 图标围绕按钮中心轻微浮动，不挤占相邻操作。键盘焦点与鼠标悬停具有相同的反馈。
+    let side = (area.height() * 0.60).clamp(23., 29.);
+    let center = area.center() - vec2(0., 2.5 * heat - down);
+    let size = side * (1. + heat * 0.07 - down * 0.09);
     glyph(
         ui,
         key,
-        centered(center, icon * (1. + 0.07 * heat - 0.09 * down)),
-        tint,
+        centered(center, size),
+        liquid::mix(TEXT, MINT, heat),
     );
-    if text {
-        let x = center.x + icon * 0.5 + gap;
-        line(
-            ui,
-            rect(x, area.top(), caption + 1., area.height()),
-            title,
-            15.,
-            true,
-            tint,
-            Align::Center,
-        );
-    }
     response
 }
 
@@ -308,7 +322,7 @@ pub(super) fn edition(ui: &Ui, area: Rect, item: &Instance, version_visible: boo
         .on_hover_text(tooltip);
     let measure = |s: &str| {
         ui.painter()
-            .layout_no_wrap(s.into(), face(14., false), COVER_MUTED)
+            .layout_no_wrap(s.into(), face(14., false), MUTED)
             .size()
             .x
             .ceil()
@@ -328,18 +342,15 @@ pub(super) fn edition(ui: &Ui, area: Rect, item: &Instance, version_visible: boo
         let width = measure(version)
             .min((area.width() - measure(loader) - reserve).max(area.width() * 0.42));
         let span = rect(left, area.top(), width, area.height());
-        middle_line(ui, span, version, 14., false, COVER_MUTED);
+        middle_line(ui, span, version, 14., false, MUTED);
         left += width + 14.;
         // 细竖线不依赖字体中的分隔符宽度，在所有语言中均对齐图标中心。
-        ui.painter().vline(
-            left,
-            cy - 6. ..=cy + 6.,
-            Stroke::new(1_f32, Color32::from_white_alpha(95)),
-        );
+        ui.painter()
+            .vline(left, cy - 6. ..=cy + 6., Stroke::new(1_f32, DIVIDER));
         left += 14.;
     }
     if !item.loader.is_empty() && area.right() - left >= measure(loader) + 26. {
-        glyph(ui, key, centered(pos2(left + 9., cy), 18.), Color32::WHITE);
+        glyph(ui, key, centered(pos2(left + 9., cy), 18.), TEXT);
         left += 25.;
     }
     let tail = area.with_min_x(left);
@@ -348,26 +359,13 @@ pub(super) fn edition(ui: &Ui, area: Rect, item: &Instance, version_visible: boo
     } else {
         loader
     };
-    line(ui, tail, label, 14., false, COVER_MUTED, Align::Min);
+    line(ui, tail, label, 14., false, MUTED, Align::Min);
 }
 
-/// 一组连续的物品格只使用一个底板，分隔线在内侧收口，整格可点击，悬停时物品略微升起。
-pub(super) fn tray(ui: &Ui, area: Rect, title: &str, columns: usize) -> Rect {
-    let h = (area.height() * 0.215).clamp(27., 39.);
-    let header = area.with_max_y(area.top() + h - 3.);
-    line(ui, header, title, 17., true, TEXT, Align::Min);
-    let body = area.with_min_y(area.top() + h);
-    ui.painter().rect_filled(body, CORNER_RADIUS, SURFACE);
-    let slots = body.shrink2(vec2(4., 4.));
-    if columns > 1 {
-        for i in 1..columns {
-            let x = slots.left() + slots.width() * i as f32 / columns as f32;
-            ui.painter().vline(
-                x,
-                slots.shrink2(vec2(0., slots.height() * 0.22)).y_range(),
-                Stroke::new(1_f32, DIVIDER),
-            );
-        }
-    }
-    slots
+/// 世界列表和工具区共用标题基线，下面的空间按各自内容分配，不再叠加第二层面板。
+pub(super) fn section(area: Rect) -> (Rect, Rect) {
+    let height = (area.height() * 0.15).clamp(28., 40.);
+    let bottom = area.top() + height;
+    let gap = (area.height() * 0.035).clamp(3., 10.);
+    (area.with_max_y(bottom), area.with_min_y(bottom + gap))
 }

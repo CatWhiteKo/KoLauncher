@@ -3,6 +3,14 @@ use super::*;
 use super::{browser::bytes_text, home::loader_title};
 use crate::locale::tr;
 
+/// “放弃”仅授权下一次实际关闭。若其他保存失败，仍保留原编辑器和所有笔划。
+#[derive(PartialEq, Eq)]
+pub(super) enum DraftExit {
+    Idle,
+    Asking,
+    Approved,
+}
+
 /// 预览与差异确认都只在有安装名额时允许提交。名额不足不是已入队，恢复后仍由玩家确认。
 pub(super) fn install_button(
     ui: &mut Ui,
@@ -180,11 +188,48 @@ impl Launcher {
         }
     }
 
+    pub(super) fn pending_blocks(&self) -> bool {
+        self.settings.pending_blocks() || self.studio.pending_blocks()
+    }
+
+    /// 自动隐藏和自动退出共用同一条交互边界。显式状态覆盖本帧还没绘制的弹窗，
+    /// 界面焦点则覆盖设置内的文字输入、子弹窗及文件选择等局部编辑。
+    pub(super) fn awaiting_interaction(&self) -> bool {
+        self.pending_blocks() || self.draft_exit != DraftExit::Idle
+            || self.login.is_some() || self.authorizing.is_some() || self.palette.is_some()
+            || self.rename.is_some() || self.remove.is_some() || self.export.is_some()
+            || self.sidebar.edit.is_some() || self.sidebar.updates.is_some() || self.sleep_request.is_some()
+            || self.history.is_some() || self.doctor.is_some() || self.review.is_some()
+            || self.before_download.is_some() || self.preview.is_some() || self.upgrade.is_some()
+            || !self.manual.is_empty() || !self.checks.is_empty() || self.mod_dialog_active()
+            || !self.warnings.is_empty() || !self.diagnoses.is_empty() || self.running_open
+            || self.wardrobe.open || self.updater.awaiting_install()
+            || self.ctx.wants_keyboard_input() || self.ctx.memory(|memory| memory.top_modal_layer().is_some())
+    }
+
     pub(super) fn dialogs(&mut self, ctx: &Context) {
         if self.closing {
             return;
         }
-        if let Some(text) = self.warnings.front() {
+        if self.draft_exit == DraftExit::Asking {
+            // 仅主动关窗才询问。自动退出遇到草稿会直接留下窗口，绝不替用户做选择。
+            let english = crate::locale::english();
+            let dialog = modal("exit-world-draft").show(ctx, |ui| {
+                ui.set_width(380.0_f32.min((ctx.content_rect().width() - 52.).max(230.)));
+                heading(ui, "world-edit", if english { "Discard unapplied block edits?" } else { "放弃未应用的方块修改？" }, AMBER);
+                ui.horizontal_wrapped(|ui| {
+                    let keep = button(ui, "", if english { "Keep editing" } else { "继续编辑" }, true).clicked();
+                    let discard = button(ui, "", if english { "Discard and exit" } else { "放弃并退出" }, false).clicked();
+                    (keep, discard)
+                }).inner
+            });
+            if dialog.inner.0 || dialog.should_close() {
+                self.draft_exit = DraftExit::Idle;
+            } else if dialog.inner.1 {
+                self.draft_exit = DraftExit::Approved;
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+        } else if let Some(text) = self.warnings.front() {
             let result = modal("notice").show(ctx, |ui| {
                 ui.set_width(390.);
                 heading(ui, "notice", tr("操作提示"), AMBER);

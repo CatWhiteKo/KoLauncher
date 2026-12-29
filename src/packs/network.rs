@@ -839,6 +839,33 @@ async fn save<F: Future<Output = Result<Response>>>(
         progress(0);
     }
 }
+/// 主动限速时废弃整个低速窗口。解除后从当前偏移重新计时，不影响真正中断时的断点恢复。
+fn slow_sample(
+    job: &Job,
+    previous: Option<(Instant, u64)>,
+    remaining: u64,
+    attempts: usize,
+) -> Option<(Instant, u64)> {
+    if remaining < files::MIB || attempts >= 2 || job.rate_limited() {
+        return None;
+    }
+    Some(previous.unwrap_or_else(|| (Instant::now(), remaining)))
+}
+
+#[test]
+fn pack_rate_limit_restarts_slow_window() {
+    // 直接构造已过期的采样窗口，无需联网或实际等待十二秒。
+    let job = Job::new(&egui::Context::default(), "限速采样");
+    let old = (Instant::now() - Duration::from_secs(15), 4 * files::MIB);
+    job.share_rate(32, 1);
+    let limited = slow_sample(&job, Some(old), 3 * files::MIB, 0);
+    assert!(limited.is_none());
+    job.share_rate(0, 1);
+    let resumed = slow_sample(&job, limited, 2 * files::MIB, 0).unwrap();
+    assert!(resumed.0 > old.0 && resumed.1 == 2 * files::MIB);
+    assert_eq!(slow_sample(&job, Some(resumed), files::MIB, 1), Some(resumed));
+}
+
 /// 普通下载和分段下载共用流式写入。只有原始的完整响应可以在首段边界提前结束。
 async fn receive(
     mut response: Response,
@@ -857,18 +884,20 @@ async fn receive(
     // 单流最多发送两次续传请求。正在并行写入的固定区间和限流后的重试不额外申请连接。
     const SAMPLE: Duration = Duration::from_secs(12);
     let size = remaining;
-    let mut sample = (Instant::now(), remaining);
+    let mut sample = None;
     let mut attempts = 0;
     loop {
         job.check()?;
         // 暂停后沿用原响应和缓冲区；恢复只申请本路，不能把等待时间算成网络低速。
         if let Some(slot) = &connection && slot.ready().await? {
-            sample = (Instant::now(), remaining);
+            sample = None;
         }
-        // 完全收不到数据时也要检查慢连接。到达窗口边界只结束本次等待读取，原响应依旧可用。
-        let watch = can_resume && remaining >= files::MIB && attempts < 2;
-        if watch && sample.0.elapsed() >= SAMPLE {
-            let rate = (sample.1 - remaining) as f64 / sample.0.elapsed().as_secs_f64();
+        // 只有可从整件偏移恢复的单流响应才监测低速，分段和断点响应继续按各自范围读取。
+        if can_resume {
+            sample = slow_sample(job, sample, remaining, attempts);
+        }
+        if let Some((started, previous)) = sample && started.elapsed() >= SAMPLE {
+            let rate = (previous - remaining) as f64 / started.elapsed().as_secs_f64();
             if rate < 64. * 1024.
                 && job.download_parallelism() > 1
                 && segments::resume(&mut response, size, size - remaining, &mut attempts, job)
@@ -880,12 +909,12 @@ async fn receive(
                     size - remaining
                 );
             }
-            sample = (Instant::now(), remaining);
+            sample = slow_sample(job, None, remaining, attempts);
         }
         // 探测或等待下一块期间也可能暂停。失去许可时保留响应，恢复后重新计时并读取同一位置。
         let read = async {
-            if watch {
-                let wait = SAMPLE.saturating_sub(sample.0.elapsed());
+            if let Some((started, _)) = sample {
+                let wait = SAMPLE.saturating_sub(started.elapsed());
                 tokio::time::timeout(wait, response.chunk()).await.ok()
             } else {
                 Some(response.chunk().await)
@@ -898,7 +927,15 @@ async fn receive(
             break;
         };
         // 所有分段、重试和备用来源共用同一下载任务的速率预算，只计实际收到的网络字节。
-        job.received(block.len() as u64)?;
+        // 响应挂起时也可能打开限速，甚至在本块等待预算期间又解除。扣除整段本地等待，
+        // 避免下一轮已经不限速却把刚才的等待算进网络耗时。
+        if let Some((started, _)) = &mut sample {
+            let metering = Instant::now();
+            job.received(block.len() as u64)?;
+            *started += metering.elapsed();
+        } else {
+            job.received(block.len() as u64)?;
+        }
         let count = block.len().min(remaining as usize);
         ensure!(prefix || count == block.len(), "下载内容超过声明的大小。");
         output

@@ -83,7 +83,7 @@ fn world_editor_region_roundtrip() -> Result<()> {
         assert_eq!(fs::read(&left)?, original);
         drop(held);
     }
-    assert_eq!(transaction::apply(&plan, &job())?.changed, 7);
+    assert_eq!(transaction::apply(&plan, &job())?.reverse.changed, 7);
     let sample = |p| region::sample(world.clone(), id, p);
     for pos in [[-2, -2, 0], [-1, -1, 0], [0, -2, 0], [1, -1, 0]] {
         assert_eq!(sample(pos)?, "minecraft:grass_block");
@@ -106,14 +106,14 @@ fn world_editor_region_roundtrip() -> Result<()> {
         target: "minecraft:air".into(),
     };
     let plan = region::plan(world.clone(), id, replace, &job())?;
-    let undo = transaction::apply(&plan, &job())?;
+    let undo = transaction::apply(&plan, &job())?.reverse;
     assert_eq!(undo.changed, 7);
     assert_eq!(sample([-1, -1, 0])?, "minecraft:air");
     assert_eq!(sample([-3, -1, 0])?, "minecraft:stone");
     assert_eq!(sample([0, -1, 0])?, "minecraft:stone");
     // 撤销直接恢复编辑前的区块记录，重新解压后连根名和属性也应逐字节相同。
     assert_eq!(undo.action, Action::Undo);
-    let redo = transaction::apply(&undo, &job())?;
+    let redo = transaction::apply(&undo, &job())?.reverse;
     assert_eq!(redo.action, Action::Redo);
     assert_eq!(region::unpack(&fs::read(&left)?, 31 * 4)?, raw);
     assert_eq!(sample([-1, -1, 0])?, "minecraft:grass_block");

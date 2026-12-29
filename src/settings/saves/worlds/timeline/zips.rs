@@ -54,7 +54,8 @@ fn inspect(path: PathBuf, selected: Option<&Selected>, job: &Job) -> Result<Opti
             continue;
         }
         ensure!(safe_relative(name), "压缩包成员路径不安全。");
-        if name == "level.dat" || name.ends_with("/level.dat") {
+        // 与恢复使用同一入口规则；保留实际名称供 by_name 精确读取，不能在这里直接转小写。
+        if archive::level_prefix(name).is_some() {
             ensure!(level.is_none(), "ZIP 内含多个世界。");
             level = Some(name.to_owned());
             folder = name.rsplit('/').nth(1).unwrap_or_default().to_owned();
@@ -159,4 +160,38 @@ pub(super) fn scan(
         }
     }
     job.check()
+}
+
+#[test]
+fn world_zip_level_aliases() -> Result<()> {
+    use std::io::Write;
+    use zip::{ZipWriter, write::SimpleFileOptions};
+
+    // 不依赖本机文件系统的大小写设置，直接构造第三方 ZIP，分别经过外部时间线和实际恢复入口。
+    let temp = tempfile::tempdir()?;
+    let job = Job::new(&Context::default(), "世界 ZIP 入口");
+    let level = b"\x0a\0\0\x0a\0\x04Data\0\0";
+    for ambiguous in [false, true] {
+        let path = temp.path().join(format!("{ambiguous}.zip"));
+        let mut writer = ZipWriter::new(fs::File::create_new(&path)?);
+        writer.start_file("Earth/Level.dat", SimpleFileOptions::default())?;
+        writer.write_all(level)?;
+        if ambiguous {
+            writer.start_file("Earth/level.dat", SimpleFileOptions::default())?;
+            writer.write_all(level)?;
+        }
+        drop(writer.finish()?);
+        let stage = tempfile::tempdir_in(temp.path())?;
+        let preview = inspect(path.clone(), None, &job);
+        let restored = archive::unzip(&path, stage.path(), &job);
+        if ambiguous {
+            assert!(preview.is_err() && restored.is_err());
+            assert_eq!(fs::read_dir(stage.path())?.count(), 0);
+        } else {
+            assert!(preview?.is_some());
+            restored?;
+            assert_eq!(fs::read(stage.path().join("level.dat"))?, level);
+        }
+    }
+    Ok(())
 }

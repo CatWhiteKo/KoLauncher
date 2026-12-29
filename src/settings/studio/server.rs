@@ -8,6 +8,7 @@ mod editor;
 mod environment;
 mod items;
 mod list;
+mod log;
 mod register;
 mod room;
 mod rule_state;
@@ -134,15 +135,8 @@ fn capture(
         // 在日志进入有界缓冲区之前识别启动行，防止模组刷屏挤掉版本信息。
         let record = |bytes: &[u8]| {
             let text = String::from_utf8_lossy(bytes);
-            if version.get().is_none()
-                && let Some(found) = GameVersion::startup(&text)
-            {
-                let _ = version.set(found);
-            }
-            // 旁路观察完整启动行，不把清理过颜色的副本交给规则解析或日志窗口。
-            room.observe(&text);
-            // 只过滤面板自己的查询结果，用户命令、设置结果和错误都保留在控制台。
-            if !rules.observe(&text) {
+            // 三处识别共用一份去色正文。仅自动查询回显被消化，其余日志仍将原文交给控制台。
+            if !log::observe(&text, &version, &rules, &room) {
                 console.push(&text, error);
             }
         };
@@ -474,6 +468,8 @@ impl Panel {
                     &format!("{}  {status}", t("服务端已退出", "Server exited")),
                     !status.success(),
                 );
+                // 其他入口可能整轮都没有展示属性页。释放进程句柄前，按实际运行目录通知所有旧快照。
+                editor::invalidate_properties(process.identity);
                 session.process = None;
                 session.exit_ok = Some(status.success());
                 session.show_output = true;

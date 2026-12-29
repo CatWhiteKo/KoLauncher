@@ -738,13 +738,13 @@ fn neo_maven_origin(address: &str) -> Result<Url> {
     Ok(origin)
 }
 
-/// NeoForge 同一文件的首选源、慢速探测和失败重试必须共享一次访问记录。
-struct NeoSources {
+/// 普通加载器和 NeoForge 分别审核仓库，但同一文件的首选源、慢速探测和失败重试必须共享记录。
+struct MavenSources {
     attempts: network::SourceAttempts,
     probe: bool,
 }
 
-impl NeoSources {
+impl MavenSources {
     fn new(mirror_first: bool, retries: u64) -> Self {
         Self {
             attempts: network::SourceAttempts::new(mirror_first, retries),
@@ -798,9 +798,22 @@ pub(super) async fn neo_maven(
         (1..=256 * 1024 * 1024).contains(&size) && valid_sha1(sha1),
         "NeoForge 依赖大小或摘要无效。"
     );
+    maven_transfer(client, &origin, size, progress, (job, sha1, true), first, official).await
+}
+
+/// 仅由已完成镜像路径审核的入口调用。未知精确长度的安装器允许失败回退，但不主动拼接两站正文。
+async fn maven_transfer(
+    client: &Client,
+    origin: &Url,
+    limit: u64,
+    progress: Option<&TrackedFile<'_>>,
+    (job, hash, exact): (&Job, &str, bool),
+    first: bool,
+    official: bool,
+) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    let mut part = loader_part(sha1, size)?;
-    let mut sources = NeoSources::new(first, crate::library::network::retries());
+    let mut part = loader_part(hash, limit)?;
+    let mut sources = MavenSources::new(first, crate::library::network::retries());
     let mut retry = 0;
     let received = loop {
         // 有断点时沿用持锁分片；没有分片的小文件必须清空上一次未收完的内存正文。
@@ -809,17 +822,17 @@ pub(super) async fn neo_maven(
         let (mut source, alternate) = sources.route(retry);
         let result = observed_transfer(
             client,
-            &origin,
+            origin,
             &mut source,
-            size,
-            Some(sha1),
+            limit,
+            Some(hash),
             &mut bytes,
             progress,
             Some(DownloadKind::Maven),
             alternate.filter(|_| official),
             Some(job),
             part.as_mut(),
-            true,
+            exact,
         )
         .await;
         match result {
@@ -830,7 +843,7 @@ pub(super) async fn neo_maven(
                     return Err(error);
                 }
                 let Some(next) = sources.after_failure(source, &error) else {
-                    return Err(error).with_context(|| format!("NeoForge 文件下载失败，{address}。"));
+                    return Err(error).with_context(|| format!("加载器文件下载失败，{origin}。"));
                 };
                 retry = next;
                 if let Some(file) = progress {
@@ -838,19 +851,19 @@ pub(super) async fn neo_maven(
                 }
                 // 备用站首访立即进行，额外重试沿用加载器的退避时间。
                 if retry == 0 {
-                    eprintln!("NeoForge 文件下载失败，改用另一来源，{error:#}");
+                    eprintln!("加载器文件下载失败，改用另一来源，{error:#}");
                 } else {
-                    eprintln!("NeoForge 文件下载失败，将重试，{error:#}");
+                    eprintln!("加载器文件下载失败，将重试，{error:#}");
                     sleep(Duration::from_millis(600)).await;
                 }
             }
         }
     };
     if let Some(part) = part {
-        bytes = read_part(part, size, sha1)?;
+        bytes = read_part(part, limit, hash)?;
     }
     // 没有 Content-Length 的分块响应也必须完整，最终写盘及进度完成通知由调用方负责。
-    ensure!(received == size, "NeoForge 依赖长度与清单不符。");
+    ensure!(received > 0 && (!exact || received == limit), "加载器依赖长度与清单不符。");
     Ok(bytes)
 }
 
@@ -972,7 +985,7 @@ pub(super) async fn loader(client: &Client, address: &str, limit: u64) -> Result
 }
 
 /// 仅替换已受信的 Maven 文件下载源，元数据和 SHA-1 均仍来自调用方核实的官方来源。
-pub(super) async fn mirror_loader_file(
+pub(super) async fn maven_loader_file(
     client: &Client,
     address: &str,
     limit: u64,
@@ -980,45 +993,26 @@ pub(super) async fn mirror_loader_file(
     (job, hash, exact): (&Job, &str, bool),
 ) -> Result<Vec<u8>> {
     let url = Url::parse(address)?;
-    let path = maven_path(&url).context("该加载器依赖没有受支持的镜像。")?;
-    ensure!(
-        loader_url(&url)
-            && url.as_str() == address
-            && valid_sha1(hash)
-            && (1..=256 * 1024 * 1024).contains(&limit)
-            && (path.ends_with(".jar") || path.ends_with(".zip"))
-            && crate::packs::safe_relative(path)
-            && path.split('/').all(super::valid_id),
-        "加载器镜像地址、文件大小或摘要无效。"
-    );
-    let mut bytes = Vec::new();
-    let mut part = loader_part(hash, limit)?;
-    let received = observed_transfer(
-        client,
-        &url,
-        Source::Mirror,
-        limit,
-        Some(hash),
-        &mut bytes,
-        progress,
-        Some(DownloadKind::Maven),
-        Some(Source::Loader),
-        Some(job),
-        part.as_mut(),
-        exact,
-    )
-    .await?;
-    ensure!(
-        received > 0 && (!exact || received == limit),
-        "加载器镜像文件长度不符。"
-    );
-    if let Some(part) = part {
-        bytes = read_part(part, limit, hash)?;
+    let trusted = (job, hash, exact);
+    // 在选源前核对普通仓库及镜像所需的额外约束。若只有官方地址可用，则完全关闭镜像探测。
+    let mirrored = job.mirror()
+        && loader_url(&url)
+        && url.as_str() == address
+        && valid_sha1(hash)
+        && (1..=256 * 1024 * 1024).contains(&limit)
+        && maven_path(&url).is_some_and(|path| {
+            (path.ends_with(".jar") || path.ends_with(".zip"))
+                && crate::packs::safe_relative(path)
+                && path.split('/').all(super::valid_id)
+        });
+    if !mirrored {
+        return loader_file(client, address, limit, progress, Some(trusted)).await;
     }
-    Ok(bytes)
+    let first = network::preferred(DownloadKind::Maven, mirrored);
+    maven_transfer(client, &url, limit, progress, trusted, first, true).await
 }
 
-/// 依赖下载与普通加载器请求共用仓库校验、大小上限和重试规则。元数据请求不登记文件明细。
+/// 仅官方仓库的请求不再自行构造镜像候选。元数据请求不登记文件明细。
 pub(super) async fn loader_file(
     client: &Client,
     address: &str,
@@ -1037,19 +1031,6 @@ pub(super) async fn loader_file(
     let retries = crate::library::network::retries();
     for attempt in 0..=retries {
         let source = if attempt == 0 { Source::Loader } else { Source::LoaderRetry };
-        let other = trusted.and_then(|(job, hash, exact)| {
-            (exact
-                && job.mirror()
-                && valid_sha1(hash)
-                && url.as_str() == address
-                && limit <= 256 * 1024 * 1024
-                && maven_path(&url).is_some_and(|p| {
-                    (p.ends_with(".jar") || p.ends_with(".zip"))
-                        && crate::packs::safe_relative(p)
-                        && p.split('/').all(super::valid_id)
-                }))
-            .then_some(Source::Mirror)
-        });
         match observed_transfer(
             client,
             &url,
@@ -1059,7 +1040,7 @@ pub(super) async fn loader_file(
             &mut bytes,
             progress,
             trusted.map(|_| DownloadKind::Maven),
-            other,
+            None,
             trusted.map(|t| t.0),
             part.as_mut(),
             trusted.is_some_and(|t| t.2),
@@ -1169,13 +1150,13 @@ fn neo_fallback_never_probes_failed_mirror() {
     let temporary = anyhow::Error::from(DownloadStatus(503, None));
     let missing = anyhow::Error::from(DownloadStatus(404, None));
     // 关闭重试仍可首次回退官方，但不会因此多出一次访问镜像的机会。
-    let mut once = NeoSources::new(true, 0);
+    let mut once = MavenSources::new(true, 0);
     let (first, _) = once.route(0);
     assert_eq!(once.after_failure(first, &missing), Some(0));
     assert!(matches!(once.route(0), (Source::Loader, None)));
     assert_eq!(once.after_failure(Source::Loader, &temporary), None);
     for error in [&missing, &temporary] {
-        let mut sources = NeoSources::new(true, 1);
+        let mut sources = MavenSources::new(true, 1);
         assert!(matches!(sources.route(0), (Source::Mirror, Some(Source::Loader))));
         assert_eq!(sources.after_failure(Source::Mirror, error), Some(0));
         assert!(matches!(sources.route(0), (Source::Loader, None)));
@@ -1184,7 +1165,7 @@ fn neo_fallback_never_probes_failed_mirror() {
         assert_eq!(sources.after_failure(Source::LoaderRetry, &temporary), None);
     }
     // 原站先低速、探测镜像才失败时，两个地址都已访问过。零重试不重复请求任一站点。
-    let mut sources = NeoSources::new(false, 0);
+    let mut sources = MavenSources::new(false, 0);
     assert!(matches!(sources.route(0), (Source::Loader, Some(Source::Mirror))));
     assert_eq!(sources.after_failure(Source::Mirror, &missing), None);
 }

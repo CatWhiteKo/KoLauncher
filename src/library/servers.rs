@@ -38,6 +38,50 @@ fn entry_key(entry: &Path) -> PathBuf {
     normalized
 }
 
+/// 创建任务只持有目标父目录和登记路径快照，不借用界面列表，也不要求旧服仍然在线。
+pub(crate) struct ServerDestination {
+    pub(crate) parent: PathBuf,
+    reserved: BTreeSet<PathBuf>,
+}
+
+impl ServerDestination {
+    pub(crate) fn new<'a>(parent: PathBuf, folders: impl Iterator<Item = &'a Path>) -> Self {
+        // 与重复导入使用相同的路径比较规则。保留整个工作目录，而非某个特定版本的启动文件。
+        let reserved = folders.map(entry_key).collect();
+        Self { parent, reserved }
+    }
+
+    pub(crate) fn available(&self, title: &str) -> Result<PathBuf> {
+        let stem = packs::instance_stem(title);
+        ensure!(instance_id(&stem), "服务端目录名无效。");
+        // 在截短并清洗过的名称后追加编号，不再二次截短，以免长名称丢掉区分新旧服的后缀。
+        let mut number = 1_u64;
+        let mut candidate = self.parent.join(&stem);
+        loop {
+            if !self.reserved.contains(&entry_key(&candidate)) {
+                // 失效链接和空目录仍算占用。没有权限核实的路径不能按空闲处理。
+                match fs::symlink_metadata(&candidate) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(candidate),
+                    Err(error) => return Err(error).context("无法检查服务端目录是否已存在。"),
+                    Ok(_) => {}
+                }
+            }
+            number += 1;
+            candidate = self.parent.join(format!("{stem} ({number})"));
+        }
+    }
+
+    pub(crate) fn publish(&self, stage: &Path, title: &str, job: &Job) -> Result<PathBuf> {
+        // 沿用实例发布的布局检查与同卷无覆盖改名；预览之后新出现的目录同样不能被覆盖。
+        ensure!(directory(&self.parent), "服务端上级目录无效。");
+        folders::check_layout(&self.parent)?;
+        let folder = self.available(title)?;
+        job.commit()?;
+        io::move_directory(stage, &folder).context("无法提交服务端目录，请检查目录占用和权限。")?;
+        Ok(folder)
+    }
+}
+
 /// 名称只用于显示，允许重名，不参与目录拼接或文件重命名。
 fn display_name(name: &str) -> Result<String> {
     let name = name.trim();

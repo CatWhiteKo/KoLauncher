@@ -248,6 +248,58 @@ fn validate(key: &str, kind: Input, value: &str) -> Result<()> {
     Ok(())
 }
 
+impl FileModel for Properties {
+    fn has_draft(&self) -> bool {
+        // 绘制输入框时也会填充 drafts，必须与原值逐项比较，不能把只浏览过的页面判为已修改。
+        self.drafts.iter().any(|(key, draft)| {
+            draft != self.entries.get(key).map_or("", |entry| entry.value.as_str())
+        })
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn server_regression_properties_after_exit() -> Result<()> {
+    // 同一份属性文件分别由干净页面和带草稿的页面打开，两者都不观察中间的运行状态。
+    let root = tempfile::tempdir()?;
+    let other = tempfile::tempdir()?;
+    let path = root.path().join("server.properties");
+    fs::write(&path, "motd=before")?;
+    let open = || -> Result<Page<Properties>> {
+        let snapshot = storage::Snapshot::open(root.path(), "server.properties")?;
+        let model = Properties::parse(snapshot.source())?;
+        Ok(Page {
+            document: Some((snapshot, model)),
+            ..Page::default()
+        })
+    };
+    let mut clean = open()?;
+    let mut dirty = open()?;
+    let (_, model) = dirty.document.as_mut().expect("应已打开属性页");
+    model.drafts.insert("motd".to_owned(), "draft".to_owned());
+    let neighbor = storage::Snapshot::open(other.path(), "server.properties")?;
+    let roster = storage::Snapshot::open(root.path(), "whitelist.json")?;
+
+    // 模拟另一入口的进程自行落盘后退出。退出通知必须按物理目录生效，不影响其他目录或名单。
+    fs::write(&path, "motd=after")?;
+    invalidate_properties(identify_directory(&root.path().join("."))?.1);
+    assert!(!neighbor.stale() && !roster.stale());
+    assert!(!clean.reconcile(false, &[]));
+    assert!(clean.document.is_none());
+    assert_eq!(open()?.document.unwrap().0.source(), "motd=after");
+
+    // 冲突页保留草稿和原始正文，拒绝覆盖服务器新值；只有显式重读才放弃输入。
+    assert!(dirty.reconcile(false, &[]));
+    let (snapshot, model) = dirty.document.as_mut().expect("应保留有草稿的快照");
+    assert_eq!(model.drafts["motd"], "draft");
+    assert_eq!(snapshot.source(), "motd=before");
+    assert!(snapshot.commit("motd=draft".to_owned()).is_err());
+    assert_eq!(fs::read_to_string(&path)?, "motd=after");
+    assert!(!dirty.reconcile(true, &[]));
+    assert!(dirty.document.is_none());
+    Ok(())
+}
+
 impl Properties {
     pub(super) fn parse(source: &str) -> Result<Self> {
         Ok(Self {

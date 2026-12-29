@@ -24,43 +24,13 @@ impl Listener {
         }
     }
 
-    pub(super) fn observe(&self, raw: &str) {
-        // 快速跳过模组输出。只在副本中去掉终端配色，拒绝截断行和带任意前导正文的消息。
-        if raw.len() > 1024
-            || !(raw.contains("Starting Minecraft server on ")
-                || raw.contains("Done (")
-                || raw.contains("Stopping server")
-                || raw.contains("Stopping the server"))
-        {
-            return;
-        }
-        static COLOR: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"\x1b\[[0-9;]*m").expect("固定终端配色格式"));
-        let line = COLOR.replace_all(raw, "");
-        // 原版及 Fabric 可省略来源，Forge 系列可能显示短名或完整类名。
-        // 从行首连续验证时间、线程、级别和来源，不能在聊天、命令反馈或其他日志内重新找前缀。
-        static LOG: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(
-                r"(?x) ^
-                (?:\[[0-9\p{L}.,\x20/-]{0,24}[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.,][0-9]+)?\]\s*)?
-                \[(Server\x20thread|Server\x20Shutdown\x20Thread)/INFO\]
-                (?:\s+\[(?:minecraft(?:/(?:DedicatedServer|MinecraftServer))?
-                    |net\.minecraft\.server\.(?:dedicated\.DedicatedServer|MinecraftServer)/?)\]
-                    |\s+\(Minecraft\))?
-                :?\s+(.+)$",
-            )
-            .expect("固定服务端日志前缀")
-        });
-        let Some(fields) = LOG.captures(line.trim()) else {
-            return;
-        };
-        let body = &fields[2];
+    pub(super) fn observe(&self, body: &str, shutdown: bool) {
         // 其他管理员关服时没有本地 stop 请求，必须在进程保存世界期间就停止提供房源。
         if matches!(body, "Stopping server" | "Stopping the server") {
             *self.0.lock().expect("服务端监听状态锁异常") = State::Closed;
             return;
         }
-        if &fields[1] != "Server thread" {
+        if shutdown {
             return;
         }
 
@@ -127,22 +97,26 @@ mod tests {
             "[12:34:56] [Server thread/INFO] (Minecraft)",
         ] {
             let room = Listener::default();
+            // 走与进程管道相同的前缀校验，不能直接把测试日志当作可信正文。
+            let version = std::sync::OnceLock::new();
+            let rules = super::super::rule_state::LiveRules::default();
+            let observe = |raw: &str| super::super::log::observe(raw, &version, &rules, &room);
             let start = format!("{prefix} Starting Minecraft server on *:25570");
             let done = format!("{prefix} Done (2.425s)! For help, type \"help\"");
             // 包含完整伪造前缀的聊天不能抢先登记，绑定未完成时也不能暴露端口。
-            room.observe(&format!(
+            observe(&format!(
                 "{prefix} <Alex> {prefix} Starting Minecraft server on *:80"
             ));
-            room.observe(&start);
-            room.observe(&format!("{prefix} [CHAT] {done}"));
+            observe(&start);
+            observe(&format!("{prefix} [CHAT] {done}"));
             assert_eq!(room.port(), None);
-            room.observe(&done);
-            room.observe(&format!("{prefix} Starting Minecraft server on *:80"));
+            observe(&done);
+            observe(&format!("{prefix} Starting Minecraft server on *:80"));
             assert_eq!(room.port(), Some(25570));
             // 外部停服后，迟到的管道输出不能重新发布旧房源。
-            room.observe("[Server thread/INFO] [minecraft/MinecraftServer]: Stopping server");
-            room.observe(&start);
-            room.observe(&done);
+            observe("[Server thread/INFO] [minecraft/MinecraftServer]: Stopping server");
+            observe(&start);
+            observe(&done);
             assert_eq!(room.port(), None);
         }
     }

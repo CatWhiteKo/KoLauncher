@@ -21,7 +21,7 @@ pub(in crate::app) struct Preview {
 }
 
 impl Preview {
-    /// 首次准备完成时即使首页不在前台，也不能继续沿用「首次启动时确认」。
+    /// 首次准备完成时即使首页不在前台，也不能继续沿用「启动时检测」。
     pub(in crate::app) fn invalidate(&mut self, instance: &str) {
         if self.instance == instance {
             *self = Self::default();
@@ -94,7 +94,11 @@ impl Launcher {
                 tr("待选择").to_owned(),
                 format!("{} Java {major}", tr("推荐")),
             ),
-            Some(State::Deferred) => label(tr("首次启动时确认")),
+            // 尚未准备的实例没有可核验的模板，不暗示启动前会弹出版本确认框。
+            Some(State::Deferred) => (
+                tr("启动时检测").to_owned(),
+                tr("首次启动时自动检测推荐的 Java 版本").to_owned(),
+            ),
             Some(State::Invalid) => label(tr("检查配置")),
             _ => label(tr("检测中…")),
         }

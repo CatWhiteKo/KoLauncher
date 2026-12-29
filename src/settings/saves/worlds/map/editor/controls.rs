@@ -9,6 +9,37 @@ fn row(ui: &mut Ui, height: f32) -> Rect {
 }
 
 impl Editor {
+    /// 根据当前方向的实际操作生成提示和点击行为。磁盘记录只打开预览，不直接执行写入。
+    pub(super) fn history_button(
+        &mut self,
+        ui: &mut Ui,
+        cell: Rect,
+        map: &mut Panel,
+        viewport: Rect,
+        redo: bool,
+    ) -> bool {
+        let step = self.history_step(redo);
+        let tip = match (&step, redo) {
+            (Some(HistoryStep::Applied(_)), false) => t("撤销上次已应用的编辑", "Undo applied edit"),
+            (Some(HistoryStep::Applied(_)), true) => t("重做上次已应用的编辑", "Redo applied edit"),
+            (_, false) if self.direct_mode() => t("撤销   Ctrl + Z", "Undo   Ctrl + Z"),
+            (_, true) if self.direct_mode() => t("重做   Ctrl + Shift + Z", "Redo   Ctrl + Shift + Z"),
+            (_, false) => t("撤销一笔", "Undo stroke"),
+            (_, true) => t("重做一笔", "Redo stroke"),
+        };
+        let icon = if redo { "area-redo" } else { "area-undo" };
+        if widgets::tool(ui, cell, icon, tip, Tone::Tab, step.is_some()) {
+            match step {
+                Some(HistoryStep::Draft) => self.local_step(redo),
+                Some(HistoryStep::Applied(plan)) => self.open_history(ui.ctx(), map, viewport, plan),
+                None => return false,
+            }
+            ui.ctx().request_repaint();
+            return true;
+        }
+        false
+    }
+
     pub(in crate::settings) fn show(
         &mut self,
         ui: &mut Ui,
@@ -59,58 +90,22 @@ impl Editor {
                     return;
                 }
                 let tabs = row(ui, 34.);
-                // 仅有可用的原始记录时才展示对应方向。点击只进入预览，仍需明确确认和备份。
-                let has_local = self.space.draft.can_undo() || self.space.draft.can_redo();
-                if !self.direct_mode()
-                    && self.preview.is_none()
-                    && !has_local
-                    && let Some(plan) = self.history.clone()
-                {
-                    let undo = plan.action == Action::Undo;
-                    let button = centered(tabs.right_center() - vec2(16., 0.), 32.);
-                    if widgets::tool(
-                        ui,
-                        button,
-                        if undo { "area-undo" } else { "area-redo" },
-                        if undo {
-                            t("撤销上次编辑", "Undo last edit")
-                        } else {
-                            t("重做上次编辑", "Redo last edit")
-                        },
-                        Tone::Tool,
-                        self.calculating.is_none() && self.sample.is_none(),
-                    ) {
-                        self.open_history(ui.ctx(), map, terrain, plan);
-                        return;
-                    }
-                }
                 // 三维视口左侧工具决定单格或框选。只有在框选时显示填充和替换，避免同一模式有两个入口。
                 if self.direct_mode() {
                     self.direct_bar(ui, tabs, map, terrain);
                 } else {
-                    // 进入框选后仍能撤回原来的笔划。不让磁盘历史覆盖尚未应用的拆放记录。
-                    let room = if has_local && self.preview.is_none() {
-                        for (redo, x) in [(false, 47.), (true, 15.)] {
-                            let enabled = if redo {
-                                self.space.draft.can_redo()
-                            } else {
-                                self.space.draft.can_undo()
-                            };
-                            let icon = if redo { "area-redo" } else { "area-undo" };
-                            let tip = if redo {
-                                t("重做一笔", "Redo stroke")
-                            } else {
-                                t("撤销一笔", "Undo stroke")
-                            };
-                            let cell = centered(tabs.right_center() - vec2(x, 0.), 29.);
-                            if widgets::tool(ui, cell, icon, tip, Tone::Tab, enabled) {
-                                self.local_step(redo);
-                                ui.ctx().request_repaint();
+                    // 只用历史是否存在决定整组占位。两侧各自选取操作，连续点击时撤销和重做不交换位置。
+                    let draft = &self.space.draft;
+                    let room = if self.preview.is_none()
+                        && (self.history.is_some() || draft.can_undo() || draft.can_redo())
+                    {
+                        for (redo, offset) in [(false, 47.), (true, 15.)] {
+                            let cell = centered(tabs.right_center() - vec2(offset, 0.), 29.);
+                            if self.history_button(ui, cell, map, terrain, redo) {
+                                return;
                             }
                         }
                         tabs.with_max_x(tabs.right() - 67.)
-                    } else if self.history.is_some() && self.preview.is_none() {
-                        tabs.with_max_x(tabs.right() - 37.)
                     } else {
                         tabs
                     };

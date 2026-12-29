@@ -92,12 +92,19 @@ fn t(zh: &'static str, en: &'static str) -> &'static str {
     if crate::locale::english() { en } else { zh }
 }
 
+// 写入成功一定包含可撤销计划，轮换警告只影响提示，不改变编辑结果和历史方向。
+#[derive(Clone)]
+struct Applied {
+    reverse: Arc<region::Plan>,
+    rotation_warning: Option<String>,
+}
+
 // 工具页和实例页共用一个写入任务管理器。用户切换页面不会释放会话锁，也不会打断提交或回滚。
-type ResponseSlot = OnceLock<Result<Arc<region::Plan>, String>>;
+type ResponseSlot = OnceLock<Result<Applied, String>>;
 #[derive(Default)]
 pub(in crate::settings) struct Edits {
     owner: String,
-    task: Option<Task<Arc<region::Plan>>>,
+    task: Option<Task<Applied>>,
     receiver: Weak<ResponseSlot>,
 }
 
@@ -137,7 +144,7 @@ impl Edits {
         &mut self,
         ctx: &Context,
         owner: String,
-        work: impl FnOnce(&Job) -> Result<Arc<region::Plan>> + Send + 'static,
+        work: impl FnOnce(&Job) -> Result<Applied> + Send + 'static,
     ) -> Result<Arc<ResponseSlot>> {
         ensure!(self.task.is_none(), "另一项世界编辑正在进行。");
         let answer = Arc::new(OnceLock::new());
@@ -177,6 +184,12 @@ struct Preview {
     original: bool,
 }
 
+// 两个方向可以同时指向不同层级：撤销已应用编辑时，另一侧仍可重做刚撤销的草稿。
+enum HistoryStep {
+    Draft,
+    Applied(Arc<region::Plan>),
+}
+
 #[derive(Default)]
 pub(in crate::settings) struct Editor {
     space: space::Space,
@@ -214,6 +227,28 @@ impl Editor {
         self.preview
             .as_ref()
             .is_some_and(|preview| preview.plan.action != Action::Change)
+    }
+
+    /// 侧栏、三维工具条和快捷键共用选择规则。只让同方向的草稿优先，绝不跨过待写入的方块。
+    fn history_step(&self, redo: bool) -> Option<HistoryStep> {
+        if self.preview.is_some() || self.writing() {
+            return None;
+        }
+        let draft = &self.space.draft;
+        let available = if redo { draft.can_redo() } else { draft.can_undo() };
+        if available {
+            return Some(HistoryStep::Draft);
+        }
+        // 后台计算或取样尚未交回结果时，不能让它覆盖已打开的历史预览。
+        if self.pending_blocks() || self.calculating.is_some() || self.sample.is_some() {
+            return None;
+        }
+        let direction = if redo { Action::Redo } else { Action::Undo };
+        self.history
+            .as_ref()
+            .filter(|plan| plan.action == direction)
+            .cloned()
+            .map(HistoryStep::Applied)
     }
 
     fn bounds(&self) -> Option<Selection> {
@@ -341,13 +376,18 @@ impl Editor {
             // 三维窗口也必须丢弃上一次的区块指纹。写入失败时保留可撤销的内存草稿。
             self.space.release();
             match answer {
-                Ok(reverse) => {
+                Ok(Applied { reverse, rotation_warning }) => {
                     self.space.written();
                     let count = reverse.changed;
                     self.history = Some(reverse);
-                    let wait = Duration::from_secs(4);
-                    self.applied = Some((Instant::now() + wait, count));
-                    ctx.request_repaint_after(wait);
+                    // 复用地图上的可关闭提示，明确告知方块已写入，不能让玩家误以为还需重试。
+                    if let Some(warning) = rotation_warning {
+                        self.error = Some(format!("已改动 {count} 格。{warning}"));
+                    } else {
+                        let wait = Duration::from_secs(4);
+                        self.applied = Some((Instant::now() + wait, count));
+                        ctx.request_repaint_after(wait);
+                    }
                 }
                 Err(reason) => self.error = Some(reason),
             }

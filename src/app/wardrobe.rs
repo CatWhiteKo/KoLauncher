@@ -32,6 +32,8 @@ struct Person {
     needs_authorization: bool,
     // 以单独的通道接收本次操作，异步结果只能更新发起操作的账号。
     request: Option<Task<Profile>>,
+    // 是否需要在登录页退出后重新拉取资料，与本地试穿归属分开，不能用清空 owner 表示。
+    refresh_pending: bool,
     writing: bool,
     // 改名和更换披风成功后继续保留本地试穿，只有更换或重置皮肤才应切回实际穿戴。
     updating_skin: bool,
@@ -113,14 +115,17 @@ impl Wardrobe {
         self.open && self.person.dialog.is_some()
     }
 
-    /// 完成微软登录后丢弃之前的读取通道。下一帧在新身份下刷新，包括同一个账号重新授权的情形。
-    pub fn logged_in(&mut self) {
-        self.person = Person::default();
-    }
-
-    fn change_owner(&mut self, user: &Account) {
+    /// 续权可能带回新昵称，草稿归属只认同类型角色的 UUID，不沿用旧的授权状态或资料请求。
+    pub(super) fn change_owner(&mut self, user: &Account) {
+        let same_player = self.person.owner.as_ref().is_some_and(|owner| {
+            owner.offline() == user.offline() && owner.uuid.eq_ignore_ascii_case(&user.uuid)
+        });
+        // 整体移交未收藏的图片和手臂模型，切换角色则随旧档案一并丢弃，绝不跨账号试穿。
+        let draft = if same_player { self.person.draft.take() } else { None };
         self.person = Person {
             owner: Some(user.clone()),
+            draft,
+            refresh_pending: true,
             ..Person::default()
         };
         self.stage.model.reset();
@@ -236,6 +241,9 @@ impl Launcher {
         };
         if self.wardrobe.person.owner.as_ref() != Some(active) {
             self.wardrobe.change_owner(active);
+        }
+        // 即使账号字段完全相同，续权后也必须使用新会话刷新一次，不能因 owner 未变而跳过。
+        if std::mem::take(&mut self.wardrobe.person.refresh_pending) {
             // 已登记的正版角色静默更新头像。凭据失效只在账号中心展示重登入口，不打断首页。
             self.profile_request(Action::Refresh);
         }
@@ -273,8 +281,8 @@ impl Launcher {
         // 登录页独占凭据交互。已放弃的只读请求即使晚到也不能改变接下来登录的账号。
         if self.login.is_some() {
             if !self.wardrobe.writing() && self.wardrobe.person.request.take().is_some() {
-                // 从添加页取消返回时也要恢复被打断的资料读取。
-                self.wardrobe.person.owner = None;
+                // 从添加页取消返回时也要恢复被打断的资料读取，但保留草稿的真实归属。
+                self.wardrobe.person.refresh_pending = true;
             }
             return;
         }
@@ -322,10 +330,10 @@ impl Launcher {
         if self.wardrobe.writing() || self.lib.accounts.first() == Some(&account) {
             return;
         }
-        let result = self.lib.choose(account);
+        let result = self.lib.choose(account.clone());
         if self.report(result).is_some() {
             // 即刻丢弃旧角色的资料请求。下一帧由 poll_wardrobe 读取新角色自己的会话。
-            self.wardrobe.logged_in();
+            self.wardrobe.change_owner(&account);
             self.ctx.request_repaint();
         }
     }
@@ -393,6 +401,41 @@ impl Launcher {
             self.ctx.request_repaint();
         }
     }
+}
+
+#[test]
+fn reauthorization_keeps_only_same_player_draft() -> Result<()> {
+    // 仅模拟登录完成后的身份交接，不启动资料请求，也不访问微软账号或系统密钥环。
+    let temp = tempfile::tempdir()?;
+    let mut wardrobe = Wardrobe::new(&Context::default(), temp.path());
+    let mut user = Account {
+        name: "Original".into(),
+        uuid: uuid::Uuid::new_v4().simple().to_string(),
+        client_id: account::client_id().to_owned(),
+    };
+    wardrobe.change_owner(&user);
+    let mut draft = Look::courier();
+    draft.slim = !draft.slim;
+    wardrobe.person.draft = Some(draft.clone());
+    wardrobe.person.worn = Some(Look::courier());
+    wardrobe.person.verified = true;
+    wardrobe.person.refresh_pending = false;
+    wardrobe.person.needs_authorization = true;
+
+    // 同一 UUID 续权允许昵称与字母大小写变化。草稿图片和手臂模型不变，线上状态必须重新核验。
+    user.name = "Renamed".into();
+    user.uuid.make_ascii_uppercase();
+    wardrobe.change_owner(&user);
+    let preview = wardrobe.person.draft.as_ref().unwrap();
+    assert_eq!((&preview.png, preview.slim), (&draft.png, draft.slim));
+    assert!(wardrobe.person.worn.is_none() && !wardrobe.person.can_write());
+    assert!(wardrobe.person.refresh_pending && !wardrobe.person.needs_authorization);
+
+    // 同名但不同 UUID 是真正换人，不能把上位玩家的试穿内容交给新账号。
+    user.uuid = uuid::Uuid::new_v4().simple().to_string();
+    wardrobe.change_owner(&user);
+    assert!(wardrobe.person.draft.is_none());
+    Ok(())
 }
 
 #[test]

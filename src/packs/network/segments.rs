@@ -132,17 +132,17 @@ pub(super) async fn resume(
     attempts: &mut usize,
     job: &Job,
 ) -> Result<bool> {
-    if current.url().host_str() == Some(curseforge::EDGE) || !identity(current) || offset >= size {
+    if job.rate_limited()
+        || current.url().host_str() == Some(curseforge::EDGE)
+        || !identity(current)
+        || offset >= size
+    {
         return Ok(false);
     }
     let Some(slot) = Connection::spare(job) else {
         return Ok(false);
     };
     job.check()?;
-    // 检查点可能经历过暂停，失效的探测许可不能继续发起请求。
-    if !slot.granted() {
-        return Ok(false);
-    }
     // 使用独立连接重取剩余字节，禁止跟随跳转或复制认证头。仍须校验最终完整文件的摘要。
     let mut request = super::file_client(size)?
         .get(current.url().clone())
@@ -152,6 +152,10 @@ pub(super) async fn resume(
         && tag.as_bytes().starts_with(b"\"")
     {
         request = request.header(header::IF_RANGE, tag.clone());
+    }
+    // 检查点或创建连接期间可能经历过暂停或调速，发送前再次核对许可与限速。
+    if !slot.granted() || job.rate_limited() {
+        return Ok(false);
     }
     // 只在真正发起续传时扣减预算。未借到名额可以下次再试，超时或返回完整文件也算一次。
     *attempts += 1;

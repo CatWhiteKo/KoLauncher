@@ -39,6 +39,13 @@ fn disable(next: &Instance, incoming: &mut Tree, active: &str, disabled: &str) -
     Ok(())
 }
 
+#[derive(Default)]
+pub(super) struct Matches {
+    pub replacements: BTreeMap<String, String>,
+    // 新版路径 → 与新版逐字节相同的本地停用件。只在玩家采用新版时将其合并为一份启用文件。
+    pub reactivate: BTreeMap<String, String>,
+}
+
 pub(super) fn reconcile(
     item: &Instance,
     next: &Instance,
@@ -47,37 +54,33 @@ pub(super) fn reconcile(
     incoming: &mut Tree,
     pins: &BTreeSet<String>,
     job: &Job,
-) -> Result<BTreeMap<String, String>> {
-    // 先处理同名禁用项，即使 JAR 没有可解析的声明，也能保留玩家的开关状态。
+) -> Result<Matches> {
+    // 在移动任何候选前读完两侧的主 ID。停用副本与新版恰好同名，也不能先于启用项认领新版。
+    let mut enabled = Vec::new();
     let mut inactive = Vec::new();
+    let mut active_ids = BTreeSet::new();
     for (path, digest) in before {
         job.check()?;
-        let Some((active, true)) = jar(path) else {
+        let Some((active, disabled)) = jar(path) else {
             continue;
         };
         if digest.is_empty() {
             continue;
         }
-        if base.contains_key(active) || incoming.contains_key(active) {
-            ensure!(
-                !before.contains_key(active),
-                "本地同时存在启用和禁用文件，请先处理 {active}。"
-            );
-        }
-        if let Some(hash) = base.remove(active) {
-            base.insert(path.clone(), hash);
-        }
-        if incoming.contains_key(active) {
-            disable(next, incoming, active, path)?;
-        } else if !incoming.contains_key(path) {
-            inactive.push((path, digest));
+        let file = game::checked_path(&item.path, path, false)?;
+        let ids = packs::managed::mod_ids(&file, &item.loader);
+        if disabled {
+            inactive.push((path, digest, active, ids));
+        } else {
+            active_ids.extend(ids.iter().cloned());
+            enabled.push((path, digest, ids));
         }
     }
-
-    // 仅索引本次会引入的启用文件。相同文件中的多个顶层 ID 可以指向同一个目标。
     let mut candidates = BTreeMap::new();
+    let mut active_targets = BTreeSet::new();
     for (path, digest) in incoming.iter() {
         job.check()?;
+        // 同路径同摘要的启用件已经计入本地索引，不会成为改名目标，无需再解析一次。
         if digest.is_empty()
             || before.get(path) == Some(digest)
             || !matches!(jar(path), Some((_, false)))
@@ -86,6 +89,9 @@ pub(super) fn reconcile(
         }
         let file = game::checked_path(&next.path, path, false)?;
         for id in packs::managed::mod_ids(&file, &next.loader) {
+            if active_ids.contains(&id) {
+                active_targets.insert(path.clone());
+            }
             if let Some(other) = candidates.insert(id.clone(), path.clone()) {
                 ensure!(
                     other == *path,
@@ -94,45 +100,64 @@ pub(super) fn reconcile(
             }
         }
     }
-    let mut replacements = BTreeMap::new();
-    if candidates.is_empty() {
-        return Ok(replacements);
+
+    // 同名但没有启用主 ID 的文件仍按原路径继承禁用状态，包含无法解析声明的旧 JAR。
+    let mut result = Matches::default();
+    let mut renamed = Vec::new();
+    for (path, digest, active, ids) in inactive {
+        job.check()?;
+        if base.contains_key(active) || incoming.contains_key(active) {
+            ensure!(
+                !before.contains_key(active),
+                "本地同时存在启用和禁用文件，请先处理 {active}。"
+            );
+        }
+        if active_targets.contains(active) {
+            // 不能把不同内容的私人副本当作新版启用，也不能同时留下同基名的启停两份文件。
+            ensure!(
+                incoming.get(active) == Some(digest) && !incoming.contains_key(path),
+                "新版模组 {active} 与本地停用副本 {path} 不同，请先移走或改名保留该副本。"
+            );
+            result.reactivate.insert(active.to_owned(), path.clone());
+            continue;
+        }
+        if let Some(hash) = base.remove(active) {
+            base.insert(path.clone(), hash);
+        }
+        if incoming.contains_key(active) {
+            disable(next, incoming, active, path)?;
+        } else if !incoming.contains_key(path) {
+            renamed.push((path, digest, ids));
+        }
     }
+
+    // 已随同名项停用的候选不再参与改名匹配，也不再读取已经移动的 JAR。
+    candidates.retain(|_, path| incoming.contains_key(path.as_str()));
 
     // 原包未改动且未锁定的启用文件会按原清单正常移除或替换，不应要求逐项确认。
     // 本地新增项、被单独更新过的文件和版本锁则必须参与跨文件名比对。
     let mut claimed = BTreeSet::new();
-    let mut active_targets = BTreeSet::new();
-    let check_inactive = !inactive.is_empty();
-    // 先匹配启用项，再处理没有同名候选的停用项。玩家另存的停用版本不能反过来禁用正常升级的模组。
-    let enabled = before
-        .iter()
-        .filter(|(path, digest)| !digest.is_empty() && matches!(jar(path), Some((_, false))));
-    for (path, digest) in enabled.chain(inactive) {
+    for (path, digest, ids) in enabled.into_iter().chain(renamed) {
         job.check()?;
         let disabled = matches!(jar(path), Some((_, true)));
         let locked = pins.contains(&lock_key(path));
         let pristine = base.get(path) == Some(digest) && !locked;
         let automatic = !disabled && pristine && incoming.get(path) != Some(digest);
-        if automatic && !check_inactive {
-            continue;
-        }
-        let file = game::checked_path(&item.path, path, false)?;
         let mut matches = BTreeSet::new();
-        for id in packs::managed::mod_ids(&file, &item.loader) {
+        for id in ids {
             let Some(target) = candidates.get(&id) else {
                 continue;
             };
-            if !disabled {
-                active_targets.insert(target);
-            } else if active_targets.contains(target) && !locked {
+            if disabled && active_targets.contains(target) && !locked {
                 continue;
             }
             if target != path {
                 matches.insert(target);
             }
         }
-        if automatic {
+        // 即使旧启用件完全原装，借用玩家留存的同名副本也要让玩家明确选择保留本地或启用新版。
+        let reactivate = matches.iter().any(|target| result.reactivate.contains_key(*target));
+        if automatic && !reactivate {
             continue;
         }
         let Some(&target) = matches.first() else {
@@ -158,9 +183,9 @@ pub(super) fn reconcile(
         } else {
             target.clone()
         };
-        if !pristine || base.contains_key(&destination) {
-            replacements.insert(path.clone(), destination);
+        if reactivate || !pristine || base.contains_key(&destination) {
+            result.replacements.insert(path.clone(), destination);
         }
     }
-    Ok(replacements)
+    Ok(result)
 }

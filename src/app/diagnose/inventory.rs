@@ -39,7 +39,7 @@ pub(super) struct Session {
 pub(super) struct Comparison {
     pub changes: Vec<String>,
     pub mods_changed: bool,
-    pub stable: Option<String>,
+    pub stable: Option<history::StableRun>,
     pub test: Option<history::StableTest>,
 }
 
@@ -147,7 +147,11 @@ impl Session {
         let mut result = Comparison::default();
         let filtered = Console::default();
         let reference = if let Some((session, bytes)) = stable {
-            result.stable = Some(hex::encode(Sha256::digest(bytes)));
+            // 报告持有当时读到的正常记录，打开恢复页时不能改用其他轮次的模组组合。
+            result.stable = Some(history::StableRun {
+                digest: hex::encode(Sha256::digest(bytes)),
+                enabled: session.mods.enabled.clone(),
+            });
             // 配置同样来自本地可编辑文件。进入 UI 前限制长度、移除控制符并沿用控制台脱敏。
             let difference = |name: &str, old: &str, now: &str| {
                 if old != now {

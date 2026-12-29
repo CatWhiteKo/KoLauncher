@@ -29,6 +29,8 @@ type Line = (u64, bool, Arc<str>);
 #[derive(Default)]
 struct History {
     lines: VecDeque<Line>,
+    // 每次启动、清空都换一个轻量身份。冻结的视图不必强引用整个旧控制台。
+    generation: Arc<()>,
     // 每次进程启动时固定上限，避免后台线程在持锁时读取或写入全局配置。
     limits: Option<(usize, bool)>,
     stopped: bool,
@@ -169,6 +171,16 @@ impl Console {
             .collect()
     }
 
+    /// 在同一把锁内取得本轮身份及可见内容，防止清空操作与暂停同时发生。
+    pub(crate) fn freeze(&self) -> (Arc<()>, Vec<Line>) {
+        let history = self.0.lock().expect("日志缓冲区锁异常");
+        (Arc::clone(&history.generation), history.lines.iter().cloned().collect())
+    }
+
+    pub(crate) fn owns_snapshot(&self, generation: &Arc<()>) -> bool {
+        Arc::ptr_eq(&self.0.lock().expect("日志缓冲区锁异常").generation, generation)
+    }
+
     /// 由实际写入结果区分“已停录”和仅暂停显示，不能用行数猜测字节上限或滚动淘汰状态。
     pub(crate) fn stopped_at_limit(&self) -> bool {
         self.0.lock().expect("日志缓冲区锁异常").stopped
@@ -177,6 +189,7 @@ impl Console {
     /// 清空显示内容时保留序号，避免新输出和清空前的记录复用标识。
     pub fn clear(&self) {
         let mut history = self.0.lock().expect("日志缓冲区锁异常");
+        history.generation = Arc::new(());
         history.lines.clear();
         history.stopped = false;
         history.bytes = 0;

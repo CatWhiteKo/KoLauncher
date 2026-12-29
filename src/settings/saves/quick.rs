@@ -10,7 +10,8 @@ use std::{
 
 #[derive(Clone)]
 pub(crate) enum Quick {
-    World(PathBuf, crate::library::DirectoryId),
+    // 目录编号防止同名目录替换，level.dat 摘要防止同步工具保留目录、只换入另一个世界。
+    World(PathBuf, crate::library::DirectoryId, [u8; 32]),
     Server(usize, String),
     // 临时世界无需先写入 servers.dat。只有发现页能从实际接收的报文构造此目标。
     Lan(servers::LanTarget),
@@ -18,63 +19,116 @@ pub(crate) enum Quick {
     Room(crate::rooms::Local),
 }
 
-// 服务器页显示快速进入操作和启动时的最终校验共用游戏参数模板，不按版本号推测。
-pub(super) fn supports(metadata: &Value, flag: &str) -> bool {
-    metadata["arguments"]["game"].as_array().is_some_and(|rows| {
-        rows.iter().any(|row| row["value"].as_array()
-            .is_some_and(|values| values.first().and_then(Value::as_str) == Some(flag)))
-    })
+// 首页、服务器页和启动时的最终校验共用游戏参数模板，不按版本号推测。
+fn supports(metadata: &Value, flag: &str) -> bool {
+    metadata["arguments"]["game"]
+        .as_array()
+        .is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row["value"]
+                    .as_array()
+                    .is_some_and(|values| values.first().and_then(Value::as_str) == Some(flag))
+            })
+        })
 }
 
-// 已保存服务器与临时局域网世界使用同一个多人参数，保持入口判断和启动参数一致。
-pub(super) const MULTIPLAYER: &str = "--quickPlayMultiplayer";
+// 单人世界独立判断；已保存服务器、临时局域网世界和公网房间共用多人参数。
+const SINGLEPLAYER: &str = "--quickPlaySingleplayer";
+const MULTIPLAYER: &str = "--quickPlayMultiplayer";
+
+/// 尚未准备的实例没有可信模板；只核对本机清单，不触发首次准备或下载。
+fn prepared_support(item: &Instance, flag: &str) -> Result<Option<bool>> {
+    if item.needs_preparation()? {
+        return Ok(None);
+    }
+    Ok(Some(supports(&item.metadata()?, flag)))
+}
+
+/// 展示入口和启动时使用同一套目录名规则，不把有损转换后的显示名传给游戏。
+pub(super) fn world_folder(dir: &Path) -> Result<&str> {
+    let folder = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("存档文件夹名称无效。")?;
+    ensure!(
+        !folder.starts_with('-')
+            && !folder.contains(['/', '\\', ':'])
+            && !folder.contains(char::is_control),
+        "无法直接进入此名称的世界。"
+    );
+    Ok(folder)
+}
 
 // 独立核验游戏存档、服务器清单和临时联机目标，不接受外部快捷方式传来的路径或地址。
 impl Quick {
+    /// 最近的世界只为已准备且明确支持单人参数的实例提供入口。
+    pub(super) fn singleplayer_support(item: &Instance) -> Result<bool> {
+        Ok(prepared_support(item, SINGLEPLAYER)? == Some(true))
+    }
+
+    /// 多人入口仍需区分“待准备”和“明确不支持”，读取失败则上报。
+    pub(crate) fn multiplayer_support(item: &Instance) -> Result<Option<bool>> {
+        prepared_support(item, MULTIPLAYER)
+    }
+
+    fn flag(&self) -> &'static str {
+        match self {
+            Self::World(..) => SINGLEPLAYER,
+            Self::Server(..) | Self::Lan(_) | Self::Room(_) => MULTIPLAYER,
+        }
+    }
+
+    /// 准备完成后的早期预检与最终启动使用同一条规则，不在预检中读取存档或解析连接目标。
+    pub(crate) fn check_support(&self, metadata: &Value) -> Result<()> {
+        ensure!(
+            supports(metadata, self.flag()),
+            if matches!(self, Self::Room(_)) {
+                crate::rooms::t(
+                    "该版本不支持快速进入，请复制房间地址，在游戏内选择「直接连接」。",
+                    "Quick Play is unavailable. Copy the room address and use Direct Connection in game.",
+                )
+            } else {
+                tr("该版本不支持快速进入，请从游戏内打开。")
+            }
+        );
+        Ok(())
+    }
+
     // 始终借用用户点选的同一个目标，启动前命令执行完后可再次验证，不从新列表推断身份。
     pub(crate) fn arguments(&self, item: &Instance, metadata: &Value) -> Result<[String; 2]> {
         let _guard = guard(item)?;
-        let (flag, value) = match self {
-            Self::World(dir, identity) => {
+        let value = match self {
+            Self::World(dir, identity, fingerprint) => {
                 let saves = item.game_dir().join("saves");
+                ensure!(
+                    dir.parent() == Some(&saves),
+                    tr("存档目录已变化，请刷新后重试。")
+                );
                 let _saves = identify_directory(&saves)?;
                 let (_world, actual) = identify_directory(dir)?;
+                ensure!(actual == *identity, tr("存档目录已变化，请刷新后重试。"));
+                // 仍按原来的 NBT 规则解析文件，并与玩家选择时的内容核对，不能静默改为启动其他世界。
                 ensure!(
-                    dir.parent() == Some(&saves) && actual == *identity,
-                    "存档目录已变化，请刷新后重试。"
+                    worlds::metadata(dir)?.fingerprint == *fingerprint,
+                    tr("存档内容已变化，请刷新后重试。")
                 );
-                worlds::metadata(dir)?;
-                let folder = dir
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .context("存档文件夹名称无效。")?;
-                ensure!(
-                    !folder.starts_with('-')
-                        && !folder.contains(['/', '\\', ':'])
-                        && !folder.contains(char::is_control),
-                    "无法直接进入此名称的世界。"
-                );
-                ("--quickPlaySingleplayer", folder.to_owned())
+                world_folder(dir)?.to_owned()
             }
             Self::Server(index, address) => {
                 let (host, port) = saved(item, *index, address)?;
-                let value = if host.contains(':') {
+                if host.contains(':') {
                     format!("[{host}]:{port}")
                 } else {
                     format!("{host}:{port}")
-                };
-                (MULTIPLAYER, value)
+                }
             }
             // 仅把数值 IP 和游戏端口组成一个参数，广播名称不会进入命令行。
-            Self::Lan(target) => (MULTIPLAYER, target.argument()?),
-            Self::Room(local) => (MULTIPLAYER, local.address()?),
+            Self::Lan(target) => target.argument()?,
+            Self::Room(local) => local.address()?,
         };
         // 直接看本次启动用的原版模板，不按版本名猜测支持范围。旧客户端不能静默落回主菜单。
-        ensure!(
-            supports(metadata, flag),
-            tr("该版本不支持快速进入，请从游戏内打开。")
-        );
-        Ok([flag.to_owned(), value])
+        self.check_support(metadata)?;
+        Ok([self.flag().to_owned(), value])
     }
 }
 

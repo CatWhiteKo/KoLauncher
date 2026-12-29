@@ -34,9 +34,12 @@ struct Row {
 #[derive(Default)]
 pub(super) struct Palette {
     target: Option<Instance>,
+    // 只为同名实例记录辨识信息，选择行和底部当前目标共用同一份分组与真实路径。
+    locations: HashMap<String, String>,
     rows: Vec<Row>,
     query: String,
-    cursor: usize,
+    // 面板关闭前只向 rows 末尾追加，原始下标就是本次搜索期间稳定的命令身份。
+    selected_row: Option<usize>,
     focus: bool,
     composing: bool,
     loading: Option<Task<Vec<(String, String, String)>>>,
@@ -46,23 +49,35 @@ pub(super) struct Palette {
 
 impl Palette {
     fn add(&mut self, icon: &'static str, label: &str, hint: &str, action: Command) {
+        let mut index = format!("{label} {hint}").to_lowercase();
+        // 同名实例既可按分组筛选，也可直接粘贴路径搜索，不改变按标题匹配的优先级。
+        if let Command::Select(uuid) = &action
+            && let Some(location) = self.locations.get(uuid)
+        {
+            index.push(' ');
+            index.push_str(&location.to_lowercase());
+        }
         self.rows.push(Row {
             icon,
             label: label.into(),
             hint: hint.into(),
-            index: format!("{label} {hint}").to_lowercase(),
+            index,
             action,
         });
     }
 
-    fn new(app: &Launcher) -> Self {
-        // 从实例设置打开时采用正在编辑的实例，防止右键进入的目标与主页选中项不同。
+    fn target_for(app: &Launcher) -> Option<&Instance> {
+        // 右键打开的实例设置有明确作用域。其他页面只能沿用侧栏可见的选择，不能回退到筛选前的目标。
         let scope = app
             .settings
             .page_scope()
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&app.current);
-        let target = app.lib.instance(scope).cloned();
+            .filter(|scope| !scope.is_empty())
+            .or_else(|| (!app.sidebar.filtered_out).then_some(app.current.as_str()))?;
+        app.lib.instance(scope)
+    }
+
+    fn new(app: &Launcher) -> Self {
+        let target = Self::target_for(app).cloned();
         let mut panel = Self {
             focus: true,
             ..Self::default()
@@ -141,7 +156,21 @@ impl Palette {
                 Command::Packs(source),
             );
         }
+        // 按实际显示名统计重复项，避免为每一行重新遍历全库。即使版本和分组相同，路径也能区分目标。
+        let mut counts = HashMap::new();
         for item in &app.lib.instances {
+            *counts.entry(item.label()).or_insert(0_usize) += 1;
+        }
+        for item in &app.lib.instances {
+            if counts[item.label()] > 1 {
+                let group = &app.lib.placement(item).group;
+                let location = if group.is_empty() {
+                    item.path.display().to_string()
+                } else {
+                    format!("{group} · {}", item.path.display())
+                };
+                panel.locations.insert(item.uuid.clone(), location);
+            }
             let detail = format!(
                 "{} · {} {}",
                 t("实例", "Instance"),
@@ -177,6 +206,37 @@ impl Palette {
         }
         panel.target = target;
         panel
+    }
+
+    fn matching_rows(&self) -> Vec<usize> {
+        // 只排序视图中的下标，不移动命令本身；异步补入更精确的标题时原有行身份不变。
+        let needle = self.query.trim().to_lowercase();
+        let mut matches: Vec<_> = self.rows.iter().enumerate()
+            .filter(|(_, row)| needle.split_whitespace().all(|word| row.index.contains(word)))
+            .map(|(index, _)| index)
+            .collect();
+        if !needle.is_empty() {
+            matches.sort_by_cached_key(|&index| {
+                let title = self.rows[index].label.to_lowercase();
+                (title != needle, !title.starts_with(&needle), !title.contains(&needle))
+            });
+        }
+        matches
+    }
+
+    fn navigate(&mut self, matches: &[usize], up: bool, down: bool) -> usize {
+        // 先按原命令恢复在新列表的位置，再处理本帧方向键；回车与高亮始终读取同一个身份。
+        let mut position = self.selected_row
+            .and_then(|selected| matches.iter().position(|&index| index == selected))
+            .unwrap_or(0);
+        if up {
+            position = position.checked_sub(1).unwrap_or(matches.len().saturating_sub(1));
+        }
+        if down {
+            position = (position + 1) % matches.len().max(1);
+        }
+        self.selected_row = matches.get(position).copied();
+        position
     }
 
     fn show(&mut self, ctx: &Context, root: &Path) -> (bool, Option<usize>) {
@@ -236,7 +296,8 @@ impl Palette {
                 response.request_focus();
             }
             if response.changed() {
-                self.cursor = 0;
+                // 新查询从最佳匹配重新开始，不能继承上一个搜索词下的选择。
+                self.selected_row = None;
             }
             // 只有真正输入搜索词才读取当前实例的模组，离开面板由 Task 自动取消。
             if !self.composing
@@ -252,6 +313,7 @@ impl Palette {
                     packs::managed::search_titles(&root, &target, job)
                 }));
             }
+            let previous_len = self.rows.len();
             if let Some(result) = Task::take(&mut self.loading) {
                 match result {
                     Ok(files) => {
@@ -267,45 +329,19 @@ impl Palette {
                     }
                 }
             }
-            let needle = self.query.trim().to_lowercase();
-            let mut matches: Vec<_> = self
-                .rows
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| needle.split_whitespace().all(|s| r.index.contains(s)))
-                .collect();
-            // 优先命中标题。新增异步结果时保留同名项原顺序。
-            if !needle.is_empty() {
-                matches.sort_by_cached_key(|(_, r)| {
-                    let title = r.label.to_lowercase();
-                    (
-                        title != needle,
-                        !title.starts_with(&needle),
-                        !title.contains(&needle),
-                    )
-                });
-            }
-            if up {
-                self.cursor = self
-                    .cursor
-                    .checked_sub(1)
-                    .unwrap_or(matches.len().saturating_sub(1));
-            }
-            if down {
-                self.cursor = (self.cursor + 1) % matches.len().max(1);
-            }
-            self.cursor = self.cursor.min(matches.len().saturating_sub(1));
+            let matches = self.matching_rows();
+            let cursor = self.navigate(&matches, up, down);
             if accept {
-                chosen = matches.get(self.cursor).map(|(i, _)| *i);
+                chosen = self.selected_row;
             }
             let height = (screen.height() - 175.).clamp(95., 350.);
             let mut scroll = ScrollArea::vertical()
                 .max_height(height)
                 .auto_shrink([false, false]);
             // 虚拟列表的目标行可能尚未绘制，键盘移动时显式更新滚动偏移。
-            if up || down || response.changed() {
+            if up || down || response.changed() || self.rows.len() != previous_len {
                 scroll = scroll.vertical_scroll_offset(
-                    ((self.cursor as f32) * (40. + ui.spacing().item_spacing.y) - height * 0.45)
+                    ((cursor as f32) * (40. + ui.spacing().item_spacing.y) - height * 0.45)
                         .max(0.),
                 );
             }
@@ -314,15 +350,25 @@ impl Palette {
             }
             scroll.show_rows(ui, 40., matches.len(), |ui, range| {
                 for pos in range {
-                    let (index, row) = matches[pos];
+                    let index = matches[pos];
+                    let row = &self.rows[index];
                     let area = ui.allocate_space(vec2(ui.available_width(), 40.)).1;
+                    let location = match &row.action {
+                        Command::Select(uuid) => self.locations.get(uuid),
+                        _ => None,
+                    };
+                    let mut tip = format!("{}  ·  {}", row.label, row.hint);
+                    if let Some(location) = location {
+                        tip.push('\n');
+                        tip.push_str(location);
+                    }
                     let r = hit(
                         ui,
                         area,
                         ("command", index),
-                        &format!("{}  ·  {}", row.label, row.hint),
+                        &tip,
                     );
-                    let selected = pos == self.cursor;
+                    let selected = pos == cursor;
                     row_highlight(
                         ui,
                         r.id,
@@ -336,7 +382,16 @@ impl Palette {
                         centered(area.left_center() + vec2(20., 0.), 19.),
                         if selected { MINT } else { MUTED },
                     );
+                    // 同名时把路径单列在第二行，保留首尾并允许悬停查看全文，不挤占标题和版本的宽度。
                     let split = area.left() + area.width() * 0.62;
+                    let area = if let Some(location) = location {
+                        let path_area = area.with_min_x(area.left() + 40.).with_max_x(area.right() - 10.)
+                            .with_min_y(area.top() + 21.);
+                        middle_line(ui, path_area, location, 12., false, MUTED);
+                        area.with_max_y(path_area.top())
+                    } else {
+                        area
+                    };
                     line(
                         ui,
                         area.with_min_x(area.left() + 40.).with_max_x(split - 5.),
@@ -369,7 +424,11 @@ impl Palette {
                     ui.colored_label(AMBER, t("无法读取模组", "Mods unavailable"));
                 }
                 if let Some(item) = &self.target {
-                    ui.add(Label::new(RichText::new(item.label()).color(MINT)).truncate());
+                    let target = match self.locations.get(&item.uuid) {
+                        Some(location) => format!("{} · {location}", item.label()),
+                        None => item.label().to_owned(),
+                    };
+                    ui.add(Label::new(RichText::new(target).color(MINT)).truncate());
                 }
                 ui.weak(t(
                     "↑ ↓ 选择    Enter 打开    Esc 关闭",
@@ -399,6 +458,8 @@ impl Launcher {
             || self.closing
             || !self.warnings.is_empty()
             || !self.diagnoses.is_empty()
+            // 快捷键早于本帧侧栏布局。筛选或扫描使旧目标失效时关闭面板，不把回车转交给其他命令。
+            || palette.target.as_ref().is_some_and(|item| Palette::target_for(self) != Some(item))
         {
             return;
         }
@@ -441,8 +502,10 @@ impl Launcher {
                 self.open_settings(&id, Some(page));
             }
             Command::Activity => {
-                self.studio
-                    .open_activity(target.as_ref().map_or("", |i| &i.uuid));
+                self.studio.open_activity(
+                    target.as_ref().map_or("", |item| &item.uuid),
+                    crate::settings::studio::ActivityTarget::Performance,
+                );
                 self.open_settings("", Some(Tab::Studio));
             }
             Command::Worlds => {
@@ -510,4 +573,52 @@ impl Launcher {
         }
         Ok(())
     }
+}
+
+#[test]
+fn palette_keeps_selection_when_mod_titles_arrive() {
+    // 先用方向键选中第二个实例，再模拟异步模组精确命中插到首位。回车仍应交给该实例。
+    let mut panel = Palette { query: "Iris".into(), ..Palette::default() };
+    panel.add("chest", "Iris Demo", "", Command::Select("demo".into()));
+    panel.add("chest", "Iris Test", "", Command::Select("test".into()));
+    let initial = panel.matching_rows();
+    assert_eq!(panel.navigate(&initial, false, true), 1);
+    panel.add("mods", "Iris", "iris.jar", Command::Mod("iris.jar".into()));
+    let updated = panel.matching_rows();
+    assert_eq!(panel.navigate(&updated, false, false), 2);
+    assert!(matches!(&panel.rows[panel.selected_row.unwrap()].action, Command::Select(id) if id == "test"));
+    // 后续方向键从恢复的位置继续移动，越过末尾才回到榜首。
+    assert_eq!(panel.navigate(&updated, false, true), 0);
+    assert!(matches!(&panel.rows[panel.selected_row.unwrap()].action, Command::Mod(_)));
+}
+
+#[test]
+fn palette_respects_filters_and_distinguishes_names() -> Result<()> {
+    // 两个目录显示同一标题和版本。筛掉当前项后只允许显式选择，不能沿用旧实例执行任何本地命令。
+    let temp = tempfile::tempdir()?;
+    let pack = library::component_index("1.21.1", "", "")?;
+    for name in ["存档甲", "存档乙"] {
+        let path = temp.path().join("instances").join(name);
+        std::fs::create_dir_all(path.join(".minecraft"))?;
+        library::stage_mmc(&path, "生存", &pack)?;
+    }
+    let mut lib = Library::open(temp.path().to_owned())?;
+    lib.accounts.push(Account::local("Player")?);
+    let mut app = Launcher::new(Context::default(), lib, None);
+    app.select_instance("存档甲");
+    app.sidebar.filtered_out = true;
+    let mut panel = Palette::new(&app);
+    assert!(panel.target.is_none());
+    assert!(!panel.rows.iter().any(|row| matches!(row.action,
+        Command::Start | Command::Hibernate | Command::Folder | Command::Profiles | Command::Settings(true, _)
+    )));
+    let other = app.lib.instance("存档乙").unwrap();
+    panel.query = other.path.display().to_string();
+    let matches = panel.matching_rows();
+    assert_eq!(matches.len(), 1);
+    assert!(matches!(&panel.rows[matches[0]].action, Command::Select(uuid) if uuid == &other.uuid));
+    // 明确进入另一实例的设置时，该作用域优先于被隐藏的首页选择。
+    app.open_settings("存档乙", Some(Tab::Screenshots));
+    assert_eq!(Palette::target_for(&app).unwrap().id, "存档乙");
+    Ok(())
 }

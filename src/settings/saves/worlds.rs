@@ -8,8 +8,10 @@ pub(in crate::settings) use catalog::Catalog;
 pub(in crate::settings) use map::Edits;
 use inspect::Inspector;
 use super::*;
+use crate::library::DirectoryId;
 use flate2::read::GzDecoder;
 use jiff::Timestamp;
+use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::time::{Duration, Instant};
 
@@ -44,9 +46,154 @@ struct World {
     error: Option<String>,
 }
 
+/// 在检查子文件前就固定世界目录，避免检查间隙被换成指向实例外的目录联接。
+fn open_world(dir: &Path) -> Result<Option<(fs::File, DirectoryId)>> {
+    let meta = fs::symlink_metadata(dir)?;
+    if !io::regular(&meta) || !meta.is_dir() {
+        return Ok(None);
+    }
+    let world = identify_directory(dir)?;
+    Ok(exists(&dir.join("level.dat"), false)?.then_some(world))
+}
+
+/// 扫描和取图之间目录可能被替换。逐级持有普通目录句柄，只读扫描时的那个世界。
+fn icon_bytes(item: &Instance, dir: &Path, expected: DirectoryId) -> Option<Vec<u8>> {
+    let _guard = guard(item).ok()?;
+    let saves = item.game_dir().join("saves");
+    if dir.parent() != Some(saves.as_path()) {
+        return None;
+    }
+    let _saves = identify_directory(&saves).ok()?;
+    let (_world, identity) = identify_directory(dir).ok()?;
+    if identity != expected {
+        return None;
+    }
+    // 缺失、链接或超过列表原有大小上限的图标都使用占位图。
+    io::read_limited(&dir.join("icon.png"), 512 * 1024).ok()
+}
+
+/// 首页只读快照。游玩时间保留原始毫秒，显示格式由首页决定。
+pub(crate) struct RecentWorld {
+    pub(crate) title: String,
+    pub(crate) version: String,
+    pub(crate) mode: Option<&'static str>,
+    pub(crate) played: i64,
+    pub(crate) quick: Option<Quick>,
+    pub(crate) icon: Option<egui::ColorImage>,
+}
+
+/// 后台读取最近游玩的三个有效世界，不创建游戏目录、存档目录或运行记录。
+pub(crate) fn recent_worlds(item: &Instance, job: &Job) -> Result<Vec<RecentWorld>> {
+    job.check()?;
+    let game = item.game_dir();
+    let saves = game.join("saves");
+    // 先核验各级目录，再枚举候选名称。首次启动缺少任一级目录都无需创建，权限错误仍需上报。
+    let (parent, folders) = {
+        let _instance = item.cover_guard()?;
+        if !exists(&game, true)? {
+            return Ok(Vec::new());
+        }
+        let _game = identify_directory(&game)?;
+        if !exists(&saves, true)? {
+            return Ok(Vec::new());
+        }
+        let (_saves, parent) = identify_directory(&saves)?;
+        let mut folders = Vec::new();
+        for entry in fs::read_dir(&saves)? {
+            job.check()?;
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                folders.push(entry.path());
+            }
+        }
+        (parent, folders)
+    };
+
+    // 只在读取文件时持有防改名句柄。解压、解析和排序期间不阻挡玩家重命名或休眠实例。
+    let mut selected = Vec::with_capacity(4);
+    for dir in folders {
+        job.check()?;
+        let (identity, raw) = {
+            let _guard = guard(item)?;
+            let (_saves, actual) = identify_directory(&saves)?;
+            ensure!(actual == parent, tr("存档目录已变化，请刷新后重试。"));
+            let Some((_world, identity)) = open_world(&dir)? else {
+                continue;
+            };
+            (
+                identity,
+                io::read_limited(&dir.join("level.dat"), LEVEL_LIMIT),
+            )
+        };
+        job.check()?;
+        // 坏档和没有真实游玩时间的存档仍留在完整管理页，不占用首页的三个名额。
+        let Ok(info) = raw.and_then(decode_metadata) else {
+            continue;
+        };
+        let Some(played) = info.time else { continue };
+        let title = if info.name.is_empty() {
+            dir.file_name()
+                .context("世界文件夹名称无效。")?
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            info.name
+        };
+        let row = RecentWorld {
+            title,
+            version: info.version,
+            mode: info.mode,
+            played,
+            quick: None,
+            icon: None,
+        };
+        // 至多排序四条记录，不构造世界管理页的搜索文本、日期字符串或完整列表。
+        selected.push((row, dir, identity, info.fingerprint));
+        selected.sort_by(|left, right| {
+            right
+                .0
+                .played
+                .cmp(&left.0.played)
+                .then_with(|| left.0.title.cmp(&right.0.title))
+                .then_with(|| left.1.cmp(&right.1))
+        });
+        selected.truncate(3);
+    }
+    job.check()?;
+    if selected.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // 一次查询只读取一次本机启动模板。清单损坏只禁用快速进入，不隐藏可读的世界。
+    let supported = {
+        let _guard = guard(item)?;
+        Quick::singleplayer_support(item).unwrap_or_else(|error| {
+            eprintln!("无法读取单人快速进入参数，{error:#}");
+            false
+        })
+    };
+    let mut recent = Vec::with_capacity(selected.len());
+    for (mut row, dir, identity, fingerprint) in selected {
+        job.check()?;
+        // 只给入选的世界读图和解码，坏图不占用其他世界的名额。
+        row.icon = icon_bytes(item, &dir, identity)
+            .as_deref()
+            .and_then(decode_icon);
+        // 只传递扫描时的路径和身份，启动时仍由 Quick::arguments 重新核验磁盘与模板。
+        if supported && quick::world_folder(&dir).is_ok() {
+            row.quick = Some(Quick::World(dir, identity, fingerprint));
+        }
+        recent.push(row);
+    }
+    job.check()?;
+    Ok(recent)
+}
+
 #[derive(Default)]
 pub(super) struct Info {
     pub name: String,
+    // 随本次扫描保存在内存中，不写入存档；快速进入前用它复核用户看到的世界。
+    pub(super) fingerprint: [u8; 32],
     version: String,
     data_version: Option<i64>,
     mode: Option<&'static str>,
@@ -55,23 +202,25 @@ pub(super) struct Info {
     seed: Option<i64>,
 }
 
+// 磁盘读取和解压后的 NBT 使用同一上限。首页读完原始字节即可释放目录句柄。
+const LEVEL_LIMIT: u64 = 32 * 1024 * 1024;
+
 /// 兼容早期直接记录种子的存档和含 WorldGenSettings 的存档；缺少的字段不从实例版本猜测。
 pub(super) fn metadata(path: &Path) -> Result<Info> {
-    const LIMIT: u64 = 32 * 1024 * 1024;
-    let raw = io::read_limited(&path.join("level.dat"), LIMIT)?;
-    decode_metadata(raw)
+    decode_metadata(io::read_limited(&path.join("level.dat"), LEVEL_LIMIT)?)
 }
 
 /// ZIP 预览仅展开受限大小的 level.dat，与本地世界使用完全相同的校验规则。
 fn decode_metadata(raw: Vec<u8>) -> Result<Info> {
-    const LIMIT: u64 = 32 * 1024 * 1024;
-    ensure!(raw.len() as u64 <= LIMIT, "level.dat 过大。");
+    ensure!(raw.len() as u64 <= LEVEL_LIMIT, "level.dat 过大。");
+    // 摘要和解析使用同一份受限字节，既不二次打开文件，也不会混用两次读取结果。
+    let fingerprint = Sha256::digest(&raw).into();
     let bytes = if raw.starts_with(&[0x1f, 0x8b]) {
         let mut output = Vec::new();
         GzDecoder::new(raw.as_slice())
-            .take(LIMIT + 1)
+            .take(LEVEL_LIMIT + 1)
             .read_to_end(&mut output)?;
-        ensure!(output.len() as u64 <= LIMIT, "解压后的 level.dat 过大。");
+        ensure!(output.len() as u64 <= LEVEL_LIMIT, "解压后的 level.dat 过大。");
         output
     } else {
         raw
@@ -128,6 +277,7 @@ fn decode_metadata(raw: Vec<u8>) -> Result<Info> {
     };
     Ok(Info {
         name,
+        fingerprint,
         version,
         data_version,
         time,
@@ -207,6 +357,69 @@ pub(crate) fn downgrade_risks(
 }
 
 #[test]
+fn recent_worlds_filter_sort_and_quick_play() -> Result<()> {
+    // 只在临时实例中构造最小 NBT，不提供 LevelName，让显示标题回落到目录名。
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("instances/demo");
+    let saves = dir.join(".minecraft/saves");
+    fs::create_dir_all(&saves)?;
+    let index = crate::library::component_index("1.21.1", "", "")?;
+    let item = crate::library::stage_mmc(&dir, "demo", &index)?;
+    let job = Job::new(&egui::Context::default(), "最近的世界");
+    let write_world = |name: &str, played: i64| -> Result<()> {
+        let world = saves.join(name);
+        fs::create_dir(&world)?;
+        let mut bytes = b"\x0a\0\0\x0a\0\x04Data\x04\0\x0aLastPlayed".to_vec();
+        bytes.extend_from_slice(&played.to_be_bytes());
+        bytes.extend_from_slice(&[0, 0]);
+        fs::write(world.join("level.dat"), bytes)?;
+        Ok(())
+    };
+
+    // 损坏和非正时间均不占名额；未准备时仍能展示有效世界。
+    fs::create_dir(saves.join("broken"))?;
+    fs::write(saves.join("broken/level.dat"), b"invalid")?;
+    write_world("zero", 0)?;
+    write_world("negative", -1)?;
+    write_world("old", 1)?;
+    let pending = recent_worlds(&item, &job)?;
+    assert_eq!(pending.len(), 1);
+    assert!(pending[0].quick.is_none());
+
+    // 同一版本只改变本机参数模板：多人支持不能代替单人支持。
+    let path = dir.join("version.json");
+    let template = |flag: &str| {
+        serde_json::json!({
+            "id": item.version, "arguments": {"game": [{"value": [flag]}]}
+        })
+    };
+    io::write_json(&path, &template("--quickPlayMultiplayer"))?;
+    assert!(recent_worlds(&item, &job)?[0].quick.is_none());
+    let metadata = template("--quickPlaySingleplayer");
+    io::write_json(&path, &metadata)?;
+
+    // 用毫秒差和同时间标题验证顺序；非法参数名仅禁用入口，不让更旧的世界递补。
+    let latest = 1_700_000_000_123;
+    write_world("B", latest - 1)?;
+    write_world("A", latest - 1)?;
+    write_world("-option", latest)?;
+    let rows = recent_worlds(&item, &job)?;
+    assert_eq!(
+        rows.iter()
+            .map(|row| (row.title.as_str(), row.played))
+            .collect::<Vec<_>>(),
+        [("-option", latest), ("A", latest - 1), ("B", latest - 1)]
+    );
+    assert!(rows[0].quick.is_none());
+    let quick = rows[1].quick.as_ref().unwrap();
+    assert_eq!(quick.arguments(&item, &metadata)?[1], "A");
+    // 同一个目录里原地换入另一份有效且等长的存档，旧快捷入口也不能继续启动。
+    fs::copy(saves.join("old/level.dat"), saves.join("A/level.dat"))?;
+    assert!(quick.arguments(&item, &metadata).is_err());
+    Ok(())
+}
+
+#[test]
 fn world_format_uses_client_and_nbt() -> Result<()> {
     use std::io::Write;
     // 构造最小的客户端和世界文件，整个检查不访问玩家数据，也不需要启动 Java。
@@ -239,15 +452,23 @@ fn world_format_uses_client_and_nbt() -> Result<()> {
     }
     // 模拟启动前的同步命令：目录名和合法 NBT 字节都不变，实际世界已替换。
     // 同步后的世界仍需保护，但之前选择的快速进入目标绝不能自动转给它。
-    let metadata = serde_json::json!({"arguments":{"game":[{"value":["--quickPlaySingleplayer"]}]}});
-    let quick = Quick::World(world.clone(), identify_directory(&world)?.1);
+    let metadata =
+        serde_json::json!({"arguments":{"game":[{"value":["--quickPlaySingleplayer"]}]}});
+    let quick = Quick::World(
+        world.clone(),
+        identify_directory(&world)?.1,
+        self::metadata(&world)?.fingerprint,
+    );
     assert_eq!(quick.arguments(&item, &metadata)?[1], "Test");
     let previous = root.join("original-world");
     fs::rename(&world, &previous)?;
     fs::create_dir(&world)?;
     fs::copy(previous.join("level.dat"), world.join("level.dat"))?;
     super::protect_for_launch(root, &item, &job)?;
-    assert_eq!(crate::library::history::list(root, &item.id, &job)?.len(), 1);
+    assert_eq!(
+        crate::library::history::list(root, &item.id, &job)?.len(),
+        1
+    );
     assert!(quick.arguments(&item, &metadata).is_err());
 
     // 对损坏的世界数据也保持保守判断。
@@ -267,16 +488,14 @@ fn scan(item: &Instance, job: &Job) -> Result<Vec<World>> {
     for entry in fs::read_dir(&saves)? {
         job.check()?;
         let dir = entry?.path();
-        let meta = fs::symlink_metadata(&dir)?;
-        if !io::regular(&meta) || !meta.is_dir() || !exists(&dir.join("level.dat"), false)? {
+        let Some((_world, identity)) = open_world(&dir)? else {
             continue;
-        }
+        };
         let folder = dir
             .file_name()
             .context("世界文件夹名称无效。")?
             .to_string_lossy()
             .into_owned();
-        let (_world, identity) = identify_directory(&dir)?;
         let (info, error) = match metadata(&dir) {
             Ok(value) => (value, None),
             Err(err) => (Info::default(), Some(format!("{err:#}"))),
@@ -328,6 +547,11 @@ fn scan(item: &Instance, job: &Job) -> Result<Vec<World>> {
 }
 
 impl Worlds {
+    /// 扫描结果可能暂时为空，是否需要保护草稿只向实际持有编辑器的窗口查询。
+    pub(in crate::settings) fn pending_blocks(&self) -> bool {
+        self.inspector.as_ref().is_some_and(Inspector::pending_blocks)
+    }
+
     fn refresh(&mut self, ctx: &Context, item: &Instance) {
         let item = item.clone();
         self.initialized = true;
@@ -528,12 +752,7 @@ impl Worlds {
                         ui,
                         centered(target.left_center() + vec2(28., 0.), 42.),
                         "world",
-                        || {
-                            let _guard = guard(item).ok()?;
-                            let _saves = identify_directory(&saves).ok()?;
-                            let _world = identify_directory(&world.dir).ok()?;
-                            io::read_limited(&world.dir.join("icon.png"), 512 * 1024).ok()
-                        },
+                        || icon_bytes(item, &world.dir, world.identity),
                     );
                     // 悬停时只在缩略图上显示地图图标，名称、版本和时间仍然清晰可见。
                     if r.hovered() || r.has_focus() {
@@ -600,7 +819,7 @@ impl Worlds {
                         self.timeline = Some(timeline::Panel::open(ui.ctx(), item, Some(world)));
                     }
                     if tool(ui,row,5,"play",tr("直接进入世界"),idle && world.error.is_none()) {
-                        self.quick=Some(Quick::World(world.dir.clone(),world.identity));
+                        self.quick = Some(Quick::World(world.dir.clone(), world.identity, world.info.fingerprint));
                     }
                     if let Some(seed) = world.info.seed
                         && tool(ui, row, 4, "seed", "复制世界种子", true)

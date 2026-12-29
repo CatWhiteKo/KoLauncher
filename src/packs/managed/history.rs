@@ -187,7 +187,19 @@ pub(crate) fn undo(root: &Path, instance: &Instance, entry: &Entry, job: &Job) -
         read(&folder, &entry.id)? == *entry,
         "确认后的历史记录已变化。"
     );
-    let location = locate(root, &target)?.context("模组目录不存在。")?;
+    let location = locate(root, &target)?;
+    // 只有撤销回收不要求当前文件存在。撤销新增、更新或启停仍须找到并核实 after 原件。
+    let missing = if location.is_none() {
+        ensure!(entry.before.is_some() && entry.after.is_none(), "模组目录不存在。");
+        // 快照可以没有 mods，但不能缺少游戏目录。保留已核验的父目录句柄、组件内容及物理身份。
+        let parents = guarded_dirs(root, &target)?;
+        ensure!(parents.mods.is_none(), "模组目录已变化，请刷新。");
+        let pack = files::identity(&target.path.join("mmc-pack.json"))?;
+        Some((parents, pack, install::verify_target(root, &target)?))
+    } else {
+        None
+    };
+    let mods = target.game_dir().join("mods");
     let items = scan(root, &target, job)?;
     let current = entry
         .after
@@ -198,7 +210,7 @@ pub(crate) fn undo(root: &Path, instance: &Instance, entry: &Entry, job: &Job) -
                 .find(|i| i.file == version.file)
                 .context("模组已改名或移走，请先撤销后续变更。")?;
             ensure!(
-                version.matches(&location.mods.join(&item.file), job)?,
+                version.matches(&mods.join(&item.file), job)?,
                 "模组内容已变化，请先撤销后续更新。"
             );
             Ok(item)
@@ -224,16 +236,18 @@ pub(crate) fn undo(root: &Path, instance: &Instance, entry: &Entry, job: &Job) -
         "请先解除目标模组的版本锁。"
     );
     // 即使未被扫描器识别的目录或链接也算占位，不能覆盖它们。
-    for row in fs::read_dir(&location.mods)? {
-        let file = row?.file_name();
-        if let Some(name) = file.to_str()
-            && !current.is_some_and(|i| i.file == name)
-            && let Some((other, _)) = jar_name(name)
-        {
-            ensure!(
-                files::key(other) != files::key(base),
-                "已有同名模组，请检查启用和禁用文件。"
-            );
+    if let Some(location) = &location {
+        for row in fs::read_dir(&location.mods)? {
+            let file = row?.file_name();
+            if let Some(name) = file.to_str()
+                && !current.is_some_and(|item| item.file == name)
+                && let Some((other, _)) = jar_name(name)
+            {
+                ensure!(
+                    files::key(other) != files::key(base),
+                    "已有同名模组，请检查启用和禁用文件。"
+                );
+            }
         }
     }
     let source = folder.join(&old.digest);
@@ -242,7 +256,14 @@ pub(crate) fn undo(root: &Path, instance: &Instance, entry: &Entry, job: &Job) -
     let stage = tempfile::Builder::new()
         .prefix(".ko-mod-restore-")
         .tempdir_in(&target.path)?;
-    let incoming = stage.path().join("restore.jar");
+    // 缺目录时先在独立暂存区准备完整的 mods，校验或取消失败不会给游戏目录留下空壳。
+    let staged_mods = stage.path().join("mods");
+    let incoming = if missing.is_some() {
+        fs::create_dir(&staged_mods)?;
+        staged_mods.join(&old.file)
+    } else {
+        stage.path().join("restore.jar")
+    };
     files::copy_checked(&source, &incoming, old.size, &old.digest, None, false, job)?;
     let previous = current
         .map(|i| capture(root, &target, i, job, true))
@@ -303,7 +324,29 @@ pub(crate) fn undo(root: &Path, instance: &Instance, entry: &Entry, job: &Job) -
         };
         writes.push((staged, doc.path.clone(), backup));
     }
-    check_location(root, &target, &location.key)?;
+    if let Some(location) = &location {
+        check_location(root, &target, &location.key)?;
+    } else if let Some((parents, pack, index)) = &missing {
+        // 重查实例归属、游戏目录及组件；若其他任务已创建 mods，不把它当作本次可写的空目录。
+        let current_dirs = guarded_dirs(root, &target)?;
+        ensure!(
+            current_dirs.mods.is_none()
+                && current_dirs.ids == parents.ids
+                && files::identity(&target.path.join("mmc-pack.json"))? == *pack
+                && install::verify_target(root, &target)? == *index
+                && home(root, &target.path)?.as_ref() == Some(&folder),
+            "实例目录、身份或组件已改变，请刷新。"
+        );
+        // 整目录发布不能夹带额外文件。只允许恢复刚刚从历史库校验并复制出来的那个 JAR。
+        files::check_dir(&staged_mods)?;
+        let mut staged = fs::read_dir(&staged_mods)?;
+        ensure!(
+            staged.next().transpose()?.is_some_and(|entry| entry.path() == incoming)
+                && staged.next().is_none()
+                && old.matches(&incoming, job)?,
+            "待恢复的模组目录已变化。"
+        );
+    }
     records.check(job)?;
     if let Some(item) = current {
         checked(root, &target, item, job)?;
@@ -315,15 +358,21 @@ pub(crate) fn undo(root: &Path, instance: &Instance, entry: &Entry, job: &Job) -
     let apply = (|| -> Result<()> {
         if let Some(item) = current {
             changes.hold(
-                location.mods.join(&item.file),
+                mods.join(&item.file),
                 stage.path().join("current.jar"),
                 // 沿用预览核实过的身份，避免提交前被同名文件替换。
                 item.snapshot.identity.clone(),
             )?;
         }
-        changes.publish(incoming, location.mods.join(&old.file), None)?;
+        if location.is_some() {
+            changes.publish(incoming, mods.join(&old.file), None)?;
+        }
         for (src, path, backup) in writes {
             changes.publish(src, path, backup)?;
+        }
+        if missing.is_some() {
+            // 整目录无覆盖发布必须是最后一步。若目录被抢占，沿用下方事务回退平台记录，不清理外部目录。
+            io::move_directory(&staged_mods, &mods).context("无法恢复模组目录，目标已被占用或无法写入。")?;
         }
         Ok(())
     })();
@@ -362,6 +411,42 @@ fn imported_history_uses_data_root_for_external_instance() -> Result<()> {
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].after.as_ref().unwrap().file, "example.jar");
     assert!(!temp.path().join("mod-history").exists());
+    Ok(())
+}
+
+#[test]
+fn undo_recycle_restores_missing_mods_only_after_verification() -> Result<()> {
+    // 用移走临时目录模拟恢复空快照，保留相同实例身份和独立历史，不调用系统回收站。
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let dir = root.join("instances/test");
+    let mods = dir.join(".minecraft/mods");
+    fs::create_dir_all(&mods)?;
+    let instance = crate::library::stage_mmc(
+        &dir,
+        "test",
+        &crate::library::component_index("1.21.1", "fabric", "0.16.0")?,
+    )?;
+    let job = || Job::new(&egui::Context::default(), "核对空快照回收回退");
+    let jar = mods.join("demo.jar.disabled");
+    fs::write(&jar, b"before")?;
+    let old = Version::read("demo.jar.disabled", &jar, &job())?;
+    let folder = home(root, &dir)?.unwrap();
+    let backup = folder.join(&old.digest);
+    record(root, &dir, "导入", None, Some(old.clone()));
+    record(root, &dir, "回收", Some(old), None);
+    fs::rename(&mods, root.join("prior-mods"))?;
+    let entries = list(root, &instance, &job())?;
+    let added = entries.iter().find(|entry| entry.after.is_some()).unwrap();
+    let removed = entries.iter().find(|entry| entry.before.is_some()).unwrap();
+    // 撤销新增缺少当前文件、撤销回收缺少有效备份，均不能提前建目录。
+    assert!(undo(root, &instance, added, &job()).is_err());
+    fs::write(&backup, b"broken")?;
+    assert!(undo(root, &instance, removed, &job()).is_err());
+    assert!(!mods.exists());
+    fs::write(backup, b"before")?;
+    undo(root, &instance, removed, &job())?;
+    assert_eq!(fs::read(jar)?, b"before");
     Ok(())
 }
 

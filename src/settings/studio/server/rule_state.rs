@@ -23,22 +23,21 @@ impl State {
 
 /// 标准控制台、NeoForge 和管理员操作广播最终都以同一条翻译消息为正文。
 /// 从正文开头匹配，拒绝玩家聊天中引用的命令结果，避免用关键词搜索错认状态。
-fn feedback(line: &str) -> Option<(&str, State, bool)> {
-    let body = match line.split_once("]: ") {
-        Some((prefix, body))
-            if prefix.contains("Server thread/INFO") || prefix.ends_with(" INFO") =>
+fn feedback(body: &str) -> Option<(&str, State, bool)> {
+    // 管理员设置广播只接受单层 [玩家名: 结果]。聊天标记、嵌套前缀及广播中的查询均不可信。
+    let broadcast = body.starts_with('[');
+    let body = if broadcast {
+        let (player, message) = body.strip_prefix('[')?.strip_suffix(']')?.split_once(": ")?;
+        if !(1..=16).contains(&player.len())
+            || player.eq_ignore_ascii_case("chat")
+            || !player.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
         {
-            body
+            return None;
         }
-        Some(_) => return None,
-        None => line,
+        message
+    } else {
+        body
     };
-    // 服务器会把其他管理员的操作显示成 [玩家名: 结果]，查询则直接返回给发起者。
-    let body = body
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .and_then(|s| s.split_once(": "))
-        .map_or(body, |(_, text)| text);
     let (name, value, query) = if let Some(message) = body.strip_prefix("Gamerule ") {
         if let Some((key, value)) = message.split_once(" is currently set to: ") {
             (key, value, true)
@@ -54,7 +53,7 @@ fn feedback(line: &str) -> Option<(&str, State, bool)> {
         (key, value, false)
     };
     let value = State::parse(value.trim());
-    (value != State::Unknown).then_some((name.trim(), value, query))
+    (value != State::Unknown && !(query && broadcast)).then_some((name.trim(), value, query))
 }
 
 /// 原版规则在回显中可能省略默认命名空间。其他命名空间和驼峰大小写必须保持原样。

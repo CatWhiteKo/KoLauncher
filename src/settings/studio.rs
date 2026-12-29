@@ -108,6 +108,12 @@ fn working<T>(ui: &mut Ui, task: &Task<T>) {
         ui.ctx().request_repaint_after(Duration::from_millis(240));
     }
 }
+/// 首页和命令面板进入同一份统计，分别定位到所选月份或最近的启动趋势。
+pub(crate) enum ActivityTarget {
+    Calendar(Option<jiff::civil::Date>),
+    Performance,
+}
+
 #[derive(Default)]
 pub(crate) struct Studio {
     tab: usize,
@@ -120,11 +126,16 @@ pub(crate) struct Studio {
     pub(super) edits: saves::Edits,
 }
 impl Studio {
-    // 从命令面板直达对应实例的趋势，不改变实例库选择。
-    pub(crate) fn open_activity(&mut self, uuid: &str) {
+    // “全部世界”不属于任一实例设置窗口，主程序退出时必须单独查询。
+    pub(crate) fn pending_blocks(&self) -> bool {
+        self.catalog.pending_blocks()
+    }
+
+    // 临时筛选对应实例，不改变实例库选择。只有明确点击入口时才要求滚动到指定区段。
+    pub(crate) fn open_activity(&mut self, uuid: &str, target: ActivityTarget) {
         self.tab = 0;
         self.appearance.selected = uuid.to_owned();
-        self.appearance.reveal_performance = true;
+        self.appearance.reveal = Some(target);
     }
 
     /// 全部世界排在存档同步后面，命令面板与工具栏共用相同的页签顺序。

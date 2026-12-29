@@ -7,6 +7,7 @@ mod properties;
 mod properties_text;
 mod rules;
 mod storage;
+pub(super) use storage::invalidate_properties;
 
 /// 离线规则和备份共用 Java 属性解析器，保留真实目录名；未指定时不猜测默认世界。
 pub(super) fn world_name(folder: &Path) -> Result<Option<String>> {
@@ -37,12 +38,37 @@ struct Page<T> {
     running: bool,
 }
 
-impl<T: Default> Page<T> {
+/// 只有真正编辑过且尚未提交的字段阻止自动重读，筛选、焦点和选中行不算草稿。
+trait FileModel {
+    fn has_draft(&self) -> bool;
+}
+
+impl<T: FileModel> Page<T> {
     /// 显式刷新与同目录进程切换都要同时丢弃旧内容、错误和控件撤销栈。
     fn invalidate(&mut self) {
         self.document = None;
         self.failure = None;
         self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// 在绘制前同步文件状态。返回值只表示是否需要提示用户保留已过期的草稿。
+    fn reconcile(&mut self, refresh: bool, running_dirs: &[library::DirectoryId]) -> bool {
+        if refresh {
+            // 用户显式选择重读时，即使上一次打开失败，也要允许重新加载。
+            self.invalidate();
+        } else if let Some((snapshot, model)) = &self.document {
+            // 占用状态只能反映当前帧；即使本页错过了整个运行期，停服通知仍会推进修订号。
+            let stale = snapshot.stale();
+            if stale || snapshot.in_use(running_dirs) != self.running {
+                // 草稿与原文必须一起保留。只有快照过期才显示冲突，单纯启动不代表文件已被修改。
+                if model.has_draft() {
+                    return stale;
+                }
+                // 干净页面直接重读，同时隔离旧撤销栈。
+                self.invalidate();
+            }
+        }
+        false
     }
 
     fn show(
@@ -71,14 +97,13 @@ impl<T: Default> Page<T> {
             Tone::Tab,
             true,
         );
-        // 进程可能属于另一个登记项。以实际文件快照的目录身份判定，不以入口文件名或选中状态判定。
-        let changed = self
-            .document
-            .as_ref()
-            .is_some_and(|(snapshot, _)| snapshot.in_use(running_dirs) != self.running);
-        if refresh || changed {
-            // 目录占用切换后，游戏可能重写名单，旧草稿与撤销栈不能再覆盖新的落盘结果。
-            self.invalidate();
+        if self.reconcile(refresh, running_dirs) && self.failure.is_none() {
+            // 停服不保证文件一定被改写，提示快照失效而不推断写入来源；提交时仍会拒绝旧版本。
+            let warning = t(
+                "文件快照已过期。请先复制未提交的输入，再重新读取。",
+                "This file snapshot is out of date. Copy pending edits before reloading.",
+            );
+            ui.add(Label::new(RichText::new(warning).color(AMBER)).wrap());
         }
         if self.document.is_none() && self.failure.is_none() {
             let loaded = storage::Snapshot::open(folder, name).and_then(|snapshot| {

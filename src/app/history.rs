@@ -6,6 +6,9 @@ use crate::{
     locale::{english, tr},
 };
 
+// 固定变更返回最新固定状态，回收成功返回 None。路径仅用于更新已展示的对应行。
+pub(super) type Change = (PathBuf, Option<bool>);
+
 pub(super) struct Dialog {
     item: Option<Instance>,
     entries: Vec<archive::Entry>,
@@ -15,11 +18,24 @@ pub(super) struct Dialog {
     restore: Option<Restore>,
     // 回收确认与恢复确认互斥，始终保存用户选中时的目录编号和清单摘要。
     discard: Option<archive::Entry>,
-    changing: Option<Task<(PathBuf, Option<bool>)>>,
+    // 重开列表时新查询可能先于后台提交读取旧状态，结果到达后再补应用本次变更。
+    after_load: Option<Change>,
     policy: Option<PolicyEditor>,
     // 崩溃入口只预选与上次正常退出记录匹配的自动快照，不默认选取最新备份。
     good_run: Option<String>,
     error: String,
+}
+
+impl Dialog {
+    fn apply_change(&mut self, (path, state): Change) {
+        if let Some(pin) = state {
+            if let Some(entry) = self.entries.iter_mut().find(|entry| entry.path == path) {
+                entry.usage.pinned = pin;
+            }
+        } else {
+            self.entries.retain(|entry| entry.path != path);
+        }
+    }
 }
 
 // 名称草稿只属于本次选中的备份，取消确认或改选时不能沿用上一次填写的名称。
@@ -79,6 +95,37 @@ fn foreign_backup_only_restores_as_new() -> Result<()> {
     assert!(restore.original(Some(&other)).is_none());
     restore.entry.uuid = None;
     assert!(restore.original(Some(&item)).is_none());
+    Ok(())
+}
+
+#[test]
+fn history_result_survives_closed_window() -> Result<()> {
+    // 后台任务只返回模拟结果，不实际固定或回收玩家的快照。
+    let temp = tempfile::tempdir()?;
+    let mut app = Launcher::new(Context::default(), Library::open(temp.path().to_owned())?, None);
+    let receive = |app: &mut Launcher| -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while app.history_change.is_some() {
+            ensure!(Instant::now() < deadline, "等待历史任务超时。");
+            app.poll_history_change();
+            std::thread::yield_now();
+        }
+        Ok(())
+    };
+    // 操作完成时可以没有历史弹窗；成功用状态栏反馈，失败必须撤销退出并提示一次。
+    app.history_change = Some(Task::start(&app.ctx, "固定快照", |_| {
+        Ok((PathBuf::from("test"), Some(true)))
+    }));
+    receive(&mut app)?;
+    assert!(app.history.is_none() && app.notice.is_some());
+    app.closing = true;
+    app.history_change = Some(Task::start(&app.ctx, "回收快照", |_| {
+        anyhow::bail!("模拟回收失败")
+    }));
+    receive(&mut app)?;
+    app.poll_history_change();
+    assert!(!app.closing && app.warnings.len() == 1);
+    assert_eq!(app.warnings[0], "模拟回收失败");
     Ok(())
 }
 
@@ -244,24 +291,55 @@ impl PolicyEditor {
 }
 
 impl Launcher {
-    pub(super) fn open_history(&mut self, item: &Instance) {
-        self.open_archive(Some(item.clone()));
-    }
-
-    pub(super) fn open_recovery(&mut self, item: &Instance, good_run: Option<String>) {
-        self.open_history(item);
-        if let Some(d) = &mut self.history {
-            d.good_run = good_run;
+    /// 已确认的操作与弹窗分离，关闭、重新打开或退出等待期间都能收到唯一的完成结果。
+    pub(super) fn poll_history_change(&mut self) {
+        let Some(result) = Task::take(&mut self.history_change) else { return };
+        match result {
+            Ok(change) => {
+                let message = match change.1 {
+                    Some(true) => local("已固定快照", "Snapshot pinned"),
+                    Some(false) => local("已取消固定快照", "Snapshot unpinned"),
+                    None => local("快照已移到回收站", "Snapshot moved to trash"),
+                };
+                if let Some(dialog) = &mut self.history {
+                    if dialog.loading.is_some() {
+                        dialog.after_load = Some(change);
+                    } else {
+                        dialog.apply_change(change);
+                    }
+                } else {
+                    let duration = Duration::from_secs(4);
+                    self.notice = Some((message.to_owned(), Instant::now() + duration));
+                    self.ctx.request_repaint_after(duration);
+                }
+            }
+            Err(error) => {
+                self.closing = false;
+                if let Some(dialog) = &mut self.history {
+                    dialog.error = format!("{error:#}");
+                } else {
+                    self.warn(error);
+                }
+            }
         }
     }
 
-    pub(crate) fn open_backup_center(&mut self) {
-        self.open_archive(None);
+    pub(super) fn open_history(&mut self, item: &Instance) {
+        self.open_archive(Some(item.clone()), None);
     }
 
-    fn open_archive(&mut self, item: Option<Instance>) {
+    pub(super) fn open_recovery(&mut self, item: &Instance, good_run: Option<archive::StableRun>) {
+        self.open_archive(Some(item.clone()), good_run);
+    }
+
+    pub(crate) fn open_backup_center(&mut self) {
+        self.open_archive(None, None);
+    }
+
+    fn open_archive(&mut self, item: Option<Instance>, good_run: Option<archive::StableRun>) {
         let root = self.lib.root.clone();
         let id = item.as_ref().map(|instance| instance.id.clone());
+        let digest = good_run.as_ref().map(|run| run.digest.clone());
         // 备份中心跨多个实例，只有进入具体实例历史时才能更改该实例的策略。
         let mut error = String::new();
         let policy = item.as_ref().and_then(|target| match backups::retention(&root, &target.uuid) {
@@ -274,21 +352,34 @@ impl Launcher {
         self.history = Some(Dialog {
             policy,
             discard: None,
-            changing: None,
+            after_load: None,
             item,
             entries: vec![],
             loading: Some(Task::start(
                 &self.ctx,
                 "读取实例历史",
-                move |job| match id {
-                    Some(id) => archive::list(&root, &id, job),
-                    None => archive::list_all(&root, job),
+                move |job| {
+                    let Some(id) = id else { return archive::list_all(&root, job) };
+                    let mut entries = archive::list(&root, &id, job)?;
+                    if let Some(run) = good_run {
+                        for entry in &mut entries {
+                            if entry.good_run.as_ref() == Some(&run.digest)
+                                && let Err(error) = run.verify(entry, job)
+                            {
+                                // 不确定时只取消推荐，不隐藏玩家仍可手动选择和验证的普通快照。
+                                job.check()?;
+                                eprintln!("跳过正常退出快照推荐，{error:#}");
+                                entry.good_run = None;
+                            }
+                        }
+                    }
+                    Ok(entries)
                 },
             )),
             picking: None,
             copy_name: None,
             restore: None,
-            good_run: None,
+            good_run: digest,
             error,
         });
     }
@@ -298,33 +389,23 @@ impl Launcher {
         let Some(mut d) = self.history.take() else {
             return;
         };
-        // 等后台提交成功后才移除本行或点亮图钉，失败时保留原状态和可见错误。
-        if let Some(result) = Task::take(&mut d.changing) {
-            match result {
-                Ok((path, Some(pin))) => {
-                    if let Some(entry) = d.entries.iter_mut().find(|e| e.path == path) {
-                        // 标记自身属于管理数据，不影响实例及清单的逻辑占用。
-                        entry.usage.pinned = pin;
-                    }
-                }
-                Ok((path, None)) => d.entries.retain(|e| e.path != path),
-                Err(e) => d.error = format!("{e:#}"),
-            }
-        }
         if let Some(result) = Task::take(&mut d.loading) {
             match result {
                 Ok(entries) => {
+                    d.entries = entries;
+                    if let Some(change) = d.after_load.take() {
+                        d.apply_change(change);
+                    }
                     // 若同一记录意外出现在多份退出备份中，也交由用户选择，避免误判。
                     if d.restore.is_none() && d.copy_name.is_none() && d.picking.is_none()
                         && let Some(run) = &d.good_run
                     {
-                        let mut matches = entries.iter()
+                        let mut matches = d.entries.iter()
                             .filter(|entry| entry.good_run.as_ref() == Some(run));
                         if let Some(entry) = matches.next() && matches.next().is_none() {
                             d.restore = Some(Restore::snapshot(entry));
                         }
                     }
-                    d.entries = entries;
                 }
                 Err(e) => d.error = format!("{e:#}"),
             }
@@ -417,8 +498,8 @@ impl Launcher {
                     if button(ui,"",tr("取消"),false).clicked(){close=true;}
                 });
             }else{
-                if let Some(task) = &d.changing {
-                    // 禁止同一确认重复提交，校验期间可由关闭弹窗取消尚未提交的任务。
+                if let Some(task) = &self.history_change {
+                    // 关闭仅收起面板，固定或回收始终由主窗口等待，不重复提交。
                     ui.horizontal_wrapped(|ui| {
                         ui.spinner();
                         ui.label(task.job.snapshot().phase);
@@ -496,7 +577,7 @@ impl Launcher {
             let root = self.lib.root.clone();
             d.discard = None;
             d.error.clear();
-            d.changing = Some(Task::start(ctx, local("核对快照", "Checking snapshot"), move |job| {
+            self.history_change = Some(Task::start(ctx, local("核对快照", "Checking snapshot"), move |job| {
                 if recycle {
                     archive::space::recycle(&root, &entry, job)?;
                     Ok((entry.path, None))

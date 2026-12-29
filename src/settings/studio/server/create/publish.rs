@@ -6,6 +6,55 @@ pub(super) fn title(item: &Instance) -> String {
     format!("{} Server", item.label())
 }
 
+pub(super) fn destination(lib: &Library, parent: PathBuf) -> library::servers::ServerDestination {
+    // Forge 的参数文件在 libraries 深处。只解析入口结构，不用 validate 探测可能已搬走的旧目录。
+    let folders = lib
+        .servers()
+        .iter()
+        .filter_map(|server| server_root(&server.entry).ok());
+    library::servers::ServerDestination::new(parent, folders)
+}
+
+#[cfg(test)]
+#[test]
+fn server_regression_reserve_offline_forge() -> Result<()> {
+    // 离线记录只写进临时库，不创建旧服目录。另一个磁盘占位模拟预览后才出现的同名文件夹。
+    let temporary = tempfile::tempdir()?;
+    let root = temporary.path();
+    let mut lib = Library::open_portable(root)?;
+    let args = if cfg!(windows) {
+        "win_args.txt"
+    } else {
+        "unix_args.txt"
+    };
+    let relative = Path::new("libraries/net/minecraftforge/forge/1.20.1-47.2.0").join(args);
+    let old = root.join("demo Server").join(&relative);
+    lib.add_server(old.clone(), Some(root.join("old-java")), "旧服", true)?;
+    let target = destination(&lib, root.to_owned());
+    let preview = target.available("demo Server")?;
+    assert_eq!(preview, root.join("demo Server (2)"));
+    fs::create_dir(preview)?;
+    let stage = tempfile::tempdir_in(root)?;
+    let job = Job::new(&Context::default(), "发布新服");
+    let published = target.publish(stage.path(), "demo Server", &job)?;
+    let _ = stage.keep();
+    assert_eq!(published, root.join("demo Server (3)"));
+    // 新服必须独立绑定安装时的 Java；随后重复导入旧入口仍只能恢复旧记录。
+    lib.add_server(
+        published.join(relative),
+        Some(root.join("new-java")),
+        "新服",
+        true,
+    )?;
+    assert_eq!(lib.servers().len(), 2);
+    assert_eq!(lib.selected_server().unwrap().java, Some(root.join("new-java")));
+    lib.add_server(old, None, "重复导入", true)?;
+    let restored = lib.selected_server().unwrap();
+    assert_eq!(restored.name, "旧服");
+    assert_eq!(restored.java, Some(root.join("old-java")));
+    Ok(())
+}
+
 /// 源文件必须是普通本地文件，目标永远只允许新建。复制过程中再次计算审核时的内容摘要。
 pub(super) fn copy(
     source: &Path,
@@ -56,22 +105,25 @@ pub(super) fn create(
     root: &Path,
     item: &Instance,
     core: &Core,
-    target: &Path,
-    entries: Vec<review::Entry>,
+    destination: &library::servers::ServerDestination,
+    selection: review::Selection,
     resolve: impl FnOnce(&serde_json::Value, &Job) -> Result<crate::java::Runtime>,
     job: &Job,
 ) -> Result<Created> {
     job.check()?;
     let _instance = item.cover_guard()?;
     item.check_repair_target(root)?;
+    // 页面停留期间也可能有外部修改。先核对所有启用项，避免下载或运行安装器后才发现过期。
+    selection.verify(root, item, job)?;
+    let target = &destination.parent;
     packs::check_local(target)?;
     let (_parent, identity) = identify_directory(target)?;
     // 不在任意受管实例中创建服务端，也不向已选模板树内递归写入。
-    let destination = target.canonicalize()?;
+    let canonical = target.canonicalize()?;
     for folder in library::folders::roots(root) {
         if folder.try_exists()? {
             ensure!(
-                !destination.starts_with(folder.canonicalize()?),
+                !canonical.starts_with(folder.canonicalize()?),
                 "请在实例库外选择服务端位置。"
             );
         }
@@ -79,7 +131,7 @@ pub(super) fn create(
     if let Core::Template(path) = core {
         let folder = path.parent().context("模板缺少根目录。")?;
         ensure!(
-            !destination.starts_with(folder.canonicalize()?),
+            !canonical.starts_with(folder.canonicalize()?),
             "服务端位置不能在模板目录内。"
         );
     }
@@ -116,6 +168,7 @@ pub(super) fn create(
         validate(&stage.path().join(&entry))? == stage.path(),
         "服务端启动目录不匹配。"
     );
+    let entries = &selection.entries;
     let total = entries
         .iter()
         .try_fold(0u64, |n, e| n.checked_add(e.bytes))
@@ -134,16 +187,18 @@ pub(super) fn create(
     // 发布前重新核实实例、父目录和暂存目录的身份。项目共用发布函数内部调用 job.commit。
     job.check()?;
     item.check_repair_target(root)?;
+    // 核心安装可能耗时很长，复制校验只覆盖已选文件，发布前还须防止漏掉新启用的模组。
+    selection.verify(root, item, job)?;
     ensure!(
         identify_directory(target)?.1 == identity
             && identify_directory(stage.path())?.1 == stage_id,
         "服务端暂存位置已改变。"
     );
-    let name = library::publish_directory(target, stage.path(), &title(item), job)?;
+    let folder = destination.publish(stage.path(), &title(item), job)?;
     // 目录已经改名，不让临时目录析构继续操作原路径。
     let _ = stage.keep();
     Ok(Created {
-        entry: target.join(name).join(entry),
+        entry: folder.join(entry),
         runtime,
     })
 }

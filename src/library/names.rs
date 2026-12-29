@@ -162,16 +162,12 @@ impl Library {
         let to = folder.join(leaf);
         let id = super::folders::key(&self.root, &to)?;
         let moved = id != item.id;
-        if moved {
-            // 外部移出的实例可能留下独立偏好，不能让改名覆盖它。
-            ensure!(
-                !self.config.java.instances.contains_key(&id)
-                    && !self.config.game_overrides.contains_key(&id)
-                    && !self.config.play_seconds.contains_key(&id)
-                    && self.config.jvm["instances"].get(&id).is_none(),
-                "目标名称已有独立实例设置，请换一个名称。"
-            );
-        }
+        // 先确定旧库同名实例的偏好能否安全暂存；仅修改显示名不涉及身份换键。
+        let reserved = if moved {
+            self.rename_reservation(item, &id)?
+        } else {
+            None
+        };
         let original = (title != item.name)
             .then(|| io::read_limited(&item.path.join("instance.cfg"), 256 * 1024))
             .transpose()?;
@@ -187,7 +183,13 @@ impl Library {
                 wrote = true;
             }
             if moved {
-                self.edit(|config| config.move_preferences(&item.id, &id))?;
+                // 先给旧 UUID 让出独立保留键，再把当前实例迁到空出的名称。两步一次发布，失败时一起回滚。
+                self.edit(|config| {
+                    if let Some(reserved) = reserved {
+                        config.move_preferences(&id, &reserved);
+                    }
+                    config.move_preferences(&item.id, &id);
+                })?;
             }
             Ok(())
         })();

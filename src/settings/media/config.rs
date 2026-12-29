@@ -122,6 +122,50 @@ fn field(line: &str, properties: bool) -> Option<(&str, &str)> {
     }
 }
 
+impl MediaBatch {
+    /// 分享只承认媒体页实际管理的三个相对路径，不按扩展名或文件名后缀猜测配置类型。
+    pub(crate) fn is_shader_config(path: &str) -> bool {
+        [Format::Iris, Format::Oculus, Format::Optifine]
+            .iter()
+            .any(|format| format.path() == path)
+    }
+
+    /// 只处理已核对来源摘要的内存副本。沿用启停时的 Java 属性解码和 UTF-16 转义规则。
+    pub(crate) fn rewrite_shader_config(
+        path: &str,
+        bytes: &[u8],
+        names: &HashMap<String, String>,
+    ) -> Result<String> {
+        ensure!(Self::is_shader_config(path), "不支持的光影配置路径。");
+        let input = std::str::from_utf8(bytes).context("无法解析所选光影配置的编码。")?;
+        let mut output = String::with_capacity(input.len());
+        let mut continued = false;
+        for line in input.split_inclusive('\n') {
+            // 只匹配独立属性；其他键的续行即使形似 shaderPack 也不参与改写。
+            let body = line.trim_end_matches(['\r', '\n']);
+            let continuation = continued;
+            continued = (continuation || !body.trim_start().starts_with(['#', '!']))
+                && (body.len() - body.trim_end_matches('\\').len()) % 2 == 1;
+            if !continuation && let Some(("shaderPack", value)) = field(body, true) {
+                let raw = value.trim_end();
+                let local = property_name(raw)?;
+                if let Some(official) = names.get(&local) {
+                    // 只替换值本身，原样保留 BOM、缩进、分隔符、尾部空白、换行以及 enableShaders。
+                    let start = body.len() - value.len();
+                    output.push_str(&line[..start]);
+                    output.push_str(&escaped(official));
+                    output.push_str(&line[start + raw.len()..]);
+                    ensure!(output.len() as u64 <= io::MAX_CONFIG, "导出的光影配置过大。");
+                    continue;
+                }
+            }
+            output.push_str(line);
+        }
+        ensure!(output.len() as u64 <= io::MAX_CONFIG, "导出的光影配置过大。");
+        Ok(output)
+    }
+}
+
 impl Config {
     fn load(game: &Path, mut format: Format) -> Result<Self> {
         let path = game.join(format.path());

@@ -189,11 +189,9 @@ fn prepare(
             let row = &mut local.cf.data[&project.id];
             row["fileId"] = json!(file.id);
             row["sha1"] = json!(file.sha1);
-            if project.kind == Kind::Resource {
-                // 游戏继续用 file 中的本地名。把本次核验过的官网名和文件号、摘要一起提交，
-                // 即使后续发布又改回原名也要覆盖旧映射；失败时由同一事务还原整条记录。
-                row["platformFile"] = json!(file.name);
-            }
+            // 资源包和光影包都在原位更新，file 继续保留游戏正在引用的本地名。
+            // 已核验的官方名与发布编号、摘要同事务提交，官方改回原名时也不能沿用上次映射。
+            row["platformFile"] = json!(file.name);
             Ok((
                 Artifact {
                     path: file.name.clone(),
@@ -274,22 +272,35 @@ pub(crate) fn update_media(
 #[cfg(test)]
 #[test]
 fn curse_resource_export_keeps_enabled_name() -> Result<()> {
+    curse_media_export(Kind::Resource)
+}
+
+#[cfg(test)]
+#[test]
+fn curse_shader_export_keeps_enabled_name() -> Result<()> {
+    curse_media_export(Kind::Shader)
+}
+
+#[cfg(test)]
+fn curse_media_export(kind: Kind) -> Result<()> {
     use crate::{library, packs};
     use std::{io::Write, sync::Arc};
 
-    // 原实例按旧名启用资源包。用独立临时库和已缓存的 ZIP 模拟作者禁止直接分发的新版。
+    // 原实例按旧名启用资源包或光影包。用独立临时库和已缓存的 ZIP 模拟禁止直接分发的新版。
+    let shader = kind == Kind::Shader;
+    let (folder, class) = if shader { ("shaderpacks", 6552) } else { ("resourcepacks", 12) };
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
     let source = root.join("instances/original");
     let game = source.join(".minecraft");
-    fs::create_dir_all(game.join("resourcepacks"))?;
+    fs::create_dir_all(game.join(folder))?;
     let item = library::stage_mmc(
         &source,
         "原实例",
         &library::component_index("1.21.1", "", "")?,
     )?;
     let job = || Job::new(&egui::Context::default(), "核对资源包导出");
-    let path = game.join("resourcepacks/old.zip");
+    let path = game.join(folder).join("old.zip");
     fs::write(&path, b"old")?;
     let old = files::digest(&path, 3, 160, &job())?;
     io::write_json(
@@ -302,18 +313,30 @@ fn curse_resource_export_keeps_enabled_name() -> Result<()> {
         "other:file/old.zip"
     );
     fs::write(game.join("options.txt"), settings)?;
+    let configs = ["config/iris.properties", "config/oculus.properties", "optionsshaders.txt"];
+    let properties = "\u{feff}# shaderPack=old.zip\r\n  shaderPack : ol\\u0064.zip\r\nenableShaders=true\r\nother=old.zip";
+    if shader {
+        fs::create_dir(game.join("config"))?;
+        for config in configs {
+            fs::write(game.join(config), properties)?;
+        }
+    }
 
     let stage = tempfile::tempdir_in(&source)?;
     let new = stage.path().join("new.zip");
     let mut zip = zip::ZipWriter::new(fs::File::create(&new)?);
     zip.start_file("pack.mcmeta", zip::write::SimpleFileOptions::default())?;
     zip.write_all(br#"{"pack":{"pack_format":34,"description":"test"}}"#)?;
+    if shader {
+        zip.start_file("shaders/test.fsh", zip::write::SimpleFileOptions::default())?;
+        zip.write_all(b"void main(){}")?;
+    }
     let size = zip.finish()?.metadata()?.len();
     let sha1 = files::digest(&new, size, 160, &job())?;
     fs::copy(&new, files::cached(&root, &sha1)?)?;
     let project = curse::from_project(
-        json!({"id":123,"name":"Test","gameId":432,"classId":12,"allowModDistribution":false}),
-        Kind::Resource,
+        json!({"id":123,"name":"Test","gameId":432,"classId":class,"allowModDistribution":false}),
+        kind,
     )?;
     let release = Release {
         id: "456".into(),
@@ -329,7 +352,7 @@ fn curse_resource_export_keeps_enabled_name() -> Result<()> {
         })),
     };
     // 经过实际更新记录和文件提交流程，而不是在测试中直接构造新名称映射。
-    let mut local = Local::read(&item.target(), "resourcepacks", &path, &job())?;
+    let mut local = Local::read(&item.target(), folder, &path, &job())?;
     let (file, _) = prepare(
         &root,
         &mut local,
@@ -339,7 +362,7 @@ fn curse_resource_export_keeps_enabled_name() -> Result<()> {
         &|_| panic!("已有校验缓存，不应请求补齐"),
         &job(),
     )?;
-    modrinth_media::check_archive(&new, "resourcepacks", &file, &job())?;
+    modrinth_media::check_archive(&new, folder, &file, &job())?;
     local.publish(stage, Source::CurseForge, &job())?;
     assert!(files::matches(&path, size, &sha1, &job())?);
 
@@ -347,7 +370,7 @@ fn curse_resource_export_keeps_enabled_name() -> Result<()> {
     let mut selected = packs::export_files(&root, &item, &job())?;
     for with_settings in [true, false] {
         if !with_settings {
-            selected.retain(|entry| entry.path != "options.txt");
+            selected.retain(|entry| entry.path != "options.txt" && !configs.contains(&entry.path.as_str()));
         }
         let output = root.join(format!("pack-{with_settings}.zip"));
         packs::export_pack(
@@ -367,7 +390,19 @@ fn curse_resource_export_keeps_enabled_name() -> Result<()> {
             manifest["files"],
             json!([{"projectID":123,"fileID":456,"required":true}])
         );
-        assert!(!archive.contains_file(|name| name.starts_with("overrides/resourcepacks/")));
+        assert!(!archive.contains_file(|name| name.starts_with(&format!("overrides/{folder}/"))));
+        if shader {
+            // 三个引擎共用相同属性语法；注释、开关和其他字段不变，未勾选的配置绝不能被补进压缩包。
+            for config in configs {
+                let member = format!("overrides/{config}");
+                assert_eq!(archive.contains_file(|name| name == member), with_settings);
+                if with_settings {
+                    let copy = archive.member(&member, files::MIB, &job())?;
+                    assert_eq!(String::from_utf8(copy)?, properties.replace("ol\\u0064.zip", "new.zip"));
+                }
+                assert_eq!(fs::read_to_string(game.join(config))?, properties);
+            }
+        }
         assert_eq!(
             archive.contains_file(|name| name == "overrides/options.txt"),
             with_settings
@@ -379,10 +414,20 @@ fn curse_resource_export_keeps_enabled_name() -> Result<()> {
                 "incompatibleResourcePacks:[\"new.zip\"]\r\n",
                 "other:file/old.zip"
             );
-            assert_eq!(String::from_utf8(copy)?, expected);
+            assert_eq!(String::from_utf8(copy)?, if shader { settings } else { expected });
         }
     }
     assert_eq!(fs::read_to_string(game.join("options.txt"))?, settings);
+    if shader {
+        // 即使当前磁盘路径不同，平台落盘名也不能撞上覆盖目录中的另一份 ZIP。
+        fs::write(game.join("shaderpacks/NEW.zip"), b"other")?;
+        let selected = packs::export_files(&root, &item, &job())?;
+        let output = root.join("collision.zip");
+        assert!(packs::export_pack(
+            &root, &item, &output, packs::ExportFormat::CurseForge, "1.0", "", &selected, &job(),
+        ).is_err());
+        assert!(!output.exists());
+    }
     Ok(())
 }
 

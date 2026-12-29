@@ -10,7 +10,7 @@ pub(crate) use protection::protect_worlds;
 mod recovery;
 pub(crate) mod space;
 pub(crate) mod upgrade;
-pub(crate) use doctor::{StableTest, duplicate_stable, duplicate_test};
+pub(crate) use doctor::{StableRun, StableTest, duplicate_stable, duplicate_test};
 pub(super) use recovery::recover;
 
 // 仅自动退出快照可匹配本次正常退出记录。手动快照可能已包含退出后添加的文件。
@@ -383,6 +383,25 @@ pub(crate) fn save_reason(
     save_to(root, item, None, reason, false, job)
 }
 
+/// 实例外部备份和世界 ZIP 共用目标边界。调用方持有返回的目录链直到发布完成。
+pub(crate) fn guard_backup_destination(folder: &Path) -> Result<Vec<(File, DirectoryId)>> {
+    ensure!(folder.is_absolute(), "备份目标必须是绝对路径。");
+    // 从卷根逐层打开，先确认父目录不是联接，再访问下一层；Windows 上持有句柄同时阻止改名。
+    let ancestors: Vec<_> = folder.ancestors().collect();
+    let mut guards = Vec::with_capacity(ancestors.len());
+    for ancestor in ancestors.into_iter().rev() {
+        guards.push(identify_directory(ancestor)?);
+        // 按结构识别被改名的快照。即使清单损坏，也不能在其内容树内创建暂存文件或发布新备份。
+        ensure!(
+            !ancestor.join("snapshot.json").try_exists()?
+                || !ancestor.join("instance").try_exists()?,
+            "不能在已有实例备份内创建备份，请另选目录：{}。",
+            ancestor.display()
+        );
+    }
+    Ok(guards)
+}
+
 fn save_to(
     root: &Path,
     item: &Instance,
@@ -393,20 +412,21 @@ fn save_to(
 ) -> Result<PathBuf> {
     let _guard = item.cover_guard()?;
     verify(root, item)?;
+    // 在发布完成前持有外部目标及祖先目录句柄，避免 Windows 上校验后目录被移入其他备份。
+    let destination_guards;
     let home = if let Some(folder) = external {
         packs::check_local(folder)?;
+        destination_guards = guard_backup_destination(folder)?;
         // 不能把工作目录建在任何实例内，包括通过大小写别名选中的目录。
         let instances: Vec<_> = folders::roots(root)
             .into_iter()
             .filter(|folder| directory(folder))
             .map(|folder| identify_directory(&folder).map(|(_, id)| id))
             .collect::<Result<_>>()?;
-        for p in folder.ancestors() {
-            ensure!(
-                !instances.contains(&identify_directory(p)?.1),
-                "请选择实例库外的备份目录。"
-            );
-        }
+        ensure!(
+            destination_guards.iter().all(|(_, identity)| !instances.contains(identity)),
+            "请选择实例库外的备份目录。"
+        );
         folder.to_owned()
     } else {
         snapshots(root)?
@@ -430,6 +450,29 @@ fn save_to(
         space::after_publish(root, item, &destination, job);
     }
     Ok(destination)
+}
+
+#[test]
+fn external_backup_rejects_snapshot_tree() -> Result<()> {
+    // 用两次真实的外部备份操作验证边界，所有目录都在测试临时根下。
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("data");
+    let instance = root.join("instances/demo");
+    let target = temp.path().join("backup");
+    fs::create_dir_all(instance.join(".minecraft/saves"))?;
+    fs::create_dir(&target)?;
+    let item = stage_mmc(&instance, "demo", &component_index("1.21.1", "", "")?)?;
+    let job = || Job::new(&egui::Context::default(), "外部目标保护");
+    let backup = save(&root, &item, Some(&target), &job())?;
+    let original = entry(&backup)?;
+    // 必须在创建临时目录之前拒绝，不能只阻止选择最外层目录。
+    for folder in [backup.join("instance"), backup.join("instance/.minecraft/saves")] {
+        let error = save(&root, &item, Some(&folder), &job()).unwrap_err();
+        assert!(error.to_string().contains("已有实例备份"));
+    }
+    // 两种恢复入口共用的文件树校验仍应成功。
+    let _restored = restore_payload(&root, &original, &job())?;
+    Ok(())
 }
 
 pub(crate) fn duplicate(root: &Path, item: &Instance, name: &str, job: &Job) -> Result<String> {

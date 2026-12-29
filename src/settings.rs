@@ -13,7 +13,7 @@ mod network;
 mod connectivity;
 mod maintenance;
 mod game_ui;
-pub(crate) use game_ui::GamePreferences;
+pub(crate) use game_ui::{GamePreferences, GameProfile};
 mod instance;
 mod java_ui;
 mod jvm;
@@ -182,6 +182,11 @@ impl Dialog {
 
     /// 按离开前的栏目保存，确保返回、切换实例和侧栏跳转使用相同的校验规则。
     fn flush_page(&mut self, page: Page, lib: &mut Library) -> Result<()> {
+        // 顶栏返回、快捷跳转和诊断恢复也可能关闭整个实例页，不能绕过世界编辑器的草稿保护。
+        ensure!(
+            !self.tools.as_ref().is_some_and(|tools| tools.pending_blocks()),
+            "请先应用方块修改，或在世界编辑器中放弃草稿。"
+        );
         match page {
             // 未通过语法校验的原文仍属于编辑器，切页时不能直接释放草稿。
             Page::Mods => self.tools.as_ref().map_or(Ok(()),|tools|tools.guard_config()),
@@ -590,12 +595,17 @@ impl Settings {
 
     /// 删除实例前核对所有仍可能读写该实例配置的窗口和任务。全局页、其他实例和只读扫描互不阻塞。
     pub fn uses_instance(&self, id: &str) -> bool {
+        (!id.is_empty() && self.page_scope() == Some(id)) || self.uses_instance_in_background(id)
+    }
+
+    /// 诊断可先保存并关闭目标的普通设置，但独立补选、下载或待确认的移除仍然占用实例。
+    pub(crate) fn uses_instance_in_background(&self, id: &str) -> bool {
         if id.is_empty() {
             return false;
         }
-        // 补选关闭或任务取消时不再写回。普通设置即使停在 JVM 页，也可能仍有待提交草稿。
+        // 补选关闭或任务取消时不再写回。
         if self.dialogs.iter().any(|dialog| {
-            !dialog.closed && dialog.scope == id && (dialog.request.is_none() || dialog.waiting())
+            !dialog.closed && dialog.scope == id && dialog.waiting()
         }) {
             return true;
         }
@@ -646,6 +656,13 @@ impl Settings {
         self.download.is_some() || self.removing() || self.cleaning.is_some()
     }
 
+    /// 遍历所有实例工作区，当前最上方可能是另一个实例的 Java 补选窗口。
+    pub(crate) fn pending_blocks(&self) -> bool {
+        self.dialogs.iter().any(|dialog| {
+            !dialog.closed && dialog.tools.as_ref().is_some_and(|tools| tools.pending_blocks())
+        })
+    }
+
     /// 退出前尝试提交所有窗口。各窗口独立处理，无效草稿不覆盖上次保存的值。
     pub fn flush(&mut self, lib: &mut Library) -> Result<()> {
         self.flush_scopes(lib, None)
@@ -688,7 +705,11 @@ impl Settings {
         for job in self.java_downloads() {
             job.cancel();
         }
-        self.dialogs.clear();
+        // 关闭等待期间必须释放 Java 补选通道，但退出保护或更新仍可能失败并撤销关窗。
+        // 先保留编辑中的世界，真正退出时由窗口析构统一释放，避免中途返回后只剩空白页。
+        self.dialogs.retain(|dialog| {
+            dialog.request.is_none() && dialog.tools.as_ref().is_some_and(|tools| tools.pending_blocks())
+        });
         self.confirm = None;
         self.cancel_search();
         self.catalogs.clear();
@@ -756,6 +777,10 @@ impl Settings {
         let key = java::path_key(path);
         self.choices.retain(|item| item.key != key);
         self.changed_at.insert(key, self.revision);
+        // 安装或移除成功后即使维护页不可见，也立即取消基于旧路径和凭据的体检。
+        for dialog in &mut self.dialogs {
+            dialog.maintenance.sync_java(self.revision);
+        }
     }
 
     fn insert_runtime(&mut self, runtime: Runtime, lib: &Library) {

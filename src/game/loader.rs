@@ -289,22 +289,14 @@ pub(super) async fn download_jar(
 ) -> Result<Vec<u8>> {
     let job = trusted.0;
     // Quilt 自有仓库的抽样坐标未被镜像覆盖。其 Fabric 仓库依赖仍按 Fabric 坐标分流。
-    if super::network::preferred(super::DownloadKind::Maven, job.mirror())
+    if job.mirror()
         && [FABRIC_MAVEN, FORGE_MAVEN, MOJANG_MAVEN]
             .into_iter()
             .any(|base| url.starts_with(base))
     {
-        match download::mirror_loader_file(client, url, limit, progress, trusted).await {
-            Ok(bytes) => return Ok(bytes),
-            Err(error) => {
-                job.check()?;
-                // 保留同一明细项，官方传输会独立报告来源和字节数。
-                if let Some(file) = progress {
-                    file.received(0);
-                }
-                eprintln!("加载器文件镜像不可用，改用官方仓库，{error:#}");
-            }
-        }
+        // 首选源由传输层按近期记录决定。失败回退必须沿用该文件的来源记录和已持锁的分片，
+        // 不能另起一次官方下载，让低速探测误把刚失败的镜像当作新候选。
+        return download::maven_loader_file(client, url, limit, progress, trusted).await;
     }
     download::loader_file(client, url, limit, progress, Some(trusted)).await
 }

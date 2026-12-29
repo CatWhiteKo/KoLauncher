@@ -29,6 +29,10 @@ pub(super) struct Tools {
 }
 
 impl Tools {
+    pub(super) fn pending_blocks(&self) -> bool {
+        self.saves.pending_blocks()
+    }
+
     /// 列表按需加载。这里只保存窗口打开时的目录身份，游戏版本始终取最新的实例记录。
     pub(super) fn new(item: &Instance) -> Self {
         Self {

@@ -557,7 +557,7 @@ fn world_editor_3d_roundtrip() -> Result<()> {
     pending.original = true;
     scene.sync(draft, Some(&pending))?;
     assert_eq!(scene.visible(start), Some("minecraft:stone"));
-    let undo = transaction::apply(&pending.plan, &job())?;
+    let undo = transaction::apply(&pending.plan, &job())?.reverse;
     assert_eq!(
         region::sample(world.clone(), id, [-1, -1, 2])?,
         "minecraft:grass_block"
@@ -579,6 +579,17 @@ fn world_editor_3d_roundtrip() -> Result<()> {
     let preview = Preview::new(&ctx, undo.clone(), None);
     fresh.sync(&mut Draft::default(), Some(&preview))?;
     assert_eq!(fresh.visible(start), Some("minecraft:stone"));
+    // 模拟成功应用后再画一笔。撤销这笔之前不能越过草稿，撤销后两个方向应分别命中不同层级。
+    editor.space.written();
+    editor.history = Some(undo.clone());
+    editor.space.draft.put(&fresh, start, "minecraft:air")?;
+    editor.space.draft.finish();
+    assert!(matches!(editor.history_step(false), Some(HistoryStep::Draft)));
+    assert!(editor.history_step(true).is_none());
+    editor.local_step(false);
+    assert!(!editor.pending_blocks());
+    assert!(matches!(editor.history_step(false), Some(HistoryStep::Applied(plan)) if Arc::ptr_eq(&plan, &undo)));
+    assert!(matches!(editor.history_step(true), Some(HistoryStep::Draft)));
     transaction::apply(&undo, &job())?;
     assert_eq!(region::sample(world, id, start)?, "minecraft:stone");
     Ok(())

@@ -737,6 +737,10 @@ fn launcher_page(
                         dialog.game = None;
                         dialog.draft = None;
                         dialog.pending_parallelism = None;
+                        // 导入确认优先于之前的自动选源。释放任务会取消在途测速，也会丢弃已投递但未读取的结果。
+                        dialog.speed_test = None;
+                        // 旧速率不再对应当前下载偏好，返回下载页时也不能继续展示。
+                        dialog.speed_result = None;
                     }
                 }
             }

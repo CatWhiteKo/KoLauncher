@@ -65,7 +65,7 @@ pub(super) struct Mod {
     // 只保存平台可核对的运行侧。后续扫描还会用摘要绑定本次安装的确切文件。
     pub(super) environment: Option<&'static str>,
     pub(super) incompatible: Vec<Value>,
-    required: Vec<Value>,
+    pub(super) required: Vec<Value>,
 }
 
 #[derive(Default)]
@@ -290,7 +290,7 @@ struct Local {
 }
 
 impl Local {
-    fn scan(game: &Path, job: &Job) -> Result<Self> {
+    fn scan(game: &Path, retiring: &HashSet<&str>, job: &Job) -> Result<Self> {
         let folder = game.join("mods");
         let mut paths = HashMap::<u64, Vec<std::path::PathBuf>>::new();
         if files::exists(&folder, true)? {
@@ -301,7 +301,9 @@ impl Local {
                     continue;
                 };
                 let lower = name.to_ascii_lowercase();
-                if !entry.file_type()?.is_file()
+                // 整组原件都将被替换，不能让候选解析器继续复用其中任意一份。
+                if retiring.contains(name.as_str())
+                    || !entry.file_type()?.is_file()
                     || !files::relative(&name)
                     || !(lower.ends_with(".jar") || lower.ends_with(".jar.disabled"))
                 {
@@ -493,7 +495,8 @@ impl Local {
     }
 }
 
-fn pinned(version: &str, profile: &Profile, job: &Job) -> Result<Mod> {
+pub(super) fn pinned(version: &str, profile: &Profile, job: &Job) -> Result<Mod> {
+    ensure!(modrinth::id(version), "指定的依赖版本编号无效。");
     job.progress(&format!("核对指定依赖版本 · {version}"), 0, 0);
     let url = Url::parse(&format!("https://api.modrinth.com/v2/version/{version}"))?;
     let data = network::catalog(Source::Modrinth, url, job)?;
@@ -505,8 +508,8 @@ fn pinned(version: &str, profile: &Profile, job: &Job) -> Result<Mod> {
         .with_context(|| format!("指定的模组依赖版本 {version} 不可用。"))
 }
 
-/// 不兼容关系允许同时指定项目和版本。只有版本号时依然能查到它所属的项目。
-fn conflicts<'a>(
+/// 必需和互斥关系共用同一套发布匹配规则。只给出版本号时，也能从最终清单反查所属项目。
+fn matching_project<'a>(
     relation: &Value,
     projects: &HashMap<&'a str, &'a str>,
     versions: &HashMap<&'a str, &'a str>,
@@ -522,6 +525,7 @@ fn conflicts<'a>(
 
 fn check_conflicts(
     selection: &mut Selection,
+    disabled: &HashSet<String>,
     previous: &Value,
     game: &Path,
     job: &Job,
@@ -553,18 +557,30 @@ fn check_conflicts(
         // 反向检查已有模组声明的冲突，防止调换安装顺序绕过不兼容限制。
         if rows(&old["incompatible"])
             .iter()
-            .any(|relation| conflicts(relation, &selected, &versions).is_some())
+            .any(|relation| matching_project(relation, &selected, &versions).is_some())
         {
             blocked.insert(project.as_str());
         }
     }
     for item in &selection.items {
         job.check()?;
+        // 固定发布会跳过本地前置查找，入选并不等于启用。等依赖图稳定后再检查，避免误判已被换掉的支路。
+        // 新增或复用的前置也会被加载；只有本身保持停用的主项不要求其前置立即可用。
+        if !disabled.is_empty() && !disabled.contains(&item.project) {
+            for relation in &item.required {
+                if let Some(project) = matching_project(relation, &selected, &versions) {
+                    ensure!(
+                        !disabled.contains(project),
+                        "模组 {} 的必需前置 {project} 已停用，请先启用该前置。", item.project
+                    );
+                }
+            }
+        }
         for relation in &item.incompatible {
-            if let Some(project) = conflicts(relation, &selected, &versions) {
+            if let Some(project) = matching_project(relation, &selected, &versions) {
                 bail!("模组 {} 与本次所需的项目 {project} 不兼容。", item.project);
             }
-            if let Some(project) = conflicts(relation, &installed, &by_version) {
+            if let Some(project) = matching_project(relation, &installed, &by_version) {
                 blocked.insert(project);
             }
         }
@@ -589,26 +605,48 @@ fn check_conflicts(
 
 /// 按项目去重并沿必需依赖广度优先遍历。后发现的精确版本优先于未指定版本的依赖，
 /// 此时重新构建可达集合，避免把被替换版本独有的依赖一并装入实例。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn resolve(
     root_dir: &Path,
-    row: &Value,
+    roots: &[(&Value, bool)],
+    retiring: &HashSet<&str>,
     profile: &Profile,
     game: &Path,
     previous: &Value,
     dependencies: bool,
     job: &Job,
 ) -> Result<Selection> {
-    let root = Arc::new(Mod::parse(row, &profile.mc, &profile.loader)?);
-    let mut exact = HashMap::from([(root.version.clone(), root.clone())]);
-    let mut local = Local::scan(game, job)?;
+    // 所有已确认的主项在解析第一条边之前就固定。环、共享前置和只写版本号的关系都用同一批快照。
+    let mut selected = Vec::with_capacity(roots.len());
+    let mut fixed = HashMap::new();
+    let mut exact = HashMap::new();
+    let mut disabled = HashSet::new();
+    for &(row, enabled) in roots {
+        job.check()?;
+        let item = Arc::new(Mod::parse(row, &profile.mc, &profile.loader)?);
+        // 启停状态来自已核验的原件，不从远端文件名推断，也不能为满足依赖自动启用原件。
+        if !enabled {
+            disabled.insert(item.project.clone());
+        }
+        ensure!(
+            fixed.insert(item.project.clone(), item.clone()).is_none()
+                && exact.insert(item.version.clone(), item.clone()).is_none(),
+            "本次模组选择包含重复的项目或发布。"
+        );
+        selected.push(item);
+    }
+    ensure!(!selected.is_empty(), "缺少选定的 Modrinth 发布。");
+    let mut local = Local::scan(game, retiring, job)?;
     let mut pins: HashMap<String, Arc<Mod>> = HashMap::new();
     'resolve: for _ in 0..=128 {
         let mut selection = Selection {
-            items: vec![root.clone()],
+            items: selected.clone(),
             ..Selection::default()
         };
-        let mut chosen = HashMap::from([(root.project.clone(), root.version.clone())]);
-        let mut required = HashMap::from([(root.project.clone(), root.clone())]);
+        let mut chosen: HashMap<_, _> = fixed.iter()
+            .map(|(project, item)| (project.clone(), item.version.clone()))
+            .collect();
+        let mut required = fixed.clone();
         let mut index = 0;
         let mut count = 0;
         // 关闭自动前置后只处理明确选择的主项目，仍检查主文件与已安装模组的冲突。
@@ -623,8 +661,11 @@ pub(super) fn resolve(
                 let version = text(&relation["version_id"]);
                 let item = if !version.is_empty() {
                     // 只缓存本次解析用到的发布，反复约束或循环引用都不会重复发送请求。
+                    if let Some(planned) = fixed.get(project) {
+                        ensure!(planned.version == version, "项目 {project} 的预览目标不满足精确依赖 {version}。");
+                    }
                     if !exact.contains_key(version) {
-                        ensure!(exact.len() < 128, "模组必需依赖超过 128 个版本。");
+                        ensure!(exact.len() - fixed.len() < 128, "模组必需依赖超过 128 个版本。");
                         exact.insert(version.to_owned(), Arc::new(pinned(version, profile, job)?));
                     }
                     let item = exact[version].clone();
@@ -632,6 +673,11 @@ pub(super) fn resolve(
                         project.is_empty() || item.project == project,
                         "指定的依赖版本 {version} 不属于项目 {project}。"
                     );
+                    if let Some(planned) = fixed.get(&item.project) {
+                        // 连带更新的精确要求优先于旧目录里的文件，不能再走本地宽松兼容替换。
+                        ensure!(planned.version == version, "精确前置 {version} 与预览不符。");
+                        continue;
+                    }
                     let item = local.reconcile(root_dir, &current, item, profile, job)?;
                     ensure!(
                         required
@@ -658,7 +704,7 @@ pub(super) fn resolve(
                     local.candidate(project, profile, None, job)?
                 };
                 if !chosen.contains_key(&item.project) {
-                    ensure!(chosen.len() < 128, "模组必需依赖超过 128 个项目。");
+                    ensure!(chosen.len() - fixed.len() < 128, "模组必需依赖超过 128 个项目。");
                     chosen.insert(item.project.clone(), item.version.clone());
                     selection.items.push(item);
                 }
@@ -669,7 +715,7 @@ pub(super) fn resolve(
             pins = required;
             continue;
         }
-        check_conflicts(&mut selection, previous, game, job)?;
+        check_conflicts(&mut selection, &disabled, previous, game, job)?;
         if profile.loader == "fabric" && !local.paths.is_empty() {
             local.check_ranges(root_dir, &selection.items, job)?;
         }
@@ -842,26 +888,7 @@ mod tests {
         };
         let upgraded = game.join("mods/upgrade.jar.disabled");
         let active = game.join("mods/upgrade.jar");
-        let next = prepare("Version4", b"updated mod")?;
-        // 同名启用文件属于其他项目时不能接管。原件与对方的文件都应留在原位置。
-        fs::write(&active, b"another mod")?;
-        assert!(update(&item, &next).is_err());
-        assert_eq!(fs::read(&disabled)?, bytes);
-        assert_eq!(fs::read(&active)?, b"another mod");
-        fs::rename(&active, game.join("mods/another.jar"))?;
-        update(&item, &next)?;
-        assert!(!disabled.try_exists()? && !active.try_exists()?);
-        assert_eq!(fs::read(&upgraded)?, b"updated mod");
-        let replacement = scan()?;
-        assert!(!replacement.enabled && replacement.release == "Version4");
-        // 失效的扫描项不能继续用；刷新后的新项可以安全地进行同名更新。
-        let second = prepare("Version5", b"second mod")?;
-        assert!(update(&item, &second).is_err());
-        update(&replacement, &second)?;
-        assert_eq!(fs::read(&upgraded)?, b"second mod");
-        assert_eq!(scan()?.release, "Version5");
-
-        // 用真正的双层 Fabric 归档走降级路径。核对它仍处于禁用状态，且能够找到内嵌前置。
+        // 升级和降级都读取实际 JAR。构造带声明的归档，不能用任意文本冒充可解析的候选。
         let archive = |manifest: Value, child: Option<Vec<u8>>| -> Result<Vec<u8>> {
             use std::io::{Cursor, Write};
             let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
@@ -874,6 +901,28 @@ mod tests {
             }
             Ok(zip.finish()?.into_inner())
         };
+        let updated = archive(json!({"schemaVersion":1,"id":"outer","version":"4.0.0"}), None)?;
+        let next = prepare("Version4", &updated)?;
+        // 同名启用文件属于其他项目时不能接管。原件与对方的文件都应留在原位置。
+        fs::write(&active, b"another mod")?;
+        assert!(update(&item, &next).is_err());
+        assert_eq!(fs::read(&disabled)?, bytes);
+        assert_eq!(fs::read(&active)?, b"another mod");
+        fs::rename(&active, game.join("mods/another.jar"))?;
+        update(&item, &next)?;
+        assert!(!disabled.try_exists()? && !active.try_exists()?);
+        assert_eq!(fs::read(&upgraded)?, updated);
+        let replacement = scan()?;
+        assert!(!replacement.enabled && replacement.release == "Version4");
+        // 失效的扫描项不能继续用；刷新后的新项可以安全地进行同名更新。
+        let newer = archive(json!({"schemaVersion":1,"id":"outer","version":"5.0.0"}), None)?;
+        let second = prepare("Version5", &newer)?;
+        assert!(update(&item, &second).is_err());
+        update(&replacement, &second)?;
+        assert_eq!(fs::read(&upgraded)?, newer);
+        assert_eq!(scan()?.release, "Version5");
+
+        // 用真正的双层 Fabric 归档走降级路径。核对它仍处于禁用状态，且能够找到内嵌前置。
         let inner = archive(json!({"schemaVersion":1,"id":"inner","version":"1.0.0"}),None)?;
         let older = archive(json!({"schemaVersion":1,"id":"outer","version":"1.0.0",
             "environment":"client","jars":[{"file":"nested.jar"}]}),Some(inner))?;

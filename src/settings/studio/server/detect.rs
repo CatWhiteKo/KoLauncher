@@ -293,8 +293,7 @@ impl GameVersion {
     }
 
     /// 只接受服务端自己打印的启动行，不从聊天、回显的命令或目录名提取版本。
-    pub(super) fn startup(line: &str) -> Option<Option<Self>> {
-        let (_, body) = line.split_once("]: ").unwrap_or(("", line));
+    pub(super) fn startup(body: &str) -> Option<Option<Self>> {
         let version = body.strip_prefix("Starting minecraft server version ")?;
         Some(Self::parse(version.split_whitespace().next()?))
     }

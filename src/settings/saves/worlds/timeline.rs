@@ -7,8 +7,9 @@ use store::{Key, Limits, Policy, Vault};
 
 mod store;
 mod zips;
+pub(crate) use store::continuity;
 
-pub(in crate::settings::saves) fn auto_backup(game: &Path, job: &Job) -> Result<()> {
+pub(in crate::settings::saves) fn auto_backup(game: &Path, job: &Job) -> Result<Vec<String>> {
     store::auto_backup(game, job)
 }
 
@@ -16,9 +17,11 @@ pub(in crate::settings::saves) fn auto_backup(game: &Path, job: &Job) -> Result<
 /// 只持有可跨线程移动的所有权对象，不借用页面、任务或调用方传入的路径。
 #[must_use = "请持有世界锁和备份库锁，直到区块写入或回退完成"]
 pub(super) struct EditGuard {
+    // 旧记录轮换失败不撤销新清单，编辑任务完成后将警告与写入结果一起交给窗口。
+    pub(super) rotation_warning: Option<String>,
     session: datapacks::Session,
     vault: Vault,
-    _world: fs::File,
+    world_handle: fs::File,
     _saves: fs::File,
     _game: fs::File,
     _instance: (fs::File, fs::File),
@@ -66,35 +69,41 @@ pub(super) fn before_edit(
     let seed = metadata(world)?
         .seed
         .context("缺少有效的世界种子，无法建立编辑前备份。")?;
-    let key = Key {
+    let physical = Key::generation(world, &world_handle)?;
+    let mut key = Key {
         folder: folder.to_owned(),
         seed: Some(seed),
+        generation: Some(physical.clone()),
     };
 
     // 与手动和退出备份保持相同的加锁顺序。备份过程借用此会话，绝不再次打开锁文件。
     job.check()?;
     let vault = Vault::open(&game, true)?.context("无法打开世界备份库。")?;
-    let guard = EditGuard {
+    // 经校验重建的世界沿用原时间线；交接给编辑器前仍检查本轮实际选中的物理目录。
+    vault.bind(&mut key)?;
+    let mut guard = EditGuard {
+        rotation_warning: None,
         session: datapacks::session(world)?,
         vault,
-        _world: world_handle,
+        world_handle,
         _saves: saves_handle,
         _game: game_handle,
         _instance: instance,
     };
     // 只提交备份子项，父任务仍可在主线程复核区块后取消或进入自己的提交阶段。
     let backup = job.batch_item(1, 1, "编辑前备份");
-    guard
+    guard.rotation_warning = guard
         .vault
         .capture_edit(item, &key, identity, &guard.session, &backup)
         .context("编辑前世界备份失败，已阻止写入。")?;
 
-    // 备份耗时较长，交接前重新核对实例、目录链、会话和父任务的取消状态。
+    // 备份耗时较长，交接前还要确认原世界根下的主世界地形没有换批。
     let _instance = check_instance()?;
     ensure!(
         identify_directory(&game)?.1 == game_id
             && identify_directory(&saves)?.1 == saves_id
-            && identify_directory(world)?.1 == identity,
+            && identify_directory(world)?.1 == identity
+            && physical == Key::generation(world, &guard.world_handle)?,
         "备份期间实例或世界目录发生变化，请重新打开。"
     );
     guard.session.check(world)?;
@@ -144,6 +153,8 @@ struct View {
     used: u64,
     warnings: usize,
     warning: String,
+    // 轮换不影响新清单的展示，不能算进“未能读取”的记录数。
+    rotation_warning: Option<String>,
 }
 
 impl View {
@@ -167,7 +178,7 @@ enum Action {
 
 fn work(
     item: &Instance,
-    selected: Option<&Selected>,
+    mut selected: Option<Selected>,
     action: &Action,
     expected: Option<&Policy>,
     job: &Job,
@@ -176,15 +187,18 @@ fn work(
     let game = item.game_dir();
     let mut view = View::default();
     let write = !matches!(action, Action::Load);
-    if let Some(target) = selected.filter(|t| t.valid) {
+    if let Some(target) = selected.as_mut().filter(|target| target.valid) {
         target.key.id()?;
+        // 列表只保存进程内的目录身份。后台从同一目录计算持久批次，先隔离历史再读取或更改授权。
+        let saves = game.join("saves");
+        let _saves = identify_directory(&saves)?;
+        let world = saves.join(&target.key.folder);
+        let (directory, actual) = identify_directory(&world)?;
+        ensure!(actual == target.identity, "世界已变化，请重新打开。");
+        target.key.generation = Some(Key::generation(&world, &directory)?);
         if write && !matches!(action, Action::Pin(_)) {
-            let saves = game.join("saves");
-            let _saves = identify_directory(&saves)?;
-            let world = saves.join(&target.key.folder);
-            let (_world, actual) = identify_directory(&world)?;
             ensure!(
-                actual == target.identity && metadata(&world)?.seed == target.key.seed,
+                metadata(&world)?.seed == target.key.seed,
                 "世界已变化，请重新打开。"
             );
         }
@@ -193,8 +207,14 @@ fn work(
     // 外部 ZIP 查询无需持有库锁。打开库失败也不影响独立外部备份的发现。
     match Vault::open(&game, write) {
         Ok(Some(vault)) => {
+            // 先解析该库核验过的目录衔接，再让查看、手动和自动操作选择同一份策略。
+            if let Some(target) = selected.as_mut().filter(|target| target.valid) {
+                vault.bind(&mut target.key)?;
+                view.policy = Some(Policy::new(target.key.clone()));
+            }
+            let selected = selected.as_ref();
             if write {
-                vault.change(
+                view.rotation_warning = vault.change(
                     expected.context("缺少世界备份策略。")?,
                     action,
                     selected,
@@ -218,7 +238,7 @@ fn work(
     }
     if !write {
         // 策略修改、固定与备份都不会改变外部 ZIP，只在打开和手动刷新时重新发现。
-        zips::scan(&game, selected, &mut view, job)?;
+        zips::scan(&game, selected.as_ref(), &mut view, job)?;
     }
     view.rows.sort_by_key(|r| std::cmp::Reverse(r.created));
     Ok(view)
@@ -415,6 +435,8 @@ impl Panel {
                     .to_string_lossy()
                     .into_owned(),
                 seed: w.info.seed,
+                // 真正访问备份库前由后台复核列表身份后补全，界面线程不读取文件系统。
+                generation: None,
             },
             identity: w.identity,
             title: w.title.clone(),
@@ -439,7 +461,7 @@ impl Panel {
         let item = item.clone();
         let selected = self.selected.clone();
         self.task = Some(Task::start(ctx, "读取世界备份", move |job| {
-            work(&item, selected.as_ref(), &action, policy.as_ref(), job)
+            work(&item, selected, &action, policy.as_ref(), job)
         }));
     }
 
@@ -531,6 +553,9 @@ impl Panel {
             }
             if let Some(err) = &self.error {
                 ui.add(Label::new(RichText::new(err).color(ERROR)).truncate()).on_hover_text(err);
+            }
+            if let Some(warning) = &self.view.rotation_warning {
+                ui.add(Label::new(RichText::new(warning).color(AMBER)).truncate()).on_hover_text(warning);
             }
             if self.view.warnings > 0 {
                 ui.colored_label(AMBER, format!("{} 项备份未能读取", self.view.warnings)).on_hover_text(&self.view.warning);

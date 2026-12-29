@@ -760,18 +760,12 @@ pub(crate) fn export_pack(
     let manifest =
         platform_export::manifest(item, format, version, author, &items, &fingerprints, job)?;
     let (prefix, mut expanded) = if let Some(index) = &manifest {
-        if !index.resource_names.is_empty() {
-            // 以其他启动器按标准清单下载后的真实文件名再核对一次，同名覆盖文件或目录不能挤掉资源包。
+        if index.has_renames() {
+            // 用平台下载后的最终路径复核全部所选项，连同空目录、隐式父目录和大小写别名一起查重。
             let mut paths = archive::Paths::default();
             for (position, entry) in selected.iter().enumerate() {
                 job.check()?;
-                let Some(name) = entry.path.strip_prefix("resourcepacks/") else {
-                    continue;
-                };
-                let path = index
-                    .resource_names
-                    .get(name)
-                    .map(|file| format!("resourcepacks/{file}"));
+                let path = index.renamed_path(&entry.path);
                 paths
                     .add(
                         path.as_deref().unwrap_or(&entry.path),
@@ -779,7 +773,7 @@ pub(crate) fn export_pack(
                         0,
                         position,
                     )
-                    .context("资源包按 CurseForge 文件名安装后会发生路径冲突，请检查所选文件。")?;
+                    .context("资源包或光影包按 CurseForge 文件名安装后会发生路径冲突，请检查所选文件。")?;
             }
         }
         items.retain(|entry| !index.referenced.contains(&entry.path));
@@ -845,12 +839,12 @@ pub(crate) fn export_pack(
             deflated
         };
         writer.start_file(format!("{prefix}{}", entry.path), options)?;
-        // 只暂存玩家明确勾选的根目录 options.txt，其他文件仍按块直写。绝不改动来源实例。
+        // 只有玩家同时勾选了改名的 ZIP 和相关配置，才暂存配置副本。其余文件仍逐块写入。
         let rewrite = manifest
             .as_ref()
-            .filter(|index| entry.path == "options.txt" && !index.resource_names.is_empty());
+            .filter(|index| index.rewrites(&entry.path));
         if rewrite.is_some() {
-            ensure!(entry.size <= io::MAX_CONFIG, "所选 options.txt 过大。");
+            ensure!(entry.size <= io::MAX_CONFIG, "所选配置 {} 过大。", entry.path);
         }
         let mut original = Vec::new();
         let mut digest = Digest::new(256)?;
@@ -869,10 +863,12 @@ pub(crate) fn export_pack(
         );
         if let Some(index) = rewrite {
             // 先核对原始字节的隐私扫描摘要，再改写 ZIP 中的副本，并按实际字节复核解压上限。
-            let output = index.rewrite_options(&original)?;
+            let output = index.rewrite_config(&entry.path, &original)?;
+            // 多个光影引擎可同时存在，每次都要累计上一次改写造成的大小变化。
+            expanded = expanded - entry.size + output.len() as u64;
             ensure!(
-                expanded - entry.size + output.len() as u64 <= archive::MAX_EXPANDED,
-                "调整资源包名称后整合包解压大小超过限制。"
+                expanded <= archive::MAX_EXPANDED,
+                "调整资源包或光影包名称后整合包解压大小超过限制。"
             );
             writer.write_all(output.as_bytes())?;
         }

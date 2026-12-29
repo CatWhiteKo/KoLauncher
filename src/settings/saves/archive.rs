@@ -1,6 +1,6 @@
 //! 世界归档只在独立暂存目录中解压或复制。等主线程重新核对实例使用状态后，才发布到 saves。
 use super::*;
-use crate::library::DirectoryId;
+use crate::library::{DirectoryId, history::guard_backup_destination};
 use crate::packs::{instance_stem, safe_relative};
 use anyhow::bail;
 use sha2::{Digest, Sha256};
@@ -11,9 +11,16 @@ use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
 const MAX_FILES: usize = 150_000;
 const MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
-/// Windows 枚举得到的实际大小写可能与打开时不同，入口校验和锁文件过滤须使用同一规则。
-fn root_file(name: &str, expected: &str) -> bool {
-    name == expected || (cfg!(windows) && name.eq_ignore_ascii_case(expected))
+/// Windows 枚举的锁文件名可能与打开时的大小写不同，不能把正在使用的会话复制到新世界。
+fn session_lock(name: &str) -> bool {
+    name == "session.lock" || (cfg!(windows) && name.eq_ignore_ascii_case("session.lock"))
+}
+
+/// ZIP 可以跨平台传递。只匹配完整的最后一段，保留原始前缀用于定位同一世界的其他文件。
+pub(super) fn level_prefix(name: &str) -> Option<&str> {
+    let leaf = name.rsplit('/').next()?;
+    leaf.eq_ignore_ascii_case("level.dat")
+        .then(|| &name[..name.len() - leaf.len()])
 }
 
 /// 所有目标按原名新建。即使系统忽略大小写或折叠 Unicode 形式，也不会覆盖前一个文件。
@@ -123,7 +130,7 @@ impl<'a> Source<'a> {
         visit(root, job, |name, input, size| {
             let modified = input.metadata()?.modified()?;
             // 比较真正写入副本或压缩包的字节，而非只比较遍历前后的文件名和长度。
-            let digest = if root_file(name, "level.dat") {
+            let digest = if name == "level.dat" {
                 Some(copied.insert(Sha256::new()))
             } else {
                 None
@@ -165,6 +172,7 @@ pub(in crate::settings) fn visit(
         "请选择含有 level.dat 的世界目录。"
     );
     let mut files = Vec::new();
+    let mut found_level = false;
     for entry in walkdir::WalkDir::new(root).follow_links(false).min_depth(1) {
         job.check()?;
         let entry = entry?;
@@ -177,17 +185,24 @@ pub(in crate::settings) fn visit(
             continue;
         }
         let path = entry.into_path();
-        let name = path
+        let mut name = path
             .strip_prefix(root)?
             .to_str()
             .context("存档文件名不是 UTF-8。")?
             .replace(std::path::MAIN_SEPARATOR, "/");
         ensure!(safe_relative(&name), "存档文件名无效，无法安全复制。");
-        if !root_file(&name, "session.lock") {
+        // 只改归档名，读取仍用枚举到的真实路径。先完整查重，再把唯一入口交给复制、ZIP 和时间线。
+        if name.eq_ignore_ascii_case("level.dat") {
+            ensure!(!found_level, "存档内有多个大小写不同的 level.dat。");
+            found_level = true;
+            name.make_ascii_lowercase();
+        }
+        if !session_lock(&name) {
             ensure!(files.len() < MAX_FILES, "存档文件数量过多。");
             files.push((path, name, info.len()));
         }
     }
+    ensure!(found_level, "复制期间缺少 level.dat。");
     let total = files.len();
     for (i, (path, name, size)) in files.into_iter().enumerate() {
         job.check()?;
@@ -222,9 +237,9 @@ pub(in crate::settings) fn unzip(path: &Path, root: &Path, job: &Job) -> Result<
                 && !entry.encrypted(),
             "ZIP 包含不安全的文件或链接。"
         );
-        if name == "level.dat" || name.ends_with("/level.dat") {
+        if let Some(prefix) = level_prefix(name) {
             ensure!(folder.is_none(), "压缩包里有多个世界，请选择单个世界导入。");
-            folder = Some(name[..name.len() - "level.dat".len()].to_owned());
+            folder = Some(prefix.to_owned());
         }
     }
     let prefix = folder.context("压缩包内没有找到 level.dat。")?;
@@ -239,10 +254,16 @@ pub(in crate::settings) fn unzip(path: &Path, root: &Path, job: &Job) -> Result<
         let Some(relative) = name.strip_prefix(&prefix) else {
             continue;
         };
-        if root_file(relative, "session.lock") {
+        if session_lock(relative) {
             continue;
         }
-        let mut out = create(root, relative)?;
+        // 按包内原名读取，只把已验证的唯一世界入口写成游戏使用的标准名称。
+        let target = if relative.eq_ignore_ascii_case("level.dat") {
+            "level.dat"
+        } else {
+            relative
+        };
+        let mut out = create(root, target)?;
         let size = entry.size();
         copy(&mut entry, &mut out, size, &mut remaining, None, job)?;
         job.progress("解压世界文件", i + 1, count);
@@ -252,7 +273,12 @@ pub(in crate::settings) fn unzip(path: &Path, root: &Path, job: &Job) -> Result<
 
 pub(in crate::settings) enum Transfer {
     Import(TempDir, String),
-    Backup(NamedTempFile, PathBuf),
+    // 从后台暂存到主线程发布一直持有目标目录链，避免选择器返回后路径被换绑。
+    Backup {
+        temp: NamedTempFile,
+        path: PathBuf,
+        directories: Vec<(fs::File, DirectoryId)>,
+    },
 }
 
 pub(super) fn import(item: &Instance, zip: bool, job: &Job) -> Result<Option<Transfer>> {
@@ -359,10 +385,10 @@ fn stage_backup(
     let _guard = guard(item)?;
     let source = Source::open(item, world, Some(identity))?;
     let destination = path.parent().context("备份位置无效。")?;
+    // 先排除实例快照，再按物理身份排除源世界及其子目录，不能先创建临时 ZIP 污染备份树。
+    let directories = guard_backup_destination(destination)?;
     ensure!(
-        !destination
-            .canonicalize()?
-            .starts_with(world.canonicalize()?),
+        directories.iter().all(|(_, id)| *id != identity),
         "备份 ZIP 不能放在当前世界目录内。"
     );
     ensure!(!exists(&path, false)?, "目标文件已存在，请选择新的文件名。");
@@ -370,6 +396,11 @@ fn stage_backup(
     let mut writer = ZipWriter::new(temp.as_file_mut());
     let mut remaining = MAX_BYTES;
     source.visit(job, |name, input, size, digest| {
+        // 导入和预览只接受一个世界；不能成功导出含第二个嵌套入口、自己却无法恢复的 ZIP。
+        ensure!(
+            level_prefix(name).is_none_or(str::is_empty),
+            "存档包含嵌套世界，无法导出为单个世界压缩包。"
+        );
         let options = SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated)
             .large_file(size > u32::MAX as u64);
@@ -377,7 +408,7 @@ fn stage_backup(
         copy(input, &mut writer, size, &mut remaining, digest, job)
     })?;
     writer.finish()?.sync_all()?;
-    Ok(Transfer::Backup(temp, path))
+    Ok(Transfer::Backup { temp, path, directories })
 }
 
 impl Transfer {
@@ -385,7 +416,14 @@ impl Transfer {
     pub(in crate::settings) fn finish(self, item: &Instance) -> Result<String> {
         let _guard = guard(item)?;
         match self {
-            Self::Backup(temp, path) => {
+            Self::Backup { temp, path, directories } => {
+                // 压缩期间祖先可能新增快照标记；不限制改名的平台还需逐层核对暂存时的目录身份。
+                let destination = path.parent().context("备份位置无效。")?;
+                let current = guard_backup_destination(destination)?;
+                ensure!(
+                    directories.iter().map(|(_, id)| id).eq(current.iter().map(|(_, id)| id)),
+                    "备份目标目录已变化，请重新选择。"
+                );
                 temp.persist_noclobber(&path)
                     .context("无法发布备份，目标可能已存在。")?;
                 Ok(format!("备份已导出至 {}", path.display()))
@@ -453,7 +491,9 @@ fn copy_world_keeps_original_and_previous_copy() -> Result<()> {
     // 选择器停留期间换入同名目录，即使入口内容相同，旧编号也不能复制或导出新世界。
     fs::rename(&world, saves.join("Moved"))?;
     fs::create_dir(&world)?;
-    fs::write(world.join("level.dat"), level)?;
+    // Windows 允许不同大小写的真实入口；下方导出的 ZIP 仍须按标准名称精确读回。
+    let entry = if cfg!(windows) { "Level.dat" } else { "level.dat" };
+    fs::write(world.join(entry), level)?;
     assert!(duplicate(item, &world, id, &job).is_err());
     assert!(stage_backup(item, &world, id, zip.clone(), &job).is_err());
     assert!(stage_world(item, &world, false, None, &job)?.is_some());
@@ -466,6 +506,17 @@ fn copy_world_keeps_original_and_previous_copy() -> Result<()> {
     let mut bytes = Vec::new();
     archive.by_name("level.dat")?.read_to_end(&mut bytes)?;
     assert_eq!(bytes, b"broken");
+    // 暂存时还是普通目录，发布前祖先才出现快照标记，也不能让 ZIP 进入实例清单覆盖的内容树。
+    let snapshot = temp.path().join("renamed");
+    let nested = snapshot.join("instance/.minecraft/saves");
+    fs::create_dir_all(&nested)?;
+    let target = nested.join("One.zip");
+    let pending = stage_backup(item, &world, current, target.clone(), &job)?;
+    fs::write(snapshot.join("snapshot.json"), b"{}")?;
+    assert!(pending.finish(item).unwrap_err().to_string().contains("已有实例备份"));
+    // 已有标记时必须在暂存前拒绝，失败后既无正式 ZIP，也无遗留临时文件。
+    assert!(stage_backup(item, &world, current, target, &job).is_err());
+    assert_eq!(fs::read_dir(&nested)?.count(), 0);
     // 在复制回调中模拟游戏首次打开世界，确定性覆盖“开始时无锁，结束前出现锁”的分支。
     let source = Source::open(item, &world, None)?;
     let mut remaining = MAX_BYTES;

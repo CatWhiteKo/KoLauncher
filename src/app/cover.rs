@@ -241,12 +241,14 @@ impl Covers {
         ui: &mut Ui,
         area: Rect,
         item: &Instance,
-        launch: Rect,
+        badge: Rect,
         scene: &str,
     ) {
+        // 图片区域独立于标题和操作区。交叠中的两张图片采用同一个渐隐边界，不会闪出矩形底框。
+        let paint = |picture| home_landscape(ui, scene, area, picture);
         if !ui.is_enabled() && self.selected.as_ref() != Some(item) {
             // 目录操作尚未完成时不展示其他实例的缓存，也不启动会回写图片的任务。
-            postcard(ui, scene, area, None);
+            paint(None);
             return;
         }
         if self.selected.as_ref() != Some(item) {
@@ -272,16 +274,10 @@ impl Covers {
             1.
         };
         match &self.texture {
-            // 上方为账号和换图入口留出 58 像素，下方与启动按钮之间至少留 15 像素。
-            // 超矮窗口若连 32 像素的徽标也放不下，就只显示背景和侧栏中的实例图标。
-            Some((_, Origin::Icon)) if launch.top() - area.top() < 105. => {
-                postcard(ui, scene, area, None);
-            }
+            // 方形项目图保持原比例，避开右上角换图入口，不参与风景渐隐。
             Some((texture, Origin::Icon)) => {
-                postcard(ui, scene, area, None);
-                let side = (launch.top() - area.top() - 73.).min(launch.width()).min(136.);
-                let center = pos2(launch.center().x, area.top() + 58. + side * 0.5);
-                let badge = centered(center, side * (0.92 + 0.08 * reveal));
+                paint(None);
+                let badge = centered(badge.center(), badge.width() * (0.92 + 0.08 * reveal));
                 ui.painter().rect_filled(
                     badge.expand(5.),
                     CORNER_RADIUS,
@@ -295,13 +291,13 @@ impl Covers {
             Some((texture, _)) => {
                 let span = area.size() / texture.size_vec2();
                 let uv = Rect::from_center_size(pos2(0.5, 0.5), span / span.max_elem());
-                // 实例自定义封面与默认封面使用相同的圆角和文字保护层。
-                postcard(ui, scene, area, Some((texture, uv, reveal)));
+                // 自定义图片以中心取景，不使用内置插画的地标偏移量。
+                paint(Some((texture, uv, reveal)));
             }
-            None => postcard(ui, scene, area, None),
+            None => paint(None),
         }
 
-        // 图标位置与左侧时长标签对齐。只有存在个人图片时才提供恢复操作。
+        // 换图入口贴近画布右上角。只有存在个人图片时才提供恢复操作。
         let photo = rect(area.right() - 46., area.top() + 13., 30., 30.);
         if self.saving_icon {
             // 只暂时禁用封面入口，避免保存图标时右上角的操作突然消失。

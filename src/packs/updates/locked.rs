@@ -112,6 +112,7 @@ pub(super) fn protect(
     items: &[Item],
     pending: &mut Vec<Pending<'_>>,
     pins_in_use: &HashSet<String>,
+    checked_pins: &mut CheckedPins,
     job: &Job,
 ) -> Result<()> {
     if pending.is_empty() {
@@ -161,21 +162,29 @@ pub(super) fn protect(
         }
     }
     let mut keep = effective(&selected, |index| edges[index].as_slice());
-    // 无剩余 Modrinth 候选时不额外联网。锁定项只按已登记发布号查询，绝不发送摘要进行识别。
+    // 锁定项和目录查询失败的已登记项只按发布号补查，绝不发送摘要进行识别。
     if versions.values().any(|&index| keep[index]) {
         for item in items
             .iter()
-            .filter(|item| item.locked && item.source == Some(Source::Modrinth))
+            .filter(|item| item.source == Some(Source::Modrinth))
         {
+            if candidates.contains_key(item.file.as_str()) || checked_pins.known(item).is_some() {
+                continue;
+            }
             job.check()?;
-            job.progress(&format!("核对锁定模组的依赖 · {}", item.name), 0, 0);
-            let result = version_pins(&item.project, &item.release, item.size, &item.sha1, |url| {
-                network::catalog(Source::Modrinth, url, job)
-            });
-            // 无法确认锁定文件声明时停止整批，不能把查询失败当作没有精确约束。
-            job.check()?;
-            let pins =
-                result.with_context(|| format!("无法核实锁定模组 {} 的精确依赖。", item.file))?;
+            // 未核实的声明不能当成空清单。已知本地保护链之外的其他平台仍可独立更新。
+            let pins = match checked_pins.fetch(item, job) {
+                Ok(pins) => pins,
+                Err(error) if limited(&error) => return Err(error),
+                Err(error) => {
+                    job.check()?;
+                    eprintln!("无法核实 {} 的精确依赖，保留 Modrinth 原件：{error:#}", item.file);
+                    for &index in versions.values() {
+                        keep[index] = false;
+                    }
+                    break;
+                }
+            };
             for id in pins {
                 if let Some(&index) = versions.get(id.as_str()) {
                     keep[index] = false;
@@ -185,22 +194,29 @@ pub(super) fn protect(
         keep = effective(&keep, |index| edges[index].as_slice());
     }
 
-    // 删除不可选行前先计算新下标。已固定保留的目标不再出现在预览中，不能让旧下标指向其他项目。
+    for (candidate, required) in pending.iter_mut().zip(edges) {
+        candidate.holds = required;
+    }
+    retain(pending, &keep);
+    Ok(())
+}
+
+/// 保护检查和联合选版都可能缩小清单，每次都应将勾选联动关系重映射到最终预览下标。
+pub(super) fn retain(pending: &mut Vec<Pending<'_>>, keep: &[bool]) {
     let mut positions = vec![None; pending.len()];
     for (next, index) in (0..pending.len()).filter(|&index| keep[index]).enumerate() {
         positions[index] = Some(next);
     }
-    let mut indexed = edges.into_iter().enumerate();
+    let mut flags = keep.iter();
     pending.retain_mut(|candidate| {
-        let (index, required) = indexed.next().expect("每个更新候选均有依赖行");
-        if !keep[index] {
+        if flags.next() != Some(&true) {
             return false;
         }
-        candidate.old_dependencies = required
-            .into_iter()
-            .filter_map(|old| positions[old])
-            .collect();
+        candidate.holds.retain_mut(|index| {
+            let Some(next) = positions[*index] else { return false };
+            *index = next;
+            true
+        });
         true
     });
-    Ok(())
 }

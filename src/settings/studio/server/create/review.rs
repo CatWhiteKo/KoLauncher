@@ -33,6 +33,24 @@ pub(super) struct Plan {
     saved: BTreeMap<String, bool>,
 }
 
+/// 发布任务只带走选中的文件，但审核依据必须包含全部启用模组，包括未勾选和纯客户端项。
+pub(super) struct Selection {
+    pub entries: Vec<Entry>,
+    mods: BTreeMap<String, String>,
+}
+
+impl Selection {
+    pub(super) fn verify(&self, root: &Path, item: &Instance, job: &Job) -> Result<()> {
+        // 与启动诊断共用受保护的目录枚举和摘要缓存。同名换包、增删和切换 .disabled 都会被识别。
+        ensure!(
+            item.loader.is_empty()
+                || packs::managed::launch_inventory(root, item, job)? == self.mods,
+            "启用的模组已变化，请重新审核后再创建服务端。"
+        );
+        Ok(())
+    }
+}
+
 fn key(item: &Instance, entry: &Entry) -> String {
     let mut hash = sha2::Sha256::new();
     for field in [
@@ -248,6 +266,48 @@ pub(super) fn scan(root: PathBuf, item: Instance, job: &Job) -> Result<Plan> {
         preferences,
         saved,
     })
+}
+
+#[cfg(test)]
+#[test]
+fn server_regression_review_enabled_mods() -> Result<()> {
+    // 用临时 Fabric 实例模拟只改后缀的启停，实例索引和版本始终不变。
+    let temporary = tempfile::tempdir()?;
+    let root = temporary.path();
+    let folder = root.join("instances/demo");
+    let mods = folder.join(".minecraft/mods");
+    fs::create_dir_all(&mods)?;
+    let item = library::stage_mmc(
+        &folder,
+        "demo",
+        &library::component_index("1.20.1", "fabric", "0.15.11")?,
+    )?;
+    for (name, id) in [("base.jar", "base"), ("extra.jar.disabled", "extra")] {
+        let mut archive = ZipWriter::new(File::create(mods.join(name))?);
+        archive.start_file("fabric.mod.json", SimpleFileOptions::default())?;
+        let manifest = serde_json::json!({"schemaVersion":1,"id":id,"version":"1","environment":"*"});
+        serde_json::to_writer(&mut archive, &manifest)?;
+        archive.finish()?;
+    }
+    let job = Job::new(&Context::default(), "审核模组");
+    let plan = scan(root.to_owned(), item.clone(), &job)?;
+    assert_eq!(plan.rows.len(), 1);
+    // 已排除的原模组仍须保留偏好，新启用项则按自己的运行侧进入审核。
+    let saved = serde_json::json!({(plan.rows[0].key.clone()): false});
+    io::write_json(&plan.preferences, &saved)?;
+    let enabled = mods.join("extra.jar");
+    let disabled = mods.join("extra.jar.disabled");
+    fs::rename(&disabled, &enabled)?;
+    assert!(plan.selected().verify(root, &item, &job).is_err());
+    let plan = plan.recheck(&job)?;
+    let selection = plan.selected();
+    selection.verify(root, &item, &job)?;
+    assert_eq!(selection.entries.len(), 1);
+    assert_eq!(selection.entries[0].relative, "mods/extra.jar");
+    fs::rename(&enabled, &disabled)?;
+    assert!(selection.verify(root, &item, &job).is_err());
+    assert!(plan.recheck(&job)?.selected().entries.is_empty());
+    Ok(())
 }
 
 /// 文件分类共用一条导航，选中项只移动下划线。空间充足时分层展示图标、类别和包含数量。
@@ -469,12 +529,35 @@ impl Plan {
         }
     }
 
-    pub(super) fn selected(&self) -> Vec<Entry> {
+    fn mods(&self) -> BTreeMap<String, String> {
+        // 审核行以游戏目录为基准，诊断清单只使用 mods 下的文件名，不把配置文件计入比较。
         self.rows
             .iter()
-            .filter(|row| row.include && row.category != CLIENT)
-            .map(|row| row.entry.clone())
+            .filter_map(|row| {
+                let name = row.entry.relative.strip_prefix("mods/")?;
+                Some((name.to_owned(), row.entry.sha1.clone()))
+            })
             .collect()
+    }
+
+    pub(super) fn recheck(self, job: &Job) -> Result<Self> {
+        // 返回页面时只复核原实例。集合未变就沿用原清单，变化后按内容键恢复仍有效的偏好。
+        if packs::managed::launch_inventory(&self.root, &self.item, job)? == self.mods() {
+            return Ok(self);
+        }
+        scan(self.root, self.item, job)
+    }
+
+    pub(super) fn selected(&self) -> Selection {
+        Selection {
+            entries: self
+                .rows
+                .iter()
+                .filter(|row| row.include && row.category != CLIENT)
+                .map(|row| row.entry.clone())
+                .collect(),
+            mods: self.mods(),
+        }
     }
 
     pub(super) fn is_empty(&self) -> bool {

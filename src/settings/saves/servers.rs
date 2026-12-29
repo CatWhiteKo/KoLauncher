@@ -78,17 +78,11 @@ impl Servers {
     /// 清单和游戏列表各自读取。列表损坏时仍然允许复制、快速加入，清单缺失时仍能管理列表。
     fn reload(&mut self, item: &Instance) {
         // 只在进入、刷新或实例解除占用时读取版本文件，避免每帧访问磁盘。
-        self.multiplayer = match item.needs_preparation() {
-            Ok(true) => false,
-            Ok(false) => match item.metadata() {
-                Ok(metadata) => quick::supports(&metadata, quick::MULTIPLAYER),
-                Err(err) => {
-                    eprintln!("无法读取多人快速进入参数，{err:#}");
-                    false
-                }
-            },
+        self.multiplayer = match Quick::multiplayer_support(item) {
+            // 收藏与局域网页只为已准备且明确支持的实例提供快速加入。
+            Ok(support) => support == Some(true),
             Err(err) => {
-                eprintln!("无法检查实例准备状态，{err:#}");
+                eprintln!("无法读取多人快速进入参数，{err:#}");
                 false
             }
         };

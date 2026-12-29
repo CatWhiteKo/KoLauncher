@@ -192,7 +192,8 @@ impl Launcher {
                             if launching {
                                 self.launch_verified(player);
                             } else {
-                                self.wardrobe.logged_in();
+                                // 使用本次已成功保存的角色身份区分同账号续权与切换账号。
+                                self.wardrobe.change_owner(&player.account);
                             }
                         }
                         Err(e) => login.error = format!("{e:#}"),

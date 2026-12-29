@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 mod panel;
 
+const MAX_QUEUED: usize = 128;
+
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct Target {
     uuid: String,
@@ -17,11 +19,14 @@ impl Target {
             mc: item.version.clone(),
         }
     }
-    fn lookup(&self, lib: &Library) -> Result<Instance> {
-        let item = lib
-            .instances
+    fn current<'a>(&self, lib: &'a Library) -> Option<&'a Instance> {
+        lib.instances
             .iter()
-            .find(|i| i.uuid == self.uuid && i.version == self.mc)
+            .find(|item| item.uuid == self.uuid && item.version == self.mc)
+    }
+    fn lookup(&self, lib: &Library) -> Result<Instance> {
+        let item = self
+            .current(lib)
             .context("目标实例已移除或版本已变化，请重新选择。")?;
         // 重启后恢复的下载不能直接写进已归档的实例。
         ensure!(!item.sleeping(), "请先唤醒目标实例，再继续下载。");
@@ -74,6 +79,13 @@ impl Request {
         }
         false
     }
+
+    fn sleeping(&self, lib: &Library) -> bool {
+        // 仅相同 UUID 和版本的休眠实例属于可唤醒阻塞；移除和换版仍走原有失效校验。
+        self.target()
+            .and_then(|target| target.current(lib))
+            .is_some_and(Instance::sleeping)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -84,14 +96,27 @@ struct Entry {
     // 每次入队独享一个会话标识。恢复时自动分配新标识，不把指针或临时文件路径写进日志。
     #[serde(skip)]
     owner: Arc<()>,
-    // 仅保留当前会话中的选中项身份，关闭程序后从平台编号重新查询。
+    // 活动批次与线程共享选择和发布凭据；关闭后只从尚未安装的票据重新核对。
     #[serde(skip)]
-    picks: Vec<Arc<install_cart::Pick>>,
+    picks: Arc<[install_cart::BatchItem]>,
     // 只有转入并行区的任务持有工作句柄和先前预览的字节数，重启后都重新核对。
     #[serde(skip)]
     transfer: Option<Transfer>,
     #[serde(skip)]
     received: u64,
+}
+impl Entry {
+    fn new(title: String, request: Request, held: bool) -> Self {
+        Self {
+            title,
+            request,
+            held,
+            owner: Arc::default(),
+            picks: Arc::default(),
+            transfer: None,
+            received: 0,
+        }
+    }
 }
 #[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub(super) enum Outcome {
@@ -117,9 +142,15 @@ struct Log {
     rate: u32,
 }
 
-enum Resolved {
-    Online(packs::Project, packs::Release),
-    Batch(Vec<Arc<install_cart::Pick>>),
+// 只有需要弹窗的单项预览单独解析，批量恢复与普通批量安装共用逐项事务。
+struct Resolved(packs::Project, packs::Release);
+
+fn batch_title(instance: &str, files: &[Ticket]) -> String {
+    let mut title = format!("{instance} · {}", files[0].name);
+    if files.len() > 1 {
+        title.push_str(&format!(" (+{})", files.len() - 1));
+    }
+    title
 }
 /// 限速以 KiB/s 存储，设置页和队列读取时共用 1 GiB/s 的上限。
 pub(crate) const MAX_DOWNLOAD_RATE: u32 = 1_048_576;
@@ -151,7 +182,9 @@ impl Queue {
             // 后台条目比当前前台条目更早开始。恢复时按派发顺序排在未开始条目之前。
             log.waiting.splice(0..0, std::mem::take(&mut log.parallel));
             ensure!(
-                log.waiting.len() <= 128 && log.history.len() <= 100 && log.rate <= MAX_DOWNLOAD_RATE,
+                log.waiting.len() <= MAX_QUEUED
+                    && log.history.len() <= 100
+                    && log.rate <= MAX_DOWNLOAD_RATE,
                 "下载记录超出限制。"
             );
             // 上次退出可能发生在提交成功与写日志之间。不可静默再次创建同名实例。
@@ -292,11 +325,13 @@ impl Queue {
         false
     }
 
+    fn available_entries(&self) -> usize {
+        let occupied = self.log.waiting.len() + self.parallel_count() + usize::from(self.active());
+        MAX_QUEUED.saturating_sub(occupied)
+    }
+
     fn enqueue(&mut self, root: &Path, title: String, request: Request) -> Result<()> {
-        ensure!(
-            self.log.waiting.len() + self.parallel_count() + usize::from(self.active()) < 128,
-            "下载队列已满。"
-        );
+        ensure!(self.available_entries() > 0, "下载队列已满。");
         ensure!(
             !self
                 .log
@@ -307,21 +342,35 @@ impl Queue {
                 .any(|v| v.request == request),
             "相同的任务已经在下载队列中。"
         );
-        self.log.waiting.push(Entry {
-            title,
-            request,
-            held: false,
-            owner: Arc::default(),
-            picks: vec![],
-            transfer: None,
-            received: 0,
-        });
+        self.log.waiting.push(Entry::new(title, request, false));
         if let Err(e) = self.save(root) {
             self.log.waiting.pop();
             return Err(e);
         }
         Ok(())
     }
+    /// 恢复批次没有原勾选列表。将未提交的原始票据放回底栏，用户可以逐项重试或放弃。
+    fn hold_batch(&mut self, instance: &str, target: &Target, loader: &str, files: &[Ticket]) {
+        // 调用时原条目已从运行区移除，至少释放一格。队列接近上限时合并尾部，不能截掉票据，
+        // 也不能写出下次启动会被判定为超限的日志。
+        let slots = self.available_entries();
+        let mut remaining = files;
+        for available in (1..=slots).rev() {
+            if remaining.is_empty() {
+                break;
+            }
+            let count = if available == 1 { remaining.len() } else { 1 };
+            let (group, rest) = remaining.split_at(count);
+            let request = Request::Batch {
+                target: target.clone(),
+                loader: loader.to_owned(),
+                files: group.to_vec(),
+            };
+            self.log.waiting.push(Entry::new(batch_title(instance, group), request, true));
+            remaining = rest;
+        }
+    }
+
     fn completed(&mut self, entry: Entry, outcome: Outcome, received: u64) {
         self.log.history.push_front(Past {
             title: entry.title,
@@ -414,7 +463,13 @@ impl Launcher {
     // 直接选定的内容沿用当前预览。排队后重新核对来源，防止临时下载地址过期。
     fn submit(&mut self, title: String, request: Request) -> Result<bool> {
         let later = self.downloads_busy();
+        let sleeping = request.sleeping(&self.lib);
         self.downloads.enqueue(&self.lib.root, title, request)?;
+        // 即时提交也可能来自旧页面的实例快照，不能绕过派发前的休眠检查。
+        if sleeping {
+            self.hold_sleeping(self.downloads.log.waiting.len() - 1);
+            return Ok(false);
+        }
         // 忙碌时保留排队顺序，由底栏显示进度，不打断当前页面。
         if !later {
             self.downloads.log.active = self.downloads.log.waiting.pop();
@@ -422,6 +477,13 @@ impl Launcher {
         }
         self.ctx.request_repaint();
         Ok(!later)
+    }
+
+    fn hold_sleeping(&mut self, index: usize) {
+        // 保持队列位置、任务身份和当前会话的选择；用户唤醒后仍需主动继续。
+        self.downloads.log.waiting[index].held = true;
+        self.save_downloads();
+        self.warn("请先唤醒目标实例，再继续下载。");
     }
     pub(super) fn queue_game(&mut self, request: GameRequest) -> Result<()> {
         let GameRequest::Install { mc, name, loader } = &request else {
@@ -475,33 +537,29 @@ impl Launcher {
         picks: Vec<Arc<install_cart::Pick>>,
     ) -> Result<()> {
         ensure!(!picks.is_empty(), "未选择待安装项目。");
+        let picks: Arc<[install_cart::BatchItem]> = picks
+            .into_iter()
+            .map(|pick| {
+                let ticket = Ticket::new(&pick.project, pick.release.as_ref());
+                install_cart::BatchItem::new(ticket, Some(pick))
+            })
+            .collect();
+        let files: Vec<_> = picks.iter().map(|entry| entry.ticket.clone()).collect();
+        let title = batch_title(item.label(), &files);
         let request = Request::Batch {
             target: Target::from(&item),
             loader: loader.clone(),
-            files: picks
-                .iter()
-                .map(|p| Ticket::new(&p.project, p.release.as_ref()))
-                .collect(),
-        };
-        let title = if picks.len() == 1 {
-            format!("{} · {}", item.label(), picks[0].project.name)
-        } else {
-            format!(
-                "{} · {} (+{})",
-                item.label(),
-                picks[0].project.name,
-                picks.len() - 1
-            )
+            files,
         };
         if self.submit(title, request)? {
+            let active = self.downloads.log.active.as_mut().expect("已派发的批量任务");
+            active.picks = picks.clone();
             if let Err(e) = self.start_batch(item, loader, picks) {
                 self.end_download(Outcome::Failed);
                 return Err(e);
             }
-        } else {
-            if let Some(entry) = self.downloads.log.waiting.last_mut() {
-                entry.picks = picks;
-            }
+        } else if let Some(entry) = self.downloads.log.waiting.last_mut() {
+            entry.picks = picks;
         }
         Ok(())
     }
@@ -601,6 +659,10 @@ impl Launcher {
         for entry in log.active.iter_mut().chain(log.parallel.iter_mut()) {
             if let Request::Batch { target, files, .. } = &mut entry.request
                 && target.uuid == item.uuid
+                // 旧线程的最后一条通知可能晚于下一批派发。相同项目和实例也要核对提交引用。
+                && entry.picks.iter().any(|row| {
+                    row.installed.get().is_some_and(|installed| std::ptr::eq(installed.as_ref(), pick))
+                })
             {
                 files.retain(|file| {
                     file.id != pick.project.id || file.source != pick.project.source
@@ -612,8 +674,27 @@ impl Launcher {
     }
 
     fn record_download(&mut self, mut entry: Entry, outcome: Outcome, bytes: u64) {
-        if self.closing && outcome == Outcome::Cancelled {
+        if let Request::Batch { target, loader, files } = &mut entry.request
+            && !entry.picks.is_empty()
+        {
+            // 完成通知与线程结果可能交错，以实际发布凭据为准，不能将刚成功的最后一项再次排队。
+            let mut pending = entry.picks.iter().filter(|row| row.installed.get().is_none());
+            *files = pending.clone().map(|row| row.ticket.clone()).collect();
+            // 本会话提交的失败项仍由待安装列表保留；只有从日志恢复的任务才需要单独的重试入口。
+            if outcome == Outcome::Failed
+                && !files.is_empty()
+                && pending.all(|row| row.selected.is_none())
+            {
+                let label = target.current(&self.lib).map_or(entry.title.as_str(), Instance::label);
+                self.downloads.hold_batch(label, target, loader, files);
+            }
+        }
+        if self.closing && outcome == Outcome::Cancelled
+            && !matches!(&entry.request, Request::Batch { files, .. } if files.is_empty())
+        {
             entry.held = true;
+            // 已经核验的对象不能带进下一轮，日志仅保留尚未完成的票据。
+            entry.picks = Arc::default();
             self.downloads.log.waiting.insert(0, entry);
         } else {
             self.downloads.completed(entry, outcome, bytes);
@@ -637,6 +718,27 @@ impl Launcher {
     pub(super) fn count_bytes(&mut self, bytes: u64) {
         self.downloads.total = self.downloads.total.saturating_add(bytes);
     }
+
+    /// 工作句柄、累计流量和条目身份一起移动，不能重新创建下载线程或丢失已打开的响应。
+    fn background_download(&mut self, keep_confirmation: bool) {
+        let mut entry = self.downloads.log.active.take().expect("已派发的下载");
+        let mut task = self.transfer.take().expect("正在传输的下载");
+        // 仅真正转入后台的安装禁止结束时切页，临时让出前台的确认任务保留原状态。
+        if !keep_confirmation {
+            task.follow = false;
+        }
+        entry.transfer = Some(task);
+        entry.received = std::mem::take(&mut self.downloads.total);
+        self.downloads.log.parallel.push(entry);
+    }
+
+    fn foreground_download(&mut self, index: usize) {
+        let mut entry = self.downloads.log.parallel.remove(index);
+        self.transfer = entry.transfer.take();
+        self.downloads.total = std::mem::take(&mut entry.received);
+        self.downloads.log.active = Some(entry);
+    }
+
     pub(super) fn tick_downloads(&mut self) {
         // 前台空闲时恢复最早的后台任务，底栏继续显示实时进度，不抢走页面选择。
         if !self.downloads.active()
@@ -645,10 +747,7 @@ impl Launcher {
             && self.downloads.parallel()
             && self.upgrade.is_none()
         {
-            let mut entry = self.downloads.log.parallel.remove(0);
-            self.transfer = entry.transfer.take();
-            self.downloads.total = std::mem::take(&mut entry.received);
-            self.downloads.log.active = Some(entry);
+            self.foreground_download(0);
         }
         // 手动继续优先于尚未派发的安装。按任务身份而非底栏下标定位，切换前后台不丢请求。
         if !self.closing && !self.downloads.resumes.is_empty() {
@@ -689,21 +788,27 @@ impl Launcher {
             return;
         }
         let log = &self.downloads.log;
-        // 仅将已确认的独立安装转到后台。预览、差异比较、修复等仍占用唯一前台入口。
-        if self.transfer.is_some() || log.active.is_some() {
+        // 预览和差异比较仍独占确认入口，但暂停期间可以借出任务名额给无需二次确认的安装。
+        // 不重新派发预览：已下载的主包、比较暂存区及原工作线程必须保留。
+        let keep_confirmation = if self.transfer.is_some() || log.active.is_some() {
             let (Some(active), Some(task)) = (&log.active, &self.transfer) else {
                 return;
             };
-            if !task.notify_install
-                || matches!(&active.request,
-                Request::Online { file, .. } if file.kind == Kind::Pack && !task.target.is_empty())
+            let needs_foreground = !task.notify_install || matches!(&active.request,
+                Request::Online { file, .. } if file.kind == Kind::Pack && !task.target.is_empty());
+            if needs_foreground
+                && (!task.job().paused() || !matches!(active.request, Request::Online { .. }))
             {
                 return;
             }
-        }
+            needs_foreground
+        } else {
+            false
+        };
         // 冲突项原位排队，后面无关的实例可以先运行；降低上限只暂停派发。
-        let Some(i) = log.waiting.iter().position(|entry| {
+        let Some(waiting_index) = log.waiting.iter().position(|entry| {
             !entry.held
+                && !(keep_confirmation && matches!(entry.request, Request::Online { .. }))
                 && !log
                     .active
                     .iter()
@@ -712,16 +817,21 @@ impl Launcher {
         }) else {
             return;
         };
-        if let Some(mut entry) = self.downloads.log.active.take() {
-            let mut task = self.transfer.take().expect("已确认的安装任务");
-            task.follow = false;
-            entry.transfer = Some(task);
-            entry.received = std::mem::take(&mut self.downloads.total);
-            self.downloads.log.parallel.push(entry);
-            progress::close(&self.ctx);
+        // 必须在移走前台及发起平台查询之前检查。可唤醒的任务原位暂停，不能进入失败历史。
+        if log.waiting[waiting_index].request.sleeping(&self.lib) {
+            self.hold_sleeping(waiting_index);
+            return;
+        }
+        let foreground_index = log.parallel.len();
+        if log.active.is_some() {
+            // 借用前台启动独立任务时，原任务始终在运行集合内，实例锁和限速计数不会出现空档。
+            self.background_download(keep_confirmation);
+            if !keep_confirmation {
+                progress::close(&self.ctx);
+            }
         }
         self.ctx.request_repaint();
-        let entry = self.downloads.log.waiting.remove(i);
+        let entry = self.downloads.log.waiting.remove(waiting_index);
         let request = entry.request.clone();
         self.downloads.log.active = Some(entry);
         let start = self
@@ -731,6 +841,14 @@ impl Launcher {
         if let Err(e) = start {
             self.end_download(Outcome::Failed);
             self.warn(e);
+        }
+        if keep_confirmation {
+            // 同一帧内还原确认归属，不能让后台轮询提前结算预览或差异结果。
+            // 新任务启动失败时只结算新条目，原任务仍可继续、取消或在关闭时保存。
+            if self.transfer.is_some() {
+                self.background_download(false);
+            }
+            self.foreground_download(foreground_index);
         }
     }
     fn dispatch(&mut self, request: Request) -> Result<()> {
@@ -747,50 +865,33 @@ impl Launcher {
             ensure!(self.transfer.is_some(), "无法开始排队安装。");
             return Ok(());
         }
-        if let Request::Batch { target, loader, .. } = &request
-            && let Some(active) = self.downloads.log.active.as_mut()
-            && !active.picks.is_empty()
-        {
-            let picks = std::mem::take(&mut active.picks);
-            return self.start_batch(target.lookup(&self.lib)?, loader.clone(), picks);
+        if let Request::Batch { target, loader, files } = request {
+            let item = target.lookup(&self.lib)?;
+            let active = self.downloads.log.active.as_mut().context("下载请求已过期。")?;
+            if active.picks.is_empty() {
+                // 重启只恢复稳定标识，具体项目由批量线程逐项核对；单项失败不终止剩余项目。
+                active.picks = files.into_iter()
+                    .map(|ticket| install_cart::BatchItem::new(ticket, None))
+                    .collect();
+            }
+            let picks = active.picks.clone();
+            return self.start_batch(item, loader, picks);
         }
+        let Request::Online { target, loader, file, .. } = request else {
+            unreachable!()
+        };
         let job = self.download_job("核对项目版本", &self.settings);
-        let task = Task::spawn(job, move |job| match request {
-            Request::Online {
-                target,
-                loader,
-                file,
-                ..
-            } => {
-                let mc = target
-                    .as_ref()
-                    .filter(|_| file.kind != Kind::Pack)
-                    .map_or("", |t| t.mc.as_str());
-                let (project, release) = file.resolve(mc, &loader, job)?;
-                Ok(Resolved::Online(
-                    project,
-                    release.context("缺少指定版本。")?,
-                ))
-            }
-            Request::Batch {
-                target,
-                loader,
-                files,
-            } => {
-                let mut picks = Vec::new();
-                for (index, file) in files.iter().enumerate() {
-                    job.progress(&file.name, index, files.len());
-                    let (project, release) = file.resolve(&target.mc, &loader, job)?;
-                    picks.push(Arc::new(install_cart::Pick { project, release }));
-                }
-                Ok(Resolved::Batch(picks))
-            }
-            _ => unreachable!(),
+        let task = Task::spawn(job, move |job| {
+            let mc = target.as_ref()
+                .filter(|_| file.kind != Kind::Pack)
+                .map_or("", |item| item.mc.as_str());
+            let (project, release) = file.resolve(mc, &loader, job)?;
+            Ok(Resolved(project, release.context("缺少指定版本。")?))
         });
         self.downloads.resolving = Some(task);
         Ok(())
     }
-    fn dispatch_resolved(&mut self, data: Resolved) -> Result<()> {
+    fn dispatch_resolved(&mut self, Resolved(project, release): Resolved) -> Result<()> {
         ensure!(
             !self.closing && self.transfer.is_none() && self.preview.is_none(),
             "已有其他文件操作，请稍后重试。"
@@ -801,17 +902,19 @@ impl Launcher {
             .active
             .as_ref()
             .context("下载请求已过期。")?;
-        match (entry.request.clone(), data) {
-            (Request::Online { target, loader, .. }, Resolved::Online(p, r)) => {
-                let target = target.map(|t| t.lookup(&self.lib)).transpose()?;
-                self.start_online(p, r, target, loader);
-                ensure!(self.transfer.is_some(), "无法开始项目下载。");
-            }
-            (Request::Batch { target, loader, .. }, Resolved::Batch(picks)) => {
-                self.start_batch(target.lookup(&self.lib)?, loader, picks)?;
-            }
-            _ => anyhow::bail!("下载任务已变化。"),
+        // 解析期间实例库可能已刷新；在把结果交给预览前再次确认，仍可唤醒时保留原请求。
+        if entry.request.sleeping(&self.lib) {
+            let held = self.downloads.log.active.take().expect("正在核验的下载");
+            self.downloads.log.waiting.insert(0, held);
+            self.hold_sleeping(0);
+            return Ok(());
         }
+        let Request::Online { target, loader, .. } = &entry.request else {
+            anyhow::bail!("下载任务已变化。");
+        };
+        let target = target.as_ref().map(|item| item.lookup(&self.lib)).transpose()?;
+        self.start_online(project, release, target, loader.clone());
+        ensure!(self.transfer.is_some(), "无法开始项目下载。");
         Ok(())
     }
 }
@@ -873,6 +976,76 @@ fn wait_for_download_stage(app: &mut Launcher) -> Result<()> {
 }
 
 #[test]
+fn restored_batch_holds_sleeping_target_and_retries_failed_items() -> Result<()> {
+    // 只在临时库模拟中断、休眠和唤醒。两张非法发布编号会在平台请求之前失败。
+    let temp = tempfile::tempdir()?;
+    // 使用启动器接受的普通绝对路径；Windows 规范化路径会额外带上设备前缀。
+    let root = temp.path().to_owned();
+    let path = root.join("instances/batch");
+    let game = path.join(".minecraft");
+    std::fs::create_dir_all(&game)?;
+    // 休眠仅在能节约空间时提交，提供足够可压缩的临时内容。
+    std::fs::write(game.join("sample.bin"), vec![73_u8; 32 * 1024])?;
+    library::stage_mmc(&path, "Demo", &library::component_index("1.21.1", "", "")?)?;
+    let mut app = Launcher::new(Context::default(), Library::open(root.clone())?, None);
+    // 临时库没有账号，模拟玩家已关闭首次登录页，允许队列执行派发。
+    app.login = None;
+    let item = app.lib.instance("batch").unwrap().clone();
+    let (project, release) = packs::cached_test_project(&root, 1, Kind::Resource)?;
+    let valid = Ticket::new(&project, Some(&release));
+    let invalid = |name: &str| Ticket {
+        id: name.into(),
+        name: name.into(),
+        release: Some("invalid!".into()),
+        ..valid.clone()
+    };
+    let first = invalid("Project2");
+    let last = invalid("Project3");
+    let request = Request::Batch {
+        target: Target::from(&item),
+        loader: String::new(),
+        files: vec![first.clone(), valid.clone(), last.clone()],
+    };
+    app.downloads.enqueue(&root, "恢复批次".into(), request.clone())?;
+    app.downloads = Queue::open(&root);
+    let job = Job::new(&app.ctx, "切换临时实例状态");
+    library::hibernate::change(&root, &item, &job)?;
+    app.lib.scan()?;
+    app.downloads.log.waiting[0].held = false;
+    app.tick_downloads();
+    let blocked = Queue::open(&root).log;
+    assert!(blocked.history.is_empty() && blocked.waiting.len() == 1);
+    assert!(app.downloads.log.waiting[0].held && blocked.waiting[0].request == request);
+    assert!(app.transfer.is_none() && app.downloads.resolver().is_none());
+
+    // 中间一项以已核验的本地对象代替联网查询，仍走同一个批量线程、真实 ZIP 发布及队列结算。
+    let sleeping = app.lib.instance("batch").unwrap();
+    library::hibernate::change(&root, sleeping, &Job::new(&app.ctx, "唤醒临时实例"))?;
+    app.lib.scan()?;
+    app.warnings.clear();
+    let entry = &mut app.downloads.log.waiting[0];
+    entry.picks = Arc::from([
+        install_cart::BatchItem::new(first.clone(), None),
+        install_cart::BatchItem::new(valid, Some(Arc::new(install_cart::Pick {
+            project,
+            release: Some(release),
+        }))),
+        install_cart::BatchItem::new(last.clone(), None),
+    ]);
+    entry.held = false;
+    app.tick_downloads();
+    wait_for_download_stage(&mut app)?;
+    assert!(game.join("resourcepacks/test1.zip").is_file());
+    let log = Queue::open(&root).log;
+    assert_eq!(log.waiting.len(), 2);
+    for (held, expected) in log.waiting.iter().zip([first, last]) {
+        assert!(held.held && matches!(&held.request, Request::Batch { files, .. }
+            if files.as_slice() == [expected]));
+    }
+    Ok(())
+}
+
+#[test]
 fn online_preview_rejects_local_import_and_releases_stale_target() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path().canonicalize()?;
@@ -892,7 +1065,7 @@ fn online_preview_rejects_local_import_and_releases_stale_target() -> Result<()>
     // 模拟队列已派发、解析尚未交接给预览的间隙。本地拖入不得占用该请求的前台。
     assert!(app.submit(project.name.clone(), request.clone())?);
     app.downloads.resolving = Some(Task::start(&app.ctx, "离线核对", move |_| {
-        Ok(Resolved::Online(project, release))
+        Ok(Resolved(project, release))
     }));
     app.local_pack(path);
     assert!(app.transfer.is_none() && app.downloads.resolver().is_some());
@@ -912,9 +1085,10 @@ fn online_preview_rejects_local_import_and_releases_stale_target() -> Result<()>
 }
 
 #[cfg(test)]
-fn pending_pack_upgrade(root: &Path) -> Result<(Launcher, Request, PathBuf)> {
+fn comparing_pack_upgrade(root: &Path) -> Result<(Launcher, Request, PathBuf)> {
     use crate::library::history::upgrade;
-    let root = root.canonicalize()?;
+    // 比较任务也使用普通临时库路径，避免给后续独立安装传入设备路径。
+    let root = root.to_owned();
     let job = Job::new(&Context::default(), "离线整合包");
     let stage = |path: &Path, release: &str| -> Result<()> {
         std::fs::create_dir_all(path.join(".minecraft"))?;
@@ -949,9 +1123,60 @@ fn pending_pack_upgrade(root: &Path) -> Result<(Launcher, Request, PathBuf)> {
     let owner = app.downloads.online_owner().unwrap().clone();
     app.transfer = Some(Transfer::compared(&app.ctx, owner, plan));
     app.count_bytes(123);
+    Ok((app, request, candidate))
+}
+
+#[cfg(test)]
+fn pending_pack_upgrade(root: &Path) -> Result<(Launcher, Request, PathBuf)> {
+    let (mut app, request, candidate) = comparing_pack_upgrade(root)?;
     wait_for_download_stage(&mut app)?;
     assert!(app.upgrade.is_some() && app.downloads.active() && app.resume_limit() == 0);
     Ok((app, request, candidate))
+}
+
+#[test]
+fn paused_pack_comparison_keeps_owner_and_yields_slot() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let (mut app, request, candidate) = comparing_pack_upgrade(temp.path())?;
+    // 保留正常的登录页阻塞规则；本例只观察玩家关闭登录页后的调度。
+    app.login = None;
+    let owner = app.downloads.online_owner().unwrap().clone();
+    let comparison = app.transfer.as_ref().unwrap().job().clone();
+    app.downloads.toggle(comparison.clone());
+    // 同实例批量写入不能插队；独立游戏只在临时库延迟创建，不下载任何文件。
+    let conflict = Request::Batch {
+        target: request.target().unwrap().clone(),
+        loader: String::new(),
+        files: vec![],
+    };
+    app.downloads.enqueue(&app.lib.root, "冲突项".into(), conflict.clone())?;
+    let mut behavior = app.lib.behavior();
+    behavior.prepare_games = false;
+    app.lib.set_behavior(behavior)?;
+    app.queue_game(GameRequest::Install {
+        mc: "1.21.2".into(),
+        name: "独立任务".into(),
+        loader: None,
+    })?;
+    app.tick_downloads();
+    assert!(app.downloads.owns_online(&owner) && app.downloads.parallel_count() == 1);
+    assert!(app.downloads.log.waiting[0].request == conflict);
+    assert!(comparison.paused() && app.transfer.as_ref().unwrap().job().same_task(&comparison));
+    // 后台发布不能抢走前台结果。即使差异计划早已生成，也须继续后才弹出确认。
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while app.downloads.parallel() {
+        ensure!(Instant::now() < deadline, "等待独立安装超时。");
+        app.poll_tasks();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.upgrade.is_none() && candidate.exists() && app.downloads.total == 123);
+    assert!(app.downloads.log.history[0].result == Outcome::Success);
+    app.downloads.toggle(comparison);
+    wait_for_download_stage(&mut app)?;
+    assert!(app.upgrade.is_some() && app.downloads.owns_online(&owner));
+    app.confirm_upgrade(false);
+    assert!(app.downloads.log.history[0].received == 123);
+    Ok(())
 }
 
 #[test]

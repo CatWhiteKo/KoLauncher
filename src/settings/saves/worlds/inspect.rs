@@ -46,6 +46,11 @@ impl Inspector {
         self.editor.writing()
     }
 
+    /// 即使切到地图、统计页或目录发生冲突，未落盘的方块仍属于这个窗口。
+    pub(super) fn pending_blocks(&self) -> bool {
+        self.editor.pending_blocks()
+    }
+
     /// 两个世界列表都以原实例和原世界的物理身份认领扫描结果，绝不按行号、名称或路径换绑草稿。
     pub(super) fn reconcile<'a>(
         &mut self,
@@ -255,7 +260,7 @@ impl Inspector {
                     && (this.conflict || this.tab != 2 || !this.editor.dismiss_tool())))
         {
             this.editor.leave_3d();
-            if this.editor.pending_blocks() {
+            if this.pending_blocks() {
                 this.confirm_discard = true;
                 ctx.request_repaint();
             } else {

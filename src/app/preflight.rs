@@ -89,12 +89,19 @@ pub(super) fn before_change(
 }
 
 /// 启动流程没有弹窗通道。保留目录、写权限和存档安全检查，不对运行时版本或模组兼容性作预判。
-pub(super) fn before_play(root: &Path, item: &Instance, job: &Job) -> Result<diagnose::Inventory> {
+pub(super) fn before_play(root: &Path, item: &Instance, job: &Job) -> Result<()> {
     job.check()?;
     job.progress("检查运行环境和存档", 0, 0);
     // 存档格式过新或无法判定时必须有可恢复副本。只有全部风险世界均未变化才允许复用。
     crate::settings::saves::protect_for_launch(root, item, job)?;
+    // 未确认目标身份前不能运行用户的启动前命令，也不能把旧目录的备份当作新目录的保护。
+    job.check()?;
+    ensure!(item.read_target(root)? == *item, "实例已改变，请重新启动。");
+    Ok(())
+}
 
+/// 文件准备及启动前脚本全部完成后才采集一次，本轮诊断与正常退出记录共用同一份清单。
+pub(super) fn launch_inventory(root: &Path, item: &Instance, job: &Job) -> Result<diagnose::Inventory> {
     // 只为异常退出比较保留启用文件的摘要。诊断失败时不覆盖旧清单，也不能吞掉用户主动取消。
     let inventory = match diagnose::Inventory::for_launch(root, item, job) {
         Ok(inventory) => inventory,

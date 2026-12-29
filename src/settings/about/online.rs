@@ -510,6 +510,8 @@ pub(crate) struct Updater {
     // 使用单调时钟，避免本机调整系统日期导致反复发起请求。
     last_check: Option<std::time::Instant>,
     task: Option<Task<Outcome>>,
+    // 只有用户明确发起的安装包下载和验证需要退出等待，后台查询可以直接随窗口释放。
+    downloading: bool,
     release: Option<Release>,
     package: Option<Package>,
     automatic: bool,
@@ -549,30 +551,42 @@ impl Updater {
             self.task = Some(Task::start(ctx, "检查启动器更新", check));
         }
     }
-    pub(crate) fn poll(&mut self) -> Option<String> {
-        let result = Task::take(&mut self.task)?;
+    pub(crate) fn downloading(&self) -> bool {
+        self.downloading && self.task.is_some()
+    }
+
+    pub(crate) fn awaiting_install(&self) -> bool {
+        self.package.is_some()
+    }
+
+    pub(crate) fn poll(&mut self) -> Result<Option<String>> {
+        let Some(result) = Task::take(&mut self.task) else { return Ok(None) };
+        let downloading = std::mem::take(&mut self.downloading);
         let automatic = std::mem::take(&mut self.automatic);
         match result {
             Ok(Outcome::Checked(None)) => self.status = t("已是最新版", "Up to date").into(),
             Ok(Outcome::Checked(Some(release))) => {
                 self.release = Some(release);
                 if automatic {
-                    return Some(
+                    return Ok(Some(
                         t(
                             "发现新版 KoLauncher，请前往全局设置 → 关于",
                             "KoLauncher update available in Settings → About",
                         )
                         .into(),
-                    );
+                    ));
                 }
             }
             Ok(Outcome::Downloaded(package)) => self.package = Some(package),
             Err(error) => {
                 eprintln!("启动器更新，{error:#}");
                 self.status = error.to_string();
+                if downloading && self.status != "任务已取消。" {
+                    return Err(error);
+                }
             }
         }
-        None
+        Ok(None)
     }
     pub(crate) fn take_confirmation(&mut self) -> bool {
         std::mem::take(&mut self.confirmed)
@@ -722,6 +736,7 @@ impl Updater {
                 ui.add(egui::Label::new(&release.notes).wrap().selectable(true));
             }
             if clicked && let Some(item) = self.release.take() {
+                self.downloading = true;
                 self.task = Some(Task::start(
                     ui.ctx(),
                     t("正在下载安装包", "Downloading installer"),

@@ -3,6 +3,7 @@
 mod codec;
 
 use super::*;
+use crate::settings::saves::continuity;
 use std::io::ErrorKind;
 
 pub(super) const HOME: &str = ".ko-sleep";
@@ -123,7 +124,7 @@ fn sleep(root: &Path, item: &Instance, job: &Job) -> Result<()> {
     );
     io::write_atomic(&tmp.path().join(INFO), &bytes)?;
     // 先完整回读，写盘损坏、压缩期间新增的文件或取消操作都不会改变原目录。
-    codec::verify(&game, &data, job)?;
+    let verified = codec::verify(&game, &data, job)?;
     check(root, item)?;
     ensure!(
         identify_directory(&game)?.1 == original_id,
@@ -132,6 +133,8 @@ fn sleep(root: &Path, item: &Instance, job: &Job) -> Result<()> {
     let home = item.path.join(HOME);
     let retired = stage(item)?;
     let archive_id = identify_directory(tmp.path())?.1;
+    // 暂存记录不改动原世界的授权。只有本次已核验的归档连同原目录一起发布后才可衔接。
+    continuity::suspend(&game, tmp.path(), &verified, job)?;
     job.commit()?;
     job.progress("提交休眠包", 0, 0);
     // 先发布再移走原目录。断电留下两份时，唤醒会核对内容，绝不覆盖另一份。
@@ -223,24 +226,28 @@ fn wake(root: &Path, item: &Instance, job: &Job) -> Result<()> {
     );
     let tmp = stage(item)?;
     let restored = tmp.path().join("restored");
-    if game.try_exists()? {
+    let verified = if game.try_exists()? {
         // 上次发布后意外退出时，两份必须完全一致才允许收尾。玩家新放入的内容一律保留。
         let _current = identify_directory(&game)?;
-        codec::verify(&game, &data, job).context("已有游戏目录与休眠包不一致，未覆盖任何文件。")?;
+        let verified = codec::verify(&game, &data, job).context("已有游戏目录与休眠包不一致，未覆盖任何文件。")?;
         check(root, item)?;
         job.commit()?;
+        verified
     } else {
         io::space::require(&item.path, size)?;
         fs::create_dir(&restored)?;
         codec::unpack(&data, &restored, size, job)?;
         // 复读解压到磁盘的文件，校验通过才一次性发布到原游戏目录。
-        codec::verify(&restored, &data, job)?;
+        let verified = codec::verify(&restored, &data, job)?;
         check(root, item)?;
         ensure!(!other.try_exists()?, "游戏目录已改变，唤醒已取消。");
         job.commit()?;
         job.progress("恢复游戏目录", 0, 0);
         io::move_directory(&restored, &game).context("游戏目录被占用，休眠包已保留。")?;
-    }
+        verified
+    };
+    // 原件与归档均在时才续接批次。发布记录失败时保留两份，允许下次安全重试。
+    continuity::resume(&game, &guard, &verified, job)?;
     // 发布成功才撤下休眠标识。异常退出留在原位置的两份数据可再次通过上面的核对。
     drop(guard);
     let cleared = tmp.keep();

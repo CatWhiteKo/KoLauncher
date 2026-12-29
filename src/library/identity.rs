@@ -8,6 +8,21 @@ use uuid::Uuid;
 
 pub(super) const FILE: &str = ".kolauncher-id";
 
+/// 扫描和主动改名使用同一保留区，NUL 不可能与真实目录名冲突。
+fn reserved_key(uuid: &str) -> String {
+    format!("\0{uuid}")
+}
+
+/// 迁移前要求一个 UUID 只归属一个配置键，不能把来源不明的偏好转给另一实例。
+fn validate_bindings(bindings: &BTreeMap<String, String>) -> Result<()> {
+    ensure!(
+        bindings.values().all(|uuid| valid(uuid))
+            && bindings.values().collect::<BTreeSet<_>>().len() == bindings.len(),
+        "实例身份索引无效或重复，请检查 launcher.json。"
+    );
+    Ok(())
+}
+
 /// 只接受启动器生成的规范 UUID，拒绝空值、路径和不同文字形式的同一身份。
 pub(super) fn valid(value: &str) -> bool {
     Uuid::parse_str(value).is_ok_and(|uuid| {
@@ -71,6 +86,36 @@ fn bind_one(root: &Path, item: &mut Instance, seen: &mut BTreeSet<String>) -> Re
 }
 
 impl Library {
+    /// 物理目录已确认空闲后，再核对目标名称是否仍绑定到未挂载的旧实例。这里只做预检，不提前写盘。
+    pub(super) fn rename_reservation(&self, item: &Instance, destination: &str) -> Result<Option<String>> {
+        let bindings = &self.config.instance_identities;
+        ensure!(
+            bindings.get(&item.id) == Some(&item.uuid),
+            "实例身份已变化，请刷新后再重命名。"
+        );
+        let Some(previous) = bindings.get(destination) else {
+            // 没有 UUID 就无法安全归档。保留无主的独立设置，不允许改名覆盖。
+            ensure!(
+                self.config.instance_fingerprint(destination)?.is_none(),
+                "目标名称已有独立实例设置，请换一个名称。"
+            );
+            return Ok(None);
+        };
+        // 旧库脱机和扫描快照过期不能混为一谈；仍在列表中的目录或身份必须先刷新。
+        validate_bindings(bindings)?;
+        ensure!(
+            previous != &item.uuid
+                && !self.instances.iter().any(|entry| entry.id == destination || &entry.uuid == previous),
+            "目标实例仍在库中，请刷新后再重命名。"
+        );
+        let reserved = reserved_key(previous);
+        ensure!(
+            !bindings.contains_key(&reserved) && self.config.instance_fingerprint(&reserved)?.is_none(),
+            "旧实例的保留设置已存在，请检查 launcher.json。"
+        );
+        Ok(Some(reserved))
+    }
+
     pub(super) fn bind_identities(
         &mut self,
         items: &mut Vec<Instance>,
@@ -125,11 +170,7 @@ impl Library {
             .map(|item| (item.id.clone(), item.uuid.clone()))
             .collect();
         let previous = bindings.clone();
-        ensure!(
-            previous.values().all(|uuid| valid(uuid))
-                && previous.values().collect::<BTreeSet<_>>().len() == previous.len(),
-            "实例身份索引无效或重复，请检查 launcher.json。"
-        );
+        validate_bindings(&previous)?;
         // 初次登记或单纯新增实例只改身份表。直接在原始 JSON 上追加字段，避免重写其他设置、
         // 补出整份默认配置，或丢失当前版本未识别的嵌套扩展项。
         if previous.iter().all(|(old, uuid)| {
@@ -149,11 +190,11 @@ impl Library {
                     && live.get(old) != Some(uuid)
                     && (seen.contains(uuid) || live.contains_key(old))
                 {
-                    config.move_preferences(old, &format!("\0{uuid}"));
+                    config.move_preferences(old, &reserved_key(uuid));
                 }
             }
             for (name, uuid) in live {
-                let reserved = format!("\0{uuid}");
+                let reserved = reserved_key(&uuid);
                 if config.instance_identities.contains_key(&reserved) {
                     config.move_preferences(&reserved, &name);
                 }
@@ -163,6 +204,49 @@ impl Library {
         })
         .context("无法保存实例身份与独立偏好的关联。")
     }
+}
+
+#[test]
+fn rename_reserves_detached_library_preferences() -> Result<()> {
+    // 用两个独立的临时主库重现重启换库。旧库仍在磁盘上，但不再挂载到当前列表。
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("data");
+    let first = root.join("instances");
+    let second = temp.path().join("other");
+    let pack = component_index("1.21.1", "", "")?;
+    for path in [first.join("生存"), second.join("建造")] {
+        fs::create_dir_all(path.join(".minecraft"))?;
+        stage_mmc(&path, path.file_name().unwrap().to_str().unwrap(), &pack)?;
+    }
+    let mut lib = Library::open(root.clone())?;
+    let original = lib.instance("生存").unwrap().uuid.clone();
+    lib.set_java("生存", Some(Path::new("first-java")))?;
+    let mut folders = lib.folders().clone();
+    folders.instances = second;
+    lib.set_folders(folders.clone())?;
+    drop(lib);
+
+    // 新库目录实际空闲，旧库键不得阻止改名，也不能把旧设置合并进新实例。
+    let mut lib = Library::open(root.clone())?;
+    let current = lib.instance("建造").unwrap().clone();
+    lib.set_last(&current.id)?;
+    lib.record_play(&current, 42)?;
+    assert_eq!(lib.rename_instance(&current, "生存")?, "生存");
+    assert_eq!(lib.last(), "生存");
+    assert!(lib.choice("生存").is_none());
+    assert_eq!(lib.play_seconds("生存"), 42);
+    folders.extra.push(first);
+    lib.set_folders(folders)?;
+    drop(lib);
+
+    // 重新关联旧库后，其命名空间已变，仍须按 UUID 恢复原本的 Java，不能带走新实例的时长。
+    let lib = Library::open(root)?;
+    let restored = lib.instances.iter().find(|item| item.uuid == original).unwrap();
+    assert_eq!(lib.choice(&restored.id), Some(Path::new("first-java")));
+    assert_eq!(lib.play_seconds(&restored.id), 0);
+    assert_eq!(lib.instance("生存").unwrap().uuid, current.uuid);
+    assert_eq!(lib.play_seconds("生存"), 42);
+    Ok(())
 }
 
 #[test]

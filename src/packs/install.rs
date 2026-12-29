@@ -23,7 +23,19 @@ use tempfile::{Builder, TempDir, TempPath};
 // 媒体 ZIP 与模组 JAR 使用不同的文件名和启用规则。分开记录，避免模组冲突分析误读资源包记录。
 const MODRINTH_MEDIA: &str = "modrinth-media.json";
 mod media_update;
+mod mod_update;
+pub(super) use mod_update::update_group;
 pub(crate) use media_update::update_media;
+
+/// 普通失败可继续下一个独立组；回退材料已保留但原件无法完整归位时必须暂停整批。
+#[derive(Debug)]
+pub(super) struct IncompleteRollback(String);
+
+impl std::fmt::Display for IncompleteRollback {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
 
 /// 在安装原版之前锁定所有游戏内路径。相同目录的拼写、文件与目录冲突也一起检查。
 pub(super) fn validate(content: &Content) -> Result<()> {
@@ -100,16 +112,17 @@ struct Installer<'a> {
     java: Option<&'a crate::java::Runtime>,
     prompt: &'a dyn Fn(Manual),
     job: &'a Job,
-    replacement: Option<Replacement<'a>>,
+    replacements: &'a [Replacement<'a>],
 }
 
-/// 只有从模组管理页明确发起的更新拥有这一份替换许可。依赖项和普通下载不能借用它。
-struct Replacement<'a> {
-    item: &'a managed::Item,
-    // 只有人工选择的旧发布需要全实例预检，批量升级不能对每个模组重扫整包。
-    downgrade: bool,
+/// 仅确认过的主项各有一份替换许可，自动补齐的依赖和普通下载不能借用它。
+pub(super) struct Replacement<'a> {
+    pub(super) item: &'a managed::Item,
+    pub(super) plan: &'a Plan,
+    pub(super) file: &'a Value,
+    pub(super) installed: String,
     old: String,
-    next: String,
+    pub(super) next: String,
 }
 
 impl Replacement<'_> {
@@ -139,10 +152,10 @@ impl Resources {
     fn protect_mods(
         &mut self,
         game: &Path,
-        replacement: Option<&Replacement<'_>>,
+        replacements: &[Replacement<'_>],
         job: &Job,
     ) -> Result<()> {
-        if let Some(update) = replacement {
+        for update in replacements {
             // 新主文件一律从已校验的暂存区写入，任何依赖都不能占用即将移走的原文件。
             ensure!(
                 self.pending.iter().any(|(name, _, _)| name == &update.next)
@@ -293,7 +306,7 @@ impl Resources {
         &self,
         existing: &Path,
         stage: &Path,
-        replacement: Option<&Replacement<'_>>,
+        replacements: &[Replacement<'_>],
         job: &Job,
     ) -> Result<()> {
         self.check_aliases(existing, job)?;
@@ -331,7 +344,7 @@ impl Resources {
         {
             job.check()?;
             // 同名更新只有原件所在的这一处允许被占用，原件由 managed::verify 单独核对。
-            if replacement.is_some_and(|update| relative == &update.old && relative == &update.next)
+            if replacements.iter().any(|update| relative == &update.old && relative == &update.next)
             {
                 continue;
             }
@@ -355,12 +368,12 @@ fn other_state(path: &str) -> String {
 }
 
 impl Installer<'_> {
-    /// 更新只接管清单中的主项目。依赖沿用普通安装的查重、复用和冲突保护。
+    /// 平台和项目必须同时匹配，不能将同编号的另一平台模组视作本次替换目标。
     fn replacing(&self, project: &str, name: &str) -> Result<Option<&Replacement<'_>>> {
         let Some(update) = self
-            .replacement
-            .as_ref()
-            .filter(|_| self.plan.project == project)
+            .replacements
+            .iter()
+            .find(|update| update.plan.source == self.plan.source && update.plan.project == project)
         else {
             return Ok(None);
         };
@@ -628,7 +641,7 @@ impl Installer<'_> {
                 // 只跟踪由本次单模组安装新增的依赖，复用的玩家文件和包内文件不能误标。
                 if kind==Kind::Mod && self.plan.kind==Kind::Mod && (
                     replacing.is_some_and(|r| r.item.automatic()) ||
-                    (id!=self.plan.project && (previous[&id]["autoDependency"]==true ||
+                    (replacing.is_none() && id!=self.plan.project && (previous[&id]["autoDependency"]==true ||
                       (previous.get(&id).is_none() && (!exists || !files::exists(&existing_game.join(&relative),false)?))))
                 ){record[&id]["autoDependency"]=json!(true);}
             }
@@ -661,7 +674,7 @@ impl Installer<'_> {
             }
         }
         if self.plan.kind == Kind::Mod {
-            resources.protect_mods(existing_game, self.replacement.as_ref(), self.job)?;
+            resources.protect_mods(existing_game, self.replacements, self.job)?;
         } else {
             resources.check_aliases(existing_game, self.job)?;
         }
@@ -699,9 +712,13 @@ impl Installer<'_> {
 
     /// 将 Modrinth 的选定发布与依赖一起放进临时目录，原实例只参与查重和校验。
     fn modrinth(&self, game: &Path, row: &Value, previous: &Value) -> Result<Resources> {
+        // 单次安装只有一个入口；连带更新把同平台所有已选发布同时交给依赖解析器。
+        let roots = self.roots(row);
+        let retiring = self.replacements.iter().map(|update| update.item.file.as_str()).collect();
         let entries = modrinth_mod::resolve(
             self.root,
-            row,
+            &roots,
+            &retiring,
             &self.plan.profile,
             game,
             previous,
@@ -730,10 +747,7 @@ impl Installer<'_> {
                 };
                 if !curse::safe_name(&name, Kind::Mod)
                     || !entry.file_type()?.is_file()
-                    || self
-                        .replacement
-                        .as_ref()
-                        .is_some_and(|update| update.item.file == name)
+                    || retiring.contains(name.as_str())
                 {
                     continue;
                 }
@@ -774,6 +788,7 @@ impl Installer<'_> {
                     record[&item.project] = json!({
                         "file":name, "versionId":item.version, "hash":file.hash,
                         "size":file.size, "incompatible":item.incompatible, "environment":item.environment,
+                        "required":item.required,
                     });
                     // 更新只继承已经核验的来源标志，手动导入的文件不由更新操作取得归属。
                     if update.item.automatic(){record[&item.project]["autoDependency"]=json!(true);}
@@ -859,6 +874,7 @@ impl Installer<'_> {
             record[&item.project] = json!({
                 "file":selected.unwrap_or(name), "versionId":item.version, "hash":file.hash,
                 "size":file.size, "incompatible":item.incompatible, "environment":item.environment,
+                "required":item.required,
             });
             // 新下载的前置由启动器引入，已存在的手动安装项保持原归属。
             if item.project!=self.plan.project && (previous[&item.project]["autoDependency"]==true ||
@@ -866,7 +882,7 @@ impl Installer<'_> {
                 record[&item.project]["autoDependency"]=json!(true);
             }
         }
-        resources.protect_mods(game, self.replacement.as_ref(), self.job)?;
+        resources.protect_mods(game, self.replacements, self.job)?;
         // 更新时的目标名可能保留 .disabled。使用已检查过的实际目标，不用平台名覆盖它。
         let queue = pending
             .iter()
@@ -961,22 +977,8 @@ impl Installer<'_> {
         Ok(resources)
     }
 
-    fn single(&self, target: &Target, row: &Value, staging: TempDir) -> Result<PathBuf> {
+    fn stage_source(&self, target: &Target, row: &Value) -> Result<(Resources, mod_update::Record)> {
         let existing = target.game_dir();
-        let index = verify_target(self.root, target)?;
-        // 替换已有模组仍要求运行记录状态完全一致。
-        let runtime_matches = |before, after| {
-            if self.replacement.is_some() {
-                before == after
-            } else {
-                self.plan.runtime_matches(before, after)
-            }
-        };
-        let deferred = crate::library::needs_preparation_at(&target.path)?;
-        ensure!(
-            runtime_matches(self.vanilla.is_none(), deferred),
-            "目标实例运行记录已改变，请重新选择。"
-        );
         // 两个平台的项目编号互不通用。分开保存安装记录，共用下方临时目录和原子提交。
         let record_name = match self.plan.source.context("缺少资源平台。")? {
             Source::CurseForge => "curseforge.json",
@@ -993,17 +995,21 @@ impl Installer<'_> {
             None => json!({}),
         };
         ensure!(previous.is_object(), "实例的资源安装记录无效。");
+        // CurseForge 的互斥只按项目判断。组内其他主项不在首次遍历的根节点中，仍需凭原记录
+        // 确认它们在磁盘上启用，才能拦住间接前置反向声明的互斥。该快照绝不用于生成新记录。
+        let group_records = (self.plan.source == Some(Source::CurseForge) && self.replacements.len() > 1)
+            .then(|| previous.clone());
         // 手动替换的 JAR 可能留有同名项目旧记录，关闭跟踪时也要避免保留已失效的标识。
         let mut stale_record = false;
-        if let Some(update) = &self.replacement {
+        for update in self.replacements {
             // 仅在本轮内存副本中去掉将被替换的旧发布，旧版独有的冲突不能套在新版上。
             // 若从外部 JAR 识别到的项目还绑定着其他实际文件，则没有替换其他文件的授权。
             let previous_item = previous
                 .as_object_mut()
                 .context("实例安装记录无效。")?
-                .remove(&self.plan.project);
+                .remove(&update.plan.project);
             if let Some(old) = previous_item {
-                stale_record = update.item.source.is_none();
+                stale_record |= update.item.source.is_none();
                 let name = super::text(&old["file"]);
                 ensure!(
                     curse::safe_name(name, Kind::Mod),
@@ -1033,15 +1039,7 @@ impl Installer<'_> {
         } else if self.plan.source == Some(Source::Modrinth) {
             self.modrinth(&existing, row, &previous)?
         } else {
-            let entries = curse::single(
-                &existing,
-                &self.plan.profile,
-                self.plan.kind,
-                row,
-                &previous,
-                self.options.preferences.dependencies,
-                self.job,
-            )?;
+            let entries = self.curse_entries(&existing, row, group_records.as_ref().unwrap_or(&previous))?;
             self.resources(&existing, entries, &previous)?
         };
         // 主项目没有新记录且该项目旧记录已失效时，只移除旧键，保留其他项目和平台记录。
@@ -1049,6 +1047,36 @@ impl Installer<'_> {
             io::write_json(&self.stage.join(record_name), &previous)?;
             resources.publish_record = true;
         }
+        // 每个平台只生成一次最终记录，失败时按原始字节回退，不用新记录逆推旧字段。
+        let document = mod_update::Record::prepare(
+            self.stage, record_name, lock, original, resources.publish_record,
+        )?;
+        Ok((resources, document))
+    }
+
+    fn single(
+        &self,
+        target: &Target,
+        row: &Value,
+        staging: TempDir,
+        checked_pins: &mut super::updates::CheckedPins,
+    ) -> Result<PathBuf> {
+        let existing = target.game_dir();
+        let index = verify_target(self.root, target)?;
+        // 替换已有模组仍要求运行记录状态完全一致。
+        let runtime_matches = |before, after| {
+            if !self.replacements.is_empty() {
+                before == after
+            } else {
+                self.plan.runtime_matches(before, after)
+            }
+        };
+        let deferred = crate::library::needs_preparation_at(&target.path)?;
+        ensure!(
+            runtime_matches(self.vanilla.is_none(), deferred),
+            "目标实例运行记录已改变，请重新选择。"
+        );
+        let (resources, documents) = self.stage_all(target, row)?;
         let add_loader = target.loader.is_empty() && self.plan.kind == Kind::Mod;
         let staged_index = self.stage.join("mmc-pack.json");
         let runtime = if add_loader {
@@ -1068,38 +1096,25 @@ impl Installer<'_> {
         } else {
             None
         };
-        // 此时新 JAR 和必要前置已在暂存目录，尚未替换任何原件。只有降级才需验证反向依赖。
-        if let Some(change) = &self.replacement && change.downgrade {
-            super::updates::check_downgrade(self.root, target, change.item, &change.next,
-                self.game, &resources.pending, self.job)?;
+        // 升级与降级都要用整组实际下载的 JAR 替换内存中的旧节点，不能逐项校验中间组合。
+        if !self.replacements.is_empty() {
+            super::updates::check_replacements(
+                self.root, target, self.replacements, self.game, &resources.pending,
+                checked_pins, self.job,
+            )?;
         }
-        resources.recheck(&existing, self.game, self.replacement.as_ref(), self.job)?;
+        resources.recheck(&existing, self.game, self.replacements, self.job)?;
         // 长时间等待补齐或加载器安装后再验一次目标。不能拿旧快照覆盖期间修改的组件或安装记录。
         ensure!(
             runtime_matches(
                 deferred,
                 crate::library::needs_preparation_at(&target.path)?
-            ) && verify_target(self.root, target)? == index
-                && record(&lock, self.job)? == original,
-            "实例组件或安装记录已改变，请重新安装。"
+            ) && verify_target(self.root, target)? == index,
+            "实例组件已改变，请重新安装。"
         );
-        // 新组件索引可能因权限或占用无法替换，先留存安装记录的原始字节供失败时恢复。
-        let backup = if let Some(bytes) = &original {
-            let path = self.stage.join("previous-record.json");
-            io::write_atomic(&path, bytes)?;
-            Some(path)
-        } else {
-            None
-        };
-        let mut changes = Changes::default();
-        let retiring = if let Some(update) = &self.replacement {
-            // 等待下载、依赖或补齐之后再次核对原件。取消仅在所有检查通过后才关闭。
-            let source = update.verify(self.root, target, self.job)?;
-            let identity = files::identity(&source)?;
-            Some((update, source, identity))
-        } else {
-            None
-        };
+        for document in &documents {
+            document.verify(self.job)?;
+        }
         // 只为实际发布的模组建历史，复用的依赖不重复记为新增。
         let mut journal = Vec::new();
         if self.plan.kind == Kind::Mod {
@@ -1110,22 +1125,30 @@ impl Installer<'_> {
                 let next =
                     managed::history::Version::read(name, &self.game.join(relative), self.job)?;
                 let old = self
-                    .replacement
-                    .as_ref()
-                    .filter(|r| &r.next == relative)
+                    .replacements
+                    .iter()
+                    .find(|r| &r.next == relative)
                     .map(|r| managed::history::capture(self.root, target, r.item, self.job, true))
                     .transpose()?;
                 journal.push((old, next));
             }
+        }
+        // 历史归档和手动补齐都可能耗时，提交前对每份原件重新核对文件身份、归属、摘要和版本锁。
+        let mut changes = Changes::default();
+        let mut retiring = Vec::new();
+        for update in self.replacements {
+            let source = update.verify(self.root, target, self.job)?;
+            let identity = files::identity(&source)?;
+            retiring.push((update, source, identity));
         }
         // 所有字节都已在同一文件系统准备好。在第一项写入前关闭取消；IO 失败仍会回退本轮操作。
         self.job.commit()?;
         let commit = (|| -> Result<()> {
             self.job
                 .progress("提交实例文件", 0, resources.pending.len());
-            if let Some((update, source, identity)) = retiring {
+            for (index, (update, source, identity)) in retiring.into_iter().enumerate() {
                 // 先将明确选中的原件同卷移入本次独占的暂存目录。后续任一步失败都按反序移回。
-                let held = self.stage.join("previous-mod.jar");
+                let held = self.stage.join(format!("previous-mod-{index}.jar"));
                 changes.hold(source, held.clone(), identity)?;
                 ensure!(
                     files::matches(&held, update.item.size, &update.item.sha1, self.job)?,
@@ -1146,7 +1169,7 @@ impl Installer<'_> {
                     None,
                 )?;
             }
-            if let Some(update) = &self.replacement {
+            for update in self.replacements {
                 // 改名更新时原位置必须一直为空，外部工具也不能在另一启用状态下加回原件。
                 ensure!(
                     (update.old == update.next
@@ -1155,6 +1178,8 @@ impl Installer<'_> {
                         && !files::exists(&existing.join(other_state(&update.next)), false)?,
                     "更新期间模组文件发生了变化，停止提交。"
                 );
+            }
+            if !self.replacements.is_empty() {
                 // 更新涉及旧件和多个新文件。确认各自仍在原定位置，才能公布新版安装记录。
                 for change in &changes.files {
                     ensure!(
@@ -1164,13 +1189,8 @@ impl Installer<'_> {
                 }
             }
             // 只替换启动器管理的记录。此前没有记录时要求目标仍为空，不能抢占新出现的文件。
-            ensure!(
-                record(&lock, self.job)? == original,
-                "安装记录在提交期间已改变。"
-            );
-            // 关闭跟踪时若没有需要维护的旧记录，不触碰实例中的来源文件。
-            if resources.publish_record {
-                changes.publish(self.stage.join(record_name), lock, backup)?;
+            for document in documents {
+                document.publish(&mut changes, self.job)?;
             }
             if add_loader {
                 // 启用加载器是最后一次可能失败的操作。原子替换失败时旧 MMC 索引仍然有效。
@@ -1196,10 +1216,10 @@ impl Installer<'_> {
                 {
                     let _path = runtime.keep();
                 }
-                return Err(error).context(format!(
+                return Err(error).context(IncompleteRollback(format!(
                     "实例未完全恢复，已保留暂存目录 {}。{rollback:#}",
                     recovery.display()
-                ));
+                )));
             }
             return Err(error).context("安装未能完成，已撤回本轮写入。");
         }
@@ -1510,10 +1530,12 @@ pub(crate) fn update(
     prompt: &dyn Fn(Manual),
     job: &Job,
 ) -> Result<PathBuf> {
-    switch_version(root, item, preview, vanilla, options, prompt, job, false)
+    update_group(
+        root, &[(item, preview, None)], vanilla, options, prompt, &mut Default::default(), job,
+    )
 }
 
-/// 降级与升级使用同一份交换事务、历史记录和回退机制，只增加提交前的检查。
+/// 版本选择器负责降级确认。两种方向共用完全相同的反向依赖校验和提交边界。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn switch_version(
     root: &Path,
@@ -1525,60 +1547,9 @@ pub(crate) fn switch_version(
     job: &Job,
     downgrade: bool,
 ) -> Result<PathBuf> {
-    job.check()?;
-    let plan = &preview.plan;
-    let Payload::Single { target, file } = &plan.payload else {
-        bail!("更新仅支持已安装的单个模组。");
-    };
-    ensure!(
-        plan.kind == Kind::Mod
-            && matches!(plan.source, Some(Source::Modrinth | Source::CurseForge))
-            && super::supported_loader(&target.loader)
-            && plan.profile.mc == target.mc
-            && vanilla.is_none_or(|metadata| metadata["id"] == target.mc)
-            && plan.profile.loader == target.loader
-            && plan.profile.loader_version == target.loader_version,
-        "请先为目标实例安装兼容的模组加载器，再重新检查更新。"
-    );
-    let name = super::text(&file["fileName"]);
-    ensure!(curse::safe_name(name, Kind::Mod), "更新文件名无效。");
-    let suffix = if item.enabled { "" } else { ".disabled" };
-    let replacement = Replacement {
-        item,
-        downgrade,
-        old: format!("mods/{}", item.file),
-        next: format!("mods/{name}{suffix}"),
-    };
-    // 先确认 Item 的不可变扫描快照及所属实例，再允许查询其摘要或读取项目绑定。
-    replacement.verify(root, target, job)?;
-    let (source, project, release) = if let Some(source) = item.source {
-        (source, item.project.clone(), item.release.clone())
-    } else {
-        let (project, release) = super::updates::identify(item, job)?;
-        (Source::Modrinth, project, release)
-    };
-    ensure!(
-        Some(source) == plan.source && project == plan.project && release != plan.release,
-        "更新文件不属于原项目，或仍是当前版本。"
-    );
-    // 所有下载、依赖解析、手动补齐与回退共用现有单模组安装器，不在更新时重建 MMC 索引。
-    let parent = crate::library::folders::parent(root, &target.path)?;
-    let staging = Builder::new().prefix(".ko-update-").tempdir_in(parent)?;
-    let stage = files::directory(staging.path(), "instance")?;
-    let game = files::directory(&stage, ".minecraft")?;
-    Installer {
-        root,
-        stage: &stage,
-        game: &game,
-        plan,
-        options,
-        vanilla,
-        java: None,
-        prompt,
-        job,
-        replacement: Some(replacement),
-    }
-    .single(target, file, staging)
+    let operation = if downgrade { "降级" } else { "更新" };
+    super::update(root, item, preview, vanilla, options, prompt, job)
+        .with_context(|| format!("模组{operation}失败。"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1620,14 +1591,16 @@ pub(super) fn run(
         java,
         prompt,
         job,
-        replacement: None,
+        replacements: &[],
     };
     // 各平台只展开、校验并安装整合包自己的文件。运行清单、Java 和加载器在首次启动时准备。
     match &plan.payload {
         Payload::Bundle(content) => installer.bundle(content, selected)?,
         Payload::Mmc(manifest) => manifest.install(&game, job)?,
         Payload::Curse(manifest) => installer.curse(manifest, selected)?,
-        Payload::Single { target, file } => return installer.single(target, file, staging),
+        Payload::Single { target, file } => {
+            return installer.single(target, file, staging, &mut Default::default());
+        }
     }
     // 各平台都在发布前写入身份记录，给实例封面提供稳定来源。单独安装模组已提前返回，
     // 本地 ZIP 没有经过平台核验的项目编号，不能根据名称或依赖猜测归属。
@@ -1709,6 +1682,10 @@ mod tests {
         fs::write(&old_mod, b"old mod")?;
         let identity = files::identity(&old_mod)?;
         changes.hold(old_mod.clone(), stage.join("prior.jar"), identity)?;
+        // 连带更新还会同时托管第二份原件，同名替换和改名发布必须在后续失败时一起撤回。
+        let old_library = game.join("library.jar");
+        fs::write(&old_library, b"old library")?;
+        changes.hold(old_library.clone(), stage.join("library.jar"), files::identity(&old_library)?)?;
         fs::write(stage.join("update.jar"), b"new mod")?;
         changes.publish(stage.join("update.jar"), old_mod.clone(), None)?;
         let destination = changes.destination(&game, "mods/new.jar")?;
@@ -1730,6 +1707,7 @@ mod tests {
         // 只撤销本轮成功提交的项目。原始 JSON 保留空格和换行，外部文件内容不受影响。
         changes.restore()?;
         assert_eq!(fs::read(old_mod)?, b"old mod");
+        assert_eq!(fs::read(old_library)?, b"old library");
         assert_eq!(fs::read(&original)?, old);
         assert_eq!(fs::read(&occupied)?, b"existing");
         assert_eq!(fs::read(stage.join("new.jar"))?, b"new");

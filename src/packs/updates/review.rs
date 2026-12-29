@@ -46,19 +46,19 @@ pub(crate) struct UpdateRow {
     pub enabled: bool,
     pub added: Vec<String>,
     pub removed: Vec<String>,
-    // 本地精确声明与平台发布号均已定位到本次预览行，用户跳过后按旧文件传播保护。
-    old_dependencies: Vec<usize>,
+    // 既保留旧文件所需的前置，也阻止失去精确前置的新版主项继续提交。
+    holds: Vec<usize>,
 }
 impl UpdateRow {
     /// 预览计数与后台提交共用同一份依赖图和传播规则，环形依赖也只访问一次。
     pub(crate) fn effective(rows: &[Self], selected: &[bool]) -> Vec<bool> {
-        locked::effective(selected, |index| rows[index].old_dependencies.as_slice())
+        locked::effective(selected, |index| rows[index].holds.as_slice())
     }
 
     pub(super) fn from_pending(row: &Pending<'_>) -> Self {
         let (added, removed) = changes(&row.installed.required, &row.release);
         Self {
-            old_dependencies: row.old_dependencies.clone(),
+            holds: row.holds.clone(),
             name: row.item.name.clone(),
             current: if row.item.version.is_empty() {
                 row.item.file.clone()

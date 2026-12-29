@@ -187,7 +187,7 @@ pub(crate) fn search_titles(root: &Path, target: &Target, job: &Job) -> Result<V
 }
 
 /// 只接收单个文件名。忽略扩展名大小写，主动改名时保留原始文件名及 .jar 的拼写。
-fn jar_name(name: &str) -> Option<(&str, bool)> {
+pub(crate) fn jar_name(name: &str) -> Option<(&str, bool)> {
     if name.contains('/') || !files::relative(name) {
         return None;
     }

@@ -10,7 +10,7 @@ pub(super) struct Panel {
     load: Option<Task<Option<(PathBuf, ColorImage)>>>,
     month: Option<Date>,
     pub(super) selected: String,
-    pub(super) reveal_performance: bool,
+    pub(super) reveal: Option<ActivityTarget>,
     zoom: Option<i16>,
     dim: Option<u8>,
 }
@@ -282,13 +282,23 @@ impl Panel {
             lib.change_activity(|a| a.paused = !a.paused)?;
         }
         let today = today()?;
+        // 时长栏回到本月，近七天跨月时按点选的实际日期跳转。后续绘制不再抢占滚动位置。
+        let destination = self.reveal.take();
+        if let Some(ActivityTarget::Calendar(date)) = &destination {
+            self.month = Some(date.unwrap_or(today).first_of_month());
+            ui.scroll_to_cursor(Some(Align::Min));
+        }
         let month = self.month.get_or_insert(today.first_of_month());
         let selected = lib
             .instances
             .iter()
             .find(|item| item.uuid == self.selected)
             .map(Instance::label)
-            .unwrap_or(t("全部实例", "All instances"));
+            .unwrap_or_else(|| {
+                // 面板会跨页面保留。实例已移除时同步清掉筛选键，让月历、汇总和启动性能都读取全部历史。
+                self.selected.clear();
+                t("全部实例", "All instances")
+            });
         ui.horizontal_wrapped(|ui| {
             if icon(ui, "back", t("上个月", "Previous month")).clicked()
                 && let Ok(prev) = month.yesterday()
@@ -410,7 +420,7 @@ impl Panel {
             });
         }
         // 仅在命令面板直达时滚到性能区域，日常选择实例时保留月历的滚动位置。
-        if std::mem::take(&mut self.reveal_performance) {
+        if matches!(destination, Some(ActivityTarget::Performance)) {
             ui.scroll_to_cursor(Some(Align::Min));
         }
         launches::show(ui, lib, &self.selected);

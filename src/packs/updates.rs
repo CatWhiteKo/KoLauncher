@@ -69,11 +69,12 @@ impl Available {
 }
 
 mod downgrade;
-pub(super) use downgrade::check_downgrade;
+pub(super) use downgrade::{CheckedPins, check_replacements};
 mod ignored;
 pub(crate) use ignored::{ignore_revision, set_ignored};
 use ignored::Ignored;
 mod locked;
+mod solve;
 
 /// 批量选择只需要旧发布的身份、时间、渠道及必须保留的精确依赖，避免把整份旧清单带出查询。
 struct Installed {
@@ -81,6 +82,8 @@ struct Installed {
     date: Timestamp,
     channel: Option<u64>,
     pinned: Vec<String>,
+    // 不可自动选择的发布仍可用于判断仅含 version_id 的依赖究竟属于哪个已装项目。
+    versions: Vec<String>,
     required: HashSet<String>,
 }
 
@@ -118,6 +121,7 @@ fn modrinth_versions(
         "当前模组与 Modrinth 发布文件不符。"
     );
     // 两个平台统一按正式、测试、预览依次编码。无法确认的渠道仍允许手动逐项挑选。
+    modrinth_mod::Mod::checked_dependencies(row)?;
     let installed = Installed {
         id: current.to_owned(),
         date: timestamp(&row["date_published"])?,
@@ -129,6 +133,7 @@ fn modrinth_versions(
         },
         required: review::required(row),
         pinned: pins(row),
+        versions: rows(&data).iter().map(|entry| text(&entry["id"]).to_owned()).collect(),
     };
     let releases = modrinth_mod::releases(query, project, &data, job)?;
     Ok((installed, releases))
@@ -165,6 +170,7 @@ fn curse_versions(
                         .filter(|n| (1..=3).contains(n)),
                     required: review::required(&row.data),
                     pinned: Vec::new(),
+                    versions: Vec::new(),
                 });
             } else if row.loader == query.loader
                 && curse::compatible(&row.data, &query.mc, &query.loader)
@@ -402,14 +408,16 @@ impl Summary {
     }
 }
 
-/// 每个模组只留一份发布快照，整个过程中继续使用最初的 Item，绝不刷新后认领同名新文件。
+/// 目录按发布时间倒序保存可选发布。联合选版后只保留实际将展示、下载的那份快照。
 struct Pending<'a> {
     item: &'a Item,
     project: Project,
     release: Release,
+    alternatives: Vec<Release>,
     installed: Installed,
     // 预览前统一解析，索引只指向同一批最终可选的旧文件，UI 不需要重复扫描 JAR。
-    old_dependencies: Vec<usize>,
+    // 保留本行旧版时必须一并保留的行：旧版依赖的前置，以及要求本行新版的主项。
+    holds: Vec<usize>,
 }
 
 fn automatic(channel: Option<u64>, row: &Value) -> bool {
@@ -427,10 +435,12 @@ fn collect_updates<'a>(
     job: &Job,
     summary: &mut Summary,
     channel: Channel,
+    checked_pins: &mut CheckedPins,
 ) -> Result<Vec<Pending<'a>>> {
     let ignored = Ignored::read(target)?;
     let mut pending = Vec::new();
     let mut pins_in_use = HashSet::new();
+    let mut catalog = solve::Catalog::new(items);
     let protected = locked::protected(items);
     // 锁定项目仍占用原安装记录，不能由另一份未锁定的同项目文件接管。
     let mut seen: HashSet<_> = items.iter()
@@ -479,28 +489,36 @@ fn collect_updates<'a>(
             let Available {
                 project,
                 releases,
-                current,
+                mut current,
                 ..
             } = available;
             let key = (project.source, project.id.clone());
             if !seen.insert(key.clone()) {
                 duplicates.insert(key);
             }
-            // lookup 已按真实发布时间倒序排列。仅保留当前渠道允许的首项，其他发布立即释放。
-            let chosen = releases.into_iter().find(|row| {
+            // 先登记全部发布的归属，再应用渠道和忽略规则。被过滤的精确版本不能作为缺失前置另装。
+            if project.source == Source::Modrinth {
+                catalog.register(&project.id, &mut current)?;
+                checked_pins.remember(item, &project.id, &current.id, &current.pinned);
+            }
+            let mut choices = releases.into_iter().filter(|row| {
                 (channel != Channel::Installed || automatic(current.channel, &row.data))
                     && (project.source != Source::Modrinth || row.data["status"] == "listed")
             });
-            if let Some(release) = chosen {
-                if project.source == Source::Modrinth {
-                    pins_in_use.extend(pins(&release.data));
-                }
+            if let Some(release) = choices.next() {
+                // CurseForge 只声明项目关系；Modrinth 的次新版本可能恰好是别的项目指定的发布。
+                let alternatives = if project.source == Source::Modrinth {
+                    choices.collect()
+                } else {
+                    Vec::new()
+                };
                 pending.push(Pending {
                     item,
                     project,
                     release,
+                    alternatives,
                     installed: current,
-                    old_dependencies: Vec::new(),
+                    holds: Vec::new(),
                 });
             } else {
                 // 已经是最新的模组也可能锁定着旧版依赖，不能只看待升级的项目。
@@ -523,8 +541,9 @@ fn collect_updates<'a>(
     });
     // 全部分组收齐后，未进入候选的旧文件也必须保护其精确前置，不能仅处理手动锁定项。
     let count = pending.len();
-    locked::protect(items, &mut pending, &pins_in_use, job)?;
+    locked::protect(items, &mut pending, &pins_in_use, checked_pins, job)?;
     summary.skipped += count - pending.len();
+    catalog.choose(&mut pending, summary, target, job)?;
     job.progress("检查更新", checked, items.len());
     Ok(pending)
 }
@@ -578,7 +597,7 @@ fn dependencies(pending: &[Pending<'_>]) -> Vec<Vec<usize>> {
         .collect()
 }
 
-/// 用显式栈按依赖优先排序，避免过深依赖链造成栈溢出。遇到环只入栈一次，等待下方有限重试。
+/// 用显式栈按依赖优先排序，避免过深依赖链造成栈溢出。遇到环只入栈一次。
 fn order(edges: &[Vec<usize>]) -> Vec<usize> {
     let mut result = Vec::with_capacity(edges.len());
     let mut seen = vec![false; edges.len()];
@@ -600,7 +619,7 @@ fn order(edges: &[Vec<usize>]) -> Vec<usize> {
 mod review;
 pub(crate) use review::{UpdateRow, changelog};
 
-/// 每次只提交一个模组。完成的更新归实例所有，取消或限流只阻止尚未提交的部分。
+/// 每次只提交一个连带组。取消或限流不撤回已经成功的独立组，也不留下只替换部分前置的中间态。
 pub fn update_all(
     choose: impl FnOnce(Vec<UpdateRow>, usize, &[String]) -> Result<Vec<bool>>,
     before_write: impl FnOnce() -> Result<()>,
@@ -622,24 +641,29 @@ pub fn update_all(
     let initial = super::install::verify_target(root, target)?;
     let mut summary = Summary::default();
     let result = (|| -> Result<()> {
+        let mut checked_pins = CheckedPins::default();
         let mut pending = collect_updates(
             items,
             target,
             job,
             &mut summary,
             options.preferences.channel,
+            &mut checked_pins,
         )?;
         if !pending.is_empty() {
             // 确认时使用已核验的发布快照，不在点击确认后重新选择另一版。关闭对话框不写文件。
             let rows = pending.iter().map(UpdateRow::from_pending).collect();
-            let selected = choose(rows, summary.skipped, &summary.failed)?;
+            let mut selected = choose(rows, summary.skipped, &summary.failed)?;
             ensure!(selected.len() == pending.len(), "更新选择已失效。");
             job.check()?;
-            // 根据安装时的旧版本约束复核勾选结果，避免跳过父项目却改变其精确前置。
-            let keep = locked::effective(&selected, |index| pending[index].old_dependencies.as_slice());
+            // 忽略可在预览中直接变更。后台独立复核，并按预览同一张图传播旧版和新版约束。
+            let ignored = Ignored::read(target)?;
+            for (enabled, candidate) in selected.iter_mut().zip(&pending) {
+                *enabled &= !ignored.contains(&candidate.release);
+            }
+            let keep = locked::effective(&selected, |index| pending[index].holds.as_slice());
             summary.skipped += keep.iter().filter(|&&active| !active).count();
-            let mut flags = keep.into_iter();
-            pending.retain(|_| flags.next() == Some(true));
+            locked::retain(&mut pending, &keep);
             ensure!(
                 super::install::verify_target(root, target)? == initial,
                 "预览期间实例组件已变化。"
@@ -649,39 +673,40 @@ pub fn update_all(
         if !pending.is_empty() {
             before_write()?;
         }
-        let edges = dependencies(&pending);
-        let sequence = order(&edges);
-        let mut done = vec![false; pending.len()];
-        let mut succeeded = vec![false; pending.len()];
-        let mut retry = Vec::new();
-        let apply = |index: usize, child: &Job| -> Result<()> {
-            let candidate = &pending[index];
-            let plan = super::preview(
-                root,
-                &candidate.project,
-                &candidate.release,
-                Some(target),
-                &target.loader,
-                options,
-                prompt,
-                child,
-            )?;
-            super::update(root, candidate.item, &plan, vanilla, options, prompt, child)?;
-            Ok(())
-        };
-        for (offset, &index) in sequence.iter().enumerate() {
+        // 联动关系的下标已经随勾选清单收缩。只让实际选中、有关联的项目共用一次提交许可。
+        let groups = solve::transactions(&pending);
+        let mut completed = 0;
+        for group in groups {
             job.check()?;
-            let item = pending[index].item;
-            let child = job.batch_item(offset + 1, pending.len(), &item.name);
-            // 子任务进入提交时不占用下一项的提交许可，也不会并行改写同一实例的安装记录。
-            let result = apply(index, &child);
-            done[index] = true;
-            match result {
-                Ok(()) => {
-                    summary.updated += 1;
-                    succeeded[index] = true;
+            let first = pending[group[0]].item;
+            let child = job.batch_item(completed + 1, pending.len(), &first.name);
+            let apply = (|| -> Result<()> {
+                // 逐一绑定已展示的快照；任何一项失效时，整组都还没有开始移动原件。
+                let mut previews = Vec::with_capacity(group.len());
+                for &index in &group {
+                    let candidate = &pending[index];
+                    previews.push(super::preview(
+                        root, &candidate.project, &candidate.release, Some(target), &target.loader,
+                        options, prompt, &child,
+                    )?);
                 }
+                let selected: Vec<_> = group.iter().zip(&previews).map(|(&index, preview)| {
+                    let candidate = &pending[index];
+                    (candidate.item, preview, Some(candidate.installed.id.as_str()))
+                }).collect();
+                super::install::update_group(
+                    root, &selected, vanilla, options, prompt, &mut checked_pins, &child,
+                )?;
+                Ok(())
+            })();
+            completed += group.len();
+            match apply {
+                Ok(()) => summary.updated += group.len(),
                 Err(error) => {
+                    // 回退受阻时优先报告恢复目录，不能让同时到达的取消请求覆盖这条错误链。
+                    if error.is::<super::install::IncompleteRollback>() {
+                        return Err(error);
+                    }
                     job.check()?;
                     if limited(&error) {
                         return Err(error);
@@ -690,38 +715,9 @@ pub fn update_all(
                         super::install::verify_target(root, target)? == initial,
                         "目标实例的组件发生了变化，请重新检查更新。"
                     );
-                    let waiting: Vec<_> = edges[index]
-                        .iter()
-                        .copied()
-                        .filter(|&id| !done[id])
-                        .collect();
-                    if !waiting.is_empty()
-                        && child.can_cancel()
-                        && error.downcast_ref::<network::Failure>().is_none()
-                    {
-                        retry.push((index, waiting, error));
-                    } else {
-                        summary.fail(item, &error);
+                    for index in group {
+                        summary.fail(pending[index].item, &error);
                     }
-                }
-            }
-        }
-        // 只有首轮因环状关系尚未先安装的依赖确实更新成功，才允许原快照额外尝试一次。
-        let count = retry.len();
-        for (offset, (index, waiting, error)) in retry.into_iter().enumerate() {
-            job.check()?;
-            let item = pending[index].item;
-            if !waiting.iter().any(|&id| succeeded[id]) {
-                summary.fail(item, &error);
-                continue;
-            }
-            let child = job.batch_item(offset + 1, count, &format!("重试 · {}", item.name));
-            match apply(index, &child) {
-                Ok(()) => summary.updated += 1,
-                Err(error) if limited(&error) => return Err(error),
-                Err(error) => {
-                    job.check()?;
-                    summary.fail(item, &error);
                 }
             }
         }
@@ -742,6 +738,119 @@ pub fn update_all(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn batch_exact_preview_and_atomic_replacements() -> Result<()> {
+        use crate::{io, library, packs::{self, managed}};
+        use sha2::{Digest, Sha512};
+        use std::{fs, io::{Cursor, Write}};
+
+        // 仅使用临时实例、真实 Fabric 声明和已核验的附件缓存。第三项没有任何连带关系。
+        let sandbox = tempfile::tempdir()?;
+        let root = sandbox.path().canonicalize()?;
+        let instance = root.join("instances/joint");
+        let mods = instance.join(".minecraft/mods");
+        fs::create_dir_all(&mods)?;
+        let target = library::stage_mmc(
+            &instance, "joint", &library::component_index("1.21.1", "fabric", "0.16.14")?,
+        )?.target();
+        let job = || Job::new(&egui::Context::default(), "离线联合更新");
+        let archive = |index: usize, version: &str, required: &str| -> Result<Vec<u8>> {
+            let mut data = json!({"schemaVersion":1,"id":format!("mod{index}"),"version":version});
+            if index == 0 {
+                data["depends"] = json!({"mod1":required});
+            }
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            zip.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())?;
+            zip.write_all(&serde_json::to_vec(&data)?)?;
+            Ok(zip.finish()?.into_inner())
+        };
+        let mut records = json!({});
+        for index in 0..3 {
+            let bytes = archive(index, "1.0", "=1.0")?;
+            let name = format!("test{index}.jar");
+            fs::write(mods.join(&name), &bytes)?;
+            records[format!("Project{index}")] = json!({
+                "file":name, "hash":hex::encode(Sha512::digest(&bytes)),
+                "versionId":format!("Current{index}"), "required":[], "autoDependency":index == 1
+            });
+        }
+        let record_path = instance.join("modrinth.json");
+        io::write_json(&record_path, &records)?;
+        let items = managed::scan(&root, &target, &job())?;
+        let mut catalog = solve::Catalog::new(&items);
+        let mut pending = Vec::new();
+        let cache = |release: &mut Release, bytes: Vec<u8>| -> Result<()> {
+            let hash = hex::encode(Sha512::digest(&bytes));
+            fs::write(files::cached(&root, &hash)?, &bytes)?;
+            let data = Arc::make_mut(&mut release.data);
+            data["files"][0]["hashes"]["sha512"] = json!(hash);
+            data["files"][0]["size"] = json!(bytes.len());
+            data["fileLength"] = json!(bytes.len());
+            Ok(())
+        };
+        for index in 0..3 {
+            let (project, mut release) = packs::cached_test_project(&root, index, Kind::Mod)?;
+            let item = items.iter().find(|item| item.project == project.id).unwrap();
+            cache(&mut release, archive(index, "2.0", "=2.0")?)?;
+            let mut installed = Installed {
+                id: item.release.clone(), date: Timestamp::now(), channel: Some(1),
+                pinned: Vec::new(), required: HashSet::new(), versions: vec![release.id.clone()],
+            };
+            let mut alternatives = Vec::new();
+            if index == 0 {
+                // 新版仅给版本号，旧版保留本地精确声明，以便独立检验两个方向的取消传播。
+                Arc::make_mut(&mut release.data)["dependencies"] = json!([
+                    {"dependency_type":"required","version_id":"Version1"}
+                ]);
+            } else if index == 1 {
+                alternatives.push(release.clone());
+                release.id = "Version3".into();
+                Arc::make_mut(&mut release.data)["id"] = json!(release.id);
+                cache(&mut release, archive(index, "3.0", "")?)?;
+                installed.versions.push(release.id.clone());
+            }
+            catalog.register(&project.id, &mut installed)?;
+            pending.push(Pending { item, project, release, installed, alternatives, holds: Vec::new() });
+        }
+        let mut checked = CheckedPins::default();
+        locked::protect(&items, &mut pending, &HashSet::new(), &mut checked, &job())?;
+        catalog.choose(&mut pending, &mut Summary::default(), &target, &job())?;
+        let rows: Vec<_> = pending.iter().map(UpdateRow::from_pending).collect();
+        assert_eq!(rows[1].next.id, "Version1");
+        assert_eq!(UpdateRow::effective(&rows, &[false, true, true]), [false, false, true]);
+        assert_eq!(UpdateRow::effective(&rows, &[true, false, true]), [false, false, true]);
+        assert_eq!(solve::transactions(&pending).len(), 2);
+
+        // 单独升级前置会破坏留在磁盘的旧主项，必须拒绝。换成组内不合规的实际 JAR 也不能部分发布。
+        let preview = |index: usize, release: &Release| modrinth_mod::preview(
+            &root, &pending[index].project, release, Some(&target), &target.loader,
+        );
+        let child = preview(1, &rows[1].next)?;
+        let options = packs::Options::default();
+        let prompt = |_: packs::Manual| -> () { panic!("缓存更新不应要求人工补齐") };
+        assert!(packs::update(&root, pending[1].item, &child, None, &options, &prompt, &job()).is_err());
+        let apply = |parent: &packs::Preview| packs::install::update_group(
+            &root, &[(pending[0].item, parent, None), (pending[1].item, &child, None)],
+            None, &options, &prompt, &mut CheckedPins::default(), &job(),
+        );
+        let mut broken = rows[0].next.clone();
+        cache(&mut broken, archive(0, "2.0", "=4.0")?)?;
+        assert!(apply(&preview(0, &broken)?).is_err());
+        assert_eq!(io::read_json(&record_path)?, records);
+        for item in &items {
+            assert!(files::matches(&mods.join(&item.file), item.size, &item.sha1, &job())?);
+        }
+        // 两个目标都满足时同名替换一次成功，原自动前置标记和未选中的第三项保持不变。
+        apply(&preview(0, &rows[0].next)?)?;
+        let after = io::read_json(&record_path)?;
+        assert_eq!(after["Project0"]["versionId"], "Version0");
+        assert_eq!(after["Project1"]["versionId"], "Version1");
+        assert_eq!(after["Project1"]["autoDependency"], true);
+        assert_eq!(after["Project2"], records["Project2"]);
+        assert!(managed::scan(&root, &target, &job())?.iter().all(|item| item.issues == 0));
+        Ok(())
+    }
 
     #[test]
     fn locked_modrinth_pins_use_installed_release_and_fail_closed() -> Result<()> {
@@ -873,13 +982,15 @@ mod tests {
                 item,
                 project,
                 release,
-                old_dependencies: Vec::new(),
+                alternatives: Vec::new(),
+                holds: Vec::new(),
                 installed: Installed {
                     id: format!("Current{index}"),
                     date: Timestamp::now(),
                     channel: Some(1),
                     required: HashSet::new(),
                     pinned: if index == 1 { vec!["Current0".into()] } else { Vec::new() },
+                    versions: Vec::new(),
                 },
             });
         }
@@ -888,13 +999,13 @@ mod tests {
         assert!(!managed::labels::unused(&items, &[]).contains("outer.jar"));
         assert!(managed::labels::unused(&items, std::slice::from_ref(parent)).contains("outer.jar"));
         // 用户取消主项后，保护链从本地内嵌声明延伸到平台精确发布；重新勾选则不冻结旧约束。
-        locked::protect(&items, &mut pending, &HashSet::new(), &job)?;
+        locked::protect(&items, &mut pending, &HashSet::new(), &mut CheckedPins::default(), &job)?;
         let rows: Vec<_> = pending.iter().map(UpdateRow::from_pending).collect();
         assert_eq!(UpdateRow::effective(&rows, &[true, true, false]), [false; 3]);
         assert_eq!(UpdateRow::effective(&rows, &[true; 3]), [true; 3]);
         // 主项根本没有更新候选时，预览之前就应保留同一条链。
         pending.pop();
-        locked::protect(&items, &mut pending, &HashSet::new(), &job)?;
+        locked::protect(&items, &mut pending, &HashSet::new(), &mut CheckedPins::default(), &job)?;
         assert!(pending.is_empty());
         Ok(())
     }

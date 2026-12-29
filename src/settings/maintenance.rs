@@ -26,10 +26,21 @@ pub(super) struct Panel {
     scope: storage::Scope,
     confirm: bool,
     moved: Option<usize>,
+    java_revision: u64,
     checking: Option<Task<Vec<health::Entry>>>,
     java: Option<Vec<health::Entry>>,
 }
 impl Panel {
+    // 仅作废上一代体检任务和结果，不改变展开状态，也不干扰存储扫描或共享的远端版本清单。
+    pub(super) fn sync_java(&mut self, revision: u64) {
+        if self.java_revision != revision {
+            // 释放接收端触发 Task 的取消逻辑，已完成但尚未消费的旧结果也不能回填。
+            self.checking = None;
+            self.java = None;
+            self.java_revision = revision;
+        }
+    }
+
     // 命令面板直达维护页时，沿用展开行的只读扫描入口。
     pub(super) fn open_storage(&mut self) {
         self.opened = Some(0);
@@ -625,6 +636,8 @@ fn java_ui(
     settings: &mut Settings,
     app: &Launcher,
 ) -> Result<Option<u32>> {
+    // 逐窗绘制时窗口列表暂时移出了 Settings。手动复核或重扫也可能更新代数，须先对齐再接收结果。
+    p.sync_java(settings.java_revision());
     if let Some(result) = Task::take(&mut p.checking) {
         p.java = Some(result?);
     }
@@ -656,21 +669,41 @@ fn java_ui(
         ui.push_id(&row.path, |ui| {
             let path = row.path.to_string_lossy();
             ui.horizontal_wrapped(|ui| {
-                if let Some(runtime) = &row.runtime {
-                    ui.strong(format!(
-                        "Java {} · {} · {}",
-                        runtime.version, runtime.vendor, runtime.arch
-                    ));
-                    if row.duplicate {
-                        ui.colored_label(AMBER, t("同版本副本", "Duplicate version"));
+                match &row.status {
+                    health::Status::Probed(runtime) => {
+                        ui.strong(format!(
+                            "Java {} · {} · {}",
+                            runtime.version, runtime.vendor, runtime.arch
+                        ));
+                        if row.duplicate {
+                            ui.colored_label(AMBER, t("同版本副本", "Duplicate version"));
+                        }
+                        if !runtime.compatible(0) {
+                            ui.colored_label(AMBER, t("不兼容", "Incompatible"));
+                        }
                     }
-                    if !runtime.compatible(0) {
-                        ui.colored_label(AMBER, t("不兼容", "Incompatible"));
-                        return;
+                    health::Status::Unverified { build, reason, .. } => {
+                        // 仅展示静态构建标识，不能把来源异常误报为运行失败或伪造 JVM 自报信息。
+                        ui.strong(format!("Java {build}"));
+                        ui.colored_label(AMBER, t("来源无法验证", "Unverified source"))
+                            .on_hover_ui(|ui| {
+                                ui.label(reason.as_str());
+                                ui.label(t(
+                                    "未执行此 Java，不能回收。仅按发行信息检查更新。",
+                                    "Not run or eligible for removal. Updates use release metadata only.",
+                                ));
+                            });
                     }
-                    // 与下载页复用同一份 Azul 构建清单；用户点进下载页以后仍须明确选择版本。
-                    let major = runtime.major;
-
+                    health::Status::Failed(message) => {
+                        ui.colored_label(
+                            ERROR,
+                            t("损坏、缺失或无法启动", "Missing, damaged or unable to run"),
+                        )
+                        .on_hover_text(message);
+                    }
+                }
+                // 查询和展示使用同一套资格判断；点进下载页以后仍须明确选择版本。
+                if let Some(major) = row.update_major() {
                     let catalog = settings.catalogs.entry(major).or_default();
                     if catalog.loading.is_some() {
                         ui.spinner();
@@ -678,7 +711,7 @@ fn java_ui(
                         ui.colored_label(ERROR, t("检查失败", "Check failed"))
                             .on_hover_text(&catalog.error);
                     } else if let Some(latest) = catalog.entries.first() {
-                        if health::newer(runtime, latest) {
+                        if health::newer(row, latest) {
                             if ui
                                 .link(format!("{} {}", t("查看新版", "View update"), latest.id()))
                                 .clicked()
@@ -691,12 +724,6 @@ fn java_ui(
                     } else if catalog.loaded {
                         ui.colored_label(MUTED, t("无对应构建", "No builds"));
                     }
-                } else if let Some(message) = &row.problem {
-                    ui.colored_label(
-                        ERROR,
-                        t("损坏、缺失或无法启动", "Missing, damaged or unable to run"),
-                    )
-                    .on_hover_text(message);
                 }
             });
             let area = widgets::slot(ui, 19.);
@@ -707,9 +734,7 @@ fn java_ui(
     }
     let majors = rows
         .iter()
-        .filter_map(|r| r.runtime.as_ref())
-        .filter(|r| r.compatible(0))
-        .map(|r| r.major)
+        .filter_map(health::Entry::update_major)
         .collect::<std::collections::BTreeSet<_>>();
     if !majors.is_empty()
         && design::button(
@@ -730,6 +755,28 @@ fn java_ui(
     }
     Ok(selected)
 }
+
+#[test]
+fn java_change_discards_health_scan_and_cache() {
+    // 两个窗口分别模拟已缓存和等待结果的状态。空任务不读取本机 Java，完成先后不影响断言。
+    let mut settings = Settings::default();
+    let mut cached = Dialog::default();
+    cached.maintenance.opened = Some(1);
+    cached.maintenance.java = Some(Vec::new());
+    let mut scanning = Dialog::default();
+    let task = Task::start(&egui::Context::default(), "模拟体检", |_| Ok(Vec::new()));
+    let job = task.job.clone();
+    scanning.maintenance.checking = Some(task);
+    settings.dialogs = vec![cached, scanning];
+
+    // 走安装和移除共用的路径变更入口，既要取消旧任务，又要保留维护页的展开位置。
+    settings.changed(std::path::Path::new("mock-java"));
+    assert!(job.cancelled());
+    assert!(settings.dialogs[1].maintenance.checking.is_none());
+    assert!(settings.dialogs[0].maintenance.java.is_none());
+    assert_eq!(settings.dialogs[0].maintenance.opened, Some(1));
+}
+
 fn pending(ui: &mut Ui, label: &str) {
     ui.horizontal_wrapped(|ui| {
         ui.spinner();

@@ -134,6 +134,8 @@ pub struct Launcher {
     auto_exit: tasks::AutoExit,
     // 并行运行的游戏可独立退出。按完成顺序展示诊断，保留每次崩溃的实例身份。
     diagnoses: VecDeque<diagnose::Report>,
+    // 关闭诊断不等于放弃排查，随对应控制台保留到该实例下次启动。
+    saved_reports: HashMap<String, diagnose::Report>,
     review: Option<update_review::Review>,
     checks: VecDeque<preflight::Question>,
     running_open: bool,
@@ -147,6 +149,8 @@ pub struct Launcher {
     export: Option<export::Draft>,
     // 文件操作绑定发起时的实例，避免切换选中项后误覆盖其他存档。
     history: Option<history::Dialog>,
+    // 历史弹窗只负责展示；主程序持续持有已确认的固定、取消固定和回收操作。
+    history_change: Option<Task<history::Change>>,
     doctor: Option<mod_doctor::Dialog>,
     // 确认差异前只保留临时目录，取消不会碰到已安装实例。
     upgrade: Option<Box<library::history::upgrade::Plan>>,
@@ -174,6 +178,7 @@ pub struct Launcher {
     warnings: VecDeque<String>,
     notice: Option<(String, Instant)>,
     closing: bool,
+    draft_exit: dialogs::DraftExit,
     profile: Option<Instant>,
 }
 
@@ -214,6 +219,7 @@ impl Launcher {
             runs: HashMap::new(),
             auto_exit: Default::default(),
             diagnoses: VecDeque::new(),
+            saved_reports: HashMap::new(),
             review: None,
             checks: VecDeque::new(),
             running_open: false,
@@ -224,6 +230,7 @@ impl Launcher {
             sleep_request: None,
             export: None,
             history: None,
+            history_change: None,
             doctor: None,
             upgrade: None,
             mods: None,
@@ -245,6 +252,7 @@ impl Launcher {
             warnings: VecDeque::new(),
             notice: None,
             closing: false,
+            draft_exit: dialogs::DraftExit::Idle,
             profile,
         }
     }
@@ -402,6 +410,9 @@ impl Launcher {
     }
 
     fn instances_changed(&mut self) {
+        // 目录身份变化后立即释放旧诊断计划；重新读取本轮所选实例的多人快速进入能力。
+        self.saved_reports.retain(|id, report| self.lib.instance(id) == Some(&report.item));
+        self.lobby.invalidate_joinable();
         // 保留仍然有效的选择和搜索。只剩一个实例时清空旧条件，确保唯一的实例可见。
         if self.lib.instances.len() <= 1 {
             self.filter.clear();
@@ -625,6 +636,7 @@ impl Launcher {
     // 更新需要独占所有写入任务，设置管理器借出期间由调用页额外复核其 active 状态。
     pub(crate) fn can_update_launcher(&self) -> bool {
         !self.closing && !self.lobby.active() && !self.downloads_busy() && self.runs.is_empty() && self.login.is_none()
+            && self.history_change.is_none() && !self.updater.downloading() && !self.pending_blocks()
             && self.authorizing.is_none() && !self.settings.active() && !self.studio.busy()
             && !self.covers.busy() && !self.favorites.writing() && !self.wardrobe.writing() && self.doctor.is_none()
     }
@@ -652,6 +664,7 @@ impl Launcher {
     }
 
     pub(crate) fn frame(&mut self, ctx: &Context) {
+        self.poll_history_change();
         self.poll_tasks();
         // 离开模组列表后仍接收预设写入结果，防止保存失败只能下次进入收藏页才看到。
         if self.favorites.writing() && let Err(error)=self.favorites.poll(ctx,&self.lib.root) {
@@ -662,7 +675,18 @@ impl Launcher {
         if !self.closing {
             self.updater.schedule(ctx, &self.lib);
         }
-        if let Some(message) = self.updater.poll() {
+        let notice = match self.updater.poll() {
+            Ok(message) => message,
+            Err(error) => {
+                // 下载失败时不能直接退出，让用户看到原因并自行决定是否重试。
+                if self.closing {
+                    self.closing = false;
+                    self.warn(error);
+                }
+                None
+            }
+        };
+        if let Some(message) = notice {
             // 启动时仅提示已验证的新版本，后台检查失败留在关于页供稍后重试。
             let duration = Duration::from_secs(8);
             self.notice = Some((message, Instant::now() + duration));
@@ -696,6 +720,8 @@ impl Launcher {
         if let Err(error) = self.flush_selection(ctx) {
             if ctx.input(|i| i.viewport().close_requested()) {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.draft_exit = dialogs::DraftExit::Idle;
+                self.closing = false;
             }
             self.warn(error);
         } else {
@@ -709,7 +735,7 @@ impl Launcher {
             .frame(Frame::NONE.fill(BG))
             .show(ctx, |ui| {
                 // 在各页面处理键盘之前接管全局快捷键。已有弹层始终优先。
-                if accepts_shortcuts(ui) && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
+                if !self.closing && accepts_shortcuts(ui) && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::K)) {
                     self.open_palette();
                 }
                 let screen = ui.max_rect();
@@ -734,6 +760,10 @@ impl Launcher {
                     .filter(|_| self.login.is_none())
                     .map(str::to_owned);
                 let show_library = self.login.is_none() && !self.wardrobe.open && scope.is_none();
+                // 存档管理、同步和版本切换都可能替换世界；返回实例库后按磁盘重新取最近记录。
+                if !show_library || self.page != Page::Library {
+                    self.sidebar.recent = Default::default();
+                }
                 // 日志复制、快捷启动等入口可能在模组页外切换当前实例。保留新选择，
                 // 同时退出旧工作区，绝不将原本选中的批量操作或安装候选移交给另一个实例。
                 if show_library && matches!(self.page, Page::Mods(_))
@@ -833,7 +863,8 @@ impl Launcher {
                         || self.transfer.as_ref().is_some_and(|t| t.uses_java);
                     let area = body.with_min_y(body.top() + 52.);
                     let mut settings = std::mem::take(&mut self.settings);
-                    let canvas = scope.as_ref().map(|_| (ui, area));
+                    // 等待退出时继续收取后台结果，但不再让暂存的世界编辑页接收新笔划和快捷键。
+                    let canvas = scope.as_ref().filter(|_| !self.closing).map(|_| (ui, area));
                     let result = settings.show(ctx, self, busy, canvas);
                     self.settings = settings;
                     self.report(result);

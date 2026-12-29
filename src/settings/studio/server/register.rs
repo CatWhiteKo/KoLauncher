@@ -14,6 +14,8 @@ impl Panel {
     /// 入口可能在启动器关闭期间被移动。重进页面只复核选中项，不扫描其它服务端目录。
     pub(in crate::settings::studio) fn reveal(&mut self) {
         self.reveal = true;
+        // 即使创建页暂时收起，下一次打开也须先复核离开期间可能变化的模组集合。
+        self.creator.revisit();
         for state in self.sessions.values_mut() {
             state.checked = None;
         }
@@ -138,6 +140,10 @@ impl Panel {
             Action::Create => {
                 // 即使是空列表欢迎页，也不能在回收期间启动创建流程。
                 lib.ensure_server_java_idle()?;
+                // 从同一工作区的控制台返回创建草稿时，不一定会重新触发主导航的 reveal。
+                if !self.creating {
+                    self.creator.revisit();
+                }
                 self.choices = None;
                 self.creating = true;
             }

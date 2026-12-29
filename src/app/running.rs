@@ -113,7 +113,7 @@ impl Launcher {
                                 if btn(ui, stop, "stop", "", label, Tone::Stop).clicked() {
                                     play.request_stop();
                                 }
-                            } else if play.can_cancel() && !play.finishing {
+                            } else if play.can_cancel() && !play.finishing() {
                                 if btn(ui, stop, "close", "", tr("取消"), Tone::Tab).clicked() {
                                     play.cancel();
                                 }

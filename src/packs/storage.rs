@@ -20,6 +20,8 @@ const FOLDERS: [&str; 8] = [
     "config",
 ];
 const OTHER: usize = FOLDERS.len();
+// 默认快照与异盘实例库中的同卷快照共用存储概览的同一栏。
+const SNAPSHOTS: usize = 5;
 
 /// 仅在确认去重后请求目标的写权限。Windows 块克隆本身不会比对内容，
 /// 因此必须从复核到提交一直禁止其他写入与改名，不能复用允许共享写入的续传句柄。
@@ -201,7 +203,7 @@ pub(crate) fn scan(
         (3, "pack-cache"),
         (3, "cache"),
         (4, "logs"),
-        (5, "snapshots"),
+        (SNAPSHOTS, "snapshots"),
         (6, "mod-history"),
     ]
     .into_iter()
@@ -221,9 +223,9 @@ pub(crate) fn scan(
             continue;
         }
         // 逐层检查再深入，包含联接点的分支不计入已扫描空间，也绝不作为回收候选。
-        // 单次遍历传递实例和一级目录的归属，无需为实例明细再次读取文件树。
-        let mut stack = vec![(base.clone(), None::<usize>, OTHER)];
-        while let Some((dir, instance, part)) = stack.pop() {
+        // 分类随目录一起入栈，异盘快照的整棵子树只遍历一次，内部日志也不再拆回实例日志栏。
+        let mut stack = vec![(base.clone(), category, None::<usize>, OTHER)];
+        while let Some((dir, category, instance, part)) = stack.pop() {
             job.check()?;
             if !fs::symlink_metadata(&dir).is_ok_and(|m| files::ordinary(&m, true)) {
                 report.skipped += 1;
@@ -249,6 +251,15 @@ pub(crate) fn scan(
                     continue;
                 }
                 if meta.is_dir() {
+                    // 只认实例库直属的保留目录，并沿用备份中心的冲突检查；存档中的同名目录仍属于实例。
+                    if category == 0
+                        && dir == base
+                        && entry.file_name().eq_ignore_ascii_case(".ko-snapshots")
+                        && crate::library::folders::check_store(&path).is_ok()
+                    {
+                        stack.push((path, SNAPSHOTS, None, OTHER));
+                        continue;
+                    }
                     if category == 0
                         && dir == base
                         && let Some(item) = known.remove(&path)
@@ -259,7 +270,7 @@ pub(crate) fn scan(
                             total: 0,
                             parts: [0; OTHER + 1],
                         });
-                        stack.push((path, Some(index), OTHER));
+                        stack.push((path, category, Some(index), OTHER));
                     } else {
                         let section = if let Some(index) = instance
                             && part == OTHER
@@ -273,7 +284,7 @@ pub(crate) fn scan(
                         } else {
                             part
                         };
-                        stack.push((path, instance, section));
+                        stack.push((path, category, instance, section));
                     }
                     continue;
                 }
@@ -342,6 +353,29 @@ pub(crate) fn recycle(root: &Path, report: Report, job: &Job) -> Result<usize> {
         io::recycle(&path).with_context(|| format!("已回收 {index} 项。"))?;
     }
     Ok(total)
+}
+
+#[test]
+fn storage_counts_library_snapshots_once() -> Result<()> {
+    // 只在临时库复现异盘更新后的目录布局，不需要第二块磁盘或真实实例。
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    for (relative, content) in [
+        ("snapshots/ko-default/snapshot.json", "ab"),
+        ("instances/.ko-snapshots/ko-update/instance/.minecraft/mods/mod.jar", "abc"),
+        ("instances/.ko-snapshots/ko-update/logs/latest.log", "abcd"),
+        ("instances/current/.minecraft/saves/.ko-snapshots/data", "abcde"),
+    ] {
+        let path = root.join(relative);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, content)?;
+    }
+    // 默认与同卷快照合并；只有实例内部同名目录计入实例，快照副本不得单列为日志或回收候选。
+    let job = Job::new(&egui::Context::default(), "统计同卷快照");
+    let report = scan(root, &root.join("java"), Vec::new(), &job)?;
+    assert_eq!(report.bytes, [5, 0, 0, 0, 0, 9, 0]);
+    assert_eq!(report.count(), 0);
+    Ok(())
 }
 
 #[test]

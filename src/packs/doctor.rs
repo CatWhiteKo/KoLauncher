@@ -1,9 +1,9 @@
 //! 模组排错。只从已核验的发布关系发现远端项目，候选 JAR 在缓存中读取，不直接写入实例。
 use super::{
-    Kind, Project, Query, Release, Source, Target,
+    Kind, Profile, Project, Query, Release, Source, Target,
     jarinfo::{self, Declarations},
     managed::{self, Item},
-    modrinth, modrinth_mod, network, rows, text, updates,
+    modrinth, modrinth_mod, network, text, updates,
 };
 use crate::job::Job;
 use anyhow::{Result, ensure};
@@ -74,12 +74,75 @@ fn accepts(candidate: &Declarations, active: &[Arc<Declarations>], target: &Targ
             .all(|data| compatible(candidate, data) && compatible(data, candidate))
 }
 
+// 反查发布和后续项目检查都设上限，不能让畸形依赖在项目筛选前触发无界请求。
+const MAX_PROJECTS: usize = 48;
+
+#[derive(Default)]
+struct Requirement {
+    pins: BTreeSet<String>,
+    needed: BTreeSet<String>,
+}
+
+/// 先沿用安装器的关系合法性检查，再把只指定发布的依赖合并到真实所属项目，不能松绑为任意版本。
+fn collect_required(
+    row: &Value,
+    parent: &Declarations,
+    projects: &mut BTreeMap<String, Requirement>,
+    resolved: &mut HashMap<String, String>,
+    mut lookup: impl FnMut(&str) -> Result<String>,
+) -> Result<()> {
+    for dependency in modrinth_mod::Mod::checked_dependencies(row)?
+        .iter()
+        .filter(|dependency| dependency["dependency_type"] == "required")
+    {
+        let declared = text(&dependency["project_id"]);
+        let version = text(&dependency["version_id"]);
+        // 同一发布可能被多个父模组引用。只缺项目号时反查一次；两种写法共用同一组精确约束。
+        if declared.is_empty() && !resolved.contains_key(version) {
+            ensure!(resolved.len() < MAX_PROJECTS, "需要反查的依赖发布过多。");
+            let project = lookup(version)?;
+            ensure!(modrinth::id(&project), "依赖发布的所属项目无效。");
+            // 同一发布也可能先以完整关系出现。反查时一并核对早先的声明，不能让父项顺序决定结果。
+            ensure!(
+                projects.iter().all(|(owner, requirement)| {
+                    owner == &project || !requirement.pins.contains(version)
+                }),
+                "依赖版本 {version} 已被声明属于其他项目。"
+            );
+            resolved.insert(version.to_owned(), project);
+        }
+        let project = resolved.get(version).map_or(declared, String::as_str);
+        ensure!(
+            declared.is_empty() || project == declared,
+            "指定的依赖版本 {version} 不属于项目 {declared}。"
+        );
+        let requirement = projects.entry(project.to_owned()).or_default();
+        if !version.is_empty() {
+            requirement.pins.insert(version.to_owned());
+        }
+        // 远端项目只能填补声明它的父项实际需要的 ID；内嵌、可选和冲突关系都不能扩展安装范围。
+        requirement.needed.extend(
+            parent.rules.iter()
+                .filter(|rule| !rule.optional && !rule.conflict)
+                .map(|rule| rule.id.clone()),
+        );
+    }
+    Ok(())
+}
+
 // 从已安装模组的文件摘要查询原发布，只有平台明确标为 required 的项目才能进入候选集合。
 fn projects(
     items: &[&Item],
+    target: &Target,
     job: &Job,
-) -> Result<BTreeMap<String, (BTreeSet<String>, BTreeSet<String>)>> {
+) -> Result<BTreeMap<String, Requirement>> {
     let mut result = BTreeMap::new();
+    let mut resolved = HashMap::new();
+    let profile = Profile {
+        mc: target.mc.clone(),
+        loader: target.loader.clone(),
+        loader_version: target.loader_version.clone(),
+    };
     for chunk in items.chunks(64) {
         job.check()?;
         let hashes: Vec<_> = chunk.iter().map(|item| &item.sha1).collect();
@@ -95,31 +158,11 @@ fn projects(
                 continue;
             };
             updates::identity(row, item)?;
-            for dep in rows(&row["dependencies"])
-                .iter()
-                .filter(|d| d["dependency_type"] == "required")
-            {
-                let id = text(&dep["project_id"]);
-                if !modrinth::id(id) {
-                    continue;
-                }
-                let (pins, needed) = result
-                    .entry(id.to_owned())
-                    .or_insert_with(|| (BTreeSet::new(), BTreeSet::new()));
-                if !dep["version_id"].is_null() {
-                    let pin = text(&dep["version_id"]);
-                    ensure!(modrinth::id(pin), "依赖发布编号无效。");
-                    pins.insert(pin.to_owned());
-                }
-                // 每个项目只允许补齐声明它的父项实际需要的 ID，避免无关同名组件进入安装队列。
-                needed.extend(
-                    item.declarations
-                        .rules
-                        .iter()
-                        .filter(|r| !r.optional && !r.conflict)
-                        .map(|r| r.id.clone()),
-                );
-            }
+            // 使用普通安装器按发布编号校验返回 ID、项目、游戏版本、加载器和主附件，不能用搜索结果猜测。
+            collect_required(row, &item.declarations, &mut result, &mut resolved, |version| {
+                job.check()?;
+                Ok(modrinth_mod::pinned(version, &profile, job)?.project)
+            })?;
         }
     }
     Ok(result)
@@ -207,11 +250,12 @@ pub(crate) fn plan(root: &Path, target: &Target, job: &Job) -> Result<Plan> {
         ..Default::default()
     };
     query.validate()?;
-    let sources = projects(&parents, job)?;
+    let sources = projects(&parents, target, job)?;
     // 限制单次联网检查规模，避免一份畸形清单触发无界请求或占满缓存。
     let mut remaining = 512 * 1024 * 1024_u64;
-    for (index, (id, (pins, needed))) in sources.into_iter().take(48).enumerate() {
+    for (index, (id, requirement)) in sources.into_iter().take(MAX_PROJECTS).enumerate() {
         job.check()?;
+        let Requirement { pins, needed } = requirement;
         if pins.len() > 1
             || needed.is_disjoint(&plan.unresolved)
             || items
@@ -419,6 +463,51 @@ impl Trial {
         }
         Ok(())
     }
+}
+
+#[test]
+fn doctor_resolves_version_only_required_dependency() -> Result<()> {
+    // 用离线反查回调核对精确发布去重、同项目合并和本地 ID 限制，不请求真实平台。
+    let parent = Declarations::json(
+        &json!({"id":"parent","depends":{"api":">=2.0"},"breaks":{"other":"*"}}),
+        false,
+        "1",
+    );
+    let row = json!({"dependencies":[
+        {"dependency_type":"required","version_id":"Version1","project_id":null},
+        {"dependency_type":"required","version_id":"Version1"},
+        {"dependency_type":"required","project_id":"Project1"},
+        {"dependency_type":"optional","version_id":"Version2"}
+    ]});
+    let mut projects = BTreeMap::new();
+    let mut resolved = HashMap::new();
+    let mut requests = 0;
+    collect_required(&row, &parent, &mut projects, &mut resolved, |version| {
+        assert_eq!(version, "Version1");
+        requests += 1;
+        Ok("Project1".into())
+    })?;
+    assert_eq!(requests, 1);
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects["Project1"].pins, BTreeSet::from(["Version1".to_owned()]));
+    assert_eq!(projects["Project1"].needed, BTreeSet::from(["api".to_owned()]));
+    // 显式声明的项目与已查到的归属矛盾时，不能把精确约束转嫁给其他项目。
+    let wrong = json!({"dependencies":[
+        {"dependency_type":"required","version_id":"Version1","project_id":"Project2"}
+    ]});
+    assert!(collect_required(&wrong, &parent, &mut projects, &mut resolved, |_| {
+        panic!("不应重复请求已核验的发布")
+    }).is_err());
+    // 先声明错误项目、后反查发布时同样拒绝，不能把该项目当成另一个候选。
+    projects.clear();
+    resolved.clear();
+    collect_required(&wrong, &parent, &mut projects, &mut resolved, |_| {
+        panic!("项目号已提供，无需反查")
+    })?;
+    assert!(collect_required(&row, &parent, &mut projects, &mut resolved, |_| {
+        Ok("Project1".into())
+    }).is_err());
+    Ok(())
 }
 
 #[test]

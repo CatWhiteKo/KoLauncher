@@ -47,7 +47,7 @@ struct Entry {
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Profile {
+pub(crate) struct Profile {
     // 未选定全局开关时不改游戏文件。实例的 None 表示跟随全局，明确的 false 可以独立拒绝。
     enabled: Option<bool>,
     fields: BTreeMap<String, Entry>,
@@ -61,7 +61,14 @@ struct Store {
     instances: BTreeMap<String, Profile>,
 }
 
-// 仅用于通知同进程已打开的其他设置窗口重新读取，启动工作线程始终直接读磁盘。
+impl Profile {
+    /// 点击启动时只固定选中的字段，不打开游戏文件。唤醒、登录和安装不会改变本次目标值。
+    pub(crate) fn capture(root: &Path, instance: &Instance) -> Result<Self> {
+        Ok(Store::load(root)?.resolve(Some(&instance.uuid)))
+    }
+}
+
+// 仅用于通知同进程已打开的其他设置窗口重新读取，不改变已经派发的启动快照。
 static REVISION: AtomicU64 = AtomicU64::new(0);
 
 fn read(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -265,7 +272,10 @@ fn game_preferences_commit_and_rollback() -> Result<()> {
     let mut profile = Profile { enabled: Some(true), ..Profile::default() };
     profile.fields.insert("renderDistance".into(), Entry { enabled: true, value: "8".into() });
     Store::default().save(&root, None, profile)?;
-    let prepare = || GamePreferences::prepare(&root, &instance);
+    // 点击后更新启动器偏好只影响下一轮。原本选定的字段仍与启动脚本留下的最新文本合并。
+    let selected = Profile::capture(&root, &instance)?;
+    Store::load(&root)?.save(&root, None, Profile::default())?;
+    let prepare = || GamePreferences::prepare(&root, &instance, &selected);
     let failed = || -> Result<()> { anyhow::bail!("模拟进程创建失败") };
 
     // 取消时只丢弃准备结果。原文件不存在时，进程失败也不能留下一份空配置或预写文件。
@@ -288,7 +298,7 @@ fn game_preferences_commit_and_rollback() -> Result<()> {
     assert_eq!(error.to_string(), "模拟进程创建失败");
     assert_eq!(fs::read(&path)?, before);
 
-    // 启动前命令修改了配置时不能继续启动，也不能用准备时的旧快照覆盖新值。
+    // 脚本已完成并生成合并结果后，其他程序又改写了配置，不能拿旧快照覆盖新值。
     let pending = prepare()?;
     fs::write(&path, b"renderDistance:16")?;
     assert!(pending.with_spawn::<()>(|| unreachable!()).is_err());

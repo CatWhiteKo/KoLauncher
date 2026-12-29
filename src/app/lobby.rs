@@ -1,6 +1,7 @@
 //! 主页面的公网联机工作区。页面只保留本次选择和临时邀请码，网络会话独立于页面生命周期。
 use super::*;
 use crate::rooms::{Local, Request, Route, Session, State, t};
+use crate::settings::saves::Quick;
 
 /// 实例和服务端分别使用自己的稳定身份。仅显示端口不够，同一端口可能被下一次启动复用。
 #[derive(Clone, PartialEq, Eq)]
@@ -25,6 +26,10 @@ pub(super) struct Lobby {
     port: String,
     invite: String,
     instance: String,
+    // 只缓存当前空闲实例的能力，不缓存房间地址或连接凭证。
+    joinable: Option<(Instance, bool)>,
+    // 首启可能在版本模板校验后提前返回，没有可读取的运行记录。只记明确不支持的实例和版本。
+    unsupported: HashMap<String, String>,
     copied: Option<Instant>,
     failure: String,
 }
@@ -40,8 +45,45 @@ impl Lobby {
         self.sharing = None;
         self.copied = None;
         self.instance.clear();
+        self.joinable = None;
         self.invite.clear();
         self.failure.clear();
+    }
+
+    pub(super) fn unsupported_version(&mut self, uuid: String, version: String) {
+        // 派发中的选择可能已改变，拒绝结果不能落在当前选中的其他实例上。
+        self.unsupported.insert(uuid, version);
+        self.joinable = None;
+    }
+
+    pub(super) fn invalidate_joinable(&mut self) {
+        // 普通启动也可能刚刚写入运行记录。下次展示时重读真实模板，未准备实例仍沿用确证结果。
+        self.joinable = None;
+    }
+
+    fn can_join(&mut self, item: &Instance, refresh: bool) -> bool {
+        // 普通重绘不读磁盘；切换实例或真正点击启动时重读模板，不能以旧能力触发加载前命令。
+        if !refresh
+            && let Some((previous, supported)) = &self.joinable
+            && previous == item
+        {
+            return *supported;
+        }
+        let supported = match Quick::multiplayer_support(item) {
+            // 首次允许进入准备；已核对过的不支持版本直接提供复制地址，不重复运行加载前命令。
+            Ok(None) => self.unsupported.get(&item.uuid) != Some(&item.version),
+            // 已准备的实际模板优先于未准备时的判断，普通启动或修复后即可重新启用。
+            Ok(Some(supported)) => {
+                self.unsupported.remove(&item.uuid);
+                supported
+            }
+            Err(error) => {
+                eprintln!("无法检查房间快速加入能力，{error:#}");
+                false
+            }
+        };
+        self.joinable = Some((item.clone(), supported));
+        supported
     }
 
     fn start(&mut self, ctx: &Context, request: Request, target: Option<SourceRow>) {
@@ -64,7 +106,7 @@ impl Launcher {
         // 只有已启动的进程能参与自动识别，历史控制台与已退出的实例不产生候选项。
         for item in &self.lib.instances {
             if let Some(play) = self.runs.get(&item.id)
-                && !play.finishing
+                && !play.finishing()
                 && let Some(started) = play.started
                 && let Some(port) = self
                     .consoles
@@ -93,6 +135,10 @@ impl Launcher {
             return;
         };
         let state = session.state();
+        // 离开工作区后可能完成实例修复，回来时不能仅依赖不含 version.json 的实例摘要。
+        if self.page != Page::Rooms {
+            self.lobby.joinable = None;
+        }
         // 只在有会话时跟踪端点。切页后仍能发现房主离开，避免入口绑定后续重用该端口的进程。
         let gone = self.lobby.sharing.as_ref().is_some_and(|active| {
             active.source != SourceId::Manual
@@ -661,20 +707,6 @@ impl Launcher {
             250.,
         );
         badge(ui, cover, &route_text(route), "");
-        // 已在游戏中的好友可直接复制地址，不需要重新启动。地址只在本机当前会话有效。
-        let direct = rect(cover.right() - 248., cover.bottom() - 70., 226., 44.);
-        self.lobby.copy(
-            ui,
-            direct,
-            &address,
-            &address,
-            t(
-                "复制地址，在游戏内选择「直接连接」",
-                "Copy address for Direct Connection in game",
-            ),
-            Tone::Glass,
-        );
-
         // 优先上次明确选中的实例，其次是与房主版本相同的当前实例。启动前始终由用户确认。
         let items: Vec<_> = self
             .lib
@@ -733,30 +765,53 @@ impl Launcher {
                 .into_iter()
                 .find(|item| item.uuid == self.lobby.instance)
         };
-        // 复用普通启动的账号、文件互斥和启动检查；运行中的实例只引导使用游戏内直接连接。
-        let mut action = ui.new_child(UiBuilder::new().id_salt("room-launch").max_rect(play));
-        let ready = target.is_some_and(|item| self.can_launch(item));
-        if !ready {
-            action.disable();
+        // 先检查普通启动互斥。占用期间不读取可能尚在更新的清单，解除占用后重新判断。
+        let idle = target.filter(|item| self.can_launch(item));
+        if idle.is_none() {
+            self.lobby.joinable = None;
         }
-        let response = btn(
-            &action,
-            play,
-            "play",
-            t("启动并加入", "Play together"),
-            "",
-            Tone::Primary,
+        let ready = idle.is_some_and(|item| self.lobby.can_join(item, false));
+        let direct = rect(cover.right() - 248., cover.bottom() - 70., 226., 44.);
+        let guide = t(
+            "复制地址，在游戏内选择「直接连接」",
+            "Copy the address for Direct Connection in game",
         );
-        if !ready {
-            response.on_disabled_hover_text(t(
-                "也可以复制上方地址，在游戏内直接连接",
-                "Copy the address above for Direct Connection in game",
-            ));
-        } else if response.clicked()
-            && let Some(item) = target.cloned()
+        let tip = if ready {
+            guide.to_owned()
+        } else {
+            format!("{guide}\n{address}")
+        };
+        // 无法快速加入时，把唯一的复制入口移到主操作位，地址仍由当前会话实时提供。
+        self.lobby.copy(
+            ui,
+            if ready { direct } else { play },
+            &address,
+            if ready {
+                &address
+            } else {
+                t("复制地址", "Copy address")
+            },
+            &tip,
+            if ready { Tone::Glass } else { Tone::Primary },
+        );
+        if ready
+            && btn(
+                ui,
+                play,
+                "play",
+                t("启动并加入", "Play together"),
+                "",
+                Tone::Primary,
+            )
+            .clicked()
+            && let Some(item) = idle
         {
-            let result = self.start_target(item, Some(crate::settings::saves::Quick::Room(local)));
-            self.report(result);
+            if self.lobby.can_join(item, true) {
+                let result = self.start_target(item.clone(), Some(Quick::Room(local)));
+                self.report(result);
+            } else {
+                ui.ctx().request_repaint();
+            }
         }
         if btn(
             ui,
@@ -779,6 +834,37 @@ impl Launcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn server_regression_room_quick_play() -> Result<()> {
+        // 不创建真实网络会话，仅模拟实例从待准备变为已准备，随后模板在点击前被替换。
+        let temporary = tempfile::tempdir()?;
+        let folder = temporary.path().join("instances/room");
+        std::fs::create_dir_all(folder.join(".minecraft"))?;
+        let index = library::component_index("1.20.1", "", "")?;
+        let item = library::stage_mmc(&folder, "room", &index)?;
+        let mut lobby = Lobby::default();
+        assert_eq!(Quick::multiplayer_support(&item)?, None);
+        assert!(lobby.can_join(&item, false));
+        // 失败发生在写入版本文件之前。下一次绘制和再次确认都不能重复触发首启准备。
+        lobby.unsupported_version(item.uuid.clone(), item.version.clone());
+        assert!(!lobby.can_join(&item, false));
+        assert!(!lobby.can_join(&item, true));
+        let path = folder.join("version.json");
+        let supported = json!({
+            "id":"1.20.1","arguments":{"game":[{"value":["--quickPlayMultiplayer"]}]}
+        });
+        crate::io::write_json(&path, &supported)?;
+        assert!(lobby.can_join(&item, true));
+        let single = json!({
+            "id":"1.20.1","arguments":{"game":[{"value":["--quickPlaySingleplayer"]}]}
+        });
+        crate::io::write_json(&path, &single)?;
+        assert!(!lobby.can_join(&item, true));
+        assert!(!lobby.can_join(&item, false));
+        Ok(())
+    }
+
     #[test]
     fn room_navigation_and_form() -> Result<()> {
         // 使用隔离的离线库检查窄窗口下的顶部入口和双栏表单。绘制页面不能主动访问中继。

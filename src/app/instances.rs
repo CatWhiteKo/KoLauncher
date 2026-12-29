@@ -33,13 +33,23 @@ pub(crate) struct LogView {
     pub id: String,
     filter: String,
     // 暂停只冻结读者的快照。后台持续排空管道，避免 Java 因输出过多卡住。
-    frozen: Option<Vec<LogLine>>,
+    frozen: Option<(Arc<()>, Vec<LogLine>)>,
     follow: bool,
     // 只过滤展示内容，切换后仍能恢复同一份原始日志。
     issues_only: bool,
 }
 
 impl LogView {
+    /// 嵌入设置的日志视图跨启动轮次存活；更换进程或其他窗口清空后立即解除旧冻结。
+    fn sync_console(&mut self, console: Option<&game::Console>) {
+        if self.frozen.as_ref().is_some_and(|(generation, _)| {
+            !console.is_some_and(|current| current.owns_snapshot(generation))
+        }) {
+            self.frozen = None;
+            self.follow = true;
+        }
+    }
+
     pub(crate) fn new(id: &str) -> Self {
         Self {
             id: id.to_owned(),
@@ -49,6 +59,28 @@ impl LogView {
             issues_only: false,
         }
     }
+}
+
+#[test]
+fn frozen_log_never_follows_another_run() {
+    // 暂停期间继续输出不会改变快照；其他窗口清空缓冲后，旧行立即失效。
+    let mut view = LogView::new("demo");
+    let console = game::Console::default();
+    console.push("first", false);
+    view.frozen = Some(console.freeze());
+    view.follow = false;
+    console.push("second", false);
+    view.sync_console(Some(&console));
+    assert_eq!(view.frozen.as_ref().unwrap().1.len(), 1);
+    console.clear();
+    view.sync_console(Some(&console));
+    assert!(view.frozen.is_none() && view.follow);
+
+    // 同一实例重新启动也必须恢复跟随，即使新控制台尚未产生第一条输出。
+    view.frozen = Some(console.freeze());
+    view.follow = false;
+    view.sync_console(Some(&game::Console::default()));
+    assert!(view.frozen.is_none() && view.follow);
 }
 
 impl Launcher {
@@ -205,10 +237,15 @@ impl Launcher {
     }
 
     pub(super) fn can_move_instance(&self, item: &Instance) -> bool {
+        self.settings.page_scope() != Some(item.id.as_str()) && self.can_move_after_settings(item)
+    }
+
+    /// 只有诊断恢复入口允许在点选后保存并退出普通设置，其余所有占用仍然阻止操作。
+    pub(super) fn can_move_after_settings(&self, item: &Instance) -> bool {
         // 改名与回收都会移动目录，不能与运行、校验、安装或仍可能写回的实例偏好并发。
         !self.in_use(&item.id)
             && !self.covers.saving(item)
-            && !self.settings.uses_instance(&item.id)
+            && !self.settings.uses_instance_in_background(&item.id)
             && self
                 .transfer
                 .as_ref()
@@ -490,6 +527,8 @@ impl Launcher {
         // 按日志窗口当前显示的实例取运行任务，切换首页选择不影响本窗口的停止目标。
         let run = self.runs.get_mut(&view.id);
         let console = self.consoles.get(&view.id);
+        view.sync_console(console);
+        let recording = run.as_ref().is_some_and(|play| !play.finishing());
         let state = run.as_deref().map_or(
             if console.is_some() {
                 tr("已结束")
@@ -533,7 +572,7 @@ impl Launcher {
                     rect(tools, y, 34., 34.),
                     "close",
                     "",
-                    if play.finishing {
+                    if play.finishing() {
                         tr("取消退出后命令")
                     } else {
                         tr("取消启动")
@@ -570,7 +609,7 @@ impl Launcher {
         .clicked()
         {
             if view.frozen.take().is_none() {
-                view.frozen = console.map(game::Console::lines);
+                view.frozen = console.map(game::Console::freeze);
             } else {
                 view.follow = true;
             }
@@ -597,7 +636,7 @@ impl Launcher {
         let mut lines = view
             .frozen
             .as_ref()
-            .cloned()
+            .map(|(_, lines)| lines.clone())
             .unwrap_or_else(|| console.map(game::Console::lines).unwrap_or_default());
         // 关键字与级别筛选可以叠加，复制和显示使用同一结果，暂停期间也能筛查异常。
         let (_, filters) = ui.allocate_space(vec2(ui.available_width(), 28.));
@@ -648,14 +687,42 @@ impl Launcher {
                     .join("\n"),
             );
         }
-        let summary = if view.frozen.is_some() {
-            format!("已暂停    {} 行", lines.len())
+        // 同一行左侧提供本轮报告的重新入口，右侧区分暂停显示和实际停录，窄窗口保持边距。
+        let english = crate::locale::english();
+        let mut left = toggle.rect.right() + 6.;
+        if self.saved_reports.get(&view.id).is_some_and(|report| self.lib.instance(&view.id) == Some(&report.item)) {
+            if btn(ui, rect(left, filters.top(), 28., 28.), "inspect", "",
+                if english { "Reopen crash report" } else { "重新打开本次崩溃诊断" }, Tone::Plain).clicked()
+                && let Some(report) = self.saved_reports.remove(&view.id)
+            {
+                self.diagnoses.push_back(report);
+                ui.ctx().request_repaint();
+            }
+            left += 34.;
+        }
+        if console.is_some_and(game::Console::stopped_at_limit) {
+            let status = rect(left, filters.top(), 26., 28.);
+            glyph(ui, "stop", centered(status.center(), 15.), AMBER);
+            let tip = match (recording, english) {
+                (true, false) => "日志已达上限，清空后恢复记录",
+                (false, false) => "日志已达上限，后续输出未记录",
+                (true, true) => "Log limit reached. Clear to resume recording.",
+                (false, true) => "Log limit reached. Later output was not recorded.",
+            };
+            ui.interact(status, ui.id().with("game-log-full"), Sense::hover()).on_hover_text(tip);
+            left += 30.;
+        }
+        let count = lines.len();
+        let summary = if english {
+            if view.frozen.is_some() { format!("Paused    {count} lines") } else { format!("{count} lines") }
+        } else if view.frozen.is_some() {
+            format!("已暂停    {count} 行")
         } else {
-            format!("{} 行", lines.len())
+            format!("{count} 行")
         };
         line(
             ui,
-            rect(filters.right() - 206., filters.top(), 200., 28.),
+            rect(left, filters.top(), (filters.right() - left - 6.).max(0.), 28.),
             &summary,
             13.,
             false,

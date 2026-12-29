@@ -2,7 +2,7 @@
 mod preferences;
 #[cfg(windows)]
 mod adapters;
-pub(crate) use preferences::GamePreferences;
+pub(crate) use preferences::{GamePreferences, Profile as GameProfile};
 
 use super::{Dialog, widgets};
 use crate::locale::tr;
