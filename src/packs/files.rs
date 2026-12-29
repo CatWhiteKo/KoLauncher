@@ -43,8 +43,8 @@ pub(crate) fn instance_stem(title: &str) -> String {
     if stem.is_empty() {
         return "_".into();
     }
-    // 对设备名、快捷方式后缀和短文件名别名同时加保护，避免系统将其解释为其他路径。
-    if relative(stem) {
+    // 清洗、截短后再比较保留名。只转义物理目录名，MMC 标题仍保留玩家输入的原文。
+    if relative(stem) && !crate::library::folders::reserved(stem) {
         stem.to_owned()
     } else {
         format!("_{stem}_")

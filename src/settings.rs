@@ -220,7 +220,7 @@ impl Dialog {
 
 /// 下载由设置发起时，关窗后仍可写回原范围。补选发起的下载只能完成仍在等待的那一次请求。
 enum Destination {
-    Scope(String),
+    Scope(crate::library::JavaScope),
     Request { serial: u64, scope: String },
 }
 
@@ -601,10 +601,11 @@ impl Settings {
         }
         // 设置窗口关闭后下载仍能完成，不能让它把路径写回已删除的实例。
         if self.download.is_some()
-            && matches!(
-                &self.destination,
-                Some(Destination::Scope(scope) | Destination::Request { scope, .. }) if scope == id
-            )
+            && match &self.destination {
+                Some(Destination::Scope(scope)) => scope.id == id,
+                Some(Destination::Request { scope, .. }) => scope == id,
+                None => false,
+            }
         {
             return true;
         }
@@ -840,8 +841,8 @@ impl Settings {
     fn retain_current_choice(&mut self, dialog: &mut Dialog) {
         dialog.manual_choice = true;
         let same = match &self.destination {
-            Some(Destination::Scope(id)) => {
-                id == &dialog.scope && (dialog.request.is_none() || !id.is_empty())
+            Some(Destination::Scope(scope)) => {
+                scope.id == dialog.scope && (dialog.request.is_none() || !scope.id.is_empty())
             }
             Some(Destination::Request { serial, scope }) => {
                 *serial == dialog.serial || (!scope.is_empty() && scope == &dialog.scope)
@@ -938,7 +939,8 @@ impl Settings {
                 scope: dialog.scope.clone(),
             }
         } else {
-            Destination::Scope(dialog.scope.clone())
+            // 即使玩家随后关闭设置，写回也只能使用下载开始时的身份和偏好。
+            Destination::Scope(crate::library::JavaScope::capture(&app.lib, &dialog.scope))
         });
         // 无论来自全局、实例还是启动补选，都在同一套网络预算下安装指定构建。
         let job = app.download_job("正在准备", self);
@@ -992,10 +994,10 @@ impl Settings {
         self.insert_runtime(java.clone(), lib);
         if let Some(Destination::Scope(scope)) = &destination {
             // 安装期间某个实例可能已经不存在。单个实例写回失败不得阻断其他等待中的启动任务。
-            status = status.and(lib.set_java(scope, Some(&java.path)));
+            status = status.and(scope.save(lib, &java.path));
         }
         for dialog in &mut self.dialogs {
-            if matches!(&destination, Some(Destination::Scope(id)) if id == &dialog.scope) {
+            if matches!(&destination, Some(Destination::Scope(scope)) if scope.id == dialog.scope) {
                 dialog.reveal = true;
             }
             // 先确认请求仍在等待，且玩家没有改选其他路径；按窗口规则核验已安装的实际运行时。

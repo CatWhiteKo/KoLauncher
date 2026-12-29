@@ -63,6 +63,11 @@ struct Header {
 }
 
 impl Session {
+    /// 只使用本次选服核验过的路径；尚未指定与已失效都不能显示为可直接启动。
+    pub(super) fn java_ready(&self) -> bool {
+        matches!(self.checked_java, Some((_, true)))
+    }
+
     /// 未打开过的条目没有磁盘检查或进程结果。只在当前会话拿到实际结果时才显示失败或停服。
     pub(super) fn status(&self) -> Status {
         if let Some(process) = &self.process {
@@ -329,8 +334,7 @@ impl Session {
             rect(x, y, (area.width() - margin - 148.).max(104.), 22.),
         );
         let main = Rect::from_min_size(pos2(x, top + name_h + info_h + gap), button);
-        let ready = server.java.is_some() || lib.choice("").is_some();
-        if ready
+        if self.java_ready()
             && self.exit_ok.is_none()
             && matches!(&self.checked, Some(Ok(entry)) if entry.eula_missing)
         {
@@ -451,7 +455,7 @@ impl Session {
             action = self.more(ui, more, valid && !busy, !locked && !self.forgetting);
         }
         Ok(self
-            .primary(ui, main, lib, server, locked, valid)?
+            .primary(ui, main, lib, locked, valid)?
             .or(action))
     }
 
@@ -461,7 +465,6 @@ impl Session {
         ui: &mut Ui,
         main: Rect,
         lib: &Library,
-        server: &Server,
         locked: bool,
         valid: bool,
     ) -> Result<Option<Action>> {
@@ -507,13 +510,15 @@ impl Session {
             // 缺少路径或 Java 时，将主操作直接变成对应的修复入口，不让用户点启动后才找设置。
             let (key, label, request) = if !valid {
                 ("folderAdd", t("重新定位", "Locate folder"), Action::Locate)
-            } else if server.java.is_none() && lib.choice("").is_none() {
+            } else if !self.java_ready() {
                 ("java", t("选择 Java", "Choose Java"), Action::Java)
             } else {
                 ("play", t("启动服务端", "Start server"), Action::Start)
             };
             let mut control = widgets::pane(ui, main, "start-server");
-            if locked || self.forgetting {
+            // Java 回收不影响定位入口、查看日志和正常停服，只禁止重新占用或绑定运行时。
+            let removing = valid && lib.java_removal_pending();
+            if locked || self.forgetting || removing {
                 control.disable();
             }
             if btn(
@@ -524,7 +529,11 @@ impl Session {
                 label,
                 Tone::Primary,
             )
-            .on_disabled_hover_text(t("请先完成当前操作", "Finish the current action first"))
+            .on_disabled_hover_text(if removing {
+                t("请等待 Java 回收完成", "Wait for Java removal to finish")
+            } else {
+                t("请先完成当前操作", "Finish the current action first")
+            })
             .clicked()
             {
                 action = Some(request);
@@ -630,9 +639,19 @@ impl Session {
         server: &Server,
         locked: bool,
         busy: bool,
+        running_dirs: &[library::DirectoryId],
     ) -> Result<Option<Action>> {
         // 仅在进入服务端或显式重试时检查一次。渲染每一行日志都不会触碰磁盘。
         let running = self.process.is_some();
+        if !running {
+            let path = server.java_path(lib);
+            if self.checked.is_none()
+                || self.checked_java.as_ref().map(|(saved, _)| saved.as_path()) != path
+            {
+                // 全局改选、回收清理和服务端切换都会使旧结论失效；同一帧各处共用一次检查。
+                self.checked_java = path.map(|path| (path.to_owned(), usable_java(path)));
+            }
+        }
         let valid = running
             || self
                 .checked
@@ -741,8 +760,13 @@ impl Session {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.set_width((ui.available_width() - 8.).max(1.));
-                    self.editor
-                        .show(ui, &server.entry, self.process.as_ref(), tab - 1)
+                    self.editor.show(
+                        ui,
+                        &server.entry,
+                        self.process.as_ref(),
+                        tab - 1,
+                        running_dirs,
+                    )
                 })
                 .inner?;
         }

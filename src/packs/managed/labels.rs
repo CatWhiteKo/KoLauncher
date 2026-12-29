@@ -236,17 +236,14 @@ pub(crate) fn unused(items: &[Item], removed: &[Item]) -> HashSet<String> {
         .clone()
         .flat_map(|i| &i.declarations.rules)
         .filter(|r| !r.conflict)
-        .map(|r| &r.id)
+        .map(|r| r.id.as_str())
         .collect();
     kept.filter(|i| {
         i.automatic()
             && !i.locked
             && !i.declarations.providers.is_empty()
-            && !i
-                .declarations
-                .providers
-                .iter()
-                .any(|p| required.contains(&p.0))
+            // 同时检查外层与真实内嵌提供者。移除容器会一并移除这些前置，不能只看容器自己的 ID。
+            && !i.providers().any(|(id, _)| required.contains(id))
     })
     .map(|i| i.file.clone())
     .collect()

@@ -189,6 +189,11 @@ fn prepare(
             let row = &mut local.cf.data[&project.id];
             row["fileId"] = json!(file.id);
             row["sha1"] = json!(file.sha1);
+            if project.kind == Kind::Resource {
+                // 游戏继续用 file 中的本地名。把本次核验过的官网名和文件号、摘要一起提交，
+                // 即使后续发布又改回原名也要覆盖旧映射；失败时由同一事务还原整条记录。
+                row["platformFile"] = json!(file.name);
+            }
             Ok((
                 Artifact {
                     path: file.name.clone(),
@@ -264,6 +269,121 @@ pub(crate) fn update_media(
     );
     local.publish(stage, project.source, job)?;
     Ok(true)
+}
+
+#[cfg(test)]
+#[test]
+fn curse_resource_export_keeps_enabled_name() -> Result<()> {
+    use crate::{library, packs};
+    use std::{io::Write, sync::Arc};
+
+    // 原实例按旧名启用资源包。用独立临时库和已缓存的 ZIP 模拟作者禁止直接分发的新版。
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let source = root.join("instances/original");
+    let game = source.join(".minecraft");
+    fs::create_dir_all(game.join("resourcepacks"))?;
+    let item = library::stage_mmc(
+        &source,
+        "原实例",
+        &library::component_index("1.21.1", "", "")?,
+    )?;
+    let job = || Job::new(&egui::Context::default(), "核对资源包导出");
+    let path = game.join("resourcepacks/old.zip");
+    fs::write(&path, b"old")?;
+    let old = files::digest(&path, 3, 160, &job())?;
+    io::write_json(
+        &source.join("curseforge.json"),
+        &json!({"123":{"file":"old.zip", "fileId":455, "sha1":old}}),
+    )?;
+    let settings = concat!(
+        "\u{feff}resourcePacks:[\"vanilla\",\"file/old.zip\",\"file/old.zip.bak\",\"mod:old.zip\"]\r\n",
+        "incompatibleResourcePacks:[\"old.zip\"]\r\n",
+        "other:file/old.zip"
+    );
+    fs::write(game.join("options.txt"), settings)?;
+
+    let stage = tempfile::tempdir_in(&source)?;
+    let new = stage.path().join("new.zip");
+    let mut zip = zip::ZipWriter::new(fs::File::create(&new)?);
+    zip.start_file("pack.mcmeta", zip::write::SimpleFileOptions::default())?;
+    zip.write_all(br#"{"pack":{"pack_format":34,"description":"test"}}"#)?;
+    let size = zip.finish()?.metadata()?.len();
+    let sha1 = files::digest(&new, size, 160, &job())?;
+    fs::copy(&new, files::cached(&root, &sha1)?)?;
+    let project = curse::from_project(
+        json!({"id":123,"name":"Test","gameId":432,"classId":12,"allowModDistribution":false}),
+        Kind::Resource,
+    )?;
+    let release = Release {
+        id: "456".into(),
+        name: "新版".into(),
+        mc: item.version.clone(),
+        loader: String::new(),
+        website: String::new(),
+        source: Source::CurseForge,
+        project: project.id.clone(),
+        data: Arc::new(json!({
+            "id":456,"modId":123,"fileName":"new.zip","fileLength":size,"isAvailable":true,
+            "hashes":[{"algo":1,"value":sha1}]
+        })),
+    };
+    // 经过实际更新记录和文件提交流程，而不是在测试中直接构造新名称映射。
+    let mut local = Local::read(&item.target(), "resourcepacks", &path, &job())?;
+    let (file, _) = prepare(
+        &root,
+        &mut local,
+        &project,
+        &release,
+        &Options::default(),
+        &|_| panic!("已有校验缓存，不应请求补齐"),
+        &job(),
+    )?;
+    modrinth_media::check_archive(&new, "resourcepacks", &file, &job())?;
+    local.publish(stage, Source::CurseForge, &job())?;
+    assert!(files::matches(&path, size, &sha1, &job())?);
+
+    // 只勾选 ZIP 时不导出设置；同时勾选时只改写两个列表的精确匹配项，保留顺序、BOM 和换行。
+    let mut selected = packs::export_files(&root, &item, &job())?;
+    for with_settings in [true, false] {
+        if !with_settings {
+            selected.retain(|entry| entry.path != "options.txt");
+        }
+        let output = root.join(format!("pack-{with_settings}.zip"));
+        packs::export_pack(
+            &root,
+            &item,
+            &output,
+            packs::ExportFormat::CurseForge,
+            "1.0",
+            "",
+            &selected,
+            &job(),
+        )?;
+        let mut archive = Archive::open(&output, None, &job())?;
+        let manifest: Value =
+            serde_json::from_slice(&archive.member("manifest.json", files::MIB, &job())?)?;
+        assert_eq!(
+            manifest["files"],
+            json!([{"projectID":123,"fileID":456,"required":true}])
+        );
+        assert!(!archive.contains_file(|name| name.starts_with("overrides/resourcepacks/")));
+        assert_eq!(
+            archive.contains_file(|name| name == "overrides/options.txt"),
+            with_settings
+        );
+        if with_settings {
+            let copy = archive.member("overrides/options.txt", files::MIB, &job())?;
+            let expected = concat!(
+                "\u{feff}resourcePacks:[\"vanilla\",\"file/new.zip\",\"file/old.zip.bak\",\"mod:old.zip\"]\r\n",
+                "incompatibleResourcePacks:[\"new.zip\"]\r\n",
+                "other:file/old.zip"
+            );
+            assert_eq!(String::from_utf8(copy)?, expected);
+        }
+    }
+    assert_eq!(fs::read_to_string(game.join("options.txt"))?, settings);
+    Ok(())
 }
 
 #[cfg(test)]

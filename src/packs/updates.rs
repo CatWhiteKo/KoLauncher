@@ -408,6 +408,8 @@ struct Pending<'a> {
     project: Project,
     release: Release,
     installed: Installed,
+    // 预览前统一解析，索引只指向同一批最终可选的旧文件，UI 不需要重复扫描 JAR。
+    old_dependencies: Vec<usize>,
 }
 
 fn automatic(channel: Option<u64>, row: &Value) -> bool {
@@ -498,6 +500,7 @@ fn collect_updates<'a>(
                     project,
                     release,
                     installed: current,
+                    old_dependencies: Vec::new(),
                 });
             } else {
                 // 已经是最新的模组也可能锁定着旧版依赖，不能只看待升级的项目。
@@ -518,28 +521,11 @@ fn collect_updates<'a>(
         }
         true
     });
-    // 锁定项可能在依赖之后、甚至在另一个分组。预览前统一补入其精确版本，查询失败则不进入写入阶段。
-    let local_pins = locked::protect(items, &pending, &mut pins_in_use, job)?;
+    // 全部分组收齐后，未进入候选的旧文件也必须保护其精确前置，不能仅处理手动锁定项。
+    let count = pending.len();
+    locked::protect(items, &mut pending, &pins_in_use, job)?;
+    summary.skipped += count - pending.len();
     job.progress("检查更新", checked, items.len());
-    // 某个被精确锁定的项目保持原版时，其原版自身的锁定依赖也必须保留。每轮至少移出一项。
-    loop {
-        job.check()?;
-        let count = pending.len();
-        pending.retain(|candidate| {
-            if local_pins.contains(&candidate.item.file)
-                || (candidate.project.source == Source::Modrinth
-                    && pins_in_use.contains(&candidate.installed.id))
-            {
-                pins_in_use.extend(candidate.installed.pinned.iter().cloned());
-                summary.skipped += 1;
-                return false;
-            }
-            true
-        });
-        if pending.len() == count {
-            break;
-        }
-    }
     Ok(pending)
 }
 
@@ -650,11 +636,7 @@ pub fn update_all(
             ensure!(selected.len() == pending.len(), "更新选择已失效。");
             job.check()?;
             // 根据安装时的旧版本约束复核勾选结果，避免跳过父项目却改变其精确前置。
-            let review = pending
-                .iter()
-                .map(UpdateRow::from_pending)
-                .collect::<Vec<_>>();
-            let keep = UpdateRow::effective(&review, &selected);
+            let keep = locked::effective(&selected, |index| pending[index].old_dependencies.as_slice());
             summary.skipped += keep.iter().filter(|&&active| !active).count();
             let mut flags = keep.into_iter();
             pending.retain(|_| flags.next() == Some(true));
@@ -815,13 +797,106 @@ mod tests {
             false,
             "1.0",
         );
-        let required = locked::local_requirements([&parent]);
-        assert!(required("api", "1.2.3"));
-        assert!(required("lib", "2.0"));
-        assert!(!required("api", "1.2.4"));
-        for id in ["range", "wild", "other"] {
-            assert!(!required(id, "1.0"));
+        let providers = HashMap::from([
+            ("api", vec![(0, "1.2.3"), (1, "1.2.4")]),
+            ("lib", vec![(2, "2.0")]),
+            ("range", vec![(3, "1.0")]),
+            ("wild", vec![(4, "1.0")]),
+            ("other", vec![(5, "1.0")]),
+        ]);
+        let mut required = locked::local_requirements(&parent, &providers);
+        required.sort_unstable();
+        assert_eq!(required, [0, 2]);
+    }
+
+    #[test]
+    fn retained_parent_protects_embedded_provider_and_its_pins() -> Result<()> {
+        use crate::{library, packs::managed};
+        use std::{
+            fs,
+            io::{Cursor, Write},
+        };
+
+        // 让真实扫描器读取外层 JAR 和声明过的内嵌前置，避免测试仅通过伪造 provider 标记。
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let instance = root.join("instances/example");
+        let mods = instance.join(".minecraft/mods");
+        fs::create_dir_all(&mods)?;
+        let target = library::stage_mmc(
+            &instance,
+            "example",
+            &library::component_index("1.21.1", "fabric", "0.16.0")?,
+        )?
+        .target();
+        let job = Job::new(&egui::Context::default(), "检查旧版依赖");
+        let jar = |manifest: Value, child: Option<Vec<u8>>| -> Result<Vec<u8>> {
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file("fabric.mod.json", options)?;
+            zip.write_all(&serde_json::to_vec(&manifest)?)?;
+            if let Some(bytes) = child {
+                zip.start_file("nested.jar", options)?;
+                zip.write_all(&bytes)?;
+            }
+            Ok(zip.finish()?.into_inner())
+        };
+        let inner = jar(
+            json!({"schemaVersion":1,"id":"inner","version":"1.0.0"}),
+            None,
+        )?;
+        let outer = jar(
+            json!({"schemaVersion":1,"id":"outer","version":"1.0.0","jars":[{"file":"nested.jar"}]}),
+            Some(inner),
+        )?;
+        let path = mods.join("outer.jar");
+        fs::write(&path, &outer)?;
+        let sha = files::digest(&path, outer.len() as u64, 160, &job)?;
+        crate::io::write_json(
+            &instance.join("modrinth.json"),
+            &json!({
+                "Project1":{"file":"outer.jar","versionId":"Current1","hash":sha,"autoDependency":true}
+            }),
+        )?;
+        let parent = jar(
+            json!({"schemaVersion":1,"id":"parent","version":"1.0.0","depends":{"inner":"=1.0.0"}}),
+            None,
+        )?;
+        fs::write(mods.join("parent.jar"), parent)?;
+        fs::write(mods.join("base.jar"), b"base")?;
+        let items = managed::scan(root, &target, &job)?;
+        let mut pending = Vec::new();
+        for (index, name) in ["base.jar", "outer.jar", "parent.jar"].into_iter().enumerate() {
+            let item = items.iter().find(|item| item.file == name).unwrap();
+            let (project, release) = crate::packs::cached_test_project(root, index, Kind::Mod)?;
+            pending.push(Pending {
+                item,
+                project,
+                release,
+                old_dependencies: Vec::new(),
+                installed: Installed {
+                    id: format!("Current{index}"),
+                    date: Timestamp::now(),
+                    channel: Some(1),
+                    required: HashSet::new(),
+                    pinned: if index == 1 { vec!["Current0".into()] } else { Vec::new() },
+                },
+            });
         }
+        // 清理建议仅在主项也移除后才应列出自动引入的容器。
+        let parent = pending[2].item;
+        assert!(!managed::labels::unused(&items, &[]).contains("outer.jar"));
+        assert!(managed::labels::unused(&items, std::slice::from_ref(parent)).contains("outer.jar"));
+        // 用户取消主项后，保护链从本地内嵌声明延伸到平台精确发布；重新勾选则不冻结旧约束。
+        locked::protect(&items, &mut pending, &HashSet::new(), &job)?;
+        let rows: Vec<_> = pending.iter().map(UpdateRow::from_pending).collect();
+        assert_eq!(UpdateRow::effective(&rows, &[true, true, false]), [false; 3]);
+        assert_eq!(UpdateRow::effective(&rows, &[true; 3]), [true; 3]);
+        // 主项根本没有更新候选时，预览之前就应保留同一条链。
+        pending.pop();
+        locked::protect(&items, &mut pending, &HashSet::new(), &job)?;
+        assert!(pending.is_empty());
+        Ok(())
     }
 
     /// 用同一批离线发布覆盖正式、测试及预览三种渠道，以及必需依赖的顺序与环路终止。

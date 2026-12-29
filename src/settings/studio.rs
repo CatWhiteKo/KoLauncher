@@ -177,6 +177,10 @@ impl Studio {
     pub(crate) fn running(&self) -> bool {
         self.server.running()
     }
+    /// 只锁定运行与创建，不把浏览、导入、备份和只读预览误判为 Java 占用。
+    pub(crate) fn server_uses_java(&self) -> bool {
+        self.server.uses_java()
+    }
     // 游戏结束时的自动退出不能中止正在进行的迁移、同步、备份或服务端。
     pub(crate) fn busy(&self) -> bool {
         self.running()

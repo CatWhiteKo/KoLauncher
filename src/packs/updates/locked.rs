@@ -1,4 +1,4 @@
-//! 锁定只禁止替换主模组，不能放弃它对已装 Modrinth 前置的精确要求。
+//! 批更新保留的旧模组仍需满足原版的本地及平台精确依赖，手动锁定项还需遵守摘要查询限制。
 use super::*;
 use crate::packs::jarinfo::Declarations;
 
@@ -64,79 +64,143 @@ fn exact_requirement(range: &Value) -> bool {
         && !version.split('.').any(|part| matches!(part, "x" | "X"))
 }
 
-/// 按加载器组件编号索引锁定项的必需声明，不把组件编号当作 Modrinth 项目编号。
-pub(super) fn local_requirements<'a>(
-    declarations: impl IntoIterator<Item = &'a Declarations>,
-) -> impl Fn(&str, &str) -> bool + 'a {
-    let mut rules = HashMap::<&str, Vec<_>>::new();
-    for data in declarations {
-        // 同一前置可以被多个锁定项引用；可选、冲突和宽松范围均不构成精确要求。
-        for rule in &data.rules {
-            if !rule.optional && !rule.conflict && exact_requirement(&rule.range) {
-                rules.entry(rule.id.as_str()).or_default().push(rule);
+/// 只在相同组件编号的已装提供者中核对旧版约束。一个 JAR 的主组件、别名与内嵌组件共用同一候选下标。
+pub(super) fn local_requirements(
+    data: &Declarations,
+    providers: &HashMap<&str, Vec<(usize, &str)>>,
+) -> Vec<usize> {
+    let mut required = Vec::new();
+    for rule in &data.rules {
+        // 宽松范围、可选项和冲突声明不能冻结更新；精确关系也只保护现在真正匹配的版本。
+        if rule.optional || rule.conflict || !exact_requirement(&rule.range) {
+            continue;
+        }
+        if let Some(entries) = providers.get(rule.id.as_str()) {
+            for &(index, version) in entries {
+                if rule.matches(version) == Some(true) {
+                    required.push(index);
+                }
             }
         }
     }
-    // 复用加载器的版本比较，避免把显示版本、文件名或平台发布编号代入声明。
-    move |id: &str, version: &str| {
-        rules.get(id).is_some_and(|entries| {
-            entries
-                .iter()
-                .any(|rule| rule.matches(version) == Some(true))
-        })
+    required
+}
+
+/// 未更新的旧文件继续约束它的旧前置。每个候选只从可更新变为保留一次，跨来源链和环都能终止。
+pub(super) fn effective<'a>(
+    selected: &[bool],
+    dependencies: impl Fn(usize) -> &'a [usize],
+) -> Vec<bool> {
+    let mut keep = selected.to_vec();
+    let mut stack: Vec<_> = selected
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &active)| (!active).then_some(index))
+        .collect();
+    while let Some(parent) = stack.pop() {
+        for &child in dependencies(parent) {
+            if keep[child] {
+                keep[child] = false;
+                stack.push(child);
+            }
+        }
     }
+    keep
 }
 
 pub(super) fn protect(
     items: &[Item],
-    pending: &[Pending<'_>],
-    pins_in_use: &mut HashSet<String>,
+    pending: &mut Vec<Pending<'_>>,
+    pins_in_use: &HashSet<String>,
     job: &Job,
-) -> Result<HashSet<String>> {
-    // 禁用项也保留约束。没有锁定项或没有更新候选时，不增加任何查询。
-    let mut local = HashSet::new();
-    let locked = items.iter().filter(|item| item.locked);
-    if locked.clone().next().is_none() || pending.is_empty() {
-        return Ok(local);
+) -> Result<()> {
+    if pending.is_empty() {
+        return Ok(());
     }
-    // 先用本地声明找出已满足精确要求的提供者，包括由候选 JAR 实际加载的内嵌组件。
-    let required = local_requirements(locked.clone().map(|item| item.declarations.as_ref()));
-    for candidate in pending {
-        job.check()?;
-        let item = candidate.item;
-        if item
-            .declarations
-            .providers
-            .iter()
-            .any(|(id, version, _)| required(id, version))
-            || item
-                .embedded_providers()
-                .any(|entry| required(&entry.id, &entry.version))
-        {
-            // 本地组件可以跨平台组合，不能把 CurseForge 的文件编号混入 Modrinth 的版本集合。
-            local.insert(item.file.clone());
+    // 文件名只用于同一份扫描快照内定位行。平台发布编号与本地组件编号分别建索引，不互相冒认。
+    let mut candidates = HashMap::new();
+    let mut versions = HashMap::new();
+    let mut providers = HashMap::<&str, Vec<_>>::new();
+    for (index, candidate) in pending.iter().enumerate() {
+        candidates.insert(candidate.item.file.as_str(), index);
+        if candidate.project.source == Source::Modrinth {
+            versions.insert(candidate.installed.id.as_str(), index);
+        }
+        for (id, version) in candidate.item.providers() {
+            providers.entry(id).or_default().push((index, version));
         }
     }
-    // 已全部保留时无需联网，避免无关的 Modrinth 故障阻挡其他平台的独立更新。
-    if pending.iter().all(|row| {
-        row.project.source != Source::Modrinth
-            || local.contains(&row.item.file)
-            || pins_in_use.contains(&row.installed.id)
-    }) {
-        return Ok(local);
-    }
-    // 未登记或其他平台的锁定文件只使用本地声明，不向 Modrinth 发送任何识别请求。
-    for item in locked.filter(|item| item.source == Some(Source::Modrinth)) {
+
+    let mut selected = vec![true; pending.len()];
+    let mut edges = vec![Vec::new(); pending.len()];
+    for item in items {
         job.check()?;
-        job.progress(&format!("核对锁定模组的依赖 · {}", item.name), 0, 0);
-        let result = version_pins(&item.project, &item.release, item.size, &item.sha1, |url| {
-            network::catalog(Source::Modrinth, url, job)
-        });
-        // 取消、限流、网络错误和响应校验失败均须停止；本地规则不能证明平台没有额外约束。
-        job.check()?;
-        let pins =
-            result.with_context(|| format!("无法核实锁定模组 {} 的精确依赖。", item.file))?;
-        pins_in_use.extend(pins);
+        let mut required = local_requirements(&item.declarations, &providers);
+        if let Some(&index) = candidates.get(item.file.as_str()) {
+            // 可更新主项只有在保留旧版时才施加旧约束。将两种精确关系合并，供预览和最终提交复用。
+            required.extend(
+                pending[index]
+                    .installed
+                    .pinned
+                    .iter()
+                    .filter_map(|id| versions.get(id.as_str()).copied()),
+            );
+            required.sort_unstable();
+            required.dedup();
+            edges[index] = required;
+        } else {
+            // 已最新、被忽略、未识别、查询失败、重复或锁定的文件都会原样留下，禁用项也不例外。
+            for index in required {
+                selected[index] = false;
+            }
+        }
     }
-    Ok(local)
+    for id in pins_in_use {
+        if let Some(&index) = versions.get(id.as_str()) {
+            selected[index] = false;
+        }
+    }
+    let mut keep = effective(&selected, |index| edges[index].as_slice());
+    // 无剩余 Modrinth 候选时不额外联网。锁定项只按已登记发布号查询，绝不发送摘要进行识别。
+    if versions.values().any(|&index| keep[index]) {
+        for item in items
+            .iter()
+            .filter(|item| item.locked && item.source == Some(Source::Modrinth))
+        {
+            job.check()?;
+            job.progress(&format!("核对锁定模组的依赖 · {}", item.name), 0, 0);
+            let result = version_pins(&item.project, &item.release, item.size, &item.sha1, |url| {
+                network::catalog(Source::Modrinth, url, job)
+            });
+            // 无法确认锁定文件声明时停止整批，不能把查询失败当作没有精确约束。
+            job.check()?;
+            let pins =
+                result.with_context(|| format!("无法核实锁定模组 {} 的精确依赖。", item.file))?;
+            for id in pins {
+                if let Some(&index) = versions.get(id.as_str()) {
+                    keep[index] = false;
+                }
+            }
+        }
+        keep = effective(&keep, |index| edges[index].as_slice());
+    }
+
+    // 删除不可选行前先计算新下标。已固定保留的目标不再出现在预览中，不能让旧下标指向其他项目。
+    let mut positions = vec![None; pending.len()];
+    for (next, index) in (0..pending.len()).filter(|&index| keep[index]).enumerate() {
+        positions[index] = Some(next);
+    }
+    let mut indexed = edges.into_iter().enumerate();
+    pending.retain_mut(|candidate| {
+        let (index, required) = indexed.next().expect("每个更新候选均有依赖行");
+        if !keep[index] {
+            return false;
+        }
+        candidate.old_dependencies = required
+            .into_iter()
+            .filter_map(|old| positions[old])
+            .collect();
+        true
+    });
+    Ok(())
 }

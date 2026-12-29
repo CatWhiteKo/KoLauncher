@@ -130,6 +130,8 @@ pub struct Launcher {
     // 只有登录界面独占授权流程。获得身份后，每个实例分别持有进程任务和内存输出。
     authorizing: Option<Play>,
     runs: HashMap<String, Play>,
+    // 是否随最后一个游戏退出按真实进程结束时刻确定，不按各自备份任务的完成顺序确定。
+    auto_exit: tasks::AutoExit,
     // 并行运行的游戏可独立退出。按完成顺序展示诊断，保留每次崩溃的实例身份。
     diagnoses: VecDeque<diagnose::Report>,
     review: Option<update_review::Review>,
@@ -210,6 +212,7 @@ impl Launcher {
             wardrobe,
             authorizing: None,
             runs: HashMap::new(),
+            auto_exit: Default::default(),
             diagnoses: VecDeque::new(),
             review: None,
             checks: VecDeque::new(),
@@ -440,13 +443,23 @@ impl Launcher {
         if self.export.as_ref().is_some_and(|draft| stale(&draft.item)) {
             self.export = None;
         }
-        if self
+        let preview_stale = self
             .preview
             .as_ref()
             .and_then(|p| p.target.as_ref())
-            .is_some_and(stale)
-        {
-            self.preview = None;
+            .is_some_and(&mut stale);
+        // 差异计划也持有比较时的实例快照。同名目录重新出现时，旧的暂存文件仍须失效。
+        let upgrade_stale = self.upgrade.as_ref().is_some_and(|plan| stale(&plan.item));
+        if preview_stale {
+            // 目标被移走或替换后，旧预览既不能提交，也不能留下没有工作线程的活动条目。
+            self.dismiss_preview(downloads::Outcome::Failed);
+        }
+        if upgrade_stale && self.take_owned_upgrade().is_some() {
+            // 计划已被回收；只有原条目仍占用前台时才写入失败历史。
+            self.end_download(downloads::Outcome::Failed);
+        }
+        if preview_stale || upgrade_stale {
+            self.warn("目标实例已变化，请重新选择。");
         }
         // 被移除的实例释放选择和版本快照。同名目录的身份在下一次绘制前由列表复核。
         self.carts
@@ -668,7 +681,7 @@ impl Launcher {
             self.warn(error);
         }
         // 应用内发布会同步替换列表并作废旧任务，再接收外部变动，确保本帧所有页面看到同一份数据。
-        // 切换版本可能先发布完整副本，待组件事务结束才让轮询器把副本交给其他操作。
+        // 原地切换与休眠分步写入状态文件，等待事务结束后再把最新状态交给其他操作。
         if !self.transfer.as_ref().is_some_and(|t| !t.repair.is_empty() || t.hibernate) && self.lib.poll_instances(ctx) {
             self.instances_changed();
         }
@@ -815,6 +828,8 @@ impl Launcher {
                     let busy = self.authorizing.is_some()
                         || self.downloads.uses_java()
                         || !self.runs.is_empty()
+                        // 回收确认与列表使用同一占用判断，切走工作区也不能移走服务端正在用的 Java。
+                        || self.studio.server_uses_java()
                         || self.transfer.as_ref().is_some_and(|t| t.uses_java);
                     let area = body.with_min_y(body.top() + 52.);
                     let mut settings = std::mem::take(&mut self.settings);

@@ -68,6 +68,12 @@ impl Person {
             .is_some_and(|w| w.id == look.id && w.slim == look.slim)
     }
 
+    /// 已穿戴的图片仍排在首格，但点回这一格应试穿玩家收藏的模型，不能改写服务器确认的穿戴记录。
+    fn worn_tile<'a>(&'a self, shelf: &'a Shelf) -> Option<&'a Look> {
+        let worn = self.worn.as_ref()?;
+        Some(shelf.looks.iter().find(|saved| saved.id == worn.id).unwrap_or(worn))
+    }
+
     fn can_write(&self) -> bool {
         self.request.is_none() && self.verified && self.error.is_none()
     }
@@ -240,7 +246,12 @@ impl Launcher {
         let Some(user) = self.lib.accounts.first().cloned() else {
             return;
         };
-        if user.offline() || p.request.is_some() || p.owner.as_ref() != Some(&user) {
+        // 重新进入衣柜、切换角色及按 F5 都不能重新获取尚待移除账号的会话。
+        if user.offline()
+            || self.lib.account_removal_pending(&user)
+            || p.request.is_some()
+            || p.owner.as_ref() != Some(&user)
+        {
             return;
         }
         let writing = !matches!(action, Action::Refresh);
@@ -320,15 +331,39 @@ impl Launcher {
     }
 
     fn forget_user(&mut self, user: &Account) -> Result<()> {
+        self.forget_user_with(user, account::forget)
+    }
+
+    fn forget_user_with(
+        &mut self,
+        user: &Account,
+        forget_credentials: impl FnOnce(&Account) -> Result<()>,
+    ) -> Result<()> {
         ensure!(
             !self.wardrobe.writing() && self.lib.accounts.first() == Some(user),
             "当前账号已变化或仍在更新。"
         );
-        self.wardrobe.person.request = None;
-        // 凭据清除失败时保留本机条目供重试。不会注销微软账号，也不影响正在运行的实例。
-        account::forget(user)?;
+        // 待移除标记写盘成功后再取消读取，避免配置冲突打断正常会话。取消先于密钥环清理，
+        // 让旧任务在凭据锁内的最后一次取消检查生效，不能在清理后写回刷新凭据。
+        let mut interrupted = false;
+        let result = self.lib.forget_account(user, || {
+            interrupted = self.wardrobe.person.request.take().is_some();
+            forget_credentials(user)
+        });
+        if let Err(error) = result {
+            if self.lib.account_removal_pending(user) {
+                // 凭据可能已清除，必须同时撤下旧会话、已验证标记和线上写入口，保留本机条目供重试。
+                self.sessions.remove(user);
+                self.wardrobe.change_owner(user);
+            } else if interrupted {
+                // 密钥环拒绝移除且配置已回退时，继续此前被打断的读取，原有可用会话不受影响。
+                self.profile_request(Action::Refresh);
+            }
+            return Err(error);
+        }
+
+        // 两处都已完成才切换到下一位玩家，不影响已启动的游戏。
         self.sessions.remove(user);
-        self.lib.forget_account(user)?;
         self.wardrobe.person = Person::default();
         if self.lib.accounts.is_empty() {
             self.close_wardrobe();
@@ -339,6 +374,7 @@ impl Launcher {
         self.wardrobe
             .shelf
             .cache_face(&self.ctx, &self.lib.root, &user.uuid, None)
+            .context("账号已移除，但本机头像缓存清理失败。")
     }
 
     pub(super) fn wardrobe_drop(&mut self, paths: &[PathBuf]) {
@@ -396,5 +432,83 @@ fn switch_accounts_reuses_each_session() -> Result<()> {
     assert!(app.sessions.get(&renamed).is_none());
     app.sessions.remove(&a);
     assert!(app.sessions.get(&a).is_none() && app.sessions.get(&b).is_some());
+    Ok(())
+}
+
+#[test]
+fn account_removal_recovers_from_config_and_keyring_failures() -> Result<()> {
+    // 仅使用临时配置和注入的清理操作，不接触真实密钥环或微软服务。
+    let temp = tempfile::tempdir()?;
+    let mut lib = Library::open_portable(temp.path())?;
+    let user = Account {
+        name: "Test_Player".into(),
+        uuid: uuid::Uuid::new_v4().simple().to_string(),
+        client_id: account::client_id().to_owned(),
+    };
+    lib.choose(user.clone())?;
+    let mut app = Launcher::new(Context::default(), lib, None);
+    app.wardrobe.change_owner(&user);
+    app.wardrobe.person.verified = true;
+    app.sessions.remember(Player {
+        account: user.clone(),
+        access_token: "test-session".into(),
+        xuid: "123".into(),
+    });
+
+    // 标记写入前发现配置冲突，绝不能提前清除凭据或让已验证会话失效。
+    let path = temp.path().join("config/launcher.json");
+    let original = crate::io::read_json(&path)?;
+    let external_change = || -> Result<()> {
+        let mut document = crate::io::read_json(&path)?;
+        document["external"] = json!(true);
+        crate::io::write_json(&path, &document)
+    };
+    external_change()?;
+    let conflict = app.forget_user_with(&user, |_| panic!("配置冲突时不应操作密钥环"));
+    assert!(conflict.is_err() && !app.lib.account_removal_pending(&user));
+    assert!(app.sessions.get(&user).is_some() && app.wardrobe.person.can_write());
+
+    // 只有密钥环失败时应回退本次标记，仍能使用原账号并再次发起移除。
+    crate::io::write_json(&path, &original)?;
+    let locked = app.forget_user_with(&user, |_| anyhow::bail!("模拟密钥环锁定"));
+    assert!(locked.is_err() && crate::io::read_json(&path)? == original);
+    assert!(app.sessions.get(&user).is_some() && app.wardrobe.person.can_write());
+
+    // 清除凭据之后才发生配置冲突：条目保留用于重试，但不能继续显示已验证或接受线上写入。
+    assert!(app.forget_user_with(&user, |_| external_change()).is_err());
+    assert!(app.lib.accounts.first() == Some(&user) && app.lib.account_removal_pending(&user));
+    assert!(app.sessions.get(&user).is_none() && !app.wardrobe.person.verified);
+    drop(app);
+
+    // 重启后不会自动恢复会话；用户确认重试且密钥环已无条目时，应能完成最后一个账号的移除。
+    let lib = Library::open_portable(temp.path())?;
+    assert!(lib.account_removal_pending(&user));
+    let mut app = Launcher::new(Context::default(), lib, None);
+    app.poll_wardrobe();
+    assert!(app.wardrobe.person.request.is_none() && !app.wardrobe.person.can_write());
+    app.forget_user_with(&user, |_| Ok(()))?;
+    assert!(app.lib.accounts.is_empty() && !app.lib.account_removal_pending(&user));
+    assert!(app.login.is_some() && crate::io::read_json(&path)?["external"] == true);
+    Ok(())
+}
+
+#[test]
+fn worn_skin_keeps_favorite_model_for_try_on() -> Result<()> {
+    // 同一张非内置图片，线上是经典模型，本机收藏的是纤细模型。
+    let mut png = std::io::Cursor::new(Vec::new());
+    RgbaImage::new(64, 64).write_to(&mut png, image::ImageFormat::Png)?;
+    let worn = Look::read(png.get_ref(), "测试皮肤".into(), Some(false))?;
+    let mut shelf = Shelf::default();
+    shelf.looks.push(Look { slim: true, ..worn.clone() });
+    let mut person = Person { worn: Some(worn), ..Person::default() };
+    let courier = Look::courier();
+    assert!(person.equipped(person.selected(&courier)));
+
+    // 切到其他皮肤再点回首格，恢复收藏模型；不能把本机试穿误标为线上穿戴。
+    person.draft = Some(courier.clone());
+    person.draft = person.worn_tile(&shelf).cloned();
+    let preview = person.selected(&courier);
+    assert!(preview.slim && !person.equipped(preview));
+    assert!(!person.worn.as_ref().unwrap().slim);
     Ok(())
 }

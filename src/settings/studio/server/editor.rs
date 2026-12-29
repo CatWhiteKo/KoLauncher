@@ -8,6 +8,13 @@ mod properties_text;
 mod rules;
 mod storage;
 
+/// 离线规则和备份共用 Java 属性解析器，保留真实目录名；未指定时不猜测默认世界。
+pub(super) fn world_name(folder: &Path) -> Result<Option<String>> {
+    let snapshot = storage::Snapshot::open(folder, "server.properties")?;
+    let mut entries = properties_text::scan(snapshot.source())?;
+    Ok(entries.remove("level-name").map(|entry| entry.value))
+}
+
 #[derive(Default)]
 pub(super) struct Editor {
     entry: PathBuf,
@@ -26,15 +33,24 @@ struct Page<T> {
     document: Option<(storage::Snapshot, T)>,
     failure: Option<String>,
     revision: u64,
+    // 记录上次展示时的目录占用，其他入口启动或退出后也要刷新这份文件。
+    running: bool,
 }
 
 impl<T: Default> Page<T> {
+    /// 显式刷新与同目录进程切换都要同时丢弃旧内容、错误和控件撤销栈。
+    fn invalidate(&mut self) {
+        self.document = None;
+        self.failure = None;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     fn show(
         &mut self,
         ui: &mut Ui,
         folder: &Path,
         name: &'static str,
-        running: bool,
+        running_dirs: &[library::DirectoryId],
         parse: impl FnOnce(&str) -> Result<T>,
         draw: impl FnOnce(&mut Ui, Rect, &mut storage::Snapshot, &mut T) -> Result<()>,
     ) {
@@ -47,20 +63,39 @@ impl<T: Default> Page<T> {
                 "Reload and discard pending input"
             )
         );
-        if widgets::tool(
+        let refresh = widgets::tool(
             ui,
             take_right(&mut bar, 34.),
             "refresh",
             &reload,
             Tone::Tab,
             true,
-        ) {
-            // 仅主动重读才替换撤销栈和草稿，文件与标签各自保留独立状态。
-            self.document = None;
-            self.failure = None;
-            self.revision = self.revision.wrapping_add(1);
+        );
+        // 进程可能属于另一个登记项。以实际文件快照的目录身份判定，不以入口文件名或选中状态判定。
+        let changed = self
+            .document
+            .as_ref()
+            .is_some_and(|(snapshot, _)| snapshot.in_use(running_dirs) != self.running);
+        if refresh || changed {
+            // 目录占用切换后，游戏可能重写名单，旧草稿与撤销栈不能再覆盖新的落盘结果。
+            self.invalidate();
         }
-        if running {
+        if self.document.is_none() && self.failure.is_none() {
+            let loaded = storage::Snapshot::open(folder, name).and_then(|snapshot| {
+                let model = parse(snapshot.source())?;
+                Ok((snapshot, model))
+            });
+            match loaded {
+                Ok(doc) => self.document = Some(doc),
+                Err(error) => self.failure = Some(format!("{name} · {error:#}")),
+            }
+        }
+        // 先取到当前文件的物理目录，再绘制只读提示。停服正在保存时仍计作占用。
+        self.running = self
+            .document
+            .as_ref()
+            .is_some_and(|(snapshot, _)| snapshot.in_use(running_dirs));
+        if self.running {
             let (symbol, title, tip) = if name == "server.properties" {
                 (
                     "reset",
@@ -99,16 +134,6 @@ impl<T: Default> Page<T> {
             ui.interact(status, ui.id().with("server-file-state"), Sense::hover())
                 .on_hover_text(tip);
         }
-        if self.document.is_none() && self.failure.is_none() {
-            let loaded = storage::Snapshot::open(folder, name).and_then(|snapshot| {
-                let model = parse(snapshot.source())?;
-                Ok((snapshot, model))
-            });
-            match loaded {
-                Ok(doc) => self.document = Some(doc),
-                Err(error) => self.failure = Some(format!("{name} · {error:#}")),
-            }
-        }
         // 错误留在文件页内，重绘时不重复请求磁盘，也不让异常跳过下方控制台。
         if let Some(message) = &self.failure {
             ui.add(
@@ -132,12 +157,26 @@ impl<T: Default> Page<T> {
 }
 
 impl Editor {
+    /// 服务端接管名单后只释放同一物理目录的快照，其他目录的待编辑内容不受影响。
+    pub(super) fn invalidate_rosters(&mut self, directory: library::DirectoryId) {
+        for page in [&mut self.whitelist, &mut self.operators] {
+            if page
+                .document
+                .as_ref()
+                .is_some_and(|(snapshot, _)| snapshot.in_use(&[directory]))
+            {
+                page.invalidate();
+            }
+        }
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
         entry: &Path,
         process: Option<&Running>,
         tab: usize,
+        running_dirs: &[library::DirectoryId],
     ) -> Result<()> {
         // 隔离不同服务端的输入、索引和命令，绝不把上一目录中的草稿带到新目录。
         let folder = server_root(entry)?;
@@ -176,7 +215,7 @@ impl Editor {
                         ui,
                         folder,
                         "server.properties",
-                        running,
+                        running_dirs,
                         properties::Properties::parse,
                         |ui, bar, file, model| model.show(ui, bar, file, game_version()),
                     );
@@ -193,9 +232,9 @@ impl Editor {
                         ui,
                         folder,
                         name,
-                        running,
+                        running_dirs,
                         |text| players::Players::parse(text, ops),
-                        |ui, bar, file, model| model.show(ui, bar, file, running),
+                        |ui, bar, file, model| model.show(ui, bar, file, running_dirs),
                     );
                 }
                 _ => {

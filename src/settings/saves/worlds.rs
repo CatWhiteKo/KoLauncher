@@ -21,9 +21,10 @@ pub(super) struct Worlds {
     search: String,
     // 时间线拥有独立的异步查询，恢复仍走原有的暂存世界发布流程。
     timeline: Option<timeline::Panel>,
-    // 地图和编辑器固定到点击时的存档目录和物理编号，刷新、换实例不会复用之前的地图。
+    // 地图和编辑器固定到点击时的存档目录和物理编号，刷新只重读磁盘内容，不丢弃窗口草稿。
     inspector: Option<Inspector>,
     scan: Option<Task<Vec<World>>>,
+    scan_error: Option<String>,
     transfer: Option<Task<Option<archive::Transfer>>>,
     initialized: bool,
     busy: bool,
@@ -236,6 +237,20 @@ fn world_format_uses_client_and_nbt() -> Result<()> {
             count
         );
     }
+    // 模拟启动前的同步命令：目录名和合法 NBT 字节都不变，实际世界已替换。
+    // 同步后的世界仍需保护，但之前选择的快速进入目标绝不能自动转给它。
+    let metadata = serde_json::json!({"arguments":{"game":[{"value":["--quickPlaySingleplayer"]}]}});
+    let quick = Quick::World(world.clone(), identify_directory(&world)?.1);
+    assert_eq!(quick.arguments(&item, &metadata)?[1], "Test");
+    let previous = root.join("original-world");
+    fs::rename(&world, &previous)?;
+    fs::create_dir(&world)?;
+    fs::copy(previous.join("level.dat"), world.join("level.dat"))?;
+    super::protect_for_launch(root, &item, &job)?;
+    assert_eq!(crate::library::history::list(root, &item.id, &job)?.len(), 1);
+    assert!(quick.arguments(&item, &metadata).is_err());
+
+    // 对损坏的世界数据也保持保守判断。
     fs::write(world.join("level.dat"), b"invalid")?;
     assert_eq!(downgrade_risks(root, &item, &item.version, &job)?.len(), 1);
     Ok(())
@@ -316,11 +331,30 @@ impl Worlds {
     fn refresh(&mut self, ctx: &Context, item: &Instance) {
         let item = item.clone();
         self.initialized = true;
-        self.inspector = None;
+        // 一旦请求新快照，旧行和待确认操作立即失效。扫描失败后也不能重新启用旧目标。
+        self.rows.clear();
+        self.images.clear();
         self.remove = None;
         self.scan = Some(Task::start(ctx, "读取世界", move |job| {
             scan(&item, job)
         }));
+    }
+
+    fn receive_scan(&mut self, item: &Instance, result: Result<Vec<World>>) {
+        // 失败也要交付给打开的编辑器：空快照表示无法确认原世界，而不是允许继续用旧视图提交。
+        self.scan_error = None;
+        self.rows = match result {
+            Ok(rows) => rows,
+            Err(error) => {
+                eprintln!("读取世界列表失败，{error:#}");
+                self.scan_error = Some(format!("读取世界失败，请刷新重试：{error:#}"));
+                Vec::new()
+            }
+        };
+        self.images.resize_with(self.rows.len(), Picture::default);
+        if let Some(inspector) = &mut self.inspector {
+            inspector.reconcile(self.rows.iter().map(|world| (item, world)));
+        }
     }
 
     pub(super) fn show(
@@ -339,17 +373,22 @@ impl Worlds {
             self.refresh(ui.ctx(), item);
         }
         self.busy = busy;
-        Inspector::display(&mut self.inspector, ui.ctx(),
-            busy || self.transfer.is_some() || self.scan.is_some() || self.timeline.is_some(), edits)?;
         if busy {
             // 启动游戏后关闭旧视图；尚未提交的备份任务会收到取消信号。
             self.timeline = None;
             self.remove = None;
         }
         if let Some(result) = Task::take(&mut self.scan) {
-            self.rows = result?;
-            self.images.clear();
-            self.images.resize_with(self.rows.len(), Picture::default);
+            self.receive_scan(item, result);
+        }
+        // 先核对扫描结果再绘制提交入口。即便列表为空或失败，也允许重试或明确放弃草稿。
+        if Inspector::display(
+            &mut self.inspector,
+            ui.ctx(),
+            busy || self.transfer.is_some() || self.scan.is_some() || self.timeline.is_some(),
+            edits,
+        ) {
+            self.refresh(ui.ctx(), item);
         }
         // 后台只产生未发布的临时文件。开始游戏后不再提交，以免拿到一份正在写入的存档。
         if let Some(result) = Task::take(&mut self.transfer)
@@ -451,6 +490,8 @@ impl Worlds {
                 "world",
                 if self.scan.is_some() {
                     "正在读取世界"
+                } else if let Some(error) = &self.scan_error {
+                    error
                 } else if self.rows.is_empty() {
                     "此实例还没有世界"
                 } else {
@@ -548,7 +589,13 @@ impl Worlds {
                     // 数据包入口使用独立的正方形区域，模态窗口的状态由数据包模块管理。
                     let area = centered(row.right_center() - vec2(297., 0.), 34.);
                     let mut packs = widgets::pane(ui, area, "world-datapacks");
-                    super::datapacks::entry(&mut packs, &item.game_dir(), &world.dir, !idle);
+                    super::datapacks::entry(
+                        &mut packs,
+                        &item.game_dir(),
+                        &world.dir,
+                        world.identity,
+                        !idle,
+                    );
                     if tool(ui, row, 6, "history", "世界备份时间线", idle) {
                         self.timeline = Some(timeline::Panel::open(ui.ctx(), item, Some(world)));
                     }
@@ -587,10 +634,11 @@ impl Worlds {
                         },
                         idle,
                     ) {
-                        let (item, dir) = (item.clone(), world.dir.clone());
+                        let (item, dir, identity) =
+                            (item.clone(), world.dir.clone(), world.identity);
                         self.transfer =
                             Some(Task::start(ui.ctx(), "选择备份位置", move |job| {
-                                archive::backup(&item, &dir, job)
+                                archive::backup(&item, &dir, identity, job)
                             }));
                     }
                     if tool(ui, row, 1, "trash", "将世界移到回收站", idle) {

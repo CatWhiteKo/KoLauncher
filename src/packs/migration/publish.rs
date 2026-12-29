@@ -6,6 +6,14 @@ use crate::{
 };
 use std::{fs, path::PathBuf};
 
+// 统一校验平台模组与额外选择的官网组件，不为 OptiFine 伪造平台项目或原文件下标。
+struct StagedMod<'a> {
+    name: &'a str,
+    enabled: bool,
+    path: PathBuf,
+    identity: files::Identity,
+}
+
 impl Plan {
     /// 用户在检查后仍可从外部添加、删除、停用或锁定模组。必须连同被跳过的项目重新比较。
     fn verify_source(&self, root: &Path, job: &Job) -> Result<()> {
@@ -88,7 +96,7 @@ impl Plan {
     fn verify_staged(
         &self,
         mods: &Path,
-        staged: &[(usize, PathBuf, files::Identity)],
+        staged: &[StagedMod<'_>],
         job: &Job,
     ) -> Result<()> {
         let locked: HashSet<_> = self
@@ -105,22 +113,21 @@ impl Plan {
             .collect();
         let mut active = HashMap::new();
         let mut declarations = Vec::new();
-        let loader = match self.profile.loader.as_str() {
+        let loader = match self.loader.kind.id() {
             "fabric" => "fabricloader",
             "quilt" => "quilt_loader",
             id => id,
         };
-        active.insert(String::from("minecraft"), self.profile.mc.clone());
-        active.insert(loader.to_owned(), self.profile.loader_version.clone());
-        for (i, path, identity) in staged {
+        active.insert(String::from("minecraft"), self.mc.clone());
+        active.insert(loader.to_owned(), self.loader.version.clone());
+        for file in staged {
             job.check()?;
-            let row = &self.rows[*i];
             ensure!(
-                files::identity(path)? == *identity,
+                files::identity(&file.path)? == file.identity,
                 "暂存文件 {} 已变化。",
-                row.filename()
+                file.name
             );
-            let Some(desc) = jarinfo::title(path, &self.profile.loader) else {
+            let Some(desc) = jarinfo::title(&file.path, self.loader.kind.id()) else {
                 continue;
             };
             for (id, version, alias) in &desc.declarations.providers {
@@ -130,18 +137,18 @@ impl Plan {
                 ensure!(
                     !locked.contains(id.as_str()),
                     "目标文件 {} 与已锁定的模组 {id} 重复，已停止迁移。",
-                    row.filename()
+                    file.name
                 );
-                if row.enabled {
+                if file.enabled {
                     ensure!(
                         active.insert(id.clone(), version.clone()).is_none(),
                         "文件 {} 与其他组件重复提供模组 {id}，已停止迁移。",
-                        row.filename()
+                        file.name
                     );
                 }
             }
-            if row.enabled {
-                declarations.push((row.filename(), desc.declarations));
+            if file.enabled {
+                declarations.push((file.name, desc.declarations));
             }
         }
         // 使用与现有诊断一致的版本范围算法。只在明确不兼容时中止，不猜测未知版本。
@@ -237,9 +244,7 @@ impl Request {
         Instance::validate_name(&self.name)?;
         let _guard = source.cover_guard()?;
         plan.verify_source(root, job)?;
-        let profile = &plan.profile;
-        let index =
-            library::component_index(&profile.mc, &profile.loader, &profile.loader_version)?;
+        let index = library::component_index(&plan.mc, plan.loader.kind.id(), &plan.loader.version)?;
         // 复用整合包的路径、文件数量、单件与总大小上限，禁止空计划、路径穿越和重复目标。
         let mut content = crate::packs::Content::default();
         let mut queue = Vec::new();
@@ -284,7 +289,7 @@ impl Request {
         let done = Mutex::new(0usize);
         let phase = "校验并迁移模组";
         job.progress(phase, 0, total);
-        let staged = network::download_batch(queue, job, |(i, row, item, relative)| {
+        let mut staged = network::download_batch(queue, job, |(i, row, item, relative)| {
             job.check()?;
             let dest = files::target(&game, &relative, false)?;
             let copy = |path: &Path| {
@@ -318,8 +323,29 @@ impl Request {
             let mut count = done.lock().expect("迁移写入进度锁异常");
             *count += 1;
             job.progress(phase, *count, total);
-            Ok((i, dest, identity))
+            Ok(StagedMod {
+                name: row.filename(),
+                enabled: row.enabled,
+                path: dest,
+                identity,
+            })
         })?;
+        if let Some(name) = plan.loader.optifine.as_deref() {
+            // 只在确认创建后访问官网，重新核对所选游戏、文件名和 JAR。原件暂存在待发布实例之外。
+            job.check()?;
+            let extra = game::optifine::prepare(staging.path(), &plan.mc, Some(&plan.loader), job)?
+                .context("迁移计划缺少选中的 OptiFine 文件。")?;
+            // 复用 Forge 安装的防重名和独占移动，目标仅是新实例暂存目录，失败时整份实例都不会发布。
+            game::optifine::publish(Some(extra), &game, || Ok(()))?;
+            let path = mods.join(name);
+            let identity = files::identity(&path)?;
+            staged.push(StagedMod {
+                name,
+                enabled: true,
+                path,
+                identity,
+            });
+        }
         plan.verify_staged(&mods, &staged, job)?;
         if options.preferences.track_metadata {
             plan.write_records(&stage, job)?;
@@ -327,9 +353,9 @@ impl Request {
         // 新实例只带目标组件和计划内模组。游戏文件与 Java 在首次启动时沿用现有准备流程。
         let ready = library::stage_mmc(&stage, &self.name, &index)?;
         ensure!(
-            ready.version == profile.mc
-                && ready.loader == profile.loader
-                && ready.loader_version == profile.loader_version,
+            ready.version == plan.mc
+                && ready.loader == plan.loader.kind.id()
+                && ready.loader_version == plan.loader.version,
             "目标组件与迁移计划不符。"
         );
         plan.verify_source(root, job)?;

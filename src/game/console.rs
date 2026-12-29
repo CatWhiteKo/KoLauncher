@@ -169,6 +169,11 @@ impl Console {
             .collect()
     }
 
+    /// 由实际写入结果区分“已停录”和仅暂停显示，不能用行数猜测字节上限或滚动淘汰状态。
+    pub(crate) fn stopped_at_limit(&self) -> bool {
+        self.0.lock().expect("日志缓冲区锁异常").stopped
+    }
+
     /// 清空显示内容时保留序号，避免新输出和清空前的记录复用标识。
     pub fn clear(&self) {
         let mut history = self.0.lock().expect("日志缓冲区锁异常");

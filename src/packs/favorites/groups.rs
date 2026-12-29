@@ -86,10 +86,12 @@ impl Shelf {
         kind: Kind,
         old: String,
         new: String,
-    ) {
+    ) -> Option<std::sync::mpsc::Receiver<String>> {
         if !self.ready() || old == new {
-            return;
+            return None;
         }
+        // 成功回执只交给发起操作的浏览器，其他窗口后续刷新不能把一次失败的重命名变成成功。
+        let (saved, receipt) = std::sync::mpsc::channel();
         let root = root.to_owned();
         self.pending = Some(Task::start(ctx, "重命名分组", move |job| {
             valid_group(&new)?;
@@ -108,8 +110,11 @@ impl Shelf {
             }
             job.check()?;
             items.write(&root)?;
+            // 分组只有落盘后才能被选中。浏览器若已离开原分组，忽略回执不影响已完成的保存。
+            let _ = saved.send(new);
             Ok(items)
         }));
+        Some(receipt)
     }
 
     /// 从勾选的本地模组生成项目列表。无来源文件只按玩家明确发起的识别操作查询摘要。
@@ -183,8 +188,9 @@ fn overlapping_presets_keep_the_original_favorite() -> Result<()> {
     items.member(entry(), "机械", true)?;
     items.member(entry(), "生存", true)?;
     items.member(entry(), "机械", false)?;
-    let shelf = Shelf {
+    let mut shelf = Shelf {
         items: Some(items),
+        attempted: true,
         ..Default::default()
     };
     let mut q = Query {
@@ -195,5 +201,28 @@ fn overlapping_presets_keep_the_original_favorite() -> Result<()> {
     assert_eq!(shelf.page(&mut q, "机械").total, 0);
     assert_eq!(shelf.page(&mut q, "生存").total, 1);
     assert_eq!(shelf.page(&mut q, "").total, 1);
+
+    // 名称冲突不能发出成功回执，随后重命名仍然作用于原分组。
+    let temp = tempfile::tempdir()?;
+    let ctx = Context::default();
+    let items = shelf.items.as_mut().unwrap();
+    items.member(entry(), "机械", true)?;
+    items.write(temp.path())?;
+    let wait = |shelf: &mut Shelf| -> Result<()> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while shelf.writing() {
+            ensure!(std::time::Instant::now() < deadline, "收藏分组操作未完成。");
+            shelf.poll(&ctx, temp.path())?;
+            std::thread::yield_now();
+        }
+        Ok(())
+    };
+    let rejected = shelf.rename(&ctx, temp.path(), Kind::Mod, "生存".into(), "机械".into()).unwrap();
+    assert!(wait(&mut shelf).is_err() && rejected.try_recv().is_err());
+    let saved = shelf.rename(&ctx, temp.path(), Kind::Mod, "生存".into(), "建造".into()).unwrap();
+    wait(&mut shelf)?;
+    assert_eq!(saved.try_recv()?, "建造");
+    assert_eq!(shelf.page(&mut q, "机械").total, 1);
+    assert_eq!(shelf.page(&mut q, "建造").total, 1);
     Ok(())
 }

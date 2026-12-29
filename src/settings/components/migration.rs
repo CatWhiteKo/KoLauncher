@@ -84,7 +84,11 @@ impl Review {
         }
         // 目标版本与构建一直可见。长构建号从中间省略，悬停可核对完整值。
         let label = loader_label(self.loader.kind.id()).0;
-        let target = format!("{}  ·  {label} {}", self.mc, self.loader.version);
+        let mut target = format!("{}  ·  {label} {}", self.mc, self.loader.version);
+        // 额外组件不是原实例的迁移行，直接在目标构建旁展示官网文件名，刷新也沿用同一选择。
+        if let Some(file) = &self.loader.optifine {
+            target.push_str(&format!("  ·  {file}"));
+        }
         let field = rect(
             head.left() + 170.,
             head.top(),

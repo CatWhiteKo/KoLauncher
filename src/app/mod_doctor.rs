@@ -8,6 +8,8 @@ pub(super) struct Dialog {
     original: Instance,
     copy: Option<Instance>,
     task: Option<Task<Output>>,
+    // 同一个弹窗还会执行纯本地的副本操作，只有检查依赖的任务需要共享下载带宽。
+    checking: bool,
     trial: Trial,
     plan: Option<Plan>,
     finished: bool,
@@ -33,6 +35,7 @@ impl Launcher {
             original: item.clone(),
             copy: None,
             task: None,
+            checking: false,
             trial: Trial::new(items),
             plan: None,
             finished: false,
@@ -99,6 +102,14 @@ impl Launcher {
 }
 
 impl Dialog {
+    /// 直接返回当前工作句柄。后台结束或弹窗退出后不再占用下一帧的带宽份额。
+    pub(super) fn download(&self) -> Option<&Job> {
+        self.task
+            .as_ref()
+            .filter(|_| self.checking)
+            .map(|task| &task.job)
+    }
+
     fn complete(&mut self, app: &mut Launcher, output: Output) -> Result<()> {
         match output {
             Output::Plan(p) => self.plan = Some(p),
@@ -135,14 +146,12 @@ impl Dialog {
                 && app.lib.instance(&item.id) == Some(&item),
             "实例正忙或已变更，请刷新后重试。"
         );
+        // 工作类型随本次操作更新，不能让之后创建副本的任务继承前一次的联网标记。
+        self.checking = matches!(action, Action::Check);
         match action {
             Action::Check => {
-                let job = Job::with_download_settings(
-                    &app.ctx,
-                    tr("检查缺失依赖"),
-                    app.lib.download_limits(),
-                    app.lib.download_sources(),
-                );
+                // 弹窗绘制时暂时移出 Launcher，先给新任务分配限速，再交给后台读取首个响应。
+                let job = app.download_job(tr("检查缺失依赖"), &app.settings);
                 self.task = Some(Task::spawn(job, move |job| {
                     ensure!(item.read_target(&root)? == item, "实例已改变，请刷新。");
                     packs::doctor::plan(&root, &item.target(), job).map(Output::Plan)
@@ -321,4 +330,33 @@ fn draw(ui: &mut Ui, ctx: &Context, d: &Dialog) -> Option<Action> {
         }
     });
     action
+}
+
+#[test]
+fn dependency_check_obeys_initial_and_live_rate_limits() -> Result<()> {
+    // 空模组目录不产生远端查询，仍走与下载候选 JAR 相同的任务创建和调速入口。
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let path = root.join("instances/demo");
+    std::fs::create_dir_all(path.join(".minecraft/mods"))?;
+    library::stage_mmc(&path, "Demo", &library::component_index("1.21.1", "fabric", "0.16.14")?)?;
+    let mut app = Launcher::new(Context::default(), Library::open(root)?, None);
+    let item = app.lib.instance("demo").unwrap().clone();
+    app.set_download_rate(64)?;
+    app.open_doctor(&item, &[]);
+    let mut dialog = app.doctor.take().unwrap();
+    dialog.act(&mut app, Action::Check)?;
+    let job = dialog.download().unwrap().clone();
+    assert!(job.rate_limited());
+    app.doctor = Some(dialog);
+    app.set_download_rate(0)?;
+    app.tick_downloads();
+    assert!(!job.rate_limited());
+    // 等本次工作线程释放临时目录后再退出用例。
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while !app.stop_doctor() {
+        ensure!(Instant::now() < deadline, "结束依赖检查超时。");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
 }

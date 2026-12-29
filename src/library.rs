@@ -8,6 +8,8 @@ pub(crate) mod history;
 pub(crate) mod hibernate;
 pub(crate) mod activity;
 mod identity;
+mod java_scope;
+pub(crate) use java_scope::JavaScope;
 mod shelf;
 pub(crate) use shelf::Placement;
 mod index;
@@ -29,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     path::{Path, PathBuf},
 };
@@ -569,6 +571,9 @@ struct Config {
     // 仅显式开启时在启动后查询官方正式版。
     check_launcher_updates: bool,
     accounts: Vec<Value>,
+    // 只记录用户已确认、尚未完成移除的微软角色 UUID。重启后保留重试入口，不自动操作系统密钥环。
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pending_account_removals: BTreeSet<String>,
     // 仍使用同一个配置字段，统一手动选源保存布尔值，分类测速可为各类保存独立结果。
     mirror: crate::game::DownloadSources,
     // 并发数仅由启动器的全局下载设置指定，实例与导入的整合包不能影响请求数量。
@@ -616,6 +621,7 @@ impl Default for Config {
             notifications: false,
             check_launcher_updates: false,
             accounts: vec![],
+            pending_account_removals: BTreeSet::new(),
             mirror: crate::game::DownloadSources::Uniform(true),
             download_parallelism: io::DEFAULT_DOWNLOAD_PARALLELISM,
             last_instance: String::new(),
@@ -683,6 +689,9 @@ pub struct Removal {
     pub global: bool,
     pub direct: Vec<String>,
     pub inherited: Vec<String>,
+    // 服务端允许重名、换入口。快照保留完整登记项，确认时连同路径、名称和绑定一起复核。
+    pub(crate) direct_servers: Vec<servers::Server>,
+    pub(crate) inherited_servers: Vec<servers::Server>,
 }
 
 /// 只有锁竞争才能触发重复启动唤醒。权限错误和文件系统异常仍交给正常的诊断流程。
@@ -1201,16 +1210,60 @@ impl Library {
         Ok(())
     }
 
-    /// 仅移除明确选中的本机档案。保留无法识别的配置条目、其他玩家和游戏目录。
-    pub fn forget_account(&mut self, user: &Account) -> Result<()> {
-        ensure!(self.accounts.first() == Some(user), "当前账号已经变化。");
-        self.edit(|config| {
+    pub(crate) fn account_removal_pending(&self, user: &Account) -> bool {
+        let pending = &self.config.pending_account_removals;
+        !user.offline() && !pending.is_empty() && pending.contains(&user.uuid.to_ascii_lowercase())
+    }
+
+    /// 微软凭据与本机配置无法同时提交。先登记用户意图，成功清理凭据后再一并提交账号列表和绑定。
+    pub(crate) fn forget_account(
+        &mut self,
+        user: &Account,
+        forget_credentials: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        ensure!(user.valid() && self.accounts.first() == Some(user), "当前账号已经变化。");
+        let uuid = user.uuid.to_ascii_lowercase();
+        if !user.offline() {
+            // 只在原文档增补移除标记，拒绝移除时可以原样回退，不为其他偏好写入缺省字段。
+            let original = self.saved.clone().context("无法取得原始账号配置。")?;
+            let mut document = original.clone();
+            let mut pending = self.config.pending_account_removals.clone();
+            let first_attempt = pending.insert(uuid.clone());
+            document["pendingAccountRemovals"] = serde_json::to_value(&pending)?;
+            // 即使重试时标记已存在，也要重新检查磁盘冲突及可写性，不能让 edit 的相等短路跳过检查。
+            self.write_config(document)?;
+            self.config.pending_account_removals = pending;
+
+            // 首次被密钥环拒绝时撤销标记，保留账号、会话和绑定。已有标记则无法断定上次是否清理过，
+            // 必须保留待处理状态，直到用户重试成功；密钥环报告条目不存在也视为清理完成。
+            if let Err(error) = forget_credentials() {
+                if first_attempt {
+                    self.write_config(original).with_context(|| {
+                        format!("{error} 未能撤销移除标记，请检查配置并重启后重试移除。")
+                    })?;
+                    self.config.pending_account_removals.remove(&uuid);
+                }
+                return Err(error);
+            }
+        }
+
+        // 离线角色无需中间状态。遍历全部实例偏好，包括休眠实例及暂时未挂载的附加库。
+        let saved = self.edit(|config| {
             config.accounts.retain(|row| {
                 !serde_json::from_value::<Account>(row.clone())
                     .is_ok_and(|known| known.valid() && known.uuid.eq_ignore_ascii_case(&user.uuid))
             });
-        })?;
-        // 确定持久化成功后再切换当前身份，失败时用户可以重试。
+            for placement in config.shelf.values_mut() {
+                placement.invalidate_account(user);
+            }
+            config.pending_account_removals.remove(&uuid);
+        });
+        if user.offline() {
+            saved?;
+        } else {
+            saved.context("微软凭据已清除，本机账号移除未完成。请检查配置并重启后在账号中心重试移除。")?;
+        }
+        // 最后一步失败时仍保留原条目和待处理标记，只有完整提交后才切换当前角色。
         self.accounts
             .retain(|known| !known.uuid.eq_ignore_ascii_case(&user.uuid));
         Ok(())
@@ -1365,6 +1418,11 @@ impl Library {
         self.config.java.receipts.values().any(|known| known == id)
     }
 
+    /// 持久化意图覆盖后台移动和失败后等待写回的整个区间，不能只看后台任务是否还在。
+    pub(crate) fn java_removal_pending(&self) -> bool {
+        self.config.java.pending_removal.is_some()
+    }
+
     pub fn removal(&self, id: &str, receipt: &str) -> Option<Removal> {
         let j = &self.config.java;
         if j.receipts.get(receipt)? != id {
@@ -1387,6 +1445,16 @@ impl Library {
                 }
             }
         }
+        // 独立指定优先于全局；两组互斥，按登记顺序展示，不访问服务端目录或执行 Java。
+        let mut direct_servers = Vec::new();
+        let mut inherited_servers = Vec::new();
+        for server in self.servers() {
+            match server.java.as_deref() {
+                Some(path) if java::references(path, &entry) => direct_servers.push(server.clone()),
+                None if global => inherited_servers.push(server.clone()),
+                _ => {}
+            }
+        }
         Some(Removal {
             id: id.into(),
             entry,
@@ -1394,6 +1462,8 @@ impl Library {
             global,
             direct,
             inherited,
+            direct_servers,
+            inherited_servers,
         })
     }
 
@@ -1427,6 +1497,16 @@ impl Library {
                 }
                 j.instances
                     .retain(|_, path| !java::references(path, &plan.entry));
+                // 与全局和实例偏好一次落盘。失败不动绑定，重启补写也只清理仍指向旧安装的独立路径。
+                for server in &mut c.local_servers {
+                    if server
+                        .java
+                        .as_deref()
+                        .is_some_and(|path| java::references(path, &plan.entry))
+                    {
+                        server.java = None;
+                    }
+                }
             }
         })
     }

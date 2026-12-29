@@ -738,8 +738,48 @@ fn neo_maven_origin(address: &str) -> Result<Url> {
     Ok(origin)
 }
 
-/// 调用方仅在玩家启用 BMCLAPI 且已核实官方清单后使用。失败交回调用方决定是否改走原站，
-/// 这里绝不向镜像请求校验值，也不放宽原版文件的来源白名单。
+/// NeoForge 同一文件的首选源、慢速探测和失败重试必须共享一次访问记录。
+struct NeoSources {
+    attempts: network::SourceAttempts,
+    probe: bool,
+}
+
+impl NeoSources {
+    fn new(mirror_first: bool, retries: u64) -> Self {
+        Self {
+            attempts: network::SourceAttempts::new(mirror_first, retries),
+            probe: true,
+        }
+    }
+
+    fn route(&mut self, retry: u64) -> (Source, Option<Source>) {
+        // 首次换源不是重试。只有用掉重试额度再访问官方仓库时才强制 HTTP/1.1。
+        let source = if self.attempts.mirror {
+            Source::Mirror
+        } else if retry == 0 {
+            Source::Loader
+        } else {
+            Source::LoaderRetry
+        };
+        // 首次请求可以试探另一站，之后的切换只能由失败策略决定，不再绕过来源记录。
+        let alternate = std::mem::take(&mut self.probe).then_some(if source.mirror() {
+            Source::Loader
+        } else {
+            Source::Mirror
+        });
+        (source, alternate)
+    }
+
+    fn after_failure(&mut self, actual: Source, error: &anyhow::Error) -> Option<u64> {
+        // 低速切换可能已经请求过第二站，按最后实际发出请求的来源结算。失败镜像对本件
+        // 不再可用，但仍可首次回退官方；仅官方临时故障可在剩余预算内重试。
+        self.attempts.record_transfer(actual.mirror());
+        self.attempts
+            .after_failure(DownloadKind::Maven, !actual.mirror(), error)
+    }
+}
+
+/// 仅在已启用镜像且已核实官方清单时调用。镜像与原站共用可信摘要、断点和文件进度。
 pub(super) async fn neo_maven(
     client: &Client,
     address: &str,
@@ -749,6 +789,10 @@ pub(super) async fn neo_maven(
     job: &Job,
 ) -> Result<Vec<u8>> {
     let origin = neo_maven_origin(address)?;
+    // 单独检查回退资格。镜像支持的 ZIP 不一定允许从原站直接请求，不能借低速探测放宽限制。
+    let official = loader_url(&origin);
+    let first = network::preferred(DownloadKind::Maven, job.mirror());
+    ensure!(job.mirror() && (first || official), "NeoForge 下载来源无效。");
     // 和 Forge 运行库一样限制单件大小。传输层逐块计数、更新 SHA-1 并拒绝超过清单上限的正文。
     ensure!(
         (1..=256 * 1024 * 1024).contains(&size) && valid_sha1(sha1),
@@ -756,21 +800,52 @@ pub(super) async fn neo_maven(
     );
     let mut bytes = Vec::new();
     let mut part = loader_part(sha1, size)?;
-    let received = observed_transfer(
-        client,
-        &origin,
-        Source::Mirror,
-        size,
-        Some(sha1),
-        &mut bytes,
-        progress,
-        Some(DownloadKind::Maven),
-        Some(Source::Loader),
-        Some(job),
-        part.as_mut(),
-        true,
-    )
-    .await?;
+    let mut sources = NeoSources::new(first, crate::library::network::retries());
+    let mut retry = 0;
+    let received = loop {
+        // 有断点时沿用持锁分片；没有分片的小文件必须清空上一次未收完的内存正文。
+        job.check()?;
+        bytes.clear();
+        let (mut source, alternate) = sources.route(retry);
+        let result = observed_transfer(
+            client,
+            &origin,
+            &mut source,
+            size,
+            Some(sha1),
+            &mut bytes,
+            progress,
+            Some(DownloadKind::Maven),
+            alternate.filter(|_| official),
+            Some(job),
+            part.as_mut(),
+            true,
+        )
+        .await;
+        match result {
+            Ok(received) => break received,
+            Err(error) => {
+                job.check()?;
+                if !official {
+                    return Err(error);
+                }
+                let Some(next) = sources.after_failure(source, &error) else {
+                    return Err(error).with_context(|| format!("NeoForge 文件下载失败，{address}。"));
+                };
+                retry = next;
+                if let Some(file) = progress {
+                    file.received(0);
+                }
+                // 备用站首访立即进行，额外重试沿用加载器的退避时间。
+                if retry == 0 {
+                    eprintln!("NeoForge 文件下载失败，改用另一来源，{error:#}");
+                } else {
+                    eprintln!("NeoForge 文件下载失败，将重试，{error:#}");
+                    sleep(Duration::from_millis(600)).await;
+                }
+            }
+        }
+    };
     if let Some(part) = part {
         bytes = read_part(part, size, sha1)?;
     }
@@ -1086,6 +1161,32 @@ fn game_resume_verifies_saved_prefix_and_range() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn neo_fallback_never_probes_failed_mirror() {
+    // 每个文件只允许一次镜像失败。即使是临时错误，也不能由低速探测绕回同一镜像。
+    let temporary = anyhow::Error::from(DownloadStatus(503, None));
+    let missing = anyhow::Error::from(DownloadStatus(404, None));
+    // 关闭重试仍可首次回退官方，但不会因此多出一次访问镜像的机会。
+    let mut once = NeoSources::new(true, 0);
+    let (first, _) = once.route(0);
+    assert_eq!(once.after_failure(first, &missing), Some(0));
+    assert!(matches!(once.route(0), (Source::Loader, None)));
+    assert_eq!(once.after_failure(Source::Loader, &temporary), None);
+    for error in [&missing, &temporary] {
+        let mut sources = NeoSources::new(true, 1);
+        assert!(matches!(sources.route(0), (Source::Mirror, Some(Source::Loader))));
+        assert_eq!(sources.after_failure(Source::Mirror, error), Some(0));
+        assert!(matches!(sources.route(0), (Source::Loader, None)));
+        assert_eq!(sources.after_failure(Source::Loader, &temporary), Some(1));
+        assert!(matches!(sources.route(1), (Source::LoaderRetry, None)));
+        assert_eq!(sources.after_failure(Source::LoaderRetry, &temporary), None);
+    }
+    // 原站先低速、探测镜像才失败时，两个地址都已访问过。零重试不重复请求任一站点。
+    let mut sources = NeoSources::new(false, 0);
+    assert!(matches!(sources.route(0), (Source::Loader, Some(Source::Mirror))));
+    assert_eq!(sources.after_failure(Source::Mirror, &missing), None);
 }
 
 #[test]

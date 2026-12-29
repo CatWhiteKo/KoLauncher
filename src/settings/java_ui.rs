@@ -161,7 +161,7 @@ impl Settings {
                 }
             }
             Some(Action::Remove(index)) if !busy && !self.active() => {
-                // 先处理上次未完成的配置写回，然后重新生成本次确认涉及的实例清单。
+                // 先处理上次未完成的配置写回，再快照本次受影响的实例和独立服务端。
                 self.finish_java_write(lib)?;
                 let id = self.choices[index]
                     .managed
@@ -584,7 +584,12 @@ impl Settings {
                             .as_ref()
                             .is_some_and(|id| self.verified.contains_key(id));
                     let reason = if busy {
-                        tr("游戏、启动或安装任务正在使用 Java")
+                        // 游戏与服务端共用受管安装，运行中和安装器等待补选时都不能移动目录。
+                        if crate::locale::english() {
+                            "Java is in use by a game, server, launch or installation"
+                        } else {
+                            "游戏、服务端、启动或安装任务正在使用 Java"
+                        }
                     } else if self.download.is_some() {
                         tr("请等待 Java 安装完成")
                     } else if self.removing() {

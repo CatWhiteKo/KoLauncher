@@ -1,4 +1,4 @@
-//! 原地切换组件。安装器只接触暂存目录，实例中的配置文件等新组件就绪后再发布。
+//! 原地或在新副本内切换组件。安装器只接触暂存目录，所有组件就绪后再发布。
 use crate::{
     game::{self, LoaderSelection},
     io,
@@ -99,6 +99,7 @@ pub(crate) fn publish_change(
     root: &Path,
     version: &Value,
     item: &Instance,
+    copy_name: Option<&str>,
     loader: Option<&LoaderSelection>,
     java: Option<&crate::java::Runtime>,
     job: &Job,
@@ -112,9 +113,15 @@ pub(crate) fn publish_change(
     let before = Files::read(&item.path)?;
 
     // 暂存区没有 instance.cfg，后台扫描不会把它视为新实例。新旧 Forge 目录相互独立。
+    // 副本发布在主库，来源可能在另一块磁盘上的附加库。组件与最终目标保持同卷。
+    let parent = if copy_name.is_some() {
+        library::folders::ensure_instances(root)?
+    } else {
+        library::folders::parent(root, &item.path)?.to_owned()
+    };
     let staging = tempfile::Builder::new()
         .prefix(".ko-components-")
-        .tempdir_in(library::folders::parent(root, &item.path)?)?;
+        .tempdir_in(&parent)?;
     let stage = staging.path();
     let game = stage.join(".minecraft");
     fs::create_dir(&game)?;
@@ -163,21 +170,39 @@ pub(crate) fn publish_change(
         Files::read(&item.path)? == before,
         "下载期间实例组件发生变化，请重新选择。"
     );
-    job.commit()?;
-    job.progress("备份并切换组件", 0, 0);
-    let backup = before
-        .backup(&item.path)
-        .context("无法备份现有组件，未切换版本。")?;
-    game::optifine::publish(optifine, &item.game_dir(), || {
-        before
-            .replace(&item.path, stage, &next)
-            .with_context(|| format!("切换组件失败，原清单位于 {}。", backup.display()))
-    })?;
+    // 只向实际接收新组件的目录写入备份和模组。副本使用复制得到的游戏目录拼写。
+    let apply = |target: &Instance| -> Result<()> {
+        job.progress("备份并切换组件", 0, 0);
+        let backup = before
+            .backup(&target.path)
+            .context("无法备份现有组件，未切换版本。")?;
+        game::optifine::publish(optifine, &target.game_dir(), || {
+            before
+                .replace(&target.path, stage, &next)
+                .with_context(|| format!("切换组件失败，原清单位于 {}。", backup.display()))
+        })
+    };
+    let id = if let Some(name) = copy_name {
+        // 复制期间仍可取消。换版后的副本通过完整校验、重新分配身份，最后再一次性改名发布。
+        library::history::duplicate_with(root, item, name, job, |path| {
+            let copy = Instance::load(path.to_owned())?;
+            ensure!(
+                copy.uuid == item.uuid && Files::read(path)? == before,
+                "复制期间实例组件发生变化，未发布副本。"
+            );
+            apply(&copy)
+        })?
+    } else {
+        // 原地换版从改写第一个文件开始不可取消；失败继续沿用原有逐项回退逻辑。
+        job.commit()?;
+        apply(item)?;
+        item.id.clone()
+    };
     if let Some(runtime) = runtime {
         // 仅当 MMC 已成功切换，才将这次生成的 Forge 运行目录交给实例长期使用。
         let _path = runtime.keep();
     }
-    Ok(item.id.clone())
+    Ok(id)
 }
 
 #[cfg(test)]
@@ -203,7 +228,18 @@ fn version_switch_keeps_world_and_rolls_back() -> Result<()> {
     let library = library::Library::open(root.to_owned())?;
     let item = library.instance("demo").unwrap();
     let job = Job::new(&egui::Context::default(), "切换组件");
-    publish_change(root, &json!({"id":"1.21.1"}), item, None, None, &job)?;
+    // 先验证副本路径：已发布的第一份副本就是目标版本，不会提前出现旧组件或改动来源。
+    let copy = publish_change(
+        root, &json!({"id":"1.20.1"}), item, Some("副本"), None, None, &job,
+    )?;
+    let result = Instance::load(root.join("instances").join(copy))?;
+    assert_eq!(result.version, "1.20.1");
+    assert_ne!(result.uuid, item.uuid);
+    assert_eq!(fs::read(result.game_dir().join("saves/world/level.dat"))?, b"world");
+    assert!(Files::read(&dir)? == before);
+
+    let job = Job::new(&egui::Context::default(), "原地切换");
+    publish_change(root, &json!({"id":"1.21.1"}), item, None, None, None, &job)?;
     let changed = Files::read(&dir)?;
     assert!(changed.loader.is_none());
     assert_eq!(

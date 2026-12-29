@@ -128,10 +128,9 @@ pub(crate) fn record(
     }
 }
 
-pub(crate) fn imported(item: &Instance, version: Version) {
-    if let Some(root) = item.path.parent().and_then(Path::parent) {
-        record(root, &item.path, "导入", None, Some(version));
-    }
+pub(crate) fn imported(root: &Path, item: &Instance, version: Version) {
+    // 与 list、undo 共用数据根目录和实例 UUID，不能从可独立设置的实例库路径反推根目录。
+    record(root, &item.path, "导入", None, Some(version));
 }
 
 fn read(folder: &Path, id: &str) -> Result<Entry> {
@@ -339,6 +338,30 @@ pub(crate) fn undo(root: &Path, instance: &Instance, entry: &Entry, job: &Job) -
         return Err(error);
     }
     record(root, &target.path, "回退", previous, Some(old.clone()));
+    Ok(())
+}
+
+#[test]
+fn imported_history_uses_data_root_for_external_instance() -> Result<()> {
+    // 模拟数据目录与附加实例库分离。导入记录必须能由正常历史列表读取，不在库的父目录留下历史。
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("data");
+    let folder = temp.path().join("external/instance");
+    fs::create_dir(&root)?;
+    fs::create_dir_all(folder.join(".minecraft/mods"))?;
+    let instance = crate::library::stage_mmc(
+        &folder,
+        "外部实例",
+        &crate::library::component_index("1.21.1", "fabric", "0.16.0")?,
+    )?;
+    let job = Job::new(&egui::Context::default(), "核对外部实例导入");
+    let path = instance.game_dir().join("mods/example.jar");
+    fs::write(&path, b"example")?;
+    imported(&root, &instance, Version::read("example.jar", &path, &job)?);
+    let entries = list(&root, &instance, &job)?;
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].after.as_ref().unwrap().file, "example.jar");
+    assert!(!temp.path().join("mod-history").exists());
     Ok(())
 }
 

@@ -522,6 +522,8 @@ impl Launcher {
     /// 预览和提交共享同一份暂存目录。确认之前只读原实例，关闭时由临时目录回收候选文件。
     pub(super) fn upgrade_dialog(&mut self, ctx: &Context) {
         use archive::upgrade::Change;
+        // 比较完成不代表更新完成。调低并发上限时，保留差异选择直到有名额实际应用。
+        let has_slot = self.has_installation_slot();
         let Some(plan) = self.upgrade.as_mut() else {
             return;
         };
@@ -668,16 +670,37 @@ impl Launcher {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if !plan.blocked {
-                    accept = button(ui, "update", tr("更新整合包"), true).clicked();
+                    accept = dialogs::install_button(ui, "update", tr("更新整合包"), true, has_slot);
                 }
                 cancel = button(ui, "", tr("取消"), false).clicked();
             });
         });
         if cancel || result.should_close() {
-            self.upgrade = None;
-        } else if accept && let Some(plan) = self.upgrade.take() {
-            let result = self.start_history(plan.item.clone(), Operation::Upgrade(*plan));
-            self.report(result);
+            self.confirm_upgrade(false);
+        } else if accept {
+            self.confirm_upgrade(true);
         }
+    }
+
+    pub(super) fn confirm_upgrade(&mut self, accept: bool) {
+        // 提交前再核对名额，不丢弃已做的冲突选择；主动放弃和 Esc 则随时可以结束任务。
+        if accept && !self.has_installation_slot() {
+            return;
+        }
+        let Some(plan) = self.take_owned_upgrade() else {
+            self.warn("下载请求已过期。");
+            return;
+        };
+        if !accept {
+            self.end_download(downloads::Outcome::Cancelled);
+            return;
+        }
+        // 先移交计划，再按原有实例写锁检查启动。保留自身 active，不能用全局忙碌判断挡住自己。
+        let result = self.start_history(plan.item.clone(), Operation::Upgrade(*plan));
+        // 启动失败没有后台结果；成功则等实际应用线程返回后由下载结算统一收尾。
+        if result.is_err() {
+            self.end_download(downloads::Outcome::Failed);
+        }
+        self.report(result);
     }
 }

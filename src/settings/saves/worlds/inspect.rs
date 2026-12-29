@@ -12,6 +12,8 @@ pub(super) struct Inspector {
     stats: Box<stats::Panel>,
     editor: Box<map::Editor>,
     confirm_discard: bool,
+    // 扫描未能确认原世界时保留整个窗口，但不允许读取或提交到同路径的新世界。
+    conflict: bool,
     // 预览和编辑器共用地图错误，统计仍能独立打开。
     errors: [Option<String>; 2],
 }
@@ -28,6 +30,7 @@ impl Inspector {
             stats: Box::default(),
             editor: Box::default(),
             confirm_discard: false,
+            conflict: false,
             errors: Default::default(),
         }
     }
@@ -43,14 +46,37 @@ impl Inspector {
         self.editor.writing()
     }
 
+    /// 两个世界列表都以原实例和原世界的物理身份认领扫描结果，绝不按行号、名称或路径换绑草稿。
+    pub(super) fn reconcile<'a>(
+        &mut self,
+        worlds: impl IntoIterator<Item = (&'a Instance, &'a World)>,
+    ) {
+        let found = worlds.into_iter().find(|(item, world)| {
+            self.item.id == item.id
+                && self.item.same_directory(item)
+                && self.dir == world.dir
+                && self.identity == world.identity
+                && world.error.is_none()
+        });
+        self.conflict = found.is_none();
+        if let Some((_, world)) = found {
+            self.title.clone_from(&world.title);
+        }
+        // 旧预览不能继续提交，旧统计也不能回填；草稿、选区、镜头和撤销历史仍属于原窗口。
+        self.editor.refresh_world(&mut self.map);
+        self.stats = Box::default();
+        self.errors = Default::default();
+    }
+
+    /// 冲突时的重试交给所属列表重新扫描，不能仅清除报错或在窗口内接受新的目录身份。
     pub(super) fn display(
         active: &mut Option<Self>,
         ctx: &Context,
         busy: bool,
         edits: &mut Edits,
-    ) -> Result<()> {
+    ) -> bool {
         let Some(this) = active.as_mut() else {
-            return Ok(());
+            return false;
         };
         // 写入一旦开始就把结果交给本窗口，避免切换标签后仍展示编辑前的旧地形。
         this.editor.poll(ctx, &mut this.map);
@@ -67,6 +93,7 @@ impl Inspector {
             (screen.height() - margin).clamp(180., 840.),
         );
         let mut close = false;
+        let mut refresh = false;
         let modal = Modal::new(Id::new(("world-inspector", &this.item.uuid, &this.dir)))
             .frame(
                 Frame::new()
@@ -94,7 +121,7 @@ impl Inspector {
                     header.height(),
                 );
                 let mut nav = widgets::pane(ui, tabs, "world-pages");
-                if this.writing() {
+                if this.writing() || this.conflict {
                     nav.disable();
                 }
                 if let Some(tab) = widgets::tab_strip(&mut nav, tabs, &entries, this.tab) {
@@ -103,7 +130,7 @@ impl Inspector {
                 }
                 // 投影切换仅属于编辑器。小窗口先省略实例名，再把导航标签压缩到图标。
                 let mut end = control.left() - 10.;
-                if this.tab == 2 {
+                if this.tab == 2 && !this.conflict {
                     let width = (end - tabs.right() - 8.).clamp(0., 151.);
                     let projection = rect(end - width, header.top(), width, header.height());
                     this.editor.views(ui, projection, &mut this.map);
@@ -124,7 +151,16 @@ impl Inspector {
                 let mut pane = widgets::pane(ui, body, ("details", this.tab));
                 let ui = &mut pane;
                 let origin = usize::from(this.tab == 1);
-                if let Some(message) = this.errors[origin].as_deref() {
+                let issue = if this.conflict {
+                    Some(if en {
+                        "The original world was moved, replaced or cannot be read. Edits are kept in this window. Restore the original world and refresh."
+                    } else {
+                        "原世界已移走、被替换或无法读取。当前编辑仍保留在窗口内，请恢复原世界后刷新。"
+                    })
+                } else {
+                    this.errors[origin].as_deref()
+                };
+                if let Some(message) = issue {
                     let mut retry = false;
                     ui.vertical_centered(|ui| {
                         ui.add_space((body.height() * 0.32).max(4.));
@@ -133,9 +169,15 @@ impl Inspector {
                                 .wrap()
                                 .selectable(true),
                         );
-                        retry = crate::design::icon(ui, "refresh", tr("刷新")).clicked();
+                        if this.conflict && busy {
+                            ui.spinner();
+                        } else {
+                            retry = crate::design::icon(ui, "refresh", tr("刷新")).clicked();
+                        }
                     });
-                    if retry {
+                    if retry && this.conflict {
+                        refresh = true;
+                    } else if retry {
                         if origin == 0 {
                             this.editor.invalidate();
                             this.map = Box::default();
@@ -208,7 +250,9 @@ impl Inspector {
                 this.tab = 2;
             }
         } else if !this.writing()
-            && (close || (modal.should_close() && (this.tab != 2 || !this.editor.dismiss_tool())))
+            && (close
+                || (modal.should_close()
+                    && (this.conflict || this.tab != 2 || !this.editor.dismiss_tool())))
         {
             this.editor.leave_3d();
             if this.editor.pending_blocks() {
@@ -218,6 +262,48 @@ impl Inspector {
                 *active = None;
             }
         }
-        Ok(())
+        refresh
     }
+}
+
+/// 列表读取失败、同名替换都不能销毁或换绑原窗口；恢复原目录并重新扫描后才解除冲突。
+#[cfg(test)]
+#[test]
+fn refresh_keeps_inspector_bound_to_original_world() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let instance = temp.path().join("instances/demo");
+    let dir = instance.join(".minecraft/saves/Test");
+    fs::create_dir_all(&dir)?;
+    let item = crate::library::stage_mmc(
+        &instance,
+        "demo",
+        &crate::library::component_index("1.21.1", "", "")?,
+    )?;
+    let level = b"\x0a\0\0\x0a\0\x04Data\0\0";
+    fs::write(dir.join("level.dat"), level)?;
+    let job = Job::new(&Context::default(), "刷新世界");
+    let mut list = Worlds::default();
+    list.receive_scan(&item, scan(&item, &job));
+    let identity = list.rows[0].identity;
+    list.inspector = Some(Inspector::edit(&item, &list.rows[0]));
+    list.receive_scan(&item, Err(anyhow::anyhow!("模拟扫描失败")));
+    assert!(list.rows.is_empty() && list.inspector.as_ref().unwrap().conflict);
+    let moved = temp.path().join("Original");
+    fs::rename(&dir, &moved)?;
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("level.dat"), level)?;
+    list.receive_scan(&item, scan(&item, &job));
+    let inspector = list.inspector.as_ref().unwrap();
+    assert!(inspector.conflict && inspector.identity == identity);
+    fs::rename(&dir, temp.path().join("Replacement"))?;
+    fs::rename(moved, &dir)?;
+    fs::write(dir.join("level.dat"), b"invalid")?;
+    list.receive_scan(&item, scan(&item, &job));
+    assert!(list.inspector.as_ref().unwrap().conflict);
+    fs::write(dir.join("level.dat"), level)?;
+    list.receive_scan(&item, scan(&item, &job));
+    let inspector = list.inspector.as_ref().unwrap();
+    assert!(list.scan_error.is_none() && !inspector.conflict);
+    assert!(inspector.identity == identity && inspector.tab == 2);
+    Ok(())
 }

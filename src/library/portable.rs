@@ -1,5 +1,5 @@
 //! 单独定义允许分享的偏好字段，导入导出均不接触账号、任意文本和实例级别设置。
-use super::{Instance, Library, directory};
+use super::{Instance, Library, directory, folders};
 use crate::{io, java, job::Job, locale::Language};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -278,30 +278,36 @@ impl Migration {
                 .warnings
                 .push("配置文件已丢失，请核对 config/launcher.json。".into());
         }
-        for folder in super::folders::roots(&self.data) {
-            if !folder.try_exists()? {
-                continue;
-            }
-            ensure!(directory(&folder), "实例库无效或为链接。");
-            for entry in fs::read_dir(&folder)? {
+        for folder in folders::roots(&self.data) {
+            // 与日常扫描采用相同的库边界。离线盘和误关联的备份只影响自己的报告。
+            let entries = match folders::read_root(&self.data, &folder) {
+                Ok(Some(entries)) => entries,
+                Ok(None) => continue,
+                Err(error) => {
+                    report.warnings.push(folders::scan_warning(&folder, error));
+                    continue;
+                }
+            };
+            for entry in entries {
                 job.check()?;
-                let entry = entry?;
-                let meta = entry.metadata()?;
-                if io::regular(&meta) && !meta.is_dir() {
-                    continue;
-                }
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        report.warnings.push(folders::scan_warning(&folder, error));
+                        continue;
+                    }
+                };
                 let path = entry.path();
-                // 异盘替换需要同卷快照目录，这个专用目录不是损坏的实例。
-                if path.ends_with(".ko-snapshots") && io::regular(&meta) && meta.is_dir() {
-                    continue;
-                }
-                if !io::regular(&meta) || Instance::load(path.clone()).is_err() {
-                    report.warnings.push(format!(
-                        "实例入口无效或为链接 · {}",
-                        entry.file_name().to_string_lossy()
-                    ));
-                } else {
-                    report.instances += 1;
+                let result = folders::instance_directory(&entry, &path).and_then(|candidate| {
+                    if candidate {
+                        Instance::load(path.clone())?;
+                    }
+                    Ok(candidate)
+                });
+                match result {
+                    Ok(true) => report.instances += 1,
+                    Ok(false) => (),
+                    Err(error) => report.warnings.push(folders::scan_warning(&path, error)),
                 }
             }
         }

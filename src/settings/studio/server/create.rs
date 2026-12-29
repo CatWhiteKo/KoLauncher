@@ -302,6 +302,11 @@ fn progress<T>(ui: &mut Ui, area: Rect, current: Option<(usize, &Instance)>, tas
 }
 
 impl Creator {
+    /// 从提交创建到取回结果，安装器或即将登记的 Java 快照都不能被并发回收。
+    pub(super) fn uses_java(&self) -> bool {
+        self.creating.is_some()
+    }
+
     pub(super) fn job(&self) -> Option<&Job> {
         self.scanning
             .as_ref()
@@ -749,6 +754,8 @@ impl Creator {
             return Ok(());
         }
         let mut pane = widgets::pane(ui, area, "create-server");
+        // 回收已移走文件但配置写回失败时，设置页的后台任务可能已经结束，仍须等待事务收尾。
+        let busy = busy || lib.java_removal_pending();
         if busy {
             pane.disable();
         }
@@ -878,6 +885,8 @@ impl Creator {
         };
         let footer = area.with_min_y(area.bottom() - bar);
         if self.footer(ui, footer, item, tip) {
+            // 在读取源实例和全局偏好、启动后台安装之前再次核对，避免固化即将失效的 Java。
+            lib.ensure_server_java_idle()?;
             let plan = self.plan.as_ref().context("请先重新读取实例。")?;
             let core = self.core.clone().context("请选择核心来源。")?;
             let target = self.destination.clone().context("请选择上级目录。")?;

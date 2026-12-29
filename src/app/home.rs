@@ -375,6 +375,19 @@ impl Launcher {
         self.ctx.request_repaint();
     }
 
+    /// 从窄栏选择或主动跟随新实例时，保留仍能显示目标的条件，避免用户丢失当前分组。
+    pub(super) fn reveal_instance(&mut self, id: &str) {
+        let Some(item) = self.lib.instance(id) else { return };
+        if self.sidebar.group.as_ref().is_some_and(|group| group != &self.lib.placement(item).group) {
+            self.sidebar.group = None;
+        }
+        if !self.matches_search(item, &self.filter.trim().to_lowercase()) {
+            self.filter.clear();
+        }
+        // 不沿用旧筛选下的不可见状态；新目标的详情在同一帧即可显示。
+        self.sidebar.filtered_out = false;
+    }
+
     // 键盘动作只属于最前面的界面，避免弹窗回车触发后台启动。
     pub(super) fn library_keys(&self, ui: &Ui) -> bool {
         !ui.ctx().wants_keyboard_input() && self.library_in_front(ui)
@@ -1616,12 +1629,7 @@ impl Launcher {
             {
                 // 窄栏始终展示全库。主动点选时仅撤销会遮住目标的条件，保留仍适用的筛选。
                 if compact {
-                    if self.sidebar.group.as_ref().is_some_and(|g| g != &self.lib.placement(&item).group) {
-                        self.sidebar.group = None;
-                    }
-                    if !self.matches_search(&item, &self.filter.trim().to_lowercase()) {
-                        self.filter.clear();
-                    }
+                    self.reveal_instance(&item.id);
                 }
                 self.sidebar.filtered_out = false;
             }
@@ -2013,21 +2021,24 @@ impl Launcher {
             );
         }
         // 独立绑定的玩家与顶栏全局账号可能不同。封面上显示实际启动身份并直接提供重新选择入口。
-        if self.lib.placement(item).account.is_some() {
-            let account = self.lib.launch_account(item);
-            let label = account
-                .as_ref()
-                .map_or(tr("绑定账号不可用，请重新绑定。"), |a| {
-                    a.name.as_str()
-                });
+        if !self.lib.placement(item).follows_current_account() {
+            // 失效绑定与尚未完成的账号移除需要不同处理。短标签被截断时，悬浮仍能查看完整原因。
+            let problem;
+            let (icon, label, tip) = match self.lib.launch_account(item) {
+                Ok(user) => ("user", user.name.as_str(), tr("绑定账号")),
+                Err(error) => {
+                    problem = error.to_string();
+                    ("notice", problem.as_str(), problem.as_str())
+                }
+            };
             let width = (area.width() - 300.).clamp(86., 190.);
             let chip = rect(area.right() - 90. - width, area.top() + 13., width, 30.);
             if btn(
                 ui,
                 chip,
-                if account.is_ok() { "user" } else { "notice" },
+                icon,
                 label,
-                tr("绑定账号"),
+                tip,
                 Tone::Glass,
             )
             .clicked()
@@ -2453,6 +2464,15 @@ mod tests {
         app.clear_instance_filters();
         assert!(has_launch(&mut app));
         assert_eq!(app.current, "原版存档");
+        // 主动跟随目标时仅清除遮住它的分组，匹配目标的搜索条件仍保留。
+        app.sidebar.group = Some("工作组".into());
+        // 两份测试实例都使用原版加载器，按唯一的游戏版本区分它们。
+        app.filter = "1.20.1".into();
+        app.reveal_instance("原版存档");
+        assert!(app.sidebar.group.is_none());
+        assert_eq!(app.filter, "1.20.1");
+        app.reveal_instance("模组测试");
+        assert!(app.filter.is_empty());
         Ok(())
     }
 

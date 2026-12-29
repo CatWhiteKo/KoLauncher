@@ -1,9 +1,6 @@
 //! 通过独立的版本描述核实 NeoForge 安装器，镜像只提供文件内容。
 use super::{Client, Context, Job, PROFILE_LIMIT, Path, Result, Value, download, ensure, field};
-use crate::{
-    game::{DownloadKind, network, valid_sha1},
-    job::TrackedFile,
-};
+use crate::{game::valid_sha1, job::TrackedFile};
 
 const META: &str = "https://meta.prismlauncher.org/v1/net.neoforged/";
 
@@ -16,20 +13,12 @@ pub(super) async fn download_verified(
     progress: Option<&TrackedFile<'_>>,
     job: &Job,
 ) -> Result<Vec<u8>> {
-    if network::preferred(DownloadKind::Maven, job.mirror()) {
-        match download::neo_maven(client, address, size, hash, progress, job).await {
-            Ok(bytes) => return Ok(bytes),
-            Err(error) => {
-                // 取消任务时不再换源。复用原进度项，原站读取同一摘要的断点后会更新实际偏移。
-                job.check()?;
-                if let Some(file) = progress {
-                    file.received(0);
-                }
-                eprintln!("NeoForge 镜像不可用，改用官方仓库获取 {address}，{error:#}");
-            }
-        }
+    if job.mirror() {
+        // 一个文件只创建一份来源记录。不能在镜像失败后再开通用加载器流程，否则原站慢速时
+        // 会丢失本文件已访问过镜像的事实，再次丢弃原站响应并请求同一个失效地址。
+        return download::neo_maven(client, address, size, hash, progress, job).await;
     }
-    // 原站仍走启动器的并发、限速、断点和摘要校验，避免推迟到 Java 安装阶段逐个补件。
+    // 仅官方模式不参与自适应选源，也不向镜像探测。
     download::loader_file(client, address, size, progress, Some((job, hash, true))).await
 }
 

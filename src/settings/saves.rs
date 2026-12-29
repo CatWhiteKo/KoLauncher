@@ -10,6 +10,27 @@ mod worlds;
 pub(super) use worlds::{Catalog, Edits};
 pub(crate) use worlds::downgrade_risks;
 
+/// 初次检查和玩家的启动前命令执行后共用。同步工具可能保留目录名、替换世界内容。
+pub(crate) fn protect_for_launch(root: &Path, item: &Instance, job: &Job) -> Result<()> {
+    // 不用上一次的世界列表判断保护范围；先确认这仍是启动时选定的实例。
+    job.check()?;
+    ensure!(item.read_target(root)? == *item, "实例已变化，请刷新后重试。");
+    // 确认不是目录联接后再检测写权限；首次启动尚未创建游戏目录时只测试实例目录。
+    let game = item.game_dir();
+    let destination = if game.try_exists()? { &game } else { &item.path };
+    io::space::require(destination, 1)?;
+    tempfile::tempfile_in(destination).context("无法写入游戏目录，请检查磁盘和访问权限。")?;
+    let risks = downgrade_risks(root, item, &item.version, job)?;
+    if !risks.is_empty() {
+        // 比较已有保护快照的完整内容，存档没有变化时不重复写入备份。
+        let worlds = risks.iter().map(|risk| (risk.dir.as_path(), risk.identity));
+        crate::library::history::protect_worlds(root, item, worlds, job)
+            .context("无法完成存档保护备份，已停止启动。")?;
+    }
+    job.check()?;
+    Ok(())
+}
+
 /// 由退出任务在游戏进程释放存档后调用，独立于整实例快照开关。
 pub(crate) fn auto_backup(game: &Path, job: &Job) -> Result<()> {
     worlds::timeline::auto_backup(game, job)

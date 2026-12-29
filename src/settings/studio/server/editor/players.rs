@@ -291,7 +291,12 @@ impl Players {
         })
     }
 
-    fn update(&mut self, file: &mut storage::Snapshot, remove: bool) -> Result<()> {
+    fn update(
+        &mut self,
+        file: &mut storage::Snapshot,
+        remove: bool,
+        running_dirs: &[library::DirectoryId],
+    ) -> Result<()> {
         let mut next = file.source().to_owned();
         let selected = if let Some(i) = self.selected {
             let record = &self.records[i];
@@ -347,6 +352,11 @@ impl Players {
         };
         // 完整复验成功后才发布。冲突和验证失败时保留输入，允许修正或显式重新读取。
         let mut parsed = Self::parse(&next, self.ops)?;
+        // 写入前再查本帧的目录占用；进程变动只在主线程的帧边界处理，提交内部还会重验磁盘身份。
+        ensure!(
+            !file.in_use(running_dirs),
+            "请先停止该目录中的服务端再编辑名单。"
+        );
         file.commit(next)?;
         parsed.selected = (!parsed.records.is_empty()).then_some(selected);
         // 原位修改保留控件 ID，用户按 Tab 后能在下一栏连续输入。增删会重排索引，必须隔离旧撤销栈。
@@ -526,8 +536,10 @@ impl Players {
         ui: &mut Ui,
         mut bar: Rect,
         file: &mut storage::Snapshot,
-        running: bool,
+        running_dirs: &[library::DirectoryId],
     ) -> Result<()> {
+        // 名单归整个服务端目录，不归此处选中的某一个启动入口。
+        let running = file.in_use(running_dirs);
         if running && self.records.is_empty() {
             // 停服才能编辑。空名单使用无人物的雪岛与只读提示。
             let area = row(ui, (ui.clip_rect().height() - 68.).clamp(80., 180.));
@@ -721,7 +733,7 @@ impl Players {
                     .is_some_and(|i| self.records[i].draft != self.records[i].original);
             if add || remove || edited {
                 ui.ctx().request_repaint();
-                if let Err(error) = self.update(file, remove) {
+                if let Err(error) = self.update(file, remove, running_dirs) {
                     // 本次切换请求到此结束。保留错误、原下标和全部字段，修正后再操作。
                     self.error = format!("{error:#}");
                     ui.scroll_to_cursor(Some(Align::Max));
@@ -747,6 +759,32 @@ impl Players {
 
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn roster_rejects_other_core_in_same_directory() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let other = tempfile::tempdir()?;
+    let (_guard, occupied) = identify_directory(root.path())?;
+    let (_unrelated, different) = identify_directory(other.path())?;
+    // 模拟另一核心使用本目录；名单由独立快照打开，不能依靠当前登记项是否有进程判断。
+    for (name, ops) in [("whitelist.json", false), ("ops.json", true)] {
+        let mut file = storage::Snapshot::open(root.path(), name)?;
+        let mut players = Players::parse(file.source(), ops)?;
+        players.new = Form {
+            name: "Alex".into(),
+            uuid: Uuid::new_v4().to_string(),
+            level: ops.then_some(2),
+            bypass: ops.then_some(false),
+        };
+        assert!(players.update(&mut file, false, &[occupied]).is_err());
+        assert!(!root.path().join(name).exists());
+        // 另一目录独立运行不影响当前名单，同一个草稿应能正常写入。
+        players.update(&mut file, false, &[different])?;
+        assert!(root.path().join(name).is_file());
+    }
+    Ok(())
 }
 
 impl Form {

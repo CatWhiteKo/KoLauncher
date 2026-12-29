@@ -24,6 +24,8 @@ fn available_name(folder: &Path, title: &str, current: Option<&Instance>) -> Res
         instance_id(&stem) && directory(folder),
         "实例名称或实例库目录无效。"
     );
+    // 导入和复制可能耗时很长，提交前再次确认父目录没有被替换成外部快照。
+    super::folders::check_layout(folder)?;
     // 按自然顺序尝试名称。空目录、损坏的实例和失效的链接也算占用，不能只看界面列表。
     let mut candidate = stem.clone();
     let mut number = 1_u64;

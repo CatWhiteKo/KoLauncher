@@ -12,7 +12,7 @@ use crate::{
     design::{self, AMBER, ERROR, MINT, MUTED, TEXT, line, rect},
     io,
     job::{Job, Task},
-    library::{Instance, identify_directory},
+    library::{DirectoryId, Instance, identify_directory},
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use egui::{Align, Context, Id, Label, Modal, Rect, RichText, ScrollArea, Ui, vec2};
@@ -26,7 +26,13 @@ use transfer::{Page, Ready, Release, Source};
 use world::{Edit, Model};
 
 /// 世界行已分配独立的 34 × 34 操作区。用完整目录作键，排序变化时不会串到另一行。
-pub(super) fn entry(ui: &mut Ui, game: &Path, world: &Path, busy: bool) {
+pub(super) fn entry(
+    ui: &mut Ui,
+    game: &Path,
+    world: &Path,
+    identity: DirectoryId,
+    busy: bool,
+) {
     let id = Id::new(("world-datapacks", game, world));
     let area = ui.max_rect();
     let open = widgets::tool(
@@ -39,7 +45,7 @@ pub(super) fn entry(ui: &mut Ui, game: &Path, world: &Path, busy: bool) {
     );
     let ctx = ui.ctx();
     let panel = if open {
-        let mut panel = Panel::default();
+        let mut panel = Panel::new(identity);
         panel.refresh(ctx, game, world);
         Some(Arc::new(Mutex::new(panel)))
     } else {
@@ -48,10 +54,11 @@ pub(super) fn entry(ui: &mut Ui, game: &Path, world: &Path, busy: bool) {
     };
     if let Some(panel) = panel {
         // 避免持有 egui 的数据锁绘制窗口或丢弃任务，取消任务本身也会请求重绘。
-        let keep = panel
-            .lock()
-            .expect("数据包面板锁异常")
-            .show(ctx, id, game, world, busy);
+        let keep = {
+            let mut state = panel.lock().expect("数据包面板锁异常");
+            // 窗口按路径缓存；列表若已换成同名新世界，不能把旧窗口交给新行继续操作。
+            state.identity == identity && state.show(ctx, id, game, world, busy)
+        };
         if keep {
             ctx.data_mut(|data| data.insert_temp(id, Some(panel)));
         }
@@ -77,8 +84,8 @@ enum Output {
     Cancel,
 }
 
-#[derive(Default)]
 struct Panel {
+    identity: DirectoryId,
     frame: Option<u64>,
     model: Option<Arc<Model>>,
     task: Option<Task<Output>>,
@@ -111,6 +118,25 @@ enum Action {
 }
 
 impl Panel {
+    fn new(identity: DirectoryId) -> Self {
+        Self {
+            identity,
+            frame: None,
+            model: None,
+            task: None,
+            view: View::Installed,
+            error: String::new(),
+            local: String::new(),
+            sources: Vec::new(),
+            query: String::new(),
+            page: None,
+            project: String::new(),
+            choices: Vec::new(),
+            ready: None,
+            confirm: None,
+        }
+    }
+
     fn refresh(&mut self, ctx: &Context, game: &Path, world: &Path) {
         self.error.clear();
         self.confirm = None;
@@ -121,8 +147,10 @@ impl Panel {
         self.choices.clear();
         self.sources.clear();
         let (game, world) = (game.to_owned(), world.to_owned());
+        // 首次扫描、手动重试和提交后刷新都必须使用点开这一行时的物理编号。
+        let identity = self.identity;
         self.task = Some(Task::start(ctx, "读取世界数据包", move |job| {
-            Ok(Output::Scan(Arc::new(world::scan(game, world, job)?)))
+            Ok(Output::Scan(Arc::new(world::scan(game, world, identity, job)?)))
         }));
     }
 

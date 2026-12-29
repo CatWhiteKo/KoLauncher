@@ -81,6 +81,9 @@ struct Entry {
     title: String,
     request: Request,
     held: bool,
+    // 每次入队独享一个会话标识。恢复时自动分配新标识，不把指针或临时文件路径写进日志。
+    #[serde(skip)]
+    owner: Arc<()>,
     // 仅保留当前会话中的选中项身份，关闭程序后从平台编号重新查询。
     #[serde(skip)]
     picks: Vec<Arc<install_cart::Pick>>,
@@ -127,6 +130,9 @@ pub(super) struct Queue {
     log: Log,
     fault: Option<String>,
     resolving: Option<Task<Resolved>>,
+    // 和 Launcher::upgrade 成对移交、取回，不写进日志。即使后一个请求更新同一实例，
+    // 也不能用旧计划的取消或失效去结束它。
+    upgrade_owner: Option<Arc<()>>,
     // 已启动的任务保留断点、缓存锁和目标实例。手动继续只登记本次会话意图，不重复提交下载。
     resumes: VecDeque<Job>,
     total: u64,
@@ -166,6 +172,7 @@ impl Queue {
             log,
             fault,
             resolving: None,
+            upgrade_owner: None,
             resumes: VecDeque::new(),
             total: 0,
         }
@@ -228,6 +235,38 @@ impl Queue {
         self.resolving.as_ref().map(|t| &t.job)
     }
 
+    /// 在线预览跟随发起请求的条目，不按名称、底栏位置或可在弹窗里改选的目标认领任务。
+    pub(super) fn online_owner(&self) -> Option<&Arc<()>> {
+        let entry = self.log.active.as_ref()?;
+        matches!(&entry.request, Request::Online { .. }).then_some(&entry.owner)
+    }
+
+    pub(super) fn owns_online(&self, owner: &Arc<()>) -> bool {
+        self.online_owner()
+            .is_some_and(|active| Arc::ptr_eq(active, owner))
+    }
+
+    pub(super) fn owns_preview(&self, dialog: &Confirmation) -> bool {
+        // 本地导入没有队列标识，哪怕包内也声明了 Modrinth 等来源，仍不能读写在线任务。
+        dialog.owner.as_ref().is_some_and(|owner| self.owns_online(owner))
+    }
+
+    /// 打开与提交预览都要复核前台。离线读取的迟到结果也不能盖住在线解析或其他预览。
+    pub(super) fn accepts_preview(&self, dialog: &Confirmation) -> bool {
+        self.resolver().is_none()
+            && dialog.owner.as_ref().map_or_else(|| !self.active(), |owner| self.owns_online(owner))
+    }
+
+    /// 差异计划只能交还已确认更新的原实例。此时目标已固定，不再允许切换为新建。
+    fn owns_upgrade(&self, owner: &Arc<()>, item: &Instance) -> bool {
+        self.owns_online(owner)
+            && matches!(
+                self.log.active.as_ref().map(|entry| &entry.request),
+                Some(Request::Online { target: Some(target), file, .. })
+                    if file.kind == Kind::Pack && target.uuid == item.uuid && target.mc == item.version
+            )
+    }
+
     /// 返回是否需要保存新的队列位置。只有只读解析阶段可退回等待区，实际安装保留自己的工作线程。
     fn toggle(&mut self, job: Job) -> bool {
         if self.resolver().is_some_and(|current| current.same_task(&job))
@@ -272,6 +311,7 @@ impl Queue {
             title,
             request,
             held: false,
+            owner: Arc::default(),
             picks: vec![],
             transfer: None,
             received: 0,
@@ -307,9 +347,24 @@ impl Launcher {
             .chain(foreground)
     }
 
+    /// 确认框本身不发起传输。若用户刚调低上限，须等其他在途安装退出再启动下一阶段。
+    pub(super) fn has_installation_slot(&self) -> bool {
+        self.installation_jobs().filter(|job| !job.paused()).count() < self.lib.network().tasks
+    }
+
+    /// 预览、比较和最终应用共用一个安装名额。弹窗没有工作线程，但不能让等待恢复的任务
+    /// 抢走确认后的名额；只扣任务名额，不为弹窗分配连接和带宽。
+    fn resume_limit(&self) -> usize {
+        let reserved = usize::from(self.preview.is_some() || self.upgrade.is_some());
+        self.lib.network().tasks.saturating_sub(reserved)
+    }
+
     /// 设置绘制时会暂时移出 Launcher，必须使用调用方当前持有的设置对象枚举 Java 任务。
     fn transfers<'a>(&'a self, settings: &'a Settings) -> impl Iterator<Item = &'a Job> + Clone {
-        self.installation_jobs().chain(settings.java_downloads())
+        self.installation_jobs()
+            .chain(settings.java_downloads())
+            // 排错仅在核对远端依赖时下载候选 JAR，创建副本和本地二分不分走带宽。
+            .chain(self.doctor.as_ref().and_then(mod_doctor::Dialog::download))
     }
 
     /// 首次请求之前和运行中采用同一套分配规则。暂停、取消的任务不分走其他任务的带宽。
@@ -450,9 +505,46 @@ impl Launcher {
         }
         Ok(())
     }
+    /// 主动取消和实例失效都要回收预览；仅所属的在线条目需要结算并释放前台。
+    pub(super) fn dismiss_preview(&mut self, outcome: Outcome) {
+        if let Some(dialog) = self.preview.take()
+            && self.downloads.owns_preview(&dialog)
+        {
+            self.end_download(outcome);
+        }
+    }
+
+    /// 只接收原工作线程带回的条目标识，不根据结果到达时的前台位置推断归属。
+    pub(super) fn receive_upgrade(
+        &mut self,
+        owner: Arc<()>,
+        plan: Box<library::history::upgrade::Plan>,
+    ) -> Result<()> {
+        ensure!(
+            self.upgrade.is_none()
+                && self.downloads.owns_upgrade(&owner, &plan.item)
+                && self.lib.instance(&plan.item.id) == Some(&plan.item),
+            "目标实例已变化，请重新选择。"
+        );
+        self.downloads.upgrade_owner = Some(owner);
+        self.upgrade = Some(plan);
+        Ok(())
+    }
+
+    /// 提交、取消和实例失效共用同一个出口。即使归属已过期也要释放暂存目录，但不结算其他任务。
+    pub(super) fn take_owned_upgrade(&mut self) -> Option<Box<library::history::upgrade::Plan>> {
+        let plan = self.upgrade.take()?;
+        let owner = self.downloads.upgrade_owner.take()?;
+        self.downloads.owns_upgrade(&owner, &plan.item).then_some(plan)
+    }
+
     /// 勾选、切换目标或改名时立即更新当前在线任务。后台并发项各自保留已确认的快照。
     pub(super) fn save_preview(&mut self) {
-        let Some(dialog) = self.preview.as_ref() else {
+        let Some(dialog) = self
+            .preview
+            .as_ref()
+            .filter(|dialog| self.downloads.owns_preview(dialog))
+        else {
             return;
         };
         if let Some(Entry {
@@ -475,6 +567,10 @@ impl Launcher {
         }
     }
     pub(super) fn restore_preview(&self, dialog: &mut Confirmation) {
+        // 上一轮的勾选和名称不能进入本地导入，也不能被迟到的旧预览取走。
+        if !self.downloads.owns_preview(dialog) {
+            return;
+        }
         if let Some(Entry {
             request: Request::Online { name, chosen, .. },
             ..
@@ -557,7 +653,7 @@ impl Launcher {
         // 手动继续优先于尚未派发的安装。按任务身份而非底栏下标定位，切换前后台不丢请求。
         if !self.closing && !self.downloads.resumes.is_empty() {
             let mut resumes = std::mem::take(&mut self.downloads.resumes);
-            resume_installations(&mut resumes, self.installation_jobs(), self.lib.network().tasks);
+            resume_installations(&mut resumes, self.installation_jobs(), self.resume_limit());
             self.downloads.resumes = resumes;
         }
         // 离开设置页不终止 Java 安装，仍与前后台下载共同调速、采样并响应退出。
@@ -585,7 +681,7 @@ impl Launcher {
             || self.login.is_some()
             || self.downloads.resolver().is_some()
             // 暂停让出任务名额，但同一实例、同一游戏版本的写入冲突仍由下方完整队列判断。
-            || self.installation_jobs().filter(|job| !job.paused()).count() >= self.lib.network().tasks
+            || !self.has_installation_slot()
             || self.settings.active()
             || self.before_download.is_some()
             || !self.warnings.is_empty()
@@ -761,6 +857,159 @@ fn paused_installation_yields_and_resumes_in_order() {
     other.cancel();
     resume_installations(&mut queue, jobs.into_iter(), 1);
     assert!(queue.is_empty() && other.cancelled());
+}
+
+#[cfg(test)]
+fn wait_for_download_stage(app: &mut Launcher) -> Result<()> {
+    // 只轮询临时实例的当前阶段，不运行窗口事件循环或触发平台刷新。
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while app.downloads.resolver().is_some() || app.transfer.is_some() {
+        ensure!(Instant::now() < deadline, "等待下载阶段超时。");
+        app.tick_downloads();
+        app.poll_tasks();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    Ok(())
+}
+
+#[test]
+fn online_preview_rejects_local_import_and_releases_stale_target() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let path = root.join("instances/demo");
+    std::fs::create_dir_all(path.join(".minecraft"))?;
+    library::stage_mmc(&path, "Demo", &library::component_index("1.21.1", "", "")?)?;
+    let mut app = Launcher::new(Context::default(), Library::open(root.clone())?, None);
+    let item = app.lib.instance("demo").unwrap().clone();
+    let (project, release) = packs::cached_test_project(&root, 1, Kind::Resource)?;
+    let request = Request::Online {
+        target: Some(Target::from(&item)),
+        loader: String::new(),
+        file: Ticket::new(&project, Some(&release)),
+        name: String::new(),
+        chosen: vec![],
+    };
+    // 模拟队列已派发、解析尚未交接给预览的间隙。本地拖入不得占用该请求的前台。
+    assert!(app.submit(project.name.clone(), request.clone())?);
+    app.downloads.resolving = Some(Task::start(&app.ctx, "离线核对", move |_| {
+        Ok(Resolved::Online(project, release))
+    }));
+    app.local_pack(path);
+    assert!(app.transfer.is_none() && app.downloads.resolver().is_some());
+    app.warnings.clear();
+    wait_for_download_stage(&mut app)?;
+    assert!(app.downloads.owns_preview(app.preview.as_ref().unwrap()));
+    assert!(app.has_installation_slot() && app.resume_limit() == 0);
+
+    // 目标消失只结算一次，保留原请求供失败重试，同时释放确认名额和队列入口。
+    app.lib.instances.clear();
+    app.instances_changed();
+    assert!(app.preview.is_none() && !app.downloads_busy() && app.resume_limit() == 1);
+    let log = Queue::open(&root).log;
+    assert!(log.waiting.is_empty() && log.history.len() == 1);
+    assert!(log.history[0].result == Outcome::Failed && log.history[0].retry == Some(request));
+    Ok(())
+}
+
+#[cfg(test)]
+fn pending_pack_upgrade(root: &Path) -> Result<(Launcher, Request, PathBuf)> {
+    use crate::library::history::upgrade;
+    let root = root.canonicalize()?;
+    let job = Job::new(&Context::default(), "离线整合包");
+    let stage = |path: &Path, release: &str| -> Result<()> {
+        std::fs::create_dir_all(path.join(".minecraft"))?;
+        library::stage_mmc(path, "Demo", &library::component_index("1.21.1", "", "")?)?;
+        io::write_json(
+            &path.join("modpack.json"),
+            &json!({"source":"modrinth","project":"Demo","release":release,"version":release}),
+        )?;
+        upgrade::record(path, &job)
+    };
+    stage(&root.join("instances/demo"), "1")?;
+    let mut app = Launcher::new(Context::default(), Library::open(root.clone())?, None);
+    let item = app.lib.instance("demo").unwrap().clone();
+    let request = Request::Online {
+        target: Some(Target::from(&item)),
+        loader: String::new(),
+        file: Ticket {
+            source: Source::Modrinth,
+            kind: Kind::Pack,
+            id: "Demo".into(),
+            release: Some("2".into()),
+            name: "Demo".into(),
+        },
+        name: String::new(),
+        chosen: vec![7],
+    };
+    assert!(app.submit("Demo".into(), request.clone())?);
+    let work = tempfile::tempdir_in(&root)?;
+    let candidate = work.path().join("candidate");
+    stage(&candidate, "2")?;
+    let plan = upgrade::Plan::compare(&root, item, work, &job)?;
+    let owner = app.downloads.online_owner().unwrap().clone();
+    app.transfer = Some(Transfer::compared(&app.ctx, owner, plan));
+    app.count_bytes(123);
+    wait_for_download_stage(&mut app)?;
+    assert!(app.upgrade.is_some() && app.downloads.active() && app.resume_limit() == 0);
+    Ok((app, request, candidate))
+}
+
+#[test]
+fn stale_upgrade_only_releases_its_own_request() -> Result<()> {
+    for (removed, unrelated) in [(true, false), (false, false), (false, true)] {
+        let temp = tempfile::tempdir()?;
+        let (mut app, request, candidate) = pending_pack_upgrade(temp.path())?;
+        if unrelated {
+            // 后来的请求可以具有完全相同的项目、目标和版本，只有入队身份不同。
+            app.downloads.log.active.as_mut().unwrap().owner = Arc::default();
+        }
+        if removed {
+            app.lib.instances.clear();
+        } else {
+            // 保持目录名和游戏版本不变，模拟刷新后看到同名的新实例。
+            app.lib.instances[0].uuid = uuid::Uuid::new_v4().to_string();
+        }
+        app.instances_changed();
+        assert!(app.upgrade.is_none() && !candidate.exists() && app.warnings.len() == 1);
+        assert_eq!(app.downloads.active(), unrelated);
+        if unrelated {
+            assert!(app.downloads.log.history.is_empty());
+        } else {
+            let log = Queue::open(&app.lib.root).log;
+            assert!(log.history.len() == 1 && log.history[0].result == Outcome::Failed);
+            assert!(log.history[0].retry == Some(request) && log.waiting.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn compared_pack_stays_queued_until_final_outcome() -> Result<()> {
+    for expected in [Outcome::Cancelled, Outcome::Failed, Outcome::Success] {
+        let temp = tempfile::tempdir()?;
+        let (mut app, request, candidate) = pending_pack_upgrade(temp.path())?;
+        // 等待差异确认时既不能记成功，也不能丢掉重启后要重新核验的目标和勾选。
+        let log = Queue::open(&app.lib.root).log;
+        assert!(log.history.is_empty() && log.waiting.len() == 1);
+        assert!(log.waiting[0].held && log.waiting[0].request == request);
+        if expected == Outcome::Failed {
+            // 比较完成后篡改暂存区，强制实际应用失败，原始实例不能被替换。
+            std::fs::write(candidate.join(".minecraft/changed.txt"), b"changed")?;
+        }
+        app.confirm_upgrade(expected != Outcome::Cancelled);
+        if expected != Outcome::Cancelled {
+            // 自己的 active 不应阻止启动应用线程，应用成功才写入唯一一条成功记录。
+            assert!(app.downloads.active() && app.transfer.is_some());
+            wait_for_download_stage(&mut app)?;
+        }
+        assert!(!app.downloads_busy());
+        assert_eq!(app.warnings.len(), usize::from(expected == Outcome::Failed));
+        let log = Queue::open(&app.lib.root).log;
+        assert!(log.waiting.is_empty() && log.history.len() == 1);
+        assert!(log.history[0].result == expected && log.history[0].received == 123);
+        assert!(log.history[0].retry.as_ref() == (expected == Outcome::Failed).then_some(&request));
+    }
+    Ok(())
 }
 
 #[test]

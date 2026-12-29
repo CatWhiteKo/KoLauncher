@@ -88,8 +88,17 @@ impl Catalog {
         if let Some(result) = Task::take(&mut self.loading) {
             // 新快照的行号可能完全不同，旧缩略图不允许写回。
             self.thumbnails = None;
-            self.index = result?;
+            // 即使扫描失败或某个外部库暂时离线，也先阻止旧窗口提交，再交给上层报告错误。
+            self.index = Index::default();
+            let outcome = result.map(|index| self.index = index);
             self.filter();
+            if let Some(inspector) = &mut self.inspector {
+                let index = &self.index;
+                inspector.reconcile(index.rows.iter().map(|row| {
+                    (&index.sites[row.site].item, &row.world)
+                }));
+            }
+            outcome?;
         }
         if let Some(result) = Task::take(&mut self.thumbnails) {
             for (index, image) in result? {
@@ -191,7 +200,7 @@ impl Catalog {
             self.loading = None;
             self.thumbnails = None;
             self.picker = None;
-            self.inspector = None;
+            // 编辑器不依赖旧下标；保留草稿，待新快照核实原实例和世界后再允许提交。
             self.refresh_needed = true;
         }
         // 游戏或其他写入任务退出后，重新读取可能变动的世界。
@@ -211,8 +220,14 @@ impl Catalog {
         self.status(ui);
         self.list(ui, reset)?;
         self.choose_target(ui);
-        Inspector::display(&mut self.inspector, ui.ctx(),
-            busy || self.transfer.is_some() || self.loading.is_some(), edits)?;
+        if Inspector::display(
+            &mut self.inspector,
+            ui.ctx(),
+            busy || self.transfer.is_some() || self.loading.is_some(),
+            edits,
+        ) {
+            self.refresh(ui.ctx());
+        }
         Ok(())
     }
 }

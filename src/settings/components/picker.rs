@@ -30,7 +30,7 @@ pub(super) struct Picker {
     // 外层表示是否已进入确认页，内层 None 表示用户明确点选了纯原版。
     confirm: Option<Option<LoaderSelection>>,
     optifine: crate::app::OptiFinePicker,
-    // 从独立入口进入时，选定加载器立即检查。普通切换向导只在用户明确选择迁移后查询。
+    // 独立迁移入口仅在 Forge 需要先确认可选组件，其他加载器仍直接检查。
     migrating: bool,
     review: Option<migration::Review>,
     pub(super) closed: bool,
@@ -153,7 +153,7 @@ impl Picker {
     fn back(&mut self, ui: &Ui, lib: &Library) -> Result<()> {
         if self.review.take().is_some() {
             // 释放本轮接收端会取消后台请求，重新选择时不会展示上一个加载器的结果。
-            if self.migrating {
+            if self.migrating && LOADERS[self.loader] != ModLoader::Forge {
                 self.confirm = None;
             }
         } else if self.confirm.is_some() {
@@ -212,6 +212,8 @@ impl Picker {
             "模组迁移计划"
         } else if self.migrating && self.select_game {
             "迁移到 Minecraft 版本"
+        } else if self.migrating && self.confirm.is_some() {
+            "确认迁移组件"
         } else if self.migrating {
             "选择目标加载器"
         } else if self.confirm.is_some() {
@@ -426,8 +428,10 @@ impl Picker {
                         version,
                         optifine: None,
                     };
-                    if self.migrating {
-                        self.review = Some(migration::Review::start(ui.ctx(), item, lib, &self.mc, &target));
+                    if self.migrating && target.kind != ModLoader::Forge {
+                        self.review = Some(migration::Review::start(
+                            ui.ctx(), item, lib, &self.mc, &target,
+                        ));
                     }
                     self.confirm = Some(Some(target));
                 }
@@ -449,7 +453,8 @@ impl Picker {
         let dest = format_loader(kind, version);
         let labels = widgets::slot(ui, 31.);
         let width = (labels.width() - 168.) / 2.;
-        for (i, title) in ["当前", "切换后"].into_iter().enumerate() {
+        let destination = if self.migrating { "新实例" } else { "切换后" };
+        for (i, title) in ["当前", destination].into_iter().enumerate() {
             let x = labels.left() + 124. + i as f32 * (width + 36.);
             line(
                 ui,
@@ -505,6 +510,54 @@ impl Picker {
         } else {
             ui.add_space(20.);
         }
+        // 先处理本帧的勾选和版本切换，再为两种操作生成同一份精确选择，不能使用刚选构建时的空值。
+        let selected = target.cloned().map(|mut loader| {
+            loader.optifine = self.optifine.file();
+            loader
+        });
+        let remaining = ui.available_rect_before_wrap();
+        let area = rect(remaining.right() - 152., remaining.bottom() - 47., 152., 39.);
+        if let Some(loader) = &selected {
+            // 独立入口只允许创建新实例，不提供原地切换；官网目录尚未返回时不可把已勾选误当未选择。
+            let (preview, tone) = if self.migrating {
+                (area, Tone::Primary)
+            } else {
+                let width = (remaining.width() - 164.).clamp(0., 196.);
+                (
+                    rect(remaining.left(), area.top(), width, area.height()),
+                    Tone::Tab,
+                )
+            };
+            let mut controls = widgets::pane(ui, preview, "check-migration");
+            if !self.optifine.ready() {
+                controls.disable();
+            }
+            let label = if preview.width() >= 150. {
+                "检查模组迁移"
+            } else {
+                ""
+            };
+            if btn(
+                &controls,
+                preview,
+                "copy",
+                label,
+                "检查适配并迁移到新实例 · 未登记模组仅向 Modrinth 提交 SHA-1",
+                tone,
+            )
+            .on_disabled_hover_text("请选择可用的 OptiFine 版本或取消勾选。")
+            .clicked()
+            {
+                self.review = Some(migration::Review::start(
+                    ui.ctx(), item, lib, &self.mc, loader,
+                ));
+                ui.ctx().request_repaint();
+                return None;
+            }
+        }
+        if self.migrating {
+            return None;
+        }
         // 与切换任务读取同一个自动快照开关。组件清单始终单独备份，不把它当成存档保护。
         // 降级风险由提交后的存档检查判定；选择在副本中切换时不会给原实例再建快照。
         let snapshot = lib.backup_enabled(library::backups::Trigger::Change);
@@ -543,23 +596,6 @@ impl Picker {
             line(ui, field, text, 14., false, color, Align::Min);
             ui.interact(row, ui.id().with(key), Sense::hover()).on_hover_text(text);
         }
-        let remaining = ui.available_rect_before_wrap();
-        let area = rect(
-            remaining.right() - 152.,
-            remaining.bottom() - 47.,
-            152.,
-            39.,
-        );
-        // 复用已经选好的游戏和精确构建。检查本身不发布，返回后仍可沿用原来的组件切换流程。
-        if let Some(loader) = target {
-            let preview = rect(remaining.left(), area.top(), (remaining.width() - 164.).clamp(0., 196.), area.height());
-            if btn(ui, preview, "copy", if preview.width() >= 160. { "检查模组迁移" } else { "" },
-                "检查适配并迁移到新实例 · 未登记模组仅向 Modrinth 提交 SHA-1", Tone::Tab).clicked() {
-                self.review = Some(migration::Review::start(ui.ctx(), item, lib, &self.mc, loader));
-                ui.ctx().request_repaint();
-                return None;
-            }
-        }
         let mut actions = widgets::pane(ui, area, "confirm-switch");
         if busy || !self.optifine.ready() {
             actions.disable();
@@ -574,10 +610,7 @@ impl Picker {
         {
             return Some(Action::Change {
                 mc: self.mc.clone(),
-                loader: self.confirm.take().flatten().map(|mut loader| {
-                    loader.optifine = self.optifine.file();
-                    loader
-                }),
+                loader: selected,
             });
         }
         None

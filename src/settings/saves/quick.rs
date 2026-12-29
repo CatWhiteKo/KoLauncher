@@ -31,18 +31,19 @@ pub(super) const MULTIPLAYER: &str = "--quickPlayMultiplayer";
 
 // 独立核验游戏存档、服务器清单和临时联机目标，不接受外部快捷方式传来的路径或地址。
 impl Quick {
-    pub(crate) fn arguments(self, item: &Instance, metadata: &Value) -> Result<[String; 2]> {
+    // 始终借用用户点选的同一个目标，启动前命令执行完后可再次验证，不从新列表推断身份。
+    pub(crate) fn arguments(&self, item: &Instance, metadata: &Value) -> Result<[String; 2]> {
         let _guard = guard(item)?;
         let (flag, value) = match self {
             Self::World(dir, identity) => {
                 let saves = item.game_dir().join("saves");
                 let _saves = identify_directory(&saves)?;
-                let (_world, actual) = identify_directory(&dir)?;
+                let (_world, actual) = identify_directory(dir)?;
                 ensure!(
-                    dir.parent() == Some(&saves) && actual == identity,
+                    dir.parent() == Some(&saves) && actual == *identity,
                     "存档目录已变化，请刷新后重试。"
                 );
-                worlds::metadata(&dir)?;
+                worlds::metadata(dir)?;
                 let folder = dir
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -56,7 +57,7 @@ impl Quick {
                 ("--quickPlaySingleplayer", folder.to_owned())
             }
             Self::Server(index, address) => {
-                let (host, port) = saved(item, index, &address)?;
+                let (host, port) = saved(item, *index, address)?;
                 let value = if host.contains(':') {
                     format!("[{host}]:{port}")
                 } else {

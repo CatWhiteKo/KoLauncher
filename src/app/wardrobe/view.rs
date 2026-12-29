@@ -41,15 +41,18 @@ impl Launcher {
             sidebar_ui.disable();
             rack_ui.disable();
         }
+        let pending = self.lib.account_removal_pending(user);
         let mut action = w.accounts(
             &mut sidebar_ui,
             sidebar,
             &self.lib.accounts,
             self.sessions.get(user),
+            pending,
         );
         let offline = user.offline();
         if action.is_none()
             && !offline
+            && !pending
             && shortcuts
             && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5))
         {
@@ -178,6 +181,7 @@ impl Wardrobe {
         area: Rect,
         accounts: &[Account],
         player: Option<&Player>,
+        pending: bool,
     ) -> Option<Command> {
         let mut out = None;
         let user = &accounts[0];
@@ -289,10 +293,11 @@ impl Wardrobe {
             Align::Min,
         );
         let remove = centered(head.right_center() - vec2(15., 0.), 30.);
-        if btn(ui, remove, "signout", "", tr("从本机移除此账号"), Tone::Tab).clicked() {
+        if !pending && btn(ui, remove, "signout", "", tr("从本机移除此账号"), Tone::Tab).clicked() {
             out = Some(Command::Confirm(Prompt::Forget));
         }
         if !offline
+            && !pending
             && p.request.is_none()
             && btn(
                 ui,
@@ -312,6 +317,28 @@ impl Wardrobe {
             return out;
         }
         row = row.translate(vec2(0., 32.));
+        if pending {
+            // 只显示可核对的 UUID 和一次明确的重试操作。重启后也不把半完成的移除显示成已验证或待授权。
+            let message = if crate::locale::english() {
+                "Account removal incomplete"
+            } else {
+                "账号移除未完成"
+            };
+            wrap_note(ui, row.with_max_y(row.bottom() + 24.), message);
+            if btn(
+                ui,
+                row.translate(vec2(0., 64.)),
+                "signout",
+                tr("重试"),
+                tr("从本机移除此账号"),
+                Tone::Plain,
+            )
+            .clicked()
+            {
+                out = Some(Command::Confirm(Prompt::Forget));
+            }
+            return out;
+        }
         if let Some(player) = player.filter(|v| v.account.uuid == user.uuid) {
             identifier(ui, row, "XUID", &player.xuid);
         }
@@ -585,7 +612,8 @@ impl Wardrobe {
             // 身上穿戴、临时导入和收藏可能指向同一张图。按内容合并，保留最有意义的名称。
             let mut items = Vec::new();
             let mut known = HashSet::new();
-            for look in p.worn.iter().chain(std::iter::once(courier)) {
+            // 先为正在穿戴的同图选择收藏模型，再按像素去重，否则收藏项会被穿戴项抢先过滤掉。
+            for look in p.worn_tile(&self.shelf).into_iter().chain(std::iter::once(courier)) {
                 if known.insert(&look.id) {
                     items.push(Tile::Skin(look));
                 }
@@ -786,7 +814,8 @@ impl Tile<'_> {
                     look.name.as_str()
                 },
                 look.id == selected.id,
-                p.equipped(look),
+                // 当前格显示试穿模型，其他格显示默认选择；只有图像和手臂模型都匹配才标记为已穿戴。
+                p.equipped(if look.id == selected.id { selected } else { *look }),
             ),
             Self::Cape(cape) => (
                 cape.id.as_str(),

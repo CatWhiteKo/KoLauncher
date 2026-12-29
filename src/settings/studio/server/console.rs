@@ -164,7 +164,15 @@ impl View {
         Ok(())
     }
 
-    /// 所有日志动作都作用于当前筛选结果；暂停期间继续筛选时不读取新行。
+    /// 只清当前服务端的内存记录，解除停录和暂停快照；筛选偏好和未发送的命令原样保留。
+    fn clear(&mut self, console: &game::Console) {
+        console.clear();
+        self.frozen = None;
+        self.copied = None;
+        self.follow = true;
+    }
+
+    /// 复制只取当前筛选结果；停录状态直接读后台缓冲区，暂停显示期间也能看到上限提示。
     fn output(&mut self, ui: &mut Ui, area: Rect, console: &game::Console, live: bool) {
         let short = area.height() < 130.;
         let tools = area
@@ -172,7 +180,39 @@ impl View {
             .with_min_y(area.top() + if short { 4. } else { 10. });
         let row = tools.with_max_y(tools.top() + 34.);
         let tool = |n: f32| centered(row.right_center() - vec2(17. + 38. * n, 0.), 34.);
-        let field = row.with_max_x(tool(if live { 2. } else { 1. }).left() - 8.);
+        let warnings = tool(if live { 3. } else { 1. });
+        let mut field = row.with_max_x(warnings.left() - 8.);
+        let stopped = console.stopped_at_limit();
+        if stopped {
+            // 停服后也要标明日志不完整。窄窗只留状态图标，避免挤占搜索框的输入区域。
+            let width = if english() { 88. } else { 72. };
+            let compact = field.width() < width + 100.;
+            let status = field.with_min_x(field.right() - if compact { 22. } else { width });
+            field.max.x = status.left() - 6.;
+            glyph(
+                ui,
+                "stop",
+                centered(status.left_center() + vec2(11., 0.), 15.),
+                AMBER,
+            );
+            if !compact {
+                line(
+                    ui,
+                    status.with_min_x(status.left() + 24.),
+                    t("已停录", "Log full"),
+                    14.,
+                    true,
+                    AMBER,
+                    Align::Min,
+                );
+            }
+            ui.interact(status, ui.id().with("server-log-full"), Sense::hover())
+                .on_hover_text(if live {
+                    t("日志已达上限，清空后恢复记录", "Log limit reached. Clear to resume recording.")
+                } else {
+                    t("日志已达上限，后续输出未记录", "Log limit reached. Later output was not recorded.")
+                });
+        }
         self.follow |= search_field(
             ui,
             field,
@@ -185,7 +225,7 @@ impl View {
         let active = |on| if on { Tone::Active } else { Tone::Tab };
         if btn(
             ui,
-            tool(if live { 2. } else { 1. }),
+            warnings,
             "notice",
             "",
             t("只看警告和错误", "Warnings and errors only"),
@@ -197,6 +237,20 @@ impl View {
             self.follow = true;
         }
         if live {
+            // 清空先于读取本帧快照，避免已清除的旧行再次显示或仍然可以被复制。
+            let tip = if stopped {
+                t(
+                    "清空全部内存日志并恢复记录",
+                    "Clear all in-memory logs and resume recording",
+                )
+            } else {
+                t("清空全部内存日志", "Clear all in-memory logs")
+            };
+            let tone = if stopped { Tone::Stop } else { Tone::Tab };
+            if btn(ui, tool(2.), "trash", "", tip, tone).clicked() {
+                self.clear(console);
+                ui.ctx().request_repaint();
+            }
             let frozen = self.frozen.is_some();
             let (key, label) = if frozen {
                 ("play", t("继续显示", "Resume output"))
@@ -320,4 +374,29 @@ impl View {
         self.output(&mut output, panel, console, live);
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn clear_resumes_full_server_console() {
+    let console = game::Console::configured(crate::library::preferences::Behavior {
+        console_lines: 1,
+        stop_at_limit: true,
+        ..Default::default()
+    });
+    console.push("first", false);
+    let mut view = View {
+        frozen: Some(console.lines()),
+        input: "list".into(),
+        ..Default::default()
+    };
+    // 暂停的是显示，后台继续接收下一行并触发停录；清空必须同时释放快照和写入限制。
+    console.push("second", false);
+    assert!(console.stopped_at_limit());
+    view.clear(&console);
+    assert!(view.frozen.is_none() && view.follow);
+    assert_eq!(view.input, "list");
+    assert!(!console.stopped_at_limit() && console.lines().is_empty());
+    console.push("third", false);
+    assert_eq!(console.lines()[0].2.as_ref(), "third");
 }

@@ -460,18 +460,23 @@ impl Panel {
             }
         }
         let idle = self.job().is_none();
+        // 新增记录即使不指定 Java 也会建立全局继承关系，两个新增入口与提交检查用同一门禁。
+        let removing = lib.java_removal_pending();
+        let wait = t("请等待 Java 回收完成", "Wait for Java removal to finish");
         if widgets::tool(
             ui,
             import,
             "folderAdd",
-            t("导入服务端目录", "Import server folder"),
+            if removing { wait } else { t("导入服务端目录", "Import server folder") },
             Tone::Tab,
-            idle,
+            idle && !removing,
         ) {
             action = Some(Action::Browse);
         }
         let creating = self.creator.job().is_some();
-        let label = if creating {
+        let label = if removing {
+            wait
+        } else if creating {
             t("查看创建进度", "View progress")
         } else {
             t("从实例创建", "Create from instance")
@@ -486,7 +491,7 @@ impl Panel {
             } else {
                 Tone::Plain
             },
-            idle || creating,
+            !removing && (idle || creating),
         ) {
             action = Some(Action::Create);
         }
@@ -596,14 +601,31 @@ impl Panel {
         } else if self.creating || self.choices.is_some() {
             action = self.setup(&mut pane, lib, busy, java)?.or(action);
         } else if empty {
+            // 空库的创建和导入都会新增 Java 绑定，回收期间不让用户先选完文件再被拒绝。
+            if lib.java_removal_pending() {
+                pane.disable();
+            }
             action = welcome(&mut pane, inner);
         } else if !filtered && let Some(server) = lib.selected_server().cloned() {
             let locked = self.job().is_some();
+            // 同目录可登记多个入口。只给文件编辑器传递本帧占用的物理目录，不借用其他核心的命令通道。
+            let mut running_dirs = Vec::new();
+            if self
+                .sessions
+                .get(&server.id)
+                .is_some_and(|state| state.tab != 0)
+            {
+                running_dirs.extend(
+                    self.sessions
+                        .values()
+                        .filter_map(|state| state.process.as_ref().map(|process| process.identity)),
+                );
+            }
             let state = self.sessions.entry(server.id.clone()).or_default();
             // 左侧切换只替换右侧内容。按稳定标识隔离输入焦点、文本撤销、日志滚动和菜单。
             let pending = liquid::content(&mut pane, "server-detail", &server.id, inner, |ui| {
                 ui.push_id(("server", &server.id), |ui| {
-                    state.show(ui, lib, &server, locked, busy)
+                    state.show(ui, lib, &server, locked, busy, &running_dirs)
                 })
                 .inner
             })?;

@@ -977,8 +977,27 @@ fn removal_summary(lib: &Library, plan: &Removal) -> String {
             }
         }
     }
-    if !plan.global && plan.direct.is_empty() {
-        lines.push("\n全局和实例均未选择此安装。".into());
+    // 服务端不会像游戏一样自动匹配 Java。区分清除独立路径和失去全局入口，避免误导用户。
+    let fallback = if plan.global || lib.choice("").is_none() {
+        "以下服务端将清除独立 Java，启动前需重新指定 Java"
+    } else {
+        "以下服务端将改为跟随全局 Java"
+    };
+    for (heading, servers) in [
+        (fallback, &plan.direct_servers),
+        ("以下服务端跟随全局，启动前需重新指定 Java", &plan.inherited_servers),
+    ] {
+        if servers.is_empty() {
+            continue;
+        }
+        lines.push(format!("\n{heading}"));
+        for server in servers {
+            // 同名且同目录的不同核心也能通过完整入口区分，沿用确认框已有的折行与滚动。
+            lines.push(format!("{}（{}）", server.name, server.entry.display()));
+        }
+    }
+    if !plan.global && plan.direct.is_empty() && plan.direct_servers.is_empty() {
+        lines.push("\n全局、实例和服务端均未选择此安装。".into());
     }
     lines.join("\n")
 }

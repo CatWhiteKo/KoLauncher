@@ -351,7 +351,7 @@ pub fn launch<'a>(
     jvm: &'a [String],
     options: &'a Global,
     commands: &mut Commands,
-    destination: Option<[String;2]>,
+    quick: Option<crate::settings::saves::Quick>,
     job: &Job,
     console: &Console,
 ) -> Result<GameProcess<'a>> {
@@ -438,9 +438,17 @@ pub fn launch<'a>(
     )?);
     args.extend(parts.game);
     // 仅接收已核验的 Quick Play 选项和一个独立值，禁止叠加加载器自带的另一目标。
-    if let Some([key,value])=destination {
-        ensure!(matches!(key.as_str(),"--quickPlaySingleplayer"|"--quickPlayMultiplayer") && !args.iter().any(|a|a.starts_with("--quickPlay") || a=="--server"),"快速进入参数冲突。");
-        args.extend([key,value]);
+    let destination = quick
+        .as_ref()
+        .map(|target| target.arguments(instance, metadata))
+        .transpose()?;
+    if let Some([key, value]) = &destination {
+        ensure!(
+            matches!(key.as_str(), "--quickPlaySingleplayer" | "--quickPlayMultiplayer")
+                && !args.iter().any(|arg| arg.starts_with("--quickPlay") || arg == "--server"),
+            "快速进入参数冲突。"
+        );
+        args.extend([key.clone(), value.clone()]);
     }
     // MMC 不展开条件分辨率模板。固定追加一次受类型约束的数值，最大化交给真实窗口处理。
     // 这样保留还原后的窗口大小，也不会把桌面最大化误作全屏独占。
@@ -471,6 +479,18 @@ pub fn launch<'a>(
         },
         job,
     )?;
+    // 脚本可能同步存档甚至替换整个实例。普通无脚本启动不重复读取存档或扫描模组。
+    if !options.pre_launch.trim().is_empty() {
+        crate::settings::saves::protect_for_launch(root, instance, job)?;
+    }
+    // 重新检查原世界身份、服务器地址或房间会话；绝不把过期的参数交给游戏。
+    if let Some(target) = quick {
+        ensure!(
+            Some(target.arguments(instance, metadata)?) == destination,
+            "快速进入目标已变化，请重新选择。"
+        );
+    }
+    job.check()?;
     let command = commands.game(&java.path, &args, game_dir)?;
     // 位置参数时代的窗口通常忽略宽高选项，Windows 可在首次显示时再校正客户区。
     let legacy_size = (cfg!(windows) && positional).then_some((options.width, options.height));

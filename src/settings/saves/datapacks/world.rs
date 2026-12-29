@@ -124,7 +124,12 @@ fn inventory(path: &Path) -> Result<Inventory> {
     Ok(items)
 }
 
-pub(super) fn scan(game: PathBuf, world: PathBuf, job: &Job) -> Result<Model> {
+pub(super) fn scan(
+    game: PathBuf,
+    world: PathBuf,
+    identity: DirectoryId,
+    job: &Job,
+) -> Result<Model> {
     let saves = game.join("saves");
     ensure!(
         world.parent() == Some(saves.as_path()) && world.file_name().is_some(),
@@ -134,7 +139,8 @@ pub(super) fn scan(game: PathBuf, world: PathBuf, job: &Job) -> Result<Model> {
     ensure!(item.game_dir() == game, "实例的游戏目录已变化。");
     let _guard = super::super::guard(&item)?;
     let _saves = identify_directory(&saves)?;
-    let (_world, identity) = identify_directory(&world)?;
+    let (_world, actual) = identify_directory(&world)?;
+    ensure!(actual == identity, "世界目录已变化，请关闭数据包窗口并刷新世界列表。");
     let original = io::read_limited(&world.join("level.dat"), LIMIT)?;
     let order = nbt::DataPacks::parse(&decode(&original)?)?;
     let dir = world.join("datapacks");
@@ -204,6 +210,11 @@ pub(super) fn scan(game: PathBuf, world: PathBuf, job: &Job) -> Result<Model> {
         };
         rows[index].warnings = warnings;
     }
+    // 允许重命名已打开目录的平台上，耗时扫描结束后还需复核一次，不能展示替换后的内容。
+    ensure!(
+        identify_directory(&world)?.1 == identity,
+        "扫描期间世界目录已变化，请关闭数据包窗口并刷新世界列表。"
+    );
     let target = Target {
         item,
         world,
@@ -220,6 +231,30 @@ pub(super) fn scan(game: PathBuf, world: PathBuf, job: &Job) -> Result<Model> {
         original,
         order,
     })
+}
+
+/// 即便是窗口第一次扫描，也必须先拒绝同名替换，不能读到新世界的 NBT 后再建立目标。
+#[cfg(test)]
+#[test]
+fn scan_rejects_replaced_world_before_reading_level() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let instance = temp.path().join("instances/demo");
+    let game = instance.join(".minecraft");
+    let world = game.join("saves/Test");
+    fs::create_dir_all(&world)?;
+    crate::library::stage_mmc(
+        &instance,
+        "demo",
+        &crate::library::component_index("1.21.1", "", "")?,
+    )?;
+    let identity = identify_directory(&world)?.1;
+    fs::rename(&world, game.join("saves/Original"))?;
+    fs::create_dir(&world)?;
+    fs::write(world.join("level.dat"), b"invalid")?;
+    let job = Job::new(&Context::default(), "扫描数据包");
+    let error = scan(game, world, identity, &job).err().context("错误接受了同名世界。")?;
+    assert!(error.to_string().contains("世界目录已变化"));
+    Ok(())
 }
 
 /// 命名空间相同并不等于内容有冲突。区分相同路径与共用域，并保留具体文件示例。

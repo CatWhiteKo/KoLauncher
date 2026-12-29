@@ -51,39 +51,67 @@ pub(super) fn renew(dir: &Path) -> Result<String> {
     Ok(uuid)
 }
 
+/// 只有明确缺失或与优先登记项重复时才会写盘。失败项不能占用身份，也不能进入偏好迁移。
+fn bind_one(root: &Path, item: &mut Instance, seen: &mut BTreeSet<String>) -> Result<()> {
+    if item.uuid.is_empty() || seen.contains(&item.uuid) {
+        // 后台任务可能来自较早的扫描。写入前用物理目录编号和现有身份再次核对目标。
+        let (_guard, actual) = identify_directory(&item.path)?;
+        ensure!(
+            Some(actual) == item.directory_id && item.read_target(root)? == *item,
+            "实例目录已变化，无法登记身份，请刷新。"
+        );
+        item.uuid = if item.uuid.is_empty() {
+            initialize(&item.path).context("无法首次登记实例身份，请检查目录写入权限。")?
+        } else {
+            renew(&item.path).context("无法为重复的实例副本分配新身份。")?
+        };
+    }
+    ensure!(seen.insert(item.uuid.clone()), "检测到重复实例身份。");
+    Ok(())
+}
+
 impl Library {
-    pub(super) fn bind_identities(&mut self, items: &mut [Instance]) -> Result<()> {
+    pub(super) fn bind_identities(
+        &mut self,
+        items: &mut Vec<Instance>,
+        warnings: &mut Vec<String>,
+    ) -> Result<()> {
         if items.is_empty() || self.config.pending_instance_removal.is_some() {
             // 有未收尾的回收请求时，必须先按当时的键核对偏好摘要，再运行第二次扫描。
             return Ok(());
         }
-        // 登记时逐个锁定本次扫描实际使用的父目录，允许只有附加目录存在。
+        // 后台枚举到主线程登记之间可能换盘。只保留能锁定并再次通过布局检查的父目录，
+        // 持有句柄直到偏好发布完成；失联的卷既不影响其他库，也不清理它的历史关联。
         let parents: BTreeSet<_> = items.iter().filter_map(|item| item.path.parent()).collect();
-        let _guards = parents
-            .into_iter()
-            .map(identify_directory)
-            .collect::<Result<Vec<_>>>()?;
+        let mut guards = BTreeMap::new();
+        for parent in parents {
+            let result = identify_directory(parent).and_then(|(handle, _)| {
+                folders::check_root(&self.root, parent)?;
+                Ok(handle)
+            });
+            match result {
+                Ok(handle) => {
+                    guards.insert(parent.to_owned(), handle);
+                }
+                Err(error) => warnings.push(folders::scan_warning(parent, error)),
+            }
+        }
+        items.retain(|item| {
+            item.path.parent().is_some_and(|path| guards.contains_key(path))
+        });
         let bindings = &self.config.instance_identities;
         // 外部直接复制整目录也会带走 UUID。优先保留上次登记的原目录，其余副本另发身份。
         let mut order: Vec<_> = items.iter_mut().collect();
         order.sort_by_key(|item| bindings.get(&item.id) != Some(&item.uuid));
         let mut seen = BTreeSet::new();
         for item in order {
-            if item.uuid.is_empty() || seen.contains(&item.uuid) {
-                // 后台任务可能来自较早的扫描。写入前用物理目录编号和现有身份再次核对目标。
-                let (_guard, actual) = identify_directory(&item.path)?;
-                ensure!(
-                    Some(actual) == item.directory_id && item.read_target(&self.root)? == *item,
-                    "实例目录已变化，无法登记身份，请刷新。"
-                );
-                item.uuid = if item.uuid.is_empty() {
-                    initialize(&item.path)?
-                } else {
-                    renew(&item.path)?
-                };
+            if let Err(error) = bind_one(&self.root, item, &mut seen) {
+                warnings.push(folders::scan_warning(&item.path, error));
+                // 只标记本次扫描中的失败项。不能按 UUID 删除，否则会连同正常的原件一起去掉。
+                item.uuid.clear();
             }
-            ensure!(seen.insert(item.uuid.clone()), "检测到重复实例身份。");
         }
+        items.retain(|item| !item.uuid.is_empty());
         if items
             .iter()
             .all(|item| bindings.get(&item.id) == Some(&item.uuid))

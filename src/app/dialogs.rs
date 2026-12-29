@@ -3,6 +3,27 @@ use super::*;
 use super::{browser::bytes_text, home::loader_title};
 use crate::locale::tr;
 
+/// 预览与差异确认都只在有安装名额时允许提交。名额不足不是已入队，恢复后仍由玩家确认。
+pub(super) fn install_button(
+    ui: &mut Ui,
+    icon: &str,
+    action: &str,
+    ready: bool,
+    has_slot: bool,
+) -> bool {
+    ui.add_enabled_ui(ready && has_slot, |ui| {
+        let label = if has_slot {
+            action
+        } else if crate::locale::english() {
+            "Waiting for slot"
+        } else {
+            "等待安装名额"
+        };
+        button(ui, icon, label, true).clicked()
+    })
+    .inner
+}
+
 pub(super) fn modal(key: &str) -> Modal {
     Modal::new(Id::new(key)).frame(
         Frame::new()
@@ -244,7 +265,8 @@ impl Launcher {
         } else if self.wardrobe.confirming() && self.login.is_none() {
             self.wardrobe_dialog(ctx);
         } else if self.login.is_none()
-            && (self.wardrobe.open || self.transfer.is_none())
+            // 在线解析期间不展示无法兑现的本地导入提示，衣柜仍可独立接收皮肤。
+            && (self.wardrobe.open || (self.transfer.is_none() && !self.downloads.active()))
             && ctx.input(|i| !i.raw.hovered_files.is_empty())
         {
             // 只在窗口接收拖入时显示目标，平时不重复占用主界面空间。
@@ -396,6 +418,8 @@ impl Launcher {
     }
 
     fn confirm_preview(&mut self, ctx: &Context) {
+        // 上限可在下载预览包的过程中调低。名额不足时保留编辑和取消，只等待安装入口。
+        let has_slot = self.has_installation_slot();
         let Some(current) = self.preview.as_mut() else {
             return;
         };
@@ -600,21 +624,14 @@ impl Launcher {
                     && (current.chosen.is_empty() || !current.choices.is_empty())
                     && valid_name
                     && (!self.settings.removing() || !current.pack.needs_java());
-                ui.add_enabled_ui(ready, |ui| {
-                    accept = button(
-                        ui,
-                        if local { "folderAdd" } else { "download" },
-                        action,
-                        true,
-                    )
-                    .clicked();
-                });
+                let icon = if local { "folderAdd" } else { "download" };
+                accept = install_button(ui, icon, action, ready, has_slot);
                 cancel = button(ui, "", tr("取消"), false).clicked();
             });
         });
         if cancel || dialog.should_close() {
-            self.preview = None;
-            self.end_download(downloads::Outcome::Cancelled);
+            // 本地导入只丢弃自己的预览，不能结束队列中正在解析或等待确认的在线任务。
+            self.dismiss_preview(downloads::Outcome::Cancelled);
         } else {
             // 确认前同步最后一次编辑。只写当前在线请求，本地导入不会把文件路径写入队列。
             if changed || accept || previous_name != current.pack.instance_name
@@ -623,8 +640,10 @@ impl Launcher {
                 self.save_preview();
             }
             if accept && let Some(confirmation) = self.preview.take() {
+                // 先记录本轮归属，再移交安装计划；启动失败也只退回本条在线请求。
+                let queued = self.downloads.owns_preview(&confirmation);
                 let result = self.install_pack(confirmation);
-                if result.is_err() {
+                if queued && result.is_err() {
                     self.end_download(downloads::Outcome::Failed);
                 }
                 self.report(result);

@@ -14,6 +14,13 @@ pub(crate) struct Server {
     pub java: Option<PathBuf>,
 }
 
+impl Server {
+    /// 显式指定的路径即使失效也不偷偷换成另一套 Java，展示、重选和真实启动使用同一个来源。
+    pub(crate) fn java_path<'a>(&'a self, lib: &'a Library) -> Option<&'a Path> {
+        self.java.as_deref().or_else(|| lib.choice(""))
+    }
+}
+
 /// 只为比较折叠路径组件，实际启动仍使用界面验证过的原路径。
 /// 复用项目对 Windows 大小写、分隔符和扩展路径前缀的处理，不对离线目录调用 canonicalize。
 fn entry_key(entry: &Path) -> PathBuf {
@@ -42,6 +49,15 @@ fn display_name(name: &str) -> Result<String> {
 }
 
 impl Library {
+    /// 创建、启动和改绑共用同一个回收门禁，避免关闭设置页后从服务端工作区反向占用 Java。
+    pub(crate) fn ensure_server_java_idle(&self) -> Result<()> {
+        ensure!(
+            !self.java_removal_pending(),
+            "请等待 Java 回收完成并写回设置后再操作服务端。"
+        );
+        Ok(())
+    }
+
     pub(crate) fn servers(&self) -> &[Server] {
         &self.config.local_servers
     }
@@ -93,6 +109,8 @@ impl Library {
                     .clone_from(&config.local_servers[index].id);
             });
         }
+        // 新记录即使没有独立路径也会继承全局 Java；旧记录仅恢复选择，不改变回收范围。
+        self.ensure_server_java_idle()?;
         let server = Server {
             id: Uuid::new_v4().simple().to_string(),
             name: display_name(name)?,
@@ -120,6 +138,8 @@ impl Library {
     }
 
     pub(crate) fn set_server_java(&mut self, id: &str, path: Option<PathBuf>) -> Result<()> {
+        // 恢复继承也可能重新指向正在回收的全局安装，不能只拦截显式选择。
+        self.ensure_server_java_idle()?;
         let index = self.server_index(id)?;
         self.edit(|config| config.local_servers[index].java = path)
     }
@@ -151,6 +171,51 @@ impl Library {
             }
         })
     }
+}
+
+#[cfg(test)]
+#[test]
+fn server_java_removal_tracks_bindings_and_guards_changes() -> Result<()> {
+    // 只在临时库模拟配置事务，不创建、运行或移动真实的 Java 安装。
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let mut lib = Library::open_portable(root)?;
+    let version = "21.0.1+12";
+    let entry = java::managed_path(version).context("无法推导受管 Java 入口。")?;
+    let other = root.join("other-java");
+    lib.register("receipt".into(), version.into())?;
+    lib.set_java("", Some(&entry))?;
+    lib.add_server(root.join("a.jar"), Some(entry.clone()), "同名", true)?;
+    lib.add_server(root.join("b.jar"), None, "同名", false)?;
+    lib.add_server(root.join("c.jar"), Some(other.clone()), "其他", false)?;
+    let id = lib.servers()[0].id.clone();
+    let plan = lib.removal(version, "receipt").unwrap();
+    assert_eq!(plan.direct_servers.as_slice(), &lib.servers()[..1]);
+    assert_eq!(plan.inherited_servers.as_slice(), &lib.servers()[1..2]);
+    assert_eq!(lib.servers()[1].java_path(&lib), Some(entry.as_path()));
+
+    // 确认后改为继承即使仍使用同一 Java，也不能沿用先前的清理清单。
+    lib.set_server_java(&id, None)?;
+    assert!(lib.begin_removal(&plan).is_err());
+    lib.set_server_java(&id, Some(entry.clone()))?;
+    lib.begin_removal(&plan)?;
+    assert!(lib.ensure_server_java_idle().is_err());
+    assert!(lib.set_server_java(&id, None).is_err());
+    assert!(lib.set_server_java(&id, Some(other.clone())).is_err());
+    assert!(lib.add_server(root.join("d.jar"), None, "新服", false).is_err());
+    lib.finish_removal(false)?;
+    assert_eq!(lib.servers()[0].java.as_ref(), Some(&entry));
+    assert_eq!(lib.choice(""), Some(entry.as_path()));
+
+    // 移动成功才清掉目标安装，未受影响的独立绑定不变，后续改绑也应恢复。
+    lib.begin_removal(&plan)?;
+    lib.finish_removal(true)?;
+    lib.ensure_server_java_idle()?;
+    assert!(lib.servers()[0].java.is_none() && lib.choice("").is_none());
+    assert!(lib.servers()[1].java_path(&lib).is_none());
+    assert_eq!(lib.servers()[2].java.as_ref(), Some(&other));
+    lib.set_server_java(&id, Some(other))?;
+    Ok(())
 }
 
 #[cfg(test)]

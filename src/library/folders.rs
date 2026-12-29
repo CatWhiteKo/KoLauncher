@@ -7,9 +7,146 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs::{self, File},
+    io::ErrorKind,
     path::{Path, PathBuf},
     sync::{LazyLock, RwLock},
 };
+
+// 这两个直属目录属于整个实例库，不能由某个实例的创建、改名或回收流程接管。
+pub(crate) const WORLD_STORE: &str = ".ko-worlds";
+pub(super) const SNAPSHOT_STORE: &str = ".ko-snapshots";
+
+/// 所有平台使用相同的保留名，避免在区分大小写的磁盘上创建搬迁后会冲突的实例。
+pub(crate) fn reserved(name: &str) -> bool {
+    // 普通名称不做 Unicode 归一化；含非 ASCII 字母的点目录沿用安装器的跨平台冲突键。
+    if name.is_ascii() {
+        name.eq_ignore_ascii_case(WORLD_STORE) || name.eq_ignore_ascii_case(SNAPSHOT_STORE)
+    } else {
+        name.starts_with('.')
+            && matches!(packs::local_file_key(name).as_str(), WORLD_STORE | SNAPSHOT_STORE)
+    }
+}
+
+pub(crate) fn reserved_path(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(reserved)
+}
+
+/// 系统错误常常只有错误码，而入口校验已带具体文件名。列表和日志只补缺失的路径。
+pub(super) fn scan_warning(path: &Path, error: impl std::fmt::Display) -> String {
+    let detail = format!("{error:#}");
+    let path = path.to_string_lossy();
+    if detail.contains(path.as_ref()) {
+        detail
+    } else {
+        format!("{path}：{detail}")
+    }
+}
+
+/// 不解析清单也不跟随链接。普通同名子目录可能只是实例名，不能让它阻断整个库。
+fn marker(folder: &Path, name: &str) -> Result<bool> {
+    match fs::symlink_metadata(folder.join(name)) {
+        Ok(meta) => Ok(!meta.is_dir() || !io::regular(&meta)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error)
+            .with_context(|| format!("无法检查 {} 下的 {name}。", folder.display())),
+    }
+}
+
+/// 文件夹选择、扫描和写入复核共用边界。不能依赖 ko- 前缀，外部备份可以被任意改名。
+pub(crate) fn check_layout(folder: &Path) -> Result<()> {
+    for part in folder.ancestors() {
+        let Some(name) = part.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        ensure!(
+            !reserved(name),
+            "不能把内部备份区作为实例库：{}。",
+            part.display()
+        );
+        // 即使用户选中的是备份内的游戏子目录，也不能在原备份中发布新实例。
+        if name.eq_ignore_ascii_case("instance")
+            && let Some(parent) = part.parent()
+        {
+            ensure!(
+                !marker(parent, "snapshot.json")?,
+                "不能在实例备份内设置实例库：{}。",
+                parent.display()
+            );
+        }
+    }
+    // 先识别外层结构，再允许枚举 instance/。缺少 UUID 或清单无法解析的备份也受保护。
+    ensure!(
+        !marker(folder, "snapshot.json")?
+            || fs::symlink_metadata(folder.join("instance"))
+                .is_err_and(|error| error.kind() == ErrorKind::NotFound),
+        "不能把实例备份作为实例库，请在备份中心恢复：{}。",
+        folder.display()
+    );
+    ensure!(
+        !marker(folder, "mmc-pack.json")?,
+        "请选择包含多个实例的上级目录：{}。",
+        folder.display()
+    );
+    Ok(())
+}
+
+/// 已有同名实例时双向隔离：既不把它作为实例移动，也不向它写入其他实例的备份。
+pub(crate) fn check_store(path: &Path) -> Result<()> {
+    for name in [
+        "mmc-pack.json",
+        "instance.cfg",
+        super::identity::FILE,
+        "snapshot.json",
+    ] {
+        ensure!(
+            !marker(path, name)?,
+            "内部备份区与已有实例或快照冲突，请先核对目录：{}。",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// 运行时重新校验当前挂载的真实目录，避免已保存路径离线重连后变成备份目录。
+pub(super) fn check_root(root: &Path, folder: &Path) -> Result<()> {
+    if folder == root.join("instances") {
+        ensure!(directory(folder), "实例库不存在或不是普通目录。");
+    } else {
+        packs::check_local(folder).context("无法访问自定义实例目录。")?;
+    }
+    check_layout(folder)
+}
+
+/// 只有尚未创建的默认库可视为空库。用户绑定过的路径消失时必须保留配置并报告。
+pub(super) fn read_root(root: &Path, folder: &Path) -> Result<Option<fs::ReadDir>> {
+    if folder == root.join("instances")
+        && fs::symlink_metadata(folder).is_err_and(|error| error.kind() == ErrorKind::NotFound)
+        && active(root).instances.as_os_str().is_empty()
+    {
+        return Ok(None);
+    }
+    check_root(root, folder)?;
+    Ok(Some(fs::read_dir(folder)?))
+}
+
+/// 日常扫描与便携检查只展开普通的直属子目录。发布或移走实例时消失的条目留给下次扫描。
+pub(super) fn instance_directory(entry: &fs::DirEntry, path: &Path) -> Result<bool> {
+    let meta = match entry.metadata() {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    ensure!(io::regular(&meta), "实例库条目为链接或联接，未读取。");
+    if reserved_path(path) {
+        // 正常内部区和旧同名实例都不能参与身份登记，后者必须明确报告冲突。
+        ensure!(meta.is_dir(), "内部备份区不是普通目录。");
+        check_store(path)?;
+        return Ok(false);
+    }
+    Ok(meta.is_dir())
+}
 
 #[derive(Clone, Default, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -65,17 +202,21 @@ impl Folders {
         let mut seen = Vec::<PathBuf>::new();
         let primary = self.primary(root);
         for path in std::iter::once(&primary).chain(&self.extra) {
-            if path != &root.join("instances") || !self.instances.as_os_str().is_empty() {
+            if path != &primary || !self.instances.as_os_str().is_empty() {
                 ensure!(
                     path.is_absolute() && path.parent().is_some(),
                     "请选择本机目录。"
                 );
-                if selected(path) || path.try_exists()? {
-                    packs::check_local(path)?;
-                    ensure!(
-                        !path.join("mmc-pack.json").exists(),
-                        "请选择包含多个实例的上级目录。"
-                    );
+                // 新关联立即拒绝不安全的目录。已保存的路径由扫描逐库复核并报告，
+                // 否则一个失联或变成备份的目录就会挡住启动，甚至阻止解绑另一个目录。
+                if previous.is_some_and(|old| {
+                    if path == &primary {
+                        self.instances != old.instances
+                    } else {
+                        !old.extra.contains(path)
+                    }
+                }) {
+                    check_root(root, path)?;
                 }
             }
             let key = PathBuf::from(java::path_key(path));
@@ -166,10 +307,8 @@ pub(crate) fn ensure_instances(root: &Path) -> Result<PathBuf> {
     let folder = instances(root);
     if folder == root.join("instances") {
         fs::create_dir_all(&folder)?;
-        ensure!(directory(&folder), "实例库不允许使用目录联接。");
-    } else {
-        packs::check_local(&folder).context("无法访问自定义实例目录。")?;
     }
+    check_root(root, &folder)?;
     Ok(folder)
 }
 
@@ -180,11 +319,13 @@ pub(crate) fn parent<'a>(root: &Path, path: &'a Path) -> Result<&'a Path> {
         roots(root).iter().any(|dir| dir == folder),
         "实例不属于当前实例库。"
     );
-    if folder != root.join("instances") {
-        packs::check_local(folder)?;
-    } else {
-        ensure!(directory(folder), "实例根目录无效。");
-    }
+    // 不只在列表里隐藏冲突项。旧窗口、恢复日志及直接使用实例路径的操作也必须拒绝。
+    ensure!(
+        !reserved_path(path),
+        "内部备份区不能作为实例操作：{}。",
+        path.display()
+    );
+    check_root(root, folder)?;
     Ok(folder)
 }
 
@@ -275,6 +416,103 @@ pub(crate) fn apply_template(root: &Path, game_dir: &Path, job: &Job) -> Result<
             let mut output = File::create_new(&destination)?;
             std::io::copy(&mut input, &mut output)?;
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn external_snapshot_cannot_be_scanned_as_library() -> Result<()> {
+    // 用真实备份复现：快照内的实例与原件身份相同，误扫描会触发副本换号并破坏清单。
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("data");
+    let original = root.join("instances/demo");
+    let external = temp.path().join("external");
+    fs::create_dir_all(original.join(".minecraft"))?;
+    fs::create_dir(&external)?;
+    let pack = super::component_index("1.21.1", "", "")?;
+    super::stage_mmc(&original, "demo", &pack)?;
+    let mut lib = Library::open(root.clone())?;
+    let item = lib.instance("demo").unwrap().clone();
+    let job = Job::new(&egui::Context::default(), "外部备份");
+    let backup = super::history::save(&root, &item, Some(&external), &job)?;
+    for path in [
+        backup.clone(),
+        backup.join("instance"),
+        backup.join("instance/.minecraft"),
+    ] {
+        let primary = Folders {
+            instances: path.clone(),
+            ..Folders::default()
+        };
+        let attached = Folders {
+            extra: vec![path],
+            ..Folders::default()
+        };
+        assert!(lib.set_folders(primary).is_err());
+        assert!(lib.set_folders(attached).is_err());
+    }
+
+    // 先关联合法目录，再在重启前换成改过名的快照，覆盖旧配置和移动磁盘重连的路径。
+    let attached = temp.path().join("more");
+    fs::create_dir(&attached)?;
+    let mut folders = lib.folders().clone();
+    folders.extra.push(attached.clone());
+    lib.set_folders(folders)?;
+    drop(lib);
+    fs::rename(&attached, temp.path().join("previous"))?;
+    fs::rename(&backup, &attached)?;
+    let mut lib = Library::open(root.clone())?;
+    lib.scan()?;
+    let payload = attached.join("instance");
+    assert_eq!(lib.instances.len(), 1);
+    assert_eq!(lib.instance("demo").unwrap().uuid, item.uuid);
+    assert_eq!(fs::read_to_string(payload.join(super::identity::FILE))?, item.uuid);
+    assert!(key(&root, &payload).is_err());
+    assert!(lib.instance_scan_warnings().iter().any(|warning| {
+        warning.contains(&attached.display().to_string()) && warning.contains("备份")
+    }));
+    assert_eq!(lib.folders().extra, [attached.clone()]);
+    lib.set_folders(Folders::default())?;
+    drop(lib);
+    let lib = Library::open(root)?;
+    assert!(lib.instance_scan_warnings().is_empty());
+    assert!(attached.join("snapshot.json").is_file());
+    Ok(())
+}
+
+#[test]
+fn reserved_stores_never_become_instance_targets() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let folder = root.join("instances");
+    let source = folder.join("demo");
+    fs::create_dir_all(source.join(".minecraft"))?;
+    let pack = super::component_index("1.21.1", "", "")?;
+    super::stage_mmc(&source, "demo", &pack)?;
+    let mut lib = Library::open(root.to_owned())?;
+    // 目录尚未创建时也必须保留名字；标题和目录转义各自独立，大小写和尾点不能绕过。
+    let item = lib.instance("demo").unwrap().clone();
+    let renamed = lib.rename_instance(&item, ".KO-Worlds.")?;
+    assert_eq!(renamed, "_.KO-Worlds_");
+    assert_eq!(lib.instance(&renamed).unwrap().name, ".KO-Worlds.");
+    assert_eq!(packs::instance_stem(".Ko-Snapshots"), "_.Ko-Snapshots_");
+
+    // 两个已有同名目录均模拟尚未登记的外部实例，扫描不得写入身份或开放回收入口。
+    for name in [WORLD_STORE, SNAPSHOT_STORE] {
+        let path = folder.join(name);
+        fs::create_dir_all(path.join(".minecraft"))?;
+        io::write_json(&path.join("mmc-pack.json"), &pack)?;
+        crate::mmc::save_instance(&path.join("instance.cfg"), None, name)?;
+    }
+    lib.scan()?;
+    assert_eq!(lib.instances.len(), 1);
+    assert_eq!(lib.instance_scan_warnings().len(), 2);
+    for name in [WORLD_STORE, SNAPSHOT_STORE] {
+        let path = folder.join(name);
+        assert!(!path.join(super::identity::FILE).try_exists()?);
+        assert!(check_store(&path).is_err());
+        assert!(resolve(root, name).is_err());
+        assert!(parent(root, &path).is_err());
     }
     Ok(())
 }

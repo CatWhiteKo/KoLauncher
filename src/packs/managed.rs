@@ -61,6 +61,18 @@ impl Item {
         self.embedded.iter().filter(|entry| entry.provider)
     }
 
+    /// 依赖保护以实际提供组件的外层 JAR 为单位。顶层别名同样有效，内嵌项只采信加载器声明的客户端组件。
+    pub(super) fn providers(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.declarations
+            .providers
+            .iter()
+            .map(|(id, version, _)| (id.as_str(), version.as_str()))
+            .chain(
+                self.embedded_providers()
+                    .map(|entry| (entry.id.as_str(), entry.version.as_str())),
+            )
+    }
+
     // 已核验的全部来源都确认自动引入时，才允许将该文件列为疑似多余的前置。
     pub(super) fn automatic(&self)->bool {
         !self.snapshot.owners.is_empty() && self.snapshot.owners.iter().all(|o|o.automatic)
@@ -498,11 +510,8 @@ pub(crate) fn neighbors(item: &Item, items: &[Item]) -> (Vec<String>, Vec<String
         .filter_map(|other| {
             let rules = required(other);
             // 将内嵌前置的反向依赖指向真正能被启停的外层文件，同一文件只显示一次。
-            (item.declarations
-                .providers
-                .iter()
-                .any(|(id, _, _)| rules.contains(id))
-                || item.embedded_providers().any(|entry| rules.contains(&entry.id)))
+            item.providers()
+                .any(|(id, _)| rules.contains(id))
                 .then(|| other.name.clone())
         })
         .collect();

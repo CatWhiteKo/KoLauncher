@@ -121,8 +121,11 @@ impl Panel {
         if let Some(outcome) = Task::take(&mut self.locating) {
             let marks = outcome?;
             // 原点仅作为无任何标记时的浏览中心，不生成虚构的出生点或玩家图标。
-            self.camera.center = marks.player.or(marks.spawn).unwrap_or([0., 0.]);
-            self.camera.scale = 3.;
+            // 首次定位才跳转到玩家位置；后台刷新沿用正在编辑的视角。
+            if self.camera.scale == 0. {
+                self.camera.center = marks.player.or(marks.spawn).unwrap_or([0., 0.]);
+                self.camera.scale = 3.;
+            }
             self.marks = Some(marks);
         }
         if self.marks.is_none() {

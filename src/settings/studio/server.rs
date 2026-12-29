@@ -57,6 +57,8 @@ struct Session {
     forgetting: bool,
     // 入口仅在选中、重试与执行操作时检查，不在每一帧或启动器打开时轮询所有磁盘。
     checked: Option<Result<EntryInfo, String>>,
+    // Java 可由全局设置改变，按实际路径独立缓存检查结果，避免绘制时反复访问磁盘。
+    checked_java: Option<(PathBuf, bool)>,
     rename: Option<String>,
     focus_name: bool,
 }
@@ -219,6 +221,11 @@ fn validate(entry: &Path) -> Result<&Path> {
     Ok(root)
 }
 
+/// 工作区只检查入口是否仍是绝对文件路径，不在选服或绘制时启动外部程序。
+fn usable_java(path: &Path) -> bool {
+    path.is_absolute() && path.is_file()
+}
+
 fn launch(
     entry: &Path,
     java: &Path,
@@ -229,10 +236,7 @@ fn launch(
     let (guard, identity) = identify_directory(folder)?;
     // 一个目录中可能并存旧核心、新核心或多套加载器参数，同一份世界禁止由两个进程同时打开。
     ensure!(!in_use(sessions, identity), "该目录已有正在运行的服务端。");
-    ensure!(
-        java.is_absolute() && java.is_file(),
-        "请选择 Java 可执行文件。"
-    );
+    ensure!(usable_java(java), "Java 路径已失效，请重新选择可执行文件。");
     // 直接构造 Java 参数，不调用模板中的批处理或 shell 脚本。相对路径由服务端根目录解析。
     let mut command = io::java_command(java);
     command.current_dir(folder);
@@ -295,6 +299,27 @@ fn launch(
         stopping: false,
     })
 }
+
+/// 仅当目录既不是配置中的世界，也没有历史世界的存档标记时，才允许按缓存目录跳过。
+fn skip_cache(folder: &Path, world: Option<&str>) -> Result<bool> {
+    let Some(name @ ("logs" | "cache" | "crash-reports")) =
+        folder.file_name().and_then(|part| part.to_str())
+    else {
+        return Ok(false);
+    };
+    // 只比较名称，不跟随配置里的路径。手工配置子目录时保守保留对应目录，兼顾 Windows 大小写差异。
+    if world.is_some_and(|value| {
+        value
+            .split(['/', '\\'])
+            .any(|part| part.eq_ignore_ascii_case(name))
+    }) {
+        return Ok(false);
+    }
+    // 世界改名、切换地图或只剩上一份元数据时，原目录仍需完整保留。无法确认时中止而非静默遗漏。
+    Ok(!saves::exists(&folder.join("level.dat"), false)?
+        && !saves::exists(&folder.join("level.dat_old"), false)?)
+}
+
 fn backup(root: &Path, target: &Path, job: &Job) -> Result<PathBuf> {
     let _guard = identify_directory(root)?;
     let _dest = identify_directory(target)?;
@@ -304,19 +329,16 @@ fn backup(root: &Path, target: &Path, job: &Job) -> Result<PathBuf> {
     );
     let mut entries = vec![];
     let mut total = 0u64;
-    // 只接受已停服目录的普通文件。忽略可再生的日志、缓存与世界会话锁。
-    let walk = walkdir::WalkDir::new(root)
+    // 配置损坏时仍允许抢救存档，但不能在不确定世界位置的情况下排除任何候选目录。
+    let world = editor::world_name(root);
+    if let Err(error) = &world {
+        eprintln!("无法确认服务端世界目录，备份将保留日志和缓存目录，{error:#}");
+    }
+    let mut walk = walkdir::WalkDir::new(root)
         .follow_root_links(false)
         .min_depth(1)
-        .into_iter()
-        .filter_entry(|entry| {
-            !(entry.depth() == 1
-                && matches!(
-                    entry.file_name().to_str(),
-                    Some("logs" | "cache" | "crash-reports")
-                ))
-        });
-    for entry in walk {
+        .into_iter();
+    while let Some(entry) = walk.next() {
         job.check()?;
         let entry = entry?;
         let meta = fs::symlink_metadata(entry.path())?;
@@ -324,7 +346,17 @@ fn backup(root: &Path, target: &Path, job: &Job) -> Result<PathBuf> {
             io::regular(&meta) && (meta.is_file() || meta.is_dir()),
             "不备份包含链接的服务端目录。"
         );
-        if meta.is_dir() || entry.file_name() == "session.lock" {
+        if meta.is_dir() {
+            // 先核验普通目录，再探查世界标记；同名文件、嵌套目录均不属于可跳过的根级缓存。
+            if entry.depth() == 1
+                && let Ok(name) = &world
+                && skip_cache(entry.path(), name.as_deref())?
+            {
+                walk.skip_current_dir();
+            }
+            continue;
+        }
+        if entry.file_name() == "session.lock" {
             continue;
         }
         let name = entry
@@ -411,6 +443,11 @@ impl Panel {
             .any(|session| session.process.is_some())
     }
 
+    /// 包括停服保存、安装器等候补选及创建结果尚未登记的阶段，均由主线程收尾后解锁。
+    pub(super) fn uses_java(&self) -> bool {
+        self.running() || self.creator.uses_java()
+    }
+
     pub(super) fn job(&self) -> Option<&Job> {
         self.sessions
             .values()
@@ -472,13 +509,17 @@ impl Panel {
 
     /// 仅在点击启动后创建进程，成功后才替换旧日志；失败时仍可回看上一次的控制台输出。
     fn start(&mut self, lib: &Library, server: &Server) -> Result<()> {
+        // 实际启动前复核回收事务，不能仅依靠上一帧按钮的可用状态。
+        lib.ensure_server_java_idle()?;
         let java = server
-            .java
-            .as_deref()
-            .or_else(|| lib.choice(""))
+            .java_path(lib)
             .context("请先选择此服务端使用的 Java，或在全局设置中指定 Java。")?;
         let console = game::Console::configured(lib.behavior());
         let process = launch(&server.entry, java, &console, &self.sessions)?;
+        // 其他核心的名单可能整轮都没有打开。启动成功就作废同目录的旧快照，不能等切回时才比较状态。
+        for state in self.sessions.values_mut() {
+            state.editor.invalidate_rosters(process.identity);
+        }
         let session = self.sessions.entry(server.id.clone()).or_default();
         // 启动成功才释放上次运行的编辑器快照，启动失败仍然可以继续核对原来的设置。
         session.editor = editor::Editor::default();
@@ -530,6 +571,33 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_keeps_configured_and_previous_worlds() -> Result<()> {
+        let source = tempfile::tempdir()?;
+        let target = tempfile::tempdir()?;
+        let root = source.path();
+        // 当前世界名称包含 Java 转义，没有元数据也应保留；旧世界则依靠独立的存档标记识别。
+        fs::write(root.join("server.properties"), r"level-name=ca\u0063he")?;
+        fs::create_dir_all(root.join("cache/playerdata"))?;
+        fs::write(root.join("cache/playerdata/alex.dat"), b"player")?;
+        fs::write(root.join("cache/session.lock"), b"lock")?;
+        fs::create_dir(root.join("logs"))?;
+        fs::write(root.join("logs/level.dat"), b"world")?;
+        fs::create_dir(root.join("crash-reports"))?;
+        fs::write(root.join("crash-reports/report.txt"), b"report")?;
+
+        // 核对最终 ZIP，而不是只验证目录筛选函数，确保实际遍历不会剪掉玩家文件。
+        let job = Job::new(&Context::default(), "备份服务端");
+        let archive = backup(root, target.path(), &job)?;
+        let zip = zip::ZipArchive::new(File::open(archive)?)?;
+        assert!(zip.index_for_name("server.properties").is_some());
+        assert!(zip.index_for_name("cache/playerdata/alex.dat").is_some());
+        assert!(zip.index_for_name("logs/level.dat").is_some());
+        assert!(zip.index_for_name("cache/session.lock").is_none());
+        assert!(zip.index_for_name("crash-reports/report.txt").is_none());
+        Ok(())
+    }
 
     // 手动联网验证两条官方安装路径。各自使用空的临时数据目录，完成后不保留安装文件，不启动服务器。
     fn install(loader: &str, version: &str) -> Result<()> {

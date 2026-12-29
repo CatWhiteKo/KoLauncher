@@ -46,42 +46,19 @@ pub(crate) struct UpdateRow {
     pub enabled: bool,
     pub added: Vec<String>,
     pub removed: Vec<String>,
-    // 精确依赖使用发布 ID，比对的是用户跳过后保留的旧文件，而非最新候选。
-    old_id: Option<String>,
-    old_pins: Vec<String>,
+    // 本地精确声明与平台发布号均已定位到本次预览行，用户跳过后按旧文件传播保护。
+    old_dependencies: Vec<usize>,
 }
 impl UpdateRow {
-    /// 用队列一次传播精确依赖。预览计数与后台提交共用此规则，环形依赖也只访问一次。
+    /// 预览计数与后台提交共用同一份依赖图和传播规则，环形依赖也只访问一次。
     pub(crate) fn effective(rows: &[Self], selected: &[bool]) -> Vec<bool> {
-        let versions: HashMap<_, _> = rows
-            .iter()
-            .enumerate()
-            .filter_map(|(i, row)| Some((row.old_id.as_deref()?, i)))
-            .collect();
-        let mut keep = selected.to_vec();
-        let mut pending = keep
-            .iter()
-            .enumerate()
-            .filter_map(|(i, v)| (!v).then_some(i))
-            .collect::<Vec<_>>();
-        while let Some(i) = pending.pop() {
-            for id in &rows[i].old_pins {
-                if let Some(&index) = versions.get(id.as_str())
-                    && keep[index]
-                {
-                    keep[index] = false;
-                    pending.push(index);
-                }
-            }
-        }
-        keep
+        locked::effective(selected, |index| rows[index].old_dependencies.as_slice())
     }
 
     pub(super) fn from_pending(row: &Pending<'_>) -> Self {
         let (added, removed) = changes(&row.installed.required, &row.release);
         Self {
-            old_id: (row.project.source == Source::Modrinth).then(|| row.installed.id.clone()),
-            old_pins: row.installed.pinned.clone(),
+            old_dependencies: row.old_dependencies.clone(),
             name: row.item.name.clone(),
             current: if row.item.version.is_empty() {
                 row.item.file.clone()

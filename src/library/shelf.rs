@@ -7,10 +7,39 @@ use crate::locale::tr;
 pub(crate) struct Placement {
     pub group: String,
     pub pinned: bool,
-    pub account: Option<String>,
+    // 只有显式绑定才保存玩家 UUID。移除账号后清掉 UUID，用独立标记区别于主动选择“跟随当前账号”。
+    account: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    account_removed: bool,
     // 未手动定位的新实例沿用扫描顺序，排在已经定位的同组实例之后。
     pub rank: Option<usize>,
     pub played: Option<i64>,
+}
+
+impl Placement {
+    /// 封面和选择框必须按同一规则识别跟随状态，失效绑定仍需保留封面上的重绑入口。
+    pub(crate) fn follows_current_account(&self) -> bool {
+        !self.account_removed && self.account.is_none()
+    }
+
+    pub(crate) fn bound_to(&self, user: &Account) -> bool {
+        !self.account_removed
+            && self.account.as_ref().is_some_and(|id| id.eq_ignore_ascii_case(&user.uuid))
+    }
+
+    /// 只有用户在绑定面板明确选定角色或选择跟随时，才解除失效状态。
+    pub(crate) fn bind_account(&mut self, uuid: Option<String>) {
+        self.account = uuid;
+        self.account_removed = false;
+    }
+
+    /// 清除旧引用，防止同名离线角色或再次登录的微软角色凭相同 UUID 自动恢复关联。
+    pub(super) fn invalidate_account(&mut self, user: &Account) {
+        if self.bound_to(user) {
+            self.account = None;
+            self.account_removed = true;
+        }
+    }
 }
 
 impl Library {
@@ -29,14 +58,26 @@ impl Library {
 
     // 失效的绑定明确报错，不能悄悄使用另一个玩家进入世界。
     pub(crate) fn launch_account(&self, item: &Instance) -> Result<&Account> {
-        match &self.placement(item).account {
+        let placement = self.placement(item);
+        let unavailable = tr("绑定账号不可用，请重新绑定。");
+        ensure!(!placement.account_removed, unavailable);
+        let account = match &placement.account {
             Some(id) => self
                 .accounts
                 .iter()
                 .find(|a| a.uuid.eq_ignore_ascii_case(id))
-                .context(tr("绑定账号不可用，请重新绑定。")),
+                .context(unavailable),
             None => self.accounts.first().context(tr("请先选择账号。")),
+        }?;
+        // 正在等待清理的微软角色只能在账号中心重试移除，不能从普通启动、快捷方式或联机恢复会话。
+        if self.account_removal_pending(account) {
+            anyhow::bail!(if crate::locale::english() {
+                "Account removal incomplete. Retry in the account center."
+            } else {
+                "账号移除未完成，请在账号中心重试移除。"
+            });
         }
+        Ok(account)
     }
 
     pub(crate) fn place(
@@ -59,11 +100,14 @@ impl Library {
                 && !next.group.contains(char::is_control),
             "分组名称无效。"
         );
-        if next.account != self.placement(item).account
+        if (next.account != self.placement(item).account
+            || next.account_removed != self.placement(item).account_removed)
             && let Some(id) = &next.account
         {
             ensure!(
-                self.accounts.iter().any(|a| a.valid() && &a.uuid == id),
+                self.accounts.iter().any(|a| {
+                    a.valid() && a.uuid.eq_ignore_ascii_case(id) && !self.account_removal_pending(a)
+                }),
                 "账号已变化，请刷新后重试。"
             );
         }
@@ -135,4 +179,40 @@ impl Library {
         self.accounts[i] = account.clone();
         Ok(())
     }
+}
+
+#[test]
+fn removed_binding_requires_explicit_selection_after_recreation() -> Result<()> {
+    // 使用真实的临时实例和配置，确保重启后仍能区分失效绑定和跟随当前账号。
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("data/instances/world");
+    fs::create_dir_all(dir.join(".minecraft"))?;
+    io::write_json(&dir.join("version.json"), &json!({"id":"1.21.1"}))?;
+    stage_instance(&dir, "world", "1.21.1")?;
+    let mut lib = Library::open_portable(temp.path())?;
+    let item = lib.instance("world").unwrap().clone();
+    let first = Account::local("Player_A")?;
+    let second = Account::local("Player_B")?;
+    lib.choose(first.clone())?;
+    lib.place(&item, |placement| placement.bind_account(Some(first.uuid.clone())))?;
+    lib.forget_account(&first, || panic!("离线角色不应操作密钥环"))?;
+    lib.choose(Account::local("Player_A")?)?;
+    lib.choose(second.clone())?;
+    drop(lib);
+
+    // 同 UUID 重建、切换当前账号以及单独置顶都不能悄悄解除失效标记。
+    let mut lib = Library::open_portable(temp.path())?;
+    let item = lib.instance("world").unwrap().clone();
+    lib.place(&item, |placement| placement.pinned = true)?;
+    assert!(!lib.placement(&item).follows_current_account());
+    assert!(!lib.placement(&item).bound_to(&first) && lib.launch_account(&item).is_err());
+
+    // 明确重绑同一个 UUID 或主动选择跟随均可恢复启动，不改变其他展示偏好。
+    lib.place(&item, |placement| placement.bind_account(Some(first.uuid.clone())))?;
+    assert!(lib.launch_account(&item)? == &first);
+    lib.choose(first.clone())?;
+    lib.forget_account(&first, || panic!("离线角色不应操作密钥环"))?;
+    lib.place(&item, |placement| placement.bind_account(None))?;
+    assert!(lib.placement(&item).pinned && lib.launch_account(&item)? == &second);
+    Ok(())
 }

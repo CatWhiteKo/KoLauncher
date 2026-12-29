@@ -50,6 +50,45 @@ fn t(zh: &'static str, en: &'static str) -> &'static str {
 // 系统选择器独立运行，用户取消时绝不写入；同时只保留一个选择请求。
 type Picker = Arc<Mutex<Option<Task<Option<(Field, PathBuf)>>>>>;
 
+/// 诊断跟随当前生效的库，不从失败列表反推或删除配置行。大量只读实例也不能挤掉解绑入口。
+fn scan_warnings(ui: &mut Ui, warnings: &[String]) {
+    if warnings.is_empty() {
+        return;
+    }
+    let row = widgets::slot(ui, 28.);
+    glyph(
+        ui,
+        "notice",
+        centered(row.left_center() + vec2(12., 0.), 18.),
+        AMBER,
+    );
+    design::line(
+        ui,
+        row.with_min_x(row.left() + 28.),
+        t(
+            "本次扫描已跳过，修复后可在主页按 F5 重试",
+            "Skipped during scan. Press F5 on Home to retry after fixing.",
+        ),
+        14.,
+        true,
+        AMBER,
+        Align::Min,
+    );
+    ScrollArea::vertical()
+        .id_salt("instance-scan-warnings")
+        .max_height(112.)
+        .show_rows(ui, 22., warnings.len(), |ui, range| {
+            for index in range {
+                let area = widgets::slot(ui, 22.);
+                let message = &warnings[index];
+                if widgets::path_line(ui, area, message, 13., AMBER) {
+                    ui.interact(area, ui.id().with(("scan-warning", index)), Sense::hover())
+                        .on_hover_text(message);
+                }
+            }
+        });
+}
+
 pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
     let id = ui.id().with("public-folders");
     let handle: Picker = ui
@@ -67,6 +106,7 @@ pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
         }
         lib.set_folders(values.clone())?;
     }
+    scan_warnings(ui, lib.instance_scan_warnings());
     let mut active = folders::active(&lib.root);
     let idle = picker.is_none();
     let mut selected = None;

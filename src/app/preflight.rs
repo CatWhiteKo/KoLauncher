@@ -49,40 +49,34 @@ fn ask(
     }
 }
 
-/// 副本先以新身份完整发布，再在新目录变更组件。后续安装失败也不会损失原世界。
-fn duplicate(root: &Path, item: &Instance, job: &Job) -> Result<String> {
-    let name = format!(
-        "{} · {}",
-        if english() { "Copy" } else { "副本" },
-        item.name.chars().take(28).collect::<String>()
-    );
-    archive::duplicate(root, item, &name, &job.batch_item(1, 1, "复制实例"))
-}
-
+/// 只决定是否在副本内换版，不提前发布旧版副本；组件和副本由同一事务提交。
 pub(super) fn before_change(
     root: &Path,
-    item: Instance,
+    item: &Instance,
     mc: &str,
     backup: bool,
     hooks: &Hooks,
     job: &Job,
-) -> Result<Instance> {
+) -> Result<Option<String>> {
     job.progress("检查存档版本", 0, 0);
-    let risks = crate::settings::saves::downgrade_risks(root, &item, mc, job)?;
+    let risks = crate::settings::saves::downgrade_risks(root, item, mc, job)?;
     let protected = !risks.is_empty();
     if protected {
         // 手动换版仍展示每个风险世界，玩家可以明确要求在副本内变更组件。
         let warnings = risks.into_iter().map(|risk| risk.warning).collect();
-        if ask(hooks, job, &item, mc, warnings)? == Choice::Copy {
-            let id = duplicate(root, &item, job)?;
-            return Instance::load(crate::library::folders::resolve(root, &id)?);
+        if ask(hooks, job, item, mc, warnings)? == Choice::Copy {
+            return Ok(Some(format!(
+                "{} · {}",
+                if english() { "Copy" } else { "副本" },
+                item.name.chars().take(28).collect::<String>()
+            )));
         }
     }
     // 需要降级保护时只生成一份完整快照，无须再执行相同的自动备份。
     if protected || backup {
         archive::save_reason(
             root,
-            &item,
+            item,
             if protected {
                 "降级保护"
             } else {
@@ -91,30 +85,15 @@ pub(super) fn before_change(
             job,
         )?;
     }
-    Ok(item)
+    Ok(None)
 }
 
 /// 启动流程没有弹窗通道。保留目录、写权限和存档安全检查，不对运行时版本或模组兼容性作预判。
 pub(super) fn before_play(root: &Path, item: &Instance, job: &Job) -> Result<diagnose::Inventory> {
     job.check()?;
     job.progress("检查运行环境和存档", 0, 0);
-    ensure!(
-        item.read_target(root)? == *item,
-        "实例已变化，请刷新后重试。"
-    );
-    // 首次运行可能尚未创建游戏目录，在可用的父目录内探测实际写权限，不留下测试文件。
-    let game = item.game_dir();
-    let destination = if game.try_exists()? { &game } else { &item.path };
-    crate::io::space::require(destination, 1)?;
-    tempfile::tempfile_in(destination).context("无法写入游戏目录，请检查磁盘和访问权限。")?;
-
     // 存档格式过新或无法判定时必须有可恢复副本。只有全部风险世界均未变化才允许复用。
-    let risks = crate::settings::saves::downgrade_risks(root, item, &item.version, job)?;
-    if !risks.is_empty() {
-        let worlds = risks.iter().map(|risk| (risk.dir.as_path(), risk.identity));
-        archive::protect_worlds(root, item, worlds, job)
-            .context("无法完成存档保护备份，已停止启动。")?;
-    }
+    crate::settings::saves::protect_for_launch(root, item, job)?;
 
     // 只为异常退出比较保留启用文件的摘要。诊断失败时不覆盖旧清单，也不能吞掉用户主动取消。
     let inventory = match diagnose::Inventory::for_launch(root, item, job) {

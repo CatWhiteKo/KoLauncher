@@ -148,11 +148,7 @@ fn home_guard(root: &Path, entry: &Entry) -> Result<File> {
             folders::roots(root).iter().any(|p| p == parent),
             "快照不在当前实例库。"
         );
-        packs::check_local(parent)?;
-        ensure!(
-            home == game::checked_path(parent, ".ko-snapshots", true)?,
-            "不是快照目录。"
-        );
+        ensure!(home == volume_snapshots(root, parent)?, "不是快照目录。");
     }
     Ok(identify_directory(home)?.0)
 }

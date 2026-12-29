@@ -760,6 +760,28 @@ pub(crate) fn export_pack(
     let manifest =
         platform_export::manifest(item, format, version, author, &items, &fingerprints, job)?;
     let (prefix, mut expanded) = if let Some(index) = &manifest {
+        if !index.resource_names.is_empty() {
+            // 以其他启动器按标准清单下载后的真实文件名再核对一次，同名覆盖文件或目录不能挤掉资源包。
+            let mut paths = archive::Paths::default();
+            for (position, entry) in selected.iter().enumerate() {
+                job.check()?;
+                let Some(name) = entry.path.strip_prefix("resourcepacks/") else {
+                    continue;
+                };
+                let path = index
+                    .resource_names
+                    .get(name)
+                    .map(|file| format!("resourcepacks/{file}"));
+                paths
+                    .add(
+                        path.as_deref().unwrap_or(&entry.path),
+                        entry.empty_folder(),
+                        0,
+                        position,
+                    )
+                    .context("资源包按 CurseForge 文件名安装后会发生路径冲突，请检查所选文件。")?;
+            }
+        }
         items.retain(|entry| !index.referenced.contains(&entry.path));
         ("overrides/".to_owned(), index.bytes.len() as u64)
     } else {
@@ -793,7 +815,7 @@ pub(crate) fn export_pack(
     let mut writer = ZipWriter::new(temp.as_file_mut());
     let stored = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
     let deflated = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-    if let Some(index) = manifest {
+    if let Some(index) = &manifest {
         // 两种平台的入口均位于归档根目录，不能再套一层实例目录。
         writer.start_file(index.name, deflated)?;
         writer.write_all(&index.bytes)?;
@@ -823,16 +845,37 @@ pub(crate) fn export_pack(
             deflated
         };
         writer.start_file(format!("{prefix}{}", entry.path), options)?;
+        // 只暂存玩家明确勾选的根目录 options.txt，其他文件仍按块直写。绝不改动来源实例。
+        let rewrite = manifest
+            .as_ref()
+            .filter(|index| entry.path == "options.txt" && !index.resource_names.is_empty());
+        if rewrite.is_some() {
+            ensure!(entry.size <= io::MAX_CONFIG, "所选 options.txt 过大。");
+        }
+        let mut original = Vec::new();
         let mut digest = Digest::new(256)?;
         files::read(&source, entry.size, job, |block| {
             digest.update(block);
-            writer.write_all(block)?;
+            if rewrite.is_some() {
+                original.extend_from_slice(block);
+            } else {
+                writer.write_all(block)?;
+            }
             Ok(())
         })?;
         ensure!(
             digest.finish() == entry.hash,
             "实例文件在导出期间发生变化，请重试。"
         );
+        if let Some(index) = rewrite {
+            // 先核对原始字节的隐私扫描摘要，再改写 ZIP 中的副本，并按实际字节复核解压上限。
+            let output = index.rewrite_options(&original)?;
+            ensure!(
+                expanded - entry.size + output.len() as u64 <= archive::MAX_EXPANDED,
+                "调整资源包名称后整合包解压大小超过限制。"
+            );
+            writer.write_all(output.as_bytes())?;
+        }
     }
     let file = writer.finish()?;
     file.sync_all()?;

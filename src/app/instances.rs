@@ -80,15 +80,20 @@ impl Launcher {
                 ui.set_min_width(314.);
                 if bind {
                     if ui
-                        .selectable_label(p.account.is_none(), tr("跟随当前账号"))
+                        .selectable_label(p.follows_current_account(), tr("跟随当前账号"))
                         .clicked()
                     {
                         selected = Some(String::new());
                     }
-                    if self.lib.launch_account(&item).is_err() {
-                        ui.colored_label(AMBER, tr("绑定账号不可用，请重新绑定。"));
+                    // 区分必须重绑的失效引用和仍需回到账号中心收尾的凭据移除。
+                    if let Err(error) = self.lib.launch_account(&item) {
+                        ui.colored_label(AMBER, error.to_string());
                     }
                     for account in &self.lib.accounts {
+                        // 待移除条目仍在账号中心供用户重试，但不能作为新绑定的选择。
+                        if self.lib.account_removal_pending(account) {
+                            continue;
+                        }
                         let label = format!(
                             "{}    {}",
                             account.name,
@@ -99,7 +104,7 @@ impl Launcher {
                             }
                         );
                         if ui
-                            .selectable_label(p.account.as_ref() == Some(&account.uuid), label)
+                            .selectable_label(p.bound_to(account), label)
                             .clicked()
                         {
                             selected = Some(account.uuid.clone());
@@ -157,7 +162,8 @@ impl Launcher {
             }
             let result = self.lib.place(&item, |p| {
                 if bind {
-                    p.account = (!value.is_empty()).then_some(value)
+                    // 同 UUID 的新条目与“跟随当前账号”都必须由这次明确选择解除失效状态。
+                    p.bind_account((!value.is_empty()).then_some(value));
                 } else {
                     p.group = value;
                     p.rank = None;

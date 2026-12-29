@@ -18,6 +18,67 @@ struct Request {
     task: Option<Task<Results>>,
     snapshot: Receiver<Results>,
     confirmed: Option<Receiver<packs::Project>>,
+    // 只有单纯翻页才携带上一页。新筛选、切换实例或项目时随请求丢弃，不复用过期行。
+    previous: Option<PreviousPage>,
+}
+
+struct PreviousPage {
+    offset: usize,
+    cursor: Option<usize>,
+    content: Results,
+}
+
+/// 只有在线项目目录使用别名。搜索、页预取和官网链接共用同一份有效词，不修改输入框原文。
+fn normalize_search(query: &mut packs::Query) {
+    query.term = if query.kind == Kind::Mod {
+        packs::managed::labels::online(query.term.trim())
+    } else {
+        query.term.trim().to_owned()
+    };
+    query.mc = query.mc.trim().to_owned();
+}
+
+#[cfg(test)]
+#[test]
+fn failed_page_keeps_previous_catalog_and_search_terms() -> Result<()> {
+    // 注入失败的下一页预取任务，走真实的翻页与结果接收逻辑，不发起联网请求。
+    let temp = tempfile::tempdir()?;
+    let ctx = Context::default();
+    let lib = Library::open(temp.path().to_owned())?;
+    let mut browser = Browser::new(Source::Modrinth);
+    let (project, _) = packs::cached_test_project(&lib.root, 1, Kind::Pack)?;
+    browser.projects = Some(packs::Page { items: vec![project], total: 120 });
+    browser.query.offset = 40;
+    browser.query.term = "offline-pagination".into();
+    browser.cursor = Some(0);
+    let mut next = browser.query.clone();
+    next.offset = 60;
+    browser.ahead = Some((next, Request {
+        task: Some(Task::start(&ctx, "离线翻页", |_| anyhow::bail!("离线"))),
+        snapshot: mpsc::channel().1,
+        confirmed: None,
+        previous: None,
+    }));
+    browser.turn_page(&ctx, &lib, 60);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while browser.pending.is_some() {
+        ensure!(Instant::now() < deadline, "未收到翻页结果。");
+        browser.poll(&ctx, &lib);
+        std::thread::yield_now();
+    }
+    assert!(browser.page_failed && browser.error.is_empty());
+    assert_eq!(browser.query.offset, 40);
+    assert_eq!(browser.cursor, Some(0));
+    assert_eq!(browser.projects.unwrap().items[0].id, "Project1");
+
+    // 只有在线副本采用正式项目名，输入框和本地收藏始终使用原文。
+    browser.query.kind = Kind::Mod;
+    browser.query.term = " jxdl ".into();
+    let mut online = browser.query.clone();
+    normalize_search(&mut online);
+    assert_eq!(online.term, "Create");
+    assert_eq!(browser.query.term, " jxdl ");
+    Ok(())
 }
 
 impl Request {
@@ -83,6 +144,7 @@ impl Request {
             task: Some(task),
             snapshot,
             confirmed,
+            previous: None,
         }
     }
 }
@@ -96,6 +158,7 @@ pub(crate) struct Browser {
     favorite_revision: u64,
     favorite_group: String,
     group_rename: String,
+    renamed: Option<Receiver<String>>,
     // 嵌入实例窗口时，目标和原目录由打开此页的侧栏固定。临时详情不能跟随主画布切换实例。
     embedded: bool,
     filters: filters::Panel,
@@ -124,6 +187,7 @@ pub(crate) struct Browser {
     updating: bool,
     delayed: Option<Instant>,
     error: String,
+    page_failed: bool,
     reset: bool,
     // 仅保留本页主动打开过的已核对项目，原始列表不改写，手动刷新仍可从索引重新核对。
     confirmed: HashMap<String, packs::Project>,
@@ -214,6 +278,7 @@ impl Browser {
             favorite_revision: 0,
             favorite_group: String::new(),
             group_rename: String::new(),
+            renamed: None,
             embedded: false,
             filters: Default::default(),
             target: String::new(),
@@ -236,6 +301,7 @@ impl Browser {
             updating: false,
             delayed: None,
             error: String::new(),
+            page_failed: false,
             reset: true,
             confirmed: HashMap::new(),
             icons: icons::Icons::default(),
@@ -305,7 +371,14 @@ impl Browser {
         self.stop_prefetch();
         // 切站时让已有推荐页的更新继续完成。回来后直接接收结果，不清空列表或重置滚动位置。
         self.ahead = None;
-        if (!self.updating && self.pending.take().is_some()) || self.delayed.is_some() {
+        if !self.updating && let Some(request) = self.pending.take() {
+            // 切站时取消未完成翻页，回来仍能阅读原页，不再盲目重试不可达的新页。
+            if let Some(previous) = request.previous {
+                self.restore_page(previous);
+            } else {
+                self.delayed = Some(Instant::now());
+            }
+        } else if self.delayed.is_some() {
             self.delayed = Some(Instant::now());
         }
         // 推荐页的缩略图已有磁盘缓存。离开时释放像素，返回时只恢复可见行。
@@ -410,7 +483,7 @@ impl Browser {
             }
         } else {
             // 只转换在线模组查询。保持输入框原文、收藏夹筛选和版本号搜索不变。
-            if query.kind==Kind::Mod{query.term=packs::managed::labels::online(&query.term);}
+            normalize_search(&mut query);
             // 内存中的最新结果直接展示。未命中时交给后台按页读取快照并联网核对。
             if let Some(page) = packs::cached_search(&query) {
                 self.receive(ctx, lib, Ok(Results::Projects(page)));
@@ -480,9 +553,7 @@ impl Browser {
         }
         let mut next = self.query.clone();
         next.offset += next.limit;
-        next.term = next.term.trim().to_owned();
-        if next.kind==Kind::Mod{next.term=packs::managed::labels::online(&next.term);}
-        next.mc = next.mc.trim().to_owned();
+        normalize_search(&mut next);
         if next.offset >= total
             || packs::cached_search(&next).is_some()
             || packs::has_home_page(&next)
@@ -491,6 +562,41 @@ impl Browser {
         }
         let request = Request::start(ctx, &lib.root, next.clone(), None);
         self.ahead = Some((next, request));
+    }
+
+    /// 分页只暂存当前显示的一页，不复制整本目录。缓存命中时直接接收新页，网络请求才需要回退。
+    fn turn_page(&mut self, ctx: &Context, lib: &Library, offset: usize) {
+        let content = if self.project.is_some() {
+            self.versions.take().map(Results::Versions)
+        } else {
+            self.projects.take().map(Results::Projects)
+        };
+        let previous = content.map(|content| PreviousPage {
+            offset: self.query.offset,
+            cursor: self.cursor,
+            content,
+        });
+        self.query.offset = offset;
+        self.fetch(ctx, lib);
+        if let Some(request) = &mut self.pending {
+            request.previous = previous;
+        }
+    }
+
+    fn restore_page(&mut self, previous: PreviousPage) {
+        // 回退列表、页码和键盘光标必须同时发生，不能在旧内容上显示新页码。
+        self.query.offset = previous.offset;
+        self.cursor = previous.cursor;
+        self.reset = false;
+        self.error.clear();
+        match previous.content {
+            Results::Projects(page) => {
+                self.icons.retain_page(&page.items);
+                self.projects = Some(page);
+            }
+            Results::Versions(page) => self.versions = Some(page),
+            Results::Linked(_) => unreachable!("项目链接不参与翻页"),
+        }
     }
 
     fn receive(&mut self, ctx: &Context, lib: &Library, result: Result<Results>) {
@@ -587,6 +693,8 @@ impl Browser {
                     Results::Projects(page) => {
                         self.icons.retain_page(&page.items);
                         self.projects = Some(page);
+                        // 已有该页可用的本地目录，后续联网失败只保留当前快照，不退回更早的一页。
+                        request.previous = None;
                         self.updating = true;
                     }
                     Results::Versions(page) => self.versions = Some(page),
@@ -598,8 +706,15 @@ impl Browser {
                 self.project = Some(item);
             }
             if let Some(result) = result {
+                let previous = request.previous.take();
                 self.pending = None;
-                self.receive(ctx, lib, result);
+                if let (Err(error), Some(previous)) = (&result, previous) {
+                    eprintln!("翻页失败，保留上一页：{error:#}");
+                    self.restore_page(previous);
+                    self.page_failed = true;
+                } else {
+                    self.receive(ctx, lib, result);
+                }
             }
         }
         self.icons.poll(ctx);
@@ -858,16 +973,23 @@ impl Browser {
             if !self.favorite_group.is_empty(){
                 ui.separator();
                 ui.horizontal(|ui|{
+                    // 保存过程中不重复提交，也不预先切换到可能已存在的同名分组。
+                    if !app.favorites.ready() || self.renamed.is_some() {
+                        ui.disable();
+                    }
                     let edit=ui.add(TextEdit::singleline(&mut self.group_rename).desired_width(190.).char_limit(48).hint_text("重命名当前分组"));
                     if (crate::design::icon(ui,"check","重命名").clicked()||edit.lost_focus()&&ui.input(|i|i.key_pressed(Key::Enter)))&&!self.group_rename.trim().is_empty(){
                         let name=self.group_rename.trim().to_owned();
-                        app.favorites.rename(&app.ctx,&app.lib.root,self.query.kind,self.favorite_group.clone(),name.clone());
-                        change=Some(name);ui.close();
+                        self.renamed = app.favorites.rename(&app.ctx, &app.lib.root,
+                            self.query.kind, self.favorite_group.clone(), name);
+                        ui.close();
                     }
                 });
             }
         });
         if let Some(name)=change{
+            // 用户主动切换分组后，旧操作的回执不得抢回当前选择。
+            self.renamed = None;
             self.favorite_group=name;
             self.group_rename.clear();self.query.offset=0;
             self.fetch(&app.ctx,&app.lib);
@@ -1180,6 +1302,7 @@ impl Browser {
         {
             // 只使用公开的版本和分类条件，实例名称、私有版本标记和本地路径都不会传给官网。
             let mut query = self.query.clone();
+            normalize_search(&mut query);
             if query.kind != Kind::Pack && !packs::minecraft_version(&query.mc) {
                 query.mc.clear();
             }
@@ -1246,6 +1369,17 @@ impl Browser {
         if let Err(error) = app.favorites.poll(&app.ctx, &app.lib.root) {
             app.warn(error);
         }
+        // 共享收藏列表已更新后再切换分组。保存失败时通道没有回执，保留原组及输入草稿。
+        if app.favorites.ready() && let Some(receipt) = self.renamed.take()
+            && let Ok(group) = receipt.try_recv()
+        {
+            self.favorite_group = group;
+            self.group_rename.clear();
+            if self.online_query.is_some() && self.project.is_none() {
+                self.query.offset = 0;
+                self.projects = None;
+            }
+        }
         // 加载器可能在此页隐藏时安装完成。目标消失或版本变化后，旧查询和版本行均不可复用。
         if self.query.kind != Kind::Pack {
             let target = app.lib.instance(&self.target);
@@ -1267,6 +1401,17 @@ impl Browser {
             }
         }
         self.poll(&app.ctx, &app.lib);
+        if std::mem::take(&mut self.page_failed) {
+            // 仅用已有的短提示说明回退原因，保留原页的浏览、上一页和重试操作。
+            let duration = Duration::from_secs(3);
+            let message = if crate::locale::english() {
+                "Could not load the requested page. Kept the previous page."
+            } else {
+                "翻页失败，已保留原页。"
+            };
+            app.notice = Some((message.into(), Instant::now() + duration));
+            app.ctx.request_repaint_after(duration);
+        }
         // 进入项目、返回目录或收展版本栏时整体过渡，异步补全封面和介绍不改变页面身份。
         let project_id = self.project.as_ref().map(|p| &p.id);
         liquid::page(ui, "browser-project", (project_id, self.versions_folded, self.online_query.is_some()));
@@ -1884,8 +2029,8 @@ impl Browser {
                     if valid && keys && ui.input_mut(|i| i.consume_key(Modifiers::NONE, shortcut))
                         || btn(&controls, box_, key, "", tip, Tone::Tab).clicked()
                     {
-                        self.query.offset = index.saturating_add_signed(step) * self.query.limit;
-                        self.fetch(&app.ctx, &app.lib);
+                        let offset = index.saturating_add_signed(step) * self.query.limit;
+                        self.turn_page(&app.ctx, &app.lib, offset);
                         return;
                     }
                 }

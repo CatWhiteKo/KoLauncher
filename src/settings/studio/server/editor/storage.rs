@@ -11,6 +11,11 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
+    /// 与启动和备份一样比较目录身份。不同路径拼写、不同 JAR 和参数入口不能绕过同一个运行锁。
+    pub(super) fn in_use(&self, running_dirs: &[library::DirectoryId]) -> bool {
+        running_dirs.contains(&self.identity)
+    }
+
     pub(super) fn open(folder: &Path, name: &'static str) -> Result<Self> {
         // 限定目标集合，配置项、玩家名和自定义规则均不能成为路径的一部分。
         ensure!(

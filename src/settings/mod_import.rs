@@ -114,7 +114,7 @@ impl Batch {
         }))
     }
 
-    fn publish(self, item: &Instance) -> Result<()> {
+    fn publish(self, root: &Path, item: &Instance) -> Result<()> {
         let _guard = item.cover_guard()?;
         let folder = item.game_dir();
         let (_game, current) = identify_directory(&folder)?;
@@ -151,8 +151,9 @@ impl Batch {
                 return Err(error).with_context(|| format!("无法导入 {name}，未覆盖现有模组。"));
             }
         }
+        // 附加库只决定模组的落盘位置。变更历史始终使用打开此实例的启动器数据根目录。
         for version in self.versions {
-            crate::packs::managed::history::imported(item, version);
+            crate::packs::managed::history::imported(root, item, version);
         }
         Ok(())
     }
@@ -177,7 +178,7 @@ impl Import {
             && let Some(batch) = result?
         {
             ensure!(can_add, "实例文件正在处理，已取消本地模组导入。");
-            batch.publish(item)?;
+            batch.publish(root, item)?;
             ui.ctx().request_repaint();
             return Ok(true);
         }

@@ -116,8 +116,9 @@ impl Session {
 
         // 使用自定义路径时额外显示恢复全局图标。分出独立宽度，点击恢复不会同时打开文件选择器。
         let mut right = strip.with_min_x(split + 6.);
-        let global = lib.choice("");
-        let java = server.java.as_deref().or(global);
+        let java = server.java_path(lib);
+        // 入口仍可重新定位，只有改选和恢复继承需要等待 Java 回收写回。
+        let editable = editable && !lib.java_removal_pending();
         if server.java.is_some() && editable {
             let reset = centered(right.right_center() - vec2(17., 0.), 34.);
             right.max.x = reset.left() - 2.;
@@ -134,9 +135,16 @@ impl Session {
                 *action = Some(Action::InheritJava);
             }
         }
-        let label = if let Some(path) = &server.java {
+        let label = if java.is_some() && !self.java_ready() {
+            // 跟随全局时标明路径来源，以便用户决定独立改选还是去全局设置修复。
+            if server.java.is_none() {
+                t("全局路径已失效", "Global path unavailable").to_owned()
+            } else {
+                t("路径已失效", "Path unavailable").to_owned()
+            }
+        } else if let Some(path) = &server.java {
             runtime_label(path)
-        } else if global.is_some() {
+        } else if java.is_some() {
             t("跟随全局设置", "Use global settings").to_owned()
         } else {
             t("未指定", "Not selected").to_owned()
@@ -145,8 +153,8 @@ impl Session {
         if let Some(path) = java {
             tip.push_str(&format!("\n{}", path.display()));
         }
-        // Java 尚未指定时，主按钮已经是选择入口。此处只说明当前值，不额外放第二个选择按钮。
-        let can_choose = editable && (java.is_some() || self.status() == details::Status::Missing);
+        // 未指定或失效时由主按钮引导重选；仅在主按钮用于重新定位服务端时保留本行入口。
+        let can_choose = editable && (self.java_ready() || self.status() == details::Status::Missing);
         if setting(ui, right, "java", "Java", &label, &tip, can_choose) {
             *action = Some(Action::Java);
         }

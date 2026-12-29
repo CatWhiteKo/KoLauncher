@@ -1,6 +1,7 @@
 //! 一个实例一个备份库，实例快照与世界快照互不嵌套。每个世界拥有独立的块池和保留规则。
 //! 每份清单都完整描述一次世界状态，不需要从最早的一份开始重放差分。
 use super::*;
+use crate::library::folders;
 use crate::packs::safe_relative;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -185,11 +186,19 @@ impl Vault {
             identify_directory(parent)?.0,
             identify_directory(instance)?.0,
         ];
-        let base = parent.join(".ko-worlds");
+        // 旧窗口可能仍持有冲突实例的游戏目录，不能在它自己或外部快照内建立时间线。
+        folders::check_layout(parent)?;
+        ensure!(
+            !folders::reserved_path(instance),
+            "内部备份区不能作为实例使用。"
+        );
+        let base = parent.join(folders::WORLD_STORE);
         let Some(handle) = child(&base, create)? else {
             return Ok(None);
         };
         guards.push(handle);
+        // 持有真实目录句柄后再判定用途；发现旧实例时，连 UUID 子目录和锁文件都不能创建。
+        folders::check_store(&base)?;
         // 只接受库已登记的实例 UUID。目录改名不会失去时间线，也不会混入同名实例。
         let uuid = String::from_utf8(io::read_limited(&instance.join(".kolauncher-id"), 36)?)?;
         let parsed = uuid::Uuid::parse_str(&uuid)?;
@@ -837,6 +846,13 @@ fn world_incremental_roundtrip() -> Result<()> {
     assert_eq!(decode_metadata(encoded.clone())?.name, "Earth");
     fs::write(world.join("level.dat"), &encoded)?;
     fs::write(world.join("region.mca"), b"first")?;
+    // 已有同名实例时，备份连 UUID 子目录都不能写入。将冲突目录移开后应可正常建库。
+    let conflict = temp.path().join("instances").join(folders::WORLD_STORE);
+    fs::create_dir(&conflict)?;
+    fs::write(conflict.join("instance.cfg"), b"InstanceType=OneSix")?;
+    assert!(Vault::open(&game, true).is_err());
+    assert_eq!(fs::read_dir(&conflict)?.count(), 1);
+    fs::rename(conflict, temp.path().join("previous-instance"))?;
     let vault = Vault::open(&game, true)?.unwrap();
     let policy = Policy::new(Key {
         folder: "One".into(),

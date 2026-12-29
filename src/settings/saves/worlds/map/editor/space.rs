@@ -171,6 +171,31 @@ impl Editor {
         self.space.draft.finish();
     }
 
+    /// 后台任务结束后只释放磁盘派生的内容。收尾中的笔划仍可撤销，原区块指纹不可重写，
+    /// 新场景加载后由 Scene::sync 核对可见草稿，提交前仍会逐格核对全部改动。
+    pub(in crate::settings::saves::worlds) fn refresh_world(&mut self, map: &mut Panel) {
+        if self.writing() {
+            // 已交给写入任务的计划只能由 poll 接收，不能把刷新误当作取消或成功。
+            return;
+        }
+        self.leave_3d();
+        self.dragging = false;
+        self.sample = None;
+        if self.preview.is_some() || self.calculating.is_some() {
+            self.invalidate();
+        }
+        self.space.release();
+        self.space.chosen = None;
+        self.space.draft.before = false;
+        self.space.projection = None;
+        // 重新定位区域目录和玩家标记，同时保留俯视图中心与缩放，三维镜头由 Space 持有。
+        let camera = std::mem::take(&mut map.camera);
+        *map = Panel {
+            camera,
+            ..Panel::default()
+        };
+    }
+
     /// 「地图预览」独立浏览时记住旧中心。用户找到了另一处建筑就从那里继续，原来的草稿仍按世界坐标保存。
     pub(in crate::settings) fn change_page(&mut self, map: &Panel, editing: bool) {
         self.leave_3d();
@@ -478,6 +503,19 @@ fn world_editor_3d_roundtrip() -> Result<()> {
     editor.draw_block(&scene, lower, Instrument::Place, false)?;
     scene.sync(&mut editor.space.draft, None)?;
     assert_eq!(scene.visible(start), Some("minecraft:oak_planks"));
+    // 后台刷新释放旧场景，但保留镜头、逐格原文和撤销栈；随后仍能撤销到拆除后的空气。
+    let mut map = Panel::default();
+    map.camera.center = [12., 34.];
+    map.camera.scale = 3.;
+    editor.space.camera = Some(camera);
+    editor.space.scene = Some(scene);
+    editor.refresh_world(&mut map);
+    assert!(editor.pending_blocks() && editor.space.scene.is_none());
+    assert_eq!(map.camera.center, [12., 34.]);
+    assert_eq!(editor.space.camera.unwrap().center, camera.center);
+    let mut scene = Scene::new(volume::load(&world, id, [-2, 3], None, &job())?)?;
+    scene.sync(&mut editor.space.draft, None)?;
+    assert!(!scene.stale && scene.visible(start) == Some("minecraft:oak_planks"));
     let draft = &mut editor.space.draft;
     draft.undo();
     scene.sync(draft, None)?;
@@ -536,6 +574,8 @@ fn world_editor_3d_roundtrip() -> Result<()> {
     assert!(region::direct(world.clone(), id, changes, &job()).is_err());
     let mut fresh = Scene::new(volume::load(&world, id, [-2, 3], None, &job())?)?;
     assert_eq!(fresh.visible(start), Some("minecraft:oak_planks"));
+    fresh.sync(draft, None)?;
+    assert!(fresh.stale);
     let preview = Preview::new(&ctx, undo.clone(), None);
     fresh.sync(&mut Draft::default(), Some(&preview))?;
     assert_eq!(fresh.visible(start), Some("minecraft:stone"));

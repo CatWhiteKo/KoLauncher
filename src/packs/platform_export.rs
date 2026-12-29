@@ -92,13 +92,60 @@ pub(super) struct Manifest {
     pub name: &'static str,
     pub bytes: Vec<u8>,
     pub referenced: HashSet<String>,
+    // 仅用于改写本次导出的游戏设置，不序列化进平台清单。
+    pub resource_names: HashMap<String, String>,
 }
 
-/// CurseForge 依赖没有自定义目标路径字段。只接收同名且摘要吻合的已安装文件，停用项留在覆盖目录。
+impl Manifest {
+    /// 仅处理导出副本的两组资源包标识。按原顺序单次查表，避免 A→B、B→C 发生连锁替换。
+    pub(super) fn rewrite_options(&self, bytes: &[u8]) -> Result<String> {
+        let input = std::str::from_utf8(bytes).context("无法解析所选 options.txt 的编码。")?;
+        let mut output = String::with_capacity(input.len());
+        let mut replaced = 0u64;
+        for line in input.split_inclusive('\n') {
+            if let Some((field, value)) = line.split_once(':')
+                && matches!(
+                    field.trim_start_matches('\u{feff}').trim(),
+                    "resourcePacks" | "incompatibleResourcePacks"
+                )
+            {
+                let mut ids: Vec<String> = serde_json::from_str(value)
+                    .context("无法解析所选 options.txt 的资源包列表。")?;
+                let mut changed = false;
+                for id in &mut ids {
+                    // 新版使用 file/ 前缀，早期版本直接使用文件名；保留内置包、模组包和相似名称。
+                    let (prefix, name) = id
+                        .strip_prefix("file/")
+                        .map_or(("", id.as_str()), |name| ("file/", name));
+                    if let Some(official) = self.resource_names.get(name) {
+                        // 对重复出现的标识也累计限制，防止短名称大量替换为长名称时内存膨胀。
+                        replaced += official.len() as u64;
+                        ensure!(replaced <= crate::io::MAX_CONFIG, "资源包列表过大。");
+                        *id = format!("{prefix}{official}");
+                        changed = true;
+                    }
+                }
+                if changed {
+                    // 保留行首 BOM、字段名、分隔符、行尾空白和换行格式，不新增任何选项。
+                    output.push_str(&line[..line.len() - value.trim_start().len()]);
+                    output.push_str(&serde_json::to_string(&ids)?);
+                    output.push_str(&value[value.trim_end().len()..]);
+                    continue;
+                }
+            }
+            output.push_str(line);
+        }
+        ensure!(output.len() as u64 <= crate::io::MAX_CONFIG, "导出的 options.txt 过大。");
+        Ok(output)
+    }
+}
+
+/// 只接收本地名称与摘要同时吻合的安装记录。平台引用负责取件，资源包的启用名另行保存。
 fn curse_files(
     item: &Instance,
     items: &[Artifact],
     hashes: &Fingerprints,
+    resource_names: &mut HashMap<String, String>,
     job: &Job,
 ) -> Result<Vec<(String, Value)>> {
     // 只关心这次选中的文件。没有候选项时无需读取本机记录，其他项目的重复关联不影响本次分享。
@@ -138,7 +185,7 @@ fn curse_files(
         if !selected.contains(&(name, sha.as_str())) {
             continue;
         }
-        let old = records.insert((name, sha), (project, id));
+        let old = records.insert((name, sha), (project, id, row.get("platformFile")));
         ensure!(
             old.is_none(),
             "同一文件关联多个 CurseForge 项目，请核对实例安装记录。"
@@ -150,14 +197,25 @@ fn curse_files(
         let Some((sha, _)) = hashes.get(&file.path) else {
             continue;
         };
-        let Some((_, name)) = file.path.split_once('/') else {
+        let Some((folder, name)) = file.path.split_once('/') else {
             continue;
         };
-        if let Some(&(project, id)) = records.get(&(name, sha.clone())) {
+        if let Some(&(project, id, platform)) = records.get(&(name, sha.clone())) {
             ensure!(
                 used.insert(id),
                 "同一 CurseForge 文件对应多个路径，请检查重复的模组和资源。"
             );
+            // 只对本次命中的资源包建立映射。未记录官方名时不猜测，也不把受限 ZIP 放入覆盖目录。
+            if folder == "resourcepacks" && let Some(platform) = platform {
+                let official = text(platform);
+                ensure!(
+                    super::curse::safe_name(official, super::Kind::Resource),
+                    "资源包 {name} 的 CurseForge 文件名无效，请检查安装记录。"
+                );
+                if official != name {
+                    resource_names.insert(name.to_owned(), official.to_owned());
+                }
+            }
             references.push((
                 file.path.clone(),
                 json!({"projectID":project,"fileID":id,"required":true}),
@@ -252,9 +310,10 @@ pub(super) fn manifest(
     hashes: &Fingerprints,
     job: &Job,
 ) -> Result<Option<Manifest>> {
+    let mut resource_names = HashMap::new();
     let refs = match format {
         ExportFormat::Mmc => return Ok(None),
-        ExportFormat::CurseForge => curse_files(item, items, hashes, job)?,
+        ExportFormat::CurseForge => curse_files(item, items, hashes, &mut resource_names, job)?,
         ExportFormat::Modrinth => modrinth_files(items, hashes, job)?,
     };
     ensure!(
@@ -300,6 +359,7 @@ pub(super) fn manifest(
         name: entry,
         bytes,
         referenced,
+        resource_names,
     }))
 }
 

@@ -1,9 +1,9 @@
 //! 只跟踪实例库的直接子目录及 MMC 入口。存档、日志、模组和下载暂存区都不参与轮询。
 use super::{Instance, Library, directory, folders};
 use crate::{io, job::Task};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -18,100 +18,140 @@ struct Stamp {
 }
 
 impl Stamp {
-    fn read(path: &Path) -> Option<Self> {
+    fn read(path: &Path) -> Result<Option<Self>> {
         // 文件可能正在复制或已经被移走。下一次检查仍会重新读取它的大小和修改时间。
-        let meta = fs::symlink_metadata(path).ok()?;
-        (meta.is_file() && io::regular(&meta)).then(|| Self {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).with_context(|| format!("无法检查 {}。", path.display()));
+            }
+        };
+        ensure!(
+            meta.is_file() && io::regular(&meta),
+            "不是普通文件：{}。",
+            path.display()
+        );
+        Ok(Some(Self {
             size: meta.len(),
             modified: meta.modified().ok(),
             created: meta.created().ok(),
-        })
+        }))
     }
 }
 
 // 同一父目录下按路径排列即为按实例标识排列，文件系统的枚举顺序变化不会触发刷新。
 // 只比较两种游戏目录的存在性。外部复制可能先写完清单再创建 minecraft，
 // 游戏运行时频繁更新的日志和存档不应触发重新扫描或让详情页失去选择。
-type Files = BTreeMap<PathBuf, ([Stamp; 2], [bool; 2], Option<Stamp>, Option<Stamp>)>;
+type EntryStamp = ([Stamp; 2], [bool; 2], Option<Stamp>, Option<Stamp>);
 
-fn inspect(root: &Path) -> Result<Files> {
-    let mut files = Files::new();
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Files {
+    entries: BTreeMap<PathBuf, EntryStamp>,
+    // 只有轮询本身可观察到的错误参与比较；顺序稳定，权限恢复或重新挂载空库也能清除提示。
+    warnings: BTreeSet<String>,
+}
+
+fn inspect(root: &Path) -> Files {
+    let mut files = Files::default();
     for dir in folders::roots(root) {
-        // 只展开已登记的目录，磁盘离线不能导致其他库的扫描结果丢失。
-        if dir != root.join("instances") && crate::packs::check_local(&dir).is_err() {
-            continue;
-        }
-        inspect_folder(&dir, &mut files)?;
-    }
-    Ok(files)
-}
-
-fn inspect_folder(dir: &Path, files: &mut Files) -> Result<()> {
-    // 首次安装前目录可以不存在，整个目录被移走时也应立即回到空库。
-    let meta = match fs::symlink_metadata(&dir) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error.into()),
-    };
-    ensure!(meta.is_dir() && io::regular(&meta), "实例根目录无效。");
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        // 安装发布或移走实例时，刚枚举到的目录可能已不在原处。
-        let meta = match entry.metadata() {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        };
-        if !meta.is_dir() || !io::regular(&meta) {
-            continue;
-        }
-        // 两份入口文件都到位才交给 MMC 校验，避免把正在复制的空目录展示成实例。
-        let path = entry.path();
-        if let Some(pack) = Stamp::read(&path.join("mmc-pack.json"))
-            && let Some(config) = Stamp::read(&path.join("instance.cfg"))
-        {
-            let folders = [".minecraft", "minecraft"].map(|name| directory(&path.join(name)));
-            // 只增加一个小文件的属性检查，替换身份或删除标识也需要及时重新核对实例。
-            let marker = Stamp::read(&path.join(super::identity::FILE));
-            // 只轮询小清单。实际压缩内容在休眠和唤醒任务里流式校验。
-            let sleep = Stamp::read(&path.join(super::hibernate::HOME).join("info.json"));
-            files.insert(path, ([pack, config], folders, marker, sleep));
-        }
-    }
-    Ok(())
-}
-
-fn load(root: &Path, files: &Files) -> Vec<Instance> {
-    // 手动刷新与后台更新共用同一套入口校验。解析期间目录被替换时不跟随新的目录联接。
-    files
-        .keys()
-        .filter(|path| directory(path))
-        .filter_map(|path| match Instance::load(path.clone()) {
-            Ok(mut instance) => {
-                // 同名的外部实例使用带目录命名空间的标识，显示名称仍来自 MMC。
-                instance.id = folders::key(root, path).ok()?;
-                Some(instance)
-            }
+        // 在枚举前重新识别备份结构，旧配置或重连的磁盘也不能暴露快照中的 instance/。
+        let entries = match folders::read_root(root, &dir) {
+            Ok(Some(entries)) => entries,
+            Ok(None) => continue,
             Err(error) => {
-                eprintln!("略过无效实例，{error:#}");
-                None
+                files.warnings.insert(folders::scan_warning(&dir, error));
+                continue;
             }
-        })
-        .collect()
+        };
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    files.warnings.insert(folders::scan_warning(&dir, error));
+                    continue;
+                }
+            };
+            let path = entry.path();
+            match inspect_entry(&entry, &path) {
+                Ok(Some(stamp)) => {
+                    files.entries.insert(path, stamp);
+                }
+                Ok(None) => (),
+                Err(error) => {
+                    files.warnings.insert(folders::scan_warning(&path, error));
+                }
+            }
+        }
+    }
+    files
+}
+
+fn inspect_entry(entry: &fs::DirEntry, path: &Path) -> Result<Option<EntryStamp>> {
+    if !folders::instance_directory(entry, path)? {
+        return Ok(None);
+    }
+    // 两份入口文件都到位才交给 MMC 校验，避免把正在复制的空目录展示成实例。
+    let Some(pack) = Stamp::read(&path.join("mmc-pack.json"))? else {
+        return Ok(None);
+    };
+    let Some(config) = Stamp::read(&path.join("instance.cfg"))? else {
+        return Ok(None);
+    };
+    let games = [".minecraft", "minecraft"].map(|name| directory(&path.join(name)));
+    let marker = Stamp::read(&path.join(super::identity::FILE))?;
+    // 休眠包损坏时仍须保留实例入口，由休眠模块显示损坏状态，不能当成身份登记失败。
+    let home = path.join(super::hibernate::HOME);
+    let sleep = if directory(&home) {
+        Stamp::read(&home.join("info.json")).ok().flatten()
+    } else {
+        None
+    };
+    Ok(Some(([pack, config], games, marker, sleep)))
+}
+
+struct Scan {
+    files: Files,
+    instances: Vec<Instance>,
+    warnings: Vec<String>,
+}
+
+fn load(root: &Path, files: Files) -> Scan {
+    let mut warnings: Vec<_> = files.warnings.iter().cloned().collect();
+    let mut instances = Vec::new();
+    for path in files.entries.keys() {
+        // 先核对当前父目录与实际路径，再读取入口。解析异常只排除当前实例，不丢弃同库其他项。
+        let result = folders::key(root, path).and_then(|id| {
+            ensure!(directory(path), "实例目录已移走或不是普通目录。");
+            let mut instance = Instance::load(path.clone())?;
+            instance.id = id;
+            Ok(instance)
+        });
+        match result {
+            Ok(instance) => instances.push(instance),
+            Err(error) => warnings.push(folders::scan_warning(path, error)),
+        }
+    }
+    Scan {
+        files,
+        instances,
+        warnings,
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Index {
     files: Files,
     revision: u64,
-    pending: Option<Task<(Files, Vec<Instance>)>>,
+    warnings: Vec<String>,
+    pending: Option<Task<Scan>>,
 }
 
 impl Index {
     pub(super) fn forget(&mut self, path: &Path) {
         // 回收站已确认移动。丢弃移动前的在途结果，防止下一帧把实例加回来。
         self.pending = None;
-        self.files.remove(path);
+        self.files.entries.remove(path);
     }
 }
 
@@ -121,17 +161,34 @@ impl Library {
         self.index.revision
     }
 
-    pub fn scan(&mut self) -> Result<()> {
-        // 安装、导入、改名和手动刷新立即读取最新目录，同时废弃旧快照上的后台任务。
-        let files = inspect(&self.root)?;
-        let mut instances = load(&self.root, &files);
-        self.bind_identities(&mut instances)?;
-        self.instances = instances;
+    /// 只展示最近一次已发布扫描的结果。失败项不写回目录配置，仍可在设置中取消关联。
+    pub(crate) fn instance_scan_warnings(&self) -> &[String] {
+        &self.index.warnings
+    }
+
+    fn apply_scan(&mut self, mut scan: Scan) -> Result<bool> {
+        // 身份索引或全局配置写入失败仍需整体报错，不能发布与偏好表不一致的半份结果。
+        self.bind_identities(&mut scan.instances, &mut scan.warnings)?;
+        if scan.warnings != self.index.warnings {
+            for warning in &scan.warnings {
+                eprintln!("实例扫描已跳过 {warning}");
+            }
+        }
+        let changed = self.instances != scan.instances;
+        self.instances = scan.instances;
         self.index = Index {
-            files,
+            files: scan.files,
+            warnings: scan.warnings,
             revision: self.index.revision.wrapping_add(1),
             pending: None,
         };
+        Ok(changed)
+    }
+
+    pub fn scan(&mut self) -> Result<()> {
+        // 安装、导入、改名和手动刷新立即重试全部目录，同时废弃旧快照上的后台任务。
+        let scan = load(&self.root, inspect(&self.root));
+        self.apply_scan(scan)?;
         Ok(())
     }
 
@@ -139,50 +196,76 @@ impl Library {
         // 只在主线程一次性交换完整列表。后台任务结束时会唤醒闲置窗口，无需定时重绘。
         let mut changed = false;
         if let Some(result) = Task::take(&mut self.index.pending) {
-            match result {
-                Ok((files, mut instances)) => {
-                    // 配置与实例列表同时发布；磁盘状态变化时丢弃旧扫描结果，下一次轮询重新核对。
-                    if let Err(error) = self.bind_identities(&mut instances) {
-                        eprintln!("无法更新实例身份，{error:#}");
-                        return false;
-                    }
-                    changed = self.instances != instances;
-                    self.instances = instances;
-                    self.index.files = files;
-                    self.index.revision = self.index.revision.wrapping_add(1);
-                }
-                Err(error) => eprintln!("检查实例目录的任务异常结束，{error:#}"),
+            match result.and_then(|scan| self.apply_scan(scan)) {
+                Ok(updated) => changed = updated,
+                Err(error) => eprintln!("无法更新实例列表，{error:#}"),
             }
         }
         if self.index.pending.is_none() {
             let root = self.root.clone();
             let previous = self.index.files.clone();
             self.index.pending = Some(Task::start(ctx, "检查实例目录", move |job| {
-                let mut failed = false;
                 loop {
                     std::thread::sleep(Duration::from_millis(500));
                     job.check()?;
                     // 平时只读取文件属性，目录发生变化时才解析组件和名称。
-                    let files = match inspect(&root) {
-                        Ok(files) => files,
-                        Err(error) => {
-                            // 目录暂时不可读时保留原列表。同一次故障只记录一次，后台继续等待恢复。
-                            if !failed {
-                                eprintln!("暂时无法检查实例目录，{error:#}");
-                            }
-                            failed = true;
-                            continue;
-                        }
-                    };
-                    failed = false;
+                    let files = inspect(&root);
                     if files != previous {
                         job.check()?;
-                        let instances = load(&root, &files);
-                        return Ok((files, instances));
+                        return Ok(load(&root, files));
                     }
                 }
             }));
         }
         changed
     }
+}
+
+#[test]
+fn registration_failure_is_local_and_retryable() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let folder = root.join("instances");
+    let original = folder.join("original");
+    let pack = super::component_index("1.21.1", "", "")?;
+    fs::create_dir_all(original.join(".minecraft"))?;
+    let item = super::stage_mmc(&original, "original", &pack)?;
+    let mut lib = Library::open(root.to_owned())?;
+    lib.record_play(&item, 37)?;
+
+    // 一个未登记实例和一个排序在原件之前的重复副本，分别需要首次写入和换号。
+    let fresh = folder.join("fresh");
+    let copy = folder.join("copy");
+    for path in [&fresh, &copy] {
+        fs::create_dir_all(path.join(".minecraft"))?;
+        io::write_json(&path.join("mmc-pack.json"), &pack)?;
+        crate::mmc::save_instance(&path.join("instance.cfg"), None, "demo")?;
+    }
+    fs::write(copy.join(super::identity::FILE), &item.uuid)?;
+    let scan = load(root, inspect(root));
+    assert_eq!(scan.instances.len(), 3);
+    // 在枚举与登记之间移走目录，跨平台稳定触发单项失败，不依赖管理员能否绕过只读权限。
+    fs::rename(&fresh, root.join("fresh"))?;
+    fs::rename(&copy, root.join("copy"))?;
+    lib.apply_scan(scan)?;
+    assert_eq!(lib.instances.len(), 1);
+    assert_eq!(lib.instance("original").unwrap().uuid, item.uuid);
+    assert_eq!(lib.play_seconds("original"), 37);
+    for path in [&fresh, &copy] {
+        assert!(lib.instance_scan_warnings().iter().any(|warning| {
+            warning.contains(&path.display().to_string())
+        }));
+    }
+
+    // F5 重新读取已恢复的目录，只给副本和新实例发放各自的身份，并清除上一次的诊断。
+    fs::rename(root.join("fresh"), &fresh)?;
+    fs::rename(root.join("copy"), &copy)?;
+    lib.scan()?;
+    assert!(lib.instance_scan_warnings().is_empty());
+    assert_eq!(lib.instances.len(), 3);
+    assert_eq!(lib.instance("original").unwrap().uuid, item.uuid);
+    assert_ne!(lib.instance("copy").unwrap().uuid, item.uuid);
+    assert!(super::identity::valid(&lib.instance("fresh").unwrap().uuid));
+    assert_eq!(lib.play_seconds("copy"), 0);
+    Ok(())
 }

@@ -119,14 +119,25 @@ pub(crate) fn list_all(root: &Path, job: &Job) -> Result<Vec<Entry>> {
     inventory(root, None, job)
 }
 
+/// 同卷快照区的枚举、写入、固定和回收共用这项复核，不能把旧同名实例当作受管目录。
+fn volume_snapshots(root: &Path, parent: &Path) -> Result<PathBuf> {
+    folders::check_root(root, parent)?;
+    let home = game::checked_path(parent, folders::SNAPSHOT_STORE, true)?;
+    folders::check_store(&home)?;
+    Ok(home)
+}
+
 // 先按身份筛选，再统计实际文件长度，查看单实例时不遍历其他实例的存档。
 fn inventory(root: &Path, uuid: Option<&str>, job: &Job) -> Result<Vec<Entry>> {
     let mut result = Vec::new();
     let mut homes = vec![game::checked_path(root, "snapshots", true)?];
     // 异盘实例替换前的快照保留在同一卷，避免原子移动跨卷失效。
     for parent in folders::roots(root) {
-        if packs::check_local(&parent).is_ok() {
-            homes.push(game::checked_path(&parent, ".ko-snapshots", true)?);
+        if directory(&parent) {
+            match volume_snapshots(root, &parent) {
+                Ok(home) => homes.push(home),
+                Err(error) => eprintln!("已跳过 {} 的同卷快照区，{error:#}", parent.display()),
+            }
         }
     }
     for home in homes {
@@ -279,7 +290,7 @@ fn replacement_home(root: &Path, parent: &Path) -> Result<PathBuf> {
     if identify_directory(root)?.1.volume == identify_directory(parent)?.1.volume {
         game::checked_path(root, "snapshots", true)
     } else {
-        game::checked_path(parent, ".ko-snapshots", true)
+        volume_snapshots(root, parent)
     }
 }
 
@@ -422,6 +433,17 @@ fn save_to(
 }
 
 pub(crate) fn duplicate(root: &Path, item: &Instance, name: &str, job: &Job) -> Result<String> {
+    duplicate_with(root, item, name, job, |_| Ok(()))
+}
+
+/// 副本始终放在主库下一层暂存区的子目录中。即使用户手动刷新，未完成的副本也没有库入口。
+pub(crate) fn duplicate_with(
+    root: &Path,
+    item: &Instance,
+    name: &str,
+    job: &Job,
+    prepare: impl FnOnce(&Path) -> Result<()>,
+) -> Result<String> {
     Instance::validate_name(name)?;
     let _guard = item.cover_guard()?;
     verify(root, item)?;
@@ -431,6 +453,11 @@ pub(crate) fn duplicate(root: &Path, item: &Instance, name: &str, job: &Job) -> 
     let payload = temp.path().join("instance");
     fs::create_dir(&payload)?;
     scan(&item.path, Some(&payload), job)?;
+    verify(root, item)?;
+    // 安装和检查均在临时目录完成。任何一步中断都不改变原实例，也不产生可启动的半成品。
+    job.check()?;
+    prepare(&payload)?;
+    job.check()?;
     verify(root, item)?;
     publish_copy(root, &payload, name, job)
 }

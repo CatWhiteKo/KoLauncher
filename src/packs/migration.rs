@@ -118,7 +118,9 @@ impl Row {
 
 pub(crate) struct Plan {
     source: Instance,
-    profile: Profile,
+    // 平台筛选只需通用 Profile，已确认计划则必须保留完整组件选择，尤其是 OptiFine 的精确文件名。
+    mc: String,
+    loader: LoaderSelection,
     original: Vec<Item>,
     rows: Vec<Row>,
     dependencies: bool,
@@ -151,10 +153,14 @@ impl Plan {
         dependencies: bool,
         job: &Job,
     ) -> Result<Self> {
+        ensure!(
+            loader.optifine.is_none() || loader.kind == game::ModLoader::Forge,
+            "仅 Forge 迁移支持安装 OptiFine。"
+        );
         let profile = Profile {
-            mc,
+            mc: mc.clone(),
             loader: loader.kind.id().into(),
-            loader_version: loader.version,
+            loader_version: loader.version.clone(),
         };
         profile.validate(false)?;
         let _guard = item.cover_guard()?;
@@ -241,12 +247,14 @@ impl Plan {
         })?;
         let mut plan = Self {
             source: item,
-            profile,
+            mc,
+            loader,
             original,
             rows,
             dependencies,
         };
         plan.expand(
+            &profile,
             &mut positions,
             stopped.into_inner().expect("限流状态锁异常"),
             job,
@@ -259,6 +267,7 @@ impl Plan {
     /// 沿目标发布的必需关系扩展，新前置与原项目共用一张表。一个前置被多个模组需要时只下载一次。
     fn expand(
         &mut self,
+        profile: &Profile,
         positions: &mut HashMap<Key, usize>,
         mut stopped: HashSet<Source>,
         job: &Job,
@@ -296,7 +305,7 @@ impl Plan {
                             .block(format!("无法补齐指定的前置版本 {}。", edge.version));
                         break;
                     } else {
-                        match catalog::exact(&self.profile, &edge, job) {
+                        match catalog::exact(profile, &edge, job) {
                             Ok(c) => {
                                 key = c.key.clone();
                                 fixed = Some(c);
@@ -333,9 +342,9 @@ impl Plan {
                     } else if stopped.contains(&source) {
                         Err(anyhow::anyhow!("平台已限流，请稍后重新检查。"))
                     } else if !edge.version.is_empty() {
-                        catalog::exact(&self.profile, &edge, job).map(Some)
+                        catalog::exact(profile, &edge, job).map(Some)
                     } else {
-                        catalog::latest(&self.profile, &key, None, job)
+                        catalog::latest(profile, &key, None, job)
                     };
                     job.check()?;
                     let (status, candidate) = match result {

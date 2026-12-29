@@ -136,6 +136,8 @@ impl Panel {
                 state.force = false;
             }
             Action::Create => {
+                // 即使是空列表欢迎页，也不能在回收期间启动创建流程。
+                lib.ensure_server_java_idle()?;
                 self.choices = None;
                 self.creating = true;
             }
@@ -174,6 +176,15 @@ impl Panel {
                     "请先停止这个服务端。"
                 );
                 ensure!(self.job().is_none(), "请等待当前服务端文件任务完成。");
+                // 工作区打开后 Java 也可能被外部移走；此时同一次点击转入重选，不启动失效路径。
+                let action = if matches!(action, Action::Start)
+                    && !server.java_path(lib).is_some_and(usable_java)
+                {
+                    self.sessions.entry(id.clone()).or_default().checked = None;
+                    Action::Java
+                } else {
+                    action
+                };
                 match action {
                     Action::Start | Action::Backup => {
                         // 文件可能在打开页面之后移走。让下一帧同步显示可重新定位的入口状态。
@@ -196,15 +207,15 @@ impl Panel {
                         self.reveal();
                     }
                     Action::Java => {
+                        lib.ensure_server_java_idle()?;
                         if let Some(path) = rfd::FileDialog::new()
                             .set_title(t("选择 Java 可执行文件", "Choose Java executable"))
                             .pick_file()
                         {
-                            ensure!(
-                                path.is_absolute() && path.is_file(),
-                                "所选 Java 文件不可用。"
-                            );
+                            ensure!(usable_java(&path), "所选 Java 文件不可用。");
                             lib.set_server_java(id, Some(path))?;
+                            // 用户可能在原位置重新安装后选回同一路径，也必须重新核验。
+                            self.sessions.entry(id.clone()).or_default().checked = None;
                         }
                     }
                     Action::InheritJava => lib.set_server_java(id, None)?,
