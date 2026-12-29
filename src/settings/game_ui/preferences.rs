@@ -1,7 +1,9 @@
 //! 游戏内偏好保存字段快照，来源实例改名、被移走或继续游玩都不会改变已经提取的值。
 //! 启动前再读目标文件并逐行合并，设置窗口永远不会直接写入正在游玩的实例。
 mod fields;
+mod launch;
 mod panel;
+pub(crate) use launch::GamePreferences;
 pub(super) use panel::View;
 
 use crate::{game, io, library::Instance};
@@ -228,33 +230,6 @@ fn merge(original: &str, profile: &Profile) -> Option<String> {
     Some(output)
 }
 
-/// 在实例准备完成、游戏尚未运行时调用。未启用或值无变化时不触碰 options.txt 的修改时间。
-pub(crate) fn apply_game_preferences(root: &Path, instance: &Instance) -> Result<()> {
-    let store = Store::load(root)?;
-    let profile = store.resolve(Some(&instance.uuid));
-    if profile.enabled != Some(true) || !profile.fields.values().any(|e| e.enabled) {
-        return Ok(());
-    }
-    let path = options_path(root, instance)?;
-    let before = read(&path)?;
-    let text = std::str::from_utf8(before.as_deref().unwrap_or_default())
-        .context("options.txt 不是有效的 UTF-8 文本，未修改原文件。")?;
-    let Some(output) = merge(text, &profile) else {
-        return Ok(());
-    };
-    ensure!(
-        output.len() as u64 <= io::MAX_CONFIG,
-        "合并后 options.txt 过大，未修改原文件。"
-    );
-    // 临近提交再核对实例身份和文件原文，拒绝覆盖其他编辑器或游戏刚写回的内容。
-    let _guard = instance.cover_guard()?;
-    ensure!(
-        options_path(root, instance)? == path && read(&path)? == before,
-        "游戏设置已在外部变化，请重试。"
-    );
-    io::write_atomic(&path, output.as_bytes()).context("无法应用游戏内偏好。")
-}
-
 #[test]
 fn merge_selected_game_fields() {
     // 更新原版视距时，资源包列表、未知字段、换行和未安装模组的键位不能受到影响。
@@ -275,4 +250,66 @@ fn merge_selected_game_fields() {
     let expected = before.replacen(":12", ":8", 1);
     assert_eq!(merge(before, &profile), Some(expected.clone()));
     assert_eq!(merge(&expected, &profile), None);
+}
+
+#[test]
+fn game_preferences_commit_and_rollback() -> Result<()> {
+    // 在临时实例中走真实的偏好解析和文件提交，进程创建由闭包模拟，不启动任何外部程序。
+    let sandbox = tempfile::tempdir()?;
+    let root = sandbox.path().canonicalize()?;
+    let folder = root.join("instances/preferences");
+    fs::create_dir_all(folder.join(".minecraft"))?;
+    let index = crate::library::component_index("1.21.1", "", "")?;
+    let instance = crate::library::stage_mmc(&folder, "偏好测试", &index)?;
+    let path = instance.game_dir().join("options.txt");
+    let mut profile = Profile { enabled: Some(true), ..Profile::default() };
+    profile.fields.insert("renderDistance".into(), Entry { enabled: true, value: "8".into() });
+    Store::default().save(&root, None, profile)?;
+    let prepare = || GamePreferences::prepare(&root, &instance);
+    let failed = || -> Result<()> { anyhow::bail!("模拟进程创建失败") };
+
+    // 取消时只丢弃准备结果。原文件不存在时，进程失败也不能留下一份空配置或预写文件。
+    drop(prepare()?);
+    assert!(!path.try_exists()?);
+    let error = prepare()?.with_spawn(failed).unwrap_err();
+    assert_eq!(error.to_string(), "模拟进程创建失败");
+    assert!(!path.try_exists()?);
+
+    // 原始文件的换行、其他字段和内容必须在失败后完整恢复，成功时则保留已合并的配置。
+    let before = b"renderDistance:12\r\ncustom:keep";
+    let after = b"renderDistance:8\r\ncustom:keep";
+    fs::write(&path, before)?;
+    let pending = prepare()?;
+    assert_eq!(fs::read(&path)?, before);
+    let error = pending.with_spawn(|| {
+        assert_eq!(fs::read(&path)?, after);
+        failed()
+    }).unwrap_err();
+    assert_eq!(error.to_string(), "模拟进程创建失败");
+    assert_eq!(fs::read(&path)?, before);
+
+    // 启动前命令修改了配置时不能继续启动，也不能用准备时的旧快照覆盖新值。
+    let pending = prepare()?;
+    fs::write(&path, b"renderDistance:16")?;
+    assert!(pending.with_spawn::<()>(|| unreachable!()).is_err());
+    assert_eq!(fs::read(&path)?, b"renderDistance:16");
+
+    // 进程创建期间即使被等内容的新文件替换，回退也必须识别身份变化并保留外部文件。
+    let error = prepare()?.with_spawn(|| {
+        io::write_atomic(&path, &fs::read(&path)?)?;
+        failed()
+    }).unwrap_err();
+    let message = format!("{error:#}");
+    assert!(message.contains("未能安全恢复 options.txt") && message.contains("模拟进程创建失败"));
+    assert_eq!(fs::read(&path)?, b"renderDistance:8");
+
+    // 正常交付后不再回退，模拟游戏立即写回的内容也应保留。
+    fs::write(&path, before)?;
+    prepare()?.with_spawn(|| {
+        assert_eq!(fs::read(&path)?, after);
+        fs::write(&path, b"renderDistance:10")?;
+        Ok(())
+    })?;
+    assert_eq!(fs::read(&path)?, b"renderDistance:10");
+    Ok(())
 }

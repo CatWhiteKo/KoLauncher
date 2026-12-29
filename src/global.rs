@@ -90,6 +90,9 @@ pub struct Global {
     pub pre_load: String,
     pub pre_launch: String,
     pub wrapper: String,
+    // 只在合并启动快照时标记来源，不把派生状态写进全局配置，也不按命令内容推断继承。
+    #[serde(skip)]
+    wrapper_is_local: bool,
     pub post_exit: String,
     pub environment: Vec<Variable>,
 }
@@ -118,6 +121,7 @@ impl Default for Global {
             pre_load: String::new(),
             pre_launch: String::new(),
             wrapper: String::new(),
+            wrapper_is_local: false,
             post_exit: String::new(),
             environment: Vec::new(),
         }
@@ -256,6 +260,8 @@ impl Overrides {
                 .unwrap_or(&global.pre_launch)
                 .clone(),
             wrapper: self.wrapper.as_ref().unwrap_or(&global.wrapper).clone(),
+            // 显式固定与全局相同的命令依然属于实例；显式空串则根本不会执行包装器。
+            wrapper_is_local: self.wrapper.is_some(),
             post_exit: self.post_exit.as_ref().unwrap_or(&global.post_exit).clone(),
             environment: self.merged_environment(global),
         }
@@ -290,6 +296,15 @@ impl Overrides {
 }
 
 impl Global {
+    /// 解析和创建进程共用启动时的配置来源，避免等待期间修改设置后把用户引到另一处。
+    pub(crate) fn wrapper_error(&self) -> &'static str {
+        if self.wrapper_is_local {
+            crate::locale::tr("无法运行包装器，请检查「实例设置 → 游戏 → 自定义命令 → 包装器命令」。")
+        } else {
+            crate::locale::tr("无法运行包装器，请检查「全局设置 → 游戏 → 自定义命令 → 包装器命令」。")
+        }
+    }
+
     /// 输入和启动共用同一套检查。错误只定位到行号，不能把私密变量的值输出到日志。
     pub fn validate_env(&self) -> Result<()> {
         let mut seen = HashSet::new();
@@ -340,6 +355,26 @@ impl Variable {
         );
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn wrapper_error_uses_effective_scope() -> Result<()> {
+    // 两处命令文字相等也不能反推来源；取消独立设置后，才重新指向全局入口。
+    let global = Global {
+        wrapper: "wrapper".into(),
+        ..Global::default()
+    };
+    let mut local = Overrides::default();
+    assert!(local.effective(&global).wrapper_error().contains("全局设置"));
+    local.wrapper = Some(global.wrapper.clone());
+    let snapshot = local.effective(&global);
+    local.wrapper = None;
+    assert!(snapshot.wrapper_error().contains("实例设置"));
+    assert!(local.effective(&global).wrapper_error().contains("全局设置"));
+    // 运行时来源不能成为另一份可编辑的持久配置。
+    assert_eq!(serde_json::to_value(&snapshot)?, serde_json::to_value(&global)?);
+    Ok(())
 }
 
 #[cfg(test)]

@@ -8,7 +8,7 @@ pub(crate) use segments::game_slot;
 use super::{Artifact, Origin, Project, Source, files};
 use crate::{
     io::MAX_DOWNLOAD_PARALLELISM,
-    job::{FileAction, Job},
+    job::{Connection, FileAction, Job},
     library::network::{Network, retries},
     mmc::Digest,
 };
@@ -765,7 +765,11 @@ async fn save<F: Future<Output = Result<Response>>>(
     loop {
         job.check()?;
         crate::io::space::require(destination, size - offset)?;
+        // 缓存路径从校验到发布持续独占，只有真正读取远端内容时才另外申请连接。
+        let connection = Connection::acquire(job).await?;
         let response = fetch(offset).await?;
+        // 响应头到达前可能已暂停过。先重新取得主许可，再判断是否还有空位可借给分段。
+        connection.ready().await?;
         if offset > 0 && crate::io::resume::range_total(&response, offset, size, true).is_none() {
             // 服务忽略 Range 时复用完整响应，区间错位或 416 时再请求一次完整响应。
             let invalid_range = matches!(response.status().as_u16(), 206 | 416);
@@ -805,12 +809,14 @@ async fn save<F: Future<Output = Result<Response>>>(
                 segments::prepare(client, &response, size, destination, job).await?
         {
             parts
+                .with_primary(connection)
                 .write(response, &mut part.file, size, job, advance)
                 .await?;
         } else {
             // 已恢复的响应范围相对整文件有偏移，禁止再次按剩余长度计算慢速换源位置。
             receive(
                 response,
+                Some(connection),
                 &mut part.file,
                 size - offset,
                 false,
@@ -836,6 +842,7 @@ async fn save<F: Future<Output = Result<Response>>>(
 /// 普通下载和分段下载共用流式写入。只有原始的完整响应可以在首段边界提前结束。
 async fn receive(
     mut response: Response,
+    connection: Option<Connection>,
     writer: impl Write,
     mut remaining: u64,
     prefix: bool,
@@ -854,6 +861,10 @@ async fn receive(
     let mut attempts = 0;
     loop {
         job.check()?;
+        // 暂停后沿用原响应和缓冲区；恢复只申请本路，不能把等待时间算成网络低速。
+        if let Some(slot) = &connection && slot.ready().await? {
+            sample = (Instant::now(), remaining);
+        }
         // 完全收不到数据时也要检查慢连接。到达窗口边界只结束本次等待读取，原响应依旧可用。
         let watch = can_resume && remaining >= files::MIB && attempts < 2;
         if watch && sample.0.elapsed() >= SAMPLE {
@@ -871,14 +882,17 @@ async fn receive(
             }
             sample = (Instant::now(), remaining);
         }
-        let next = if watch {
-            let wait = SAMPLE.saturating_sub(sample.0.elapsed());
-            let Ok(next) = tokio::time::timeout(wait, response.chunk()).await else {
-                continue;
-            };
-            next
-        } else {
-            response.chunk().await
+        // 探测或等待下一块期间也可能暂停。失去许可时保留响应，恢复后重新计时并读取同一位置。
+        let read = async {
+            if watch {
+                let wait = SAMPLE.saturating_sub(sample.0.elapsed());
+                tokio::time::timeout(wait, response.chunk()).await.ok()
+            } else {
+                Some(response.chunk().await)
+            }
+        };
+        let Some(next) = Connection::read(connection.as_ref(), read).await.flatten() else {
+            continue;
         };
         let Some(block) = next.map_err(Failure::from)? else {
             break;
@@ -1017,23 +1031,59 @@ fn parallel_batch_changes_during_download() -> Result<()> {
     })
 }
 
-// 普通附件与 CurseForge 受授权限制的附件共享进程上限，各平台自己的并发上限仍然生效。
-// 缓存路径由根目录及完整摘要组成。不能把另一目录的缓存当成本目录已验证的文件。
+// 登记实际申请路径的子任务，供上层按任务组判断谁挡住了另一项下载。路径对象仍用于精确注销。
+struct CacheRequest {
+    path: Arc<Path>,
+    job: Job,
+}
+
+// 缓存路径由根目录及完整摘要组成。路径互斥与连接预算分开，暂停时不得放开断点或缓存的写入权。
 struct Downloads {
-    active: Vec<Arc<Path>>,
-    waiting: Vec<Arc<Path>>,
-    // 分段共享主文件的缓存独占权，只额外占连接配额，不再排队申请同一个路径。
-    extra: usize,
+    active: Vec<CacheRequest>,
+    waiting: Vec<CacheRequest>,
 }
 
 static DOWNLOADS: Mutex<Downloads> = Mutex::new(Downloads {
     active: Vec::new(),
     waiting: Vec::new(),
-    extra: 0,
 });
 static AVAILABLE: std::sync::Condvar = std::sync::Condvar::new();
-// 同步附件队列使用条件变量，异步游戏文件使用通知，避免阻塞游戏任务的运行时线程。
-static GAME_AVAILABLE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+impl Job {
+    /// 只供上层派发时判断是否需要优先恢复；不等待缓存、不修改队列，也不申请网络连接。
+    pub(crate) fn blocks_download(&self) -> bool {
+        // 工作线程正在交接路径时让界面下一帧再查，不在主线程等待锁或猜测阻塞关系。
+        let state = match DOWNLOADS.try_lock() {
+            Ok(state) => state,
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("下载队列锁异常"),
+        };
+        if state.waiting.is_empty() {
+            return false;
+        }
+        // 同批子项共享上层名额；已暂停或已取消的其他任务也不构成需要优先解锁的依赖。
+        let has_waiter = |owner: &CacheRequest, later: &[CacheRequest]| {
+            later.iter().any(|entry| {
+                entry.path == owner.path
+                    && !entry.job.same_group(self)
+                    && !entry.job.paused()
+                    && !entry.job.cancelled()
+            })
+        };
+        // 持有者会挡住同一路径上的所有等待者，不能只看全局队列的第一项。
+        if state.active.iter().any(|owner| {
+            owner.job.same_group(self) && has_waiter(owner, &state.waiting)
+        }) {
+            return true;
+        }
+        // 等待登记仅在它是该路径的第一项时才会阻塞后续任务，其他路径穿插排队不影响判断。
+        state.waiting.iter().enumerate().any(|(index, entry)| {
+            entry.job.same_group(self)
+                && !state.waiting[..index].iter().any(|prior| prior.path == entry.path)
+                && has_waiter(entry, &state.waiting[index + 1..])
+        })
+    }
+}
 
 pub(super) struct DownloadSlot(Arc<Path>);
 
@@ -1042,9 +1092,8 @@ impl Drop for DownloadSlot {
         // 排队中取消、传输失败和提交成功共用退出路径。按对象身份移除自己的登记，
         // 同一文件其他等待者仍可在获准后重新校验缓存，必要时使用自己的授权和镜像。
         let mut state = DOWNLOADS.lock().expect("下载队列锁异常");
-        state.active.retain(|entry| !Arc::ptr_eq(entry, &self.0));
-        state.waiting.retain(|entry| !Arc::ptr_eq(entry, &self.0));
-        GAME_AVAILABLE.notify_one();
+        state.active.retain(|entry| !Arc::ptr_eq(&entry.path, &self.0));
+        state.waiting.retain(|entry| !Arc::ptr_eq(&entry.path, &self.0));
         if !state.waiting.is_empty() {
             AVAILABLE.notify_all();
         }
@@ -1061,30 +1110,29 @@ pub(super) fn reserve_download(destination: &Path, job: &Job) -> Result<Download
         if !state
             .waiting
             .iter()
-            .any(|entry| Arc::ptr_eq(entry, &slot.0))
+            .any(|entry| Arc::ptr_eq(&entry.path, &slot.0))
         {
-            state.waiting.push(slot.0.clone());
+            state.waiting.push(CacheRequest {
+                path: slot.0.clone(),
+                job: job.clone(),
+            });
         }
-        // 先到先取，正在写入同一缓存的任务不占用并发名额，也不挡住后面的独立文件。
-        if state.active.len() + state.extra < job.download_parallelism()
-            && let Some(index) = state.waiting.iter().position(|p| !state.active.contains(p))
-            && Arc::ptr_eq(&state.waiting[index], &slot.0)
+        // 只在同一路径内排队。即使某个等待者刚好在检查点暂停，也不会成为其他文件的队首。
+        if !state.active.iter().any(|entry| entry.path == slot.0)
+            && let Some(index) = state.waiting.iter().position(|entry| entry.path == slot.0)
+            && Arc::ptr_eq(&state.waiting[index].path, &slot.0)
         {
             let entry = state.waiting.remove(index);
             state.active.push(entry);
-            // 一次扩容可能放行多个文件，立即唤醒后续等待者逐个重新判断实时余量。
-            if !state.waiting.is_empty() {
-                AVAILABLE.notify_all();
-            }
             return Ok(slot);
         }
-        // 调整设置不会中断正在写入的文件，等待者定期重新检查并发额度和取消信号。
+        // 等待者定期复查取消和暂停；已取得路径的任务则由 DownloadSlot 析构时统一解锁。
         state = AVAILABLE
             .wait_timeout(state, Duration::from_millis(60))
             .expect("等待下载队列时锁异常")
             .0;
         if job.paused() {
-            state.waiting.retain(|entry| !Arc::ptr_eq(entry, &slot.0));
+            state.waiting.retain(|entry| !Arc::ptr_eq(&entry.path, &slot.0));
             AVAILABLE.notify_all();
         }
     }
@@ -1144,7 +1192,7 @@ pub(super) fn download_verified<T>(
     verify(&destination)
 }
 
-/// 调用方已经独占这一缓存位置。镜像切换、网络重试和写入都在同一个名额内完成。
+/// 调用方已经独占这一缓存位置。镜像切换和重试沿用路径锁，每次实际传输单独申请连接。
 fn fetch_file(source: Source, file: &Artifact, destination: &Path, job: &Job) -> Result<()> {
     let Origin::Remote(urls) = &file.origin else {
         bail!("该文件没有公开下载地址。")

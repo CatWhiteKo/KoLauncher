@@ -505,6 +505,27 @@ impl Picker {
         } else {
             ui.add_space(20.);
         }
+        // 与切换任务读取同一个自动快照开关。组件清单始终单独备份，不把它当成存档保护。
+        // 降级风险由提交后的存档检查判定；选择在副本中切换时不会给原实例再建快照。
+        let snapshot = lib.backup_enabled(library::backups::Trigger::Change);
+        let (scope, caution) = match (snapshot, crate::locale::english()) {
+            (true, false) => (
+                "原地切换前将备份组件清单，并创建完整实例快照（含存档）。",
+                "快照遵循实例历史的保留策略。请确认模组和存档兼容。",
+            ),
+            (false, false) => (
+                "通常只备份组件清单。触发降级保护时可选完整快照或副本。",
+                "模组和存档可能不兼容，请先备份重要世界。",
+            ),
+            (true, true) => (
+                "In-place changes back up components and the full instance, including worlds.",
+                "Snapshot retention applies. Check mod and world compatibility.",
+            ),
+            (false, true) => (
+                "Components only, unless downgrade protection prompts for a snapshot or copy.",
+                "Mods and worlds may be incompatible. Back up important worlds first.",
+            ),
+        };
         let note = widgets::slot(ui, 30.);
         glyph(
             ui,
@@ -512,25 +533,16 @@ impl Picker {
             centered(note.left_center() + vec2(11., 0.), 17.),
             AMBER,
         );
-        line(
-            ui,
-            rect(note.left() + 28., note.top(), note.width() - 30., 30.),
-            "仅备份组件清单。游戏版本或加载器变化可能导致模组、存档不兼容。",
-            14.,
-            false,
-            AMBER,
-            Align::Min,
-        );
         let tip = widgets::slot(ui, 26.);
-        line(
-            ui,
-            rect(tip.left() + 28., tip.top(), tip.width() - 30., 26.),
-            "原存档和模组保留在实例内。请先备份重要世界，尤其是降级前。",
-            14.,
-            false,
-            MUTED,
-            Align::Min,
-        );
+        // 保持原有两行高度，不挤占下方操作区；窄窗省略时仍可悬停查看完整说明。
+        for (key, row, text, color) in [
+            ("backup-scope", note, scope, AMBER),
+            ("backup-caution", tip, caution, MUTED),
+        ] {
+            let field = rect(row.left() + 28., row.top(), row.width() - 30., row.height());
+            line(ui, field, text, 14., false, color, Align::Min);
+            ui.interact(row, ui.id().with(key), Sense::hover()).on_hover_text(text);
+        }
         let remaining = ui.available_rect_before_wrap();
         let area = rect(
             remaining.right() - 152.,

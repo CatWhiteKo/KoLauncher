@@ -1,6 +1,7 @@
 //! 后台任务的取消与提交。整批操作共享取消开关，每个子项独立进入不可打断的提交阶段。
 mod install;
 mod flow;
+pub(crate) use flow::Connection;
 pub use install::{FileAction, FileProgress, InstallDetails, TrackedFile};
 
 use anyhow::{Result, anyhow, ensure};
@@ -176,6 +177,11 @@ impl Job {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
+    pub(crate) fn same_group(&self, other: &Self) -> bool {
+        // 批次子项有独立提交状态，但暂停与恢复由整个任务组控制，不能按子项句柄判定归属。
+        Arc::ptr_eq(&self.0.group, &other.0.group)
+    }
+
     pub fn check(&self) -> Result<()> {
         self.wait_ready();
         ensure!(!self.cancelled(), "任务已取消。");
@@ -203,6 +209,8 @@ impl Job {
             group.cancelled.store(true, Ordering::Release);
             group.flow.gate.notify_all();
         }
+        // 恢复时可能正在异步等待其他任务归还连接，此时并没有线程在暂停条件变量上等待。
+        flow::AVAILABLE.notify_waiters();
         group.context.request_repaint();
     }
 

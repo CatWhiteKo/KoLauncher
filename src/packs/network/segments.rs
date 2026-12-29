@@ -1,6 +1,6 @@
 //! 只给允许按字节读取的大文件借用空闲请求名额。分段共享进度，按序合并后检查完整摘要。
-use super::{AVAILABLE, DOWNLOADS, curseforge, files, receive, status};
-use crate::job::Job;
+use super::{curseforge, files, receive, status};
+use crate::job::{Connection, Job};
 use anyhow::{Context, Result};
 use futures_util::future::try_join_all;
 use reqwest::{Client, Response, StatusCode, header};
@@ -15,61 +15,15 @@ use tempfile::NamedTempFile;
 const MIN_SIZE: u64 = 8 * files::MIB;
 const MAX_PARTS: usize = 4;
 
-pub(crate) struct ExtraSlots(usize);
-
-impl ExtraSlots {
-    fn borrow(job: &Job, wanted: usize) -> Option<Self> {
-        // 主请求已拥有当前缓存路径，不能拿着名额等待其他请求退出。已有任务排队时让它们先走。
-        let mut state = DOWNLOADS.lock().expect("下载队列锁异常");
-        // 申请额外连接时再读实时余量。调低后已有分段仍按原边界写完，余量恢复前不新增分段。
-        let free = job
-            .download_parallelism()
-            .saturating_sub(state.active.len() + state.extra);
-        // 等待同一缓存路径的请求无法立即执行，不应让其他空闲名额一起闲置。
-        if free == 0
-            || state
-                .waiting
-                .iter()
-                .any(|path| !state.active.contains(path))
-        {
-            return None;
-        }
-        let count = free.min(wanted);
-        state.extra += count;
-        Some(Self(count))
-    }
-}
-
-impl Drop for ExtraSlots {
-    fn drop(&mut self) {
-        // 取消、超时、回退和正常传输结束走同一路径，及时唤醒尚未发出请求的文件。
-        let mut state = DOWNLOADS.lock().expect("下载队列锁异常");
-        state.extra -= self.0;
-        for _ in 0..self.0 {
-            super::GAME_AVAILABLE.notify_one();
-        }
-        if !state.waiting.is_empty() {
-            AVAILABLE.notify_all();
-        }
-    }
-}
-
-/// 原版和加载器队列各自负责调速，发出实际请求前还需取得全局余量。
-/// 等待只让出当前异步任务，不阻塞其他游戏文件释放名额；定时复查扩容和取消。
-pub(crate) async fn game_slot(job: &Job) -> Result<ExtraSlots> {
-    loop {
-        job.check()?;
-        if let Some(slot) = ExtraSlots::borrow(job, 1) {
-            return Ok(slot);
-        }
-        let _ = tokio::time::timeout(Duration::from_millis(100), super::GAME_AVAILABLE.notified())
-            .await;
-    }
+/// 游戏文件与整合包使用同一个可暂停连接池；等待期间让出运行时线程给其他在途文件。
+pub(crate) async fn game_slot(job: &Job) -> Result<Connection> {
+    Connection::acquire(job).await
 }
 
 pub(crate) struct Parts {
-    responses: Vec<Response>,
-    slots: ExtraSlots,
+    // 整合包把主连接交给首段，其他独立下载入口仍由调用方持有自己的主连接。
+    primary: Option<Connection>,
+    responses: Vec<(Response, Connection)>,
 }
 
 /// 计算左闭右开的字节区间，处理不能整除的文件大小。请求和写盘使用完全相同的边界。
@@ -109,16 +63,22 @@ pub(crate) async fn prepare(
     }
     job.check()?;
     let wanted = (size / (4 * files::MIB)).min(MAX_PARTS as u64) as usize;
-    let Some(slots) = ExtraSlots::borrow(job, wanted - 1) else {
+    // 每个区间各持一份许可，余量不足立即缩减分段数，不能拿着主连接等其他路。
+    let slots: Vec<_> = (1..wanted).map_while(|_| Connection::spare(job)).collect();
+    if slots.is_empty() {
         return Ok(None);
-    };
-    let count = slots.0 as u64 + 1;
+    }
+    let count = slots.len() as u64 + 1;
     // 合并时需短暂同时保有下一段和新写入的前缀。空间紧张时直接使用已打开的单路响应。
     if crate::io::space::available(destination)? < size + size.div_ceil(count) {
         return Ok(None);
     }
-    let probes = (1..count).map(|index| async move {
-        let (start, end) = bounds(index, count, size);
+    let probes = slots.into_iter().enumerate().map(|(index, slot)| async move {
+        // 探测尚未发出就已暂停时退回原响应，避免恢复时必须同时拿齐所有分段才能通过探测。
+        if !slot.granted() {
+            return Ok::<_, anyhow::Error>(None);
+        }
+        let (start, end) = bounds(index as u64 + 1, count, size);
         let range = format!("{start}-{}", end - 1);
         // 只复用同一最终地址，客户端禁止自动跳转。不复制原请求的任何认证头。
         let mut request = client
@@ -150,7 +110,7 @@ pub(crate) async fn prepare(
             && part
                 .content_length()
                 .is_none_or(|length| length == end - start);
-        Ok(valid.then_some(part))
+        Ok(valid.then_some((part, slot)))
     });
     // 在所有区间得到确认之前保留首个响应，慢节点不会让原本可用的单路下载长时间等待。
     let Ok(result) = tokio::time::timeout(Duration::from_secs(2), try_join_all(probes)).await
@@ -160,7 +120,7 @@ pub(crate) async fn prepare(
     Ok(result?
         .into_iter()
         .collect::<Option<Vec<_>>>()
-        .map(|responses| Parts { responses, slots }))
+        .map(|responses| Parts { primary: None, responses }))
 }
 
 /// 慢连接仍在传输时，只借用一个空闲名额尝试续传。新请求的范围确认后才替换原响应。
@@ -175,10 +135,14 @@ pub(super) async fn resume(
     if current.url().host_str() == Some(curseforge::EDGE) || !identity(current) || offset >= size {
         return Ok(false);
     }
-    let Some(_slot) = ExtraSlots::borrow(job, 1) else {
+    let Some(slot) = Connection::spare(job) else {
         return Ok(false);
     };
     job.check()?;
+    // 检查点可能经历过暂停，失效的探测许可不能继续发起请求。
+    if !slot.granted() {
+        return Ok(false);
+    }
     // 使用独立连接重取剩余字节，禁止跟随跳转或复制认证头。仍须校验最终完整文件的摘要。
     let mut request = super::file_client(size)?
         .get(current.url().clone())
@@ -205,6 +169,12 @@ pub(super) async fn resume(
 }
 
 impl Parts {
+    /// 首段完成就归还主连接，不把它占到其他区间全部合并之后。
+    pub(crate) fn with_primary(mut self, connection: Connection) -> Self {
+        self.primary = Some(connection);
+        self
+    }
+
     pub(crate) async fn write(
         self,
         first: Response,
@@ -215,7 +185,7 @@ impl Parts {
     ) -> Result<()> {
         job.check()?;
         // 主文件只保存连续前缀，后续乱序区间写入同目录的匿名临时文件。异常退出不会留下带空洞的断点。
-        let count = self.slots.0 as u64 + 1;
+        let count = self.responses.len() as u64 + 1;
         let folder = temp
             .path()
             .parent()
@@ -225,6 +195,7 @@ impl Parts {
         let first_end = bounds(0, count, size).1;
         let prefix = receive(
             first,
+            self.primary,
             temp.as_file_mut(),
             first_end,
             true,
@@ -236,7 +207,7 @@ impl Parts {
             self.responses
                 .into_iter()
                 .enumerate()
-                .map(|(index, response)| {
+                .map(|(index, (response, slot))| {
                     let progress = &progress;
                     let folder = &folder;
                     async move {
@@ -244,6 +215,7 @@ impl Parts {
                         let mut file = tempfile::tempfile_in(folder)?;
                         receive(
                             response,
+                            Some(slot),
                             &mut file,
                             end - start,
                             false,
@@ -270,6 +242,66 @@ impl Parts {
     }
 }
 
+// 这两个用例都断言进程级余量，不能让并行测试线程互相借走预期中的最后一路。
+#[cfg(test)]
+static TEST_BUDGET: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn paused_connection_requeues_without_unlocking_cache() -> Result<()> {
+    use futures_util::poll;
+    use std::path::Path;
+
+    // 只登记虚拟缓存路径，不创建文件、不连接网络。界面操作父任务，实际下载由子任务执行。
+    let _guard = TEST_BUDGET.lock().unwrap();
+    let context = egui::Context::default();
+    let (ceiling, limits) = tokio::sync::watch::channel(2);
+    let parent = Job::with_downloads(&context, "暂停整合包", limits.clone());
+    let child = parent.batch_item(1, 1, "附件");
+    let other = Job::with_downloads(&context, "独立游戏文件", limits);
+    let path = Path::new("pause-budget-test/attachment");
+    let _cache = super::reserve_download(path, &child)?;
+    crate::io::run(&other, async {
+        let deadline = Duration::from_secs(3);
+        let original = tokio::time::timeout(deadline, game_slot(&child)).await??;
+        let tail = tokio::time::timeout(deadline, game_slot(&child)).await??;
+        // 两路传输期间调低为单路。暂停必须连同尾段一起让出名额，但不能交出同一文件的写入权。
+        ceiling.send_replace(1);
+        parent.pause(true);
+        assert!(!original.granted() && !tail.granted());
+        let independent = tokio::time::timeout(deadline, game_slot(&other)).await??;
+        assert!(super::DOWNLOADS.lock().unwrap().active.iter().any(|entry| entry.path.as_ref() == path));
+
+        // 独立下载未结束时继续原任务，只能排队。手动轮询一次验证阻塞，不靠休眠猜测时序。
+        parent.pause(false);
+        {
+            let next = tail.ready();
+            tokio::pin!(next);
+            {
+                let resume = original.ready();
+                tokio::pin!(resume);
+                assert!(poll!(resume.as_mut()).is_pending());
+                assert!(poll!(next.as_mut()).is_pending());
+                drop(independent);
+                // 后到的分段探测不能插队；先轮询后排的尾段也不能越过首段。
+                assert!(Connection::spare(&other).is_none());
+                assert!(poll!(next.as_mut()).is_pending());
+                assert!(tokio::time::timeout(deadline, resume).await??);
+            }
+            drop(original);
+            assert!(tokio::time::timeout(deadline, next).await??);
+        }
+
+        // 再次暂停后直接取消，旧句柄不能抢回名额，也不能在析构时误释放新持有者的许可。
+        parent.pause(true);
+        let replacement = tokio::time::timeout(deadline, game_slot(&other)).await??;
+        parent.cancel();
+        assert!(tokio::time::timeout(deadline, tail.ready()).await?.is_err());
+        drop(tail);
+        assert!(replacement.granted() && Connection::spare(&other).is_none());
+        Ok(())
+    })
+}
+
 #[test]
 fn parallel_ranges_and_fallback() -> Result<()> {
     use std::{
@@ -280,6 +312,7 @@ fn parallel_ranges_and_fallback() -> Result<()> {
     };
 
     // 只访问回环地址，故意让文件长度不能整除分段数。不同位置使用不同内容，错位写入会破坏摘要。
+    let _guard = TEST_BUDGET.lock().unwrap();
     let body: Vec<_> = (0..16 * files::MIB + 3).map(|i| (i % 251) as u8).collect();
     let size = body.len() as u64;
     let mut hash = super::Digest::new(160)?;

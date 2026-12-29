@@ -190,9 +190,49 @@ enum StopState {
     Confirm,
 }
 
-pub(super) struct Play {
-    // 点击启动时取单调时间，跨登录窗口和下载任务传递；暂停统计时不采集。
+/// 点击启动时固定本局是否参与统计。工具页的暂停是实时开关，不能事后补记暂停区间。
+#[derive(Default)]
+pub(super) struct Playtime {
     requested: Option<Instant>,
+    paused_since: Option<Instant>,
+    excluded: Duration,
+}
+
+impl Playtime {
+    fn new(record_time: bool, paused: bool) -> Self {
+        // 未获准记录的轮次不留开始时间，即使中途打开记录或恢复统计也从下一局才生效。
+        Self {
+            requested: (record_time && !paused).then(Instant::now),
+            ..Self::default()
+        }
+    }
+
+    fn recording(&self, paused: bool) -> bool {
+        self.requested.is_some() && !paused
+    }
+
+    // 仅在游戏进程运行期间观察暂停变化，授权、准备和收尾时间不参与扣减。
+    fn observe_pause(&mut self, paused: bool, now: Instant) {
+        if self.requested.is_none() {
+            return;
+        }
+        if paused {
+            // 连续暂停多帧只记第一次，恢复时一次性扣除这段时间。
+            self.paused_since.get_or_insert(now);
+        } else if let Some(start) = self.paused_since.take() {
+            self.excluded += now.saturating_duration_since(start);
+        }
+    }
+
+    /// 首页和退出结算共用同一个判断。暂停期间只显示已存历史，也不写入本轮次数或样本。
+    pub(super) fn seconds(&self, elapsed: Duration, paused: bool) -> Option<u64> {
+        self.recording(paused)
+            .then(|| elapsed.saturating_sub(self.excluded).as_secs())
+    }
+}
+
+pub(super) struct Play {
+    pub(super) playtime: Playtime,
     pub item: Instance,
     // 从本轮启动任务接收，游戏运行期间修改设置不应改变首页正在使用的 Java。
     pub(super) runtime: Option<java::Runtime>,
@@ -370,9 +410,17 @@ pub(super) enum Batch {
     UpdateAll,
 }
 
+/// 在发起唤醒时固定用户意图，避免解压期间切换实例或修改双击偏好改变后续操作。
+pub(super) enum AfterWake {
+    // 休眠和“仅唤醒”都只更新磁盘与实例列表。
+    None,
+    Launch,
+    Settings,
+}
+
 enum Completed {
-    // 唤醒后必须用新扫描的实例继续启动，不在后台线程里登录或启动进程。
-    Hibernated(Box<Instance>, bool),
+    // 后台只负责文件操作，主线程重新扫描并核对实例后再执行后续动作。
+    Hibernated(Box<Instance>, AfterWake),
     Compared(Box<library::history::upgrade::Plan>),
     ModChanged,
     BatchResult(String, Vec<String>),
@@ -425,14 +473,7 @@ impl Launcher {
         phase: &str,
         work: impl FnOnce(&Job) -> Result<T> + Send + 'static,
     ) -> Task<T> {
-        let job = Job::with_download_settings(
-            &self.ctx,
-            phase,
-            self.lib.download_limits(),
-            self.lib.download_sources(),
-        );
-        job.share_rate(self.download_rate(), self.downloads.parallel_count() + 1);
-        Task::spawn(job, work)
+        Task::spawn(self.download_job(phase, &self.settings), work)
     }
 
     /// 下载队列和工作台可能替换文件，退出命令也可能整理目录，均不能同时导入。
@@ -509,7 +550,7 @@ impl Launcher {
         // 普通启动、命令面板和桌面快捷方式都先恢复文件。旧的存档快捷目标不能跨恢复复用。
         if item.sleeping() {
             ensure!(quick.is_none(), "请唤醒实例后重新选择快速进入的目标。");
-            return self.start_hibernation(item, true);
+            return self.start_hibernation(item, AfterWake::Launch);
         }
         // 启动前只提交全局和目标实例的待写入草稿，其他实例尚未填完的变量不影响本次启动。
         self.settings.flush_for_launch(&mut self.lib, &item.id)?;
@@ -525,7 +566,7 @@ impl Launcher {
         options.validate_env()?;
         let selection = Selection::new(self, &item.id);
         self.authorizing = Some(Play {
-            requested: (options.record_time && !self.lib.activity().paused).then(Instant::now),
+            playtime: Playtime::new(options.record_time, self.lib.activity().paused),
             quick,
             item,
             runtime: None,
@@ -566,7 +607,6 @@ impl Launcher {
         let last = self.lib.set_last(&id);
         self.report(last);
         let root = self.lib.root.clone();
-        let game_dir = play.item.game_dir();
         let item = play.item.clone();
         let options = Arc::clone(&play.options);
         let jvm = std::mem::take(&mut play.jvm);
@@ -574,7 +614,7 @@ impl Launcher {
         let quick=play.quick.take();
         // 每次启动都建立新的内存缓冲，旧实例的输出和退出通知不会被路由到当前选中的实例。
         let console = game::Console::configured(self.lib.behavior());
-        let requested = play.requested;
+        let requested = play.playtime.requested;
         let authorized = Instant::now();
         console.track_launch(requested.is_some());
         self.consoles.insert(id.clone(), console.clone());
@@ -625,12 +665,11 @@ impl Launcher {
             let mut run = diagnose::Run::begin(&item, inventory, java, recommended, &jvm);
             // 验证最新 servers.dat 或世界目录身份，登录、下载或准备期间发生变化则中止直达。
             let destination=quick.map(|q|q.arguments(&item,&metadata)).transpose()?;
-            // 仅在通过所有启动检查后应用用户选中的偏好，避免取消启动也改写游戏选项。
-            crate::settings::apply_game_preferences(&root, &item)?;
+            // 传递本轮实例身份，游戏目录和偏好写入目标由同一份快照确定，准备阶段不改选项文件。
             let checked = Instant::now();
             let mut child = game::launch(
                 &root,
-                &game_dir,
+                &item,
                 &metadata,
                 java,
                 &player,
@@ -897,9 +936,10 @@ impl Launcher {
             && self.lib.instance(&item.id) == Some(item)
     }
 
-    pub(super) fn start_hibernation(&mut self, item: Instance, play: bool) -> Result<()> {
+    pub(super) fn start_hibernation(&mut self, item: Instance, after: AfterWake) -> Result<()> {
         ensure!(self.can_hibernate(&item), "实例已变化或正在使用，请关闭实例设置并重试。");
-        ensure!(!play || item.sleeping(), "实例不再处于休眠状态，请刷新。");
+        // 启动或编辑要求原实例仍在休眠，不能把过期的唤醒请求反向执行成休眠。
+        ensure!(item.sleeping() || matches!(after, AfterWake::None), "实例不再处于休眠状态，请刷新。");
         // 关闭目标正在显示的模组列表，释放对旧文件的读取和导入草稿。
         if self.mods.as_ref().is_some_and(|work| work.id == item.id) {
             self.switch(Page::Library);
@@ -914,7 +954,7 @@ impl Launcher {
         let caption = format!("{title} · {}", item.label());
         let task = Task::start(&self.ctx, title, move |job| {
             library::hibernate::change(&root, &item, job)?;
-            Ok(Completed::Hibernated(Box::new(item), play))
+            Ok(Completed::Hibernated(Box::new(item), after))
         });
         let mut transfer = Transfer::new(caption, task);
         transfer.history = true;
@@ -1824,13 +1864,17 @@ impl Launcher {
             }
         }
         match result? {
-            Completed::Hibernated(previous, play) => {
+            Completed::Hibernated(previous, after) => {
                 let current = self.lib.instance(&previous.id)
                     .filter(|item| item.same_directory(&previous) && item.sleeping() != previous.sleeping())
                     .context("实例已变化，请刷新后重试。")?;
-                // 只有明确选择唤醒并启动的请求才能继续。手动唤醒、取消、关窗均不拉起游戏。
-                if play && !self.closing {
-                    self.start_play(current.clone())?;
+                // 关窗时只完成文件收尾。编辑沿用已核对的目标标识，不读取当前选中行或启动账号。
+                if !self.closing {
+                    match after {
+                        AfterWake::None => (),
+                        AfterWake::Launch => self.start_play(current.clone())?,
+                        AfterWake::Settings => self.open_settings(&previous.id, None),
+                    }
                 }
             }
             Completed::Compared(plan) => {
@@ -1996,7 +2040,7 @@ impl Launcher {
                                 .eq(play.selection.preferred.iter().map(PathBuf::as_path)))
                             .map(|path| self.lib.set_java(&play.item.id, Some(&path)));
                         // 只有真实进程成功创建且允许记录时长才更新最近游玩时间。
-                        if play.options.record_time && !self.lib.activity().paused {
+                        if play.playtime.recording(self.lib.activity().paused) {
                             let saved = self.lib.place(&play.item, |placement| {
                                 placement.played = Some(jiff::Timestamp::now().as_millisecond());
                             });
@@ -2087,7 +2131,13 @@ impl Launcher {
         self.report(update);
         // 先收集已结束的任务再更新界面，任何一个进程退出都不改变其他实例的选择与运行状态。
         let mut finished = Vec::new();
+        // 同一帧使用同一单调时刻，多个游戏同时暂停或恢复时各自只扣除自己的运行区间。
+        let paused = self.lib.activity().paused;
+        let now = Instant::now();
         for (id, play) in &mut self.runs {
+            if play.started.is_some() {
+                play.playtime.observe_pause(paused, now);
+            }
             if let Some(result) = Task::take(&mut play.task) {
                 finished.push((id.clone(), result));
             }
@@ -2131,9 +2181,9 @@ impl Launcher {
                 {
                     self.restore_launcher();
                 }
-                // 同时核对启动时与当前的偏好，游玩中关闭统计应立即生效。
-                if options.record_time && self.lib.game_options(&play.item.id).record_time {
-                    let saved = self.lib.record_session(&play.item, elapsed.as_secs(), crashed, sample);
+                // 使用本局快照，不重新解析刚编辑的实例或全局游戏选项；工具页暂停仍能阻止落盘。
+                if let Some(seconds) = play.playtime.seconds(elapsed, self.lib.activity().paused) {
+                    let saved = self.lib.record_session(&play.item, seconds, crashed, sample);
                     self.report(saved);
                 }
                 let message = if stopped {
@@ -2319,6 +2369,27 @@ impl Launcher {
     }
 }
 
+#[test]
+fn playtime_snapshot_respects_activity_pause() {
+    // 模拟点击启动后关掉记录开关；本局和下一局各自只读一次游戏偏好。
+    let mut options = Global::default();
+    let mut current = Playtime::new(options.record_time, false);
+    options.record_time = false;
+    let next = Playtime::new(options.record_time, false);
+    let elapsed = Duration::from_secs(90);
+    assert_eq!(current.seconds(elapsed, false), Some(90));
+    assert_eq!(next.seconds(elapsed, false), None);
+
+    // 用固定单调时间模拟连续暂停多帧。暂停时不结算，恢复后不补记中间的 30 秒。
+    let start = Instant::now();
+    current.observe_pause(true, start);
+    current.observe_pause(true, start + Duration::from_secs(10));
+    assert_eq!(current.seconds(elapsed, true), None);
+    current.observe_pause(false, start + Duration::from_secs(30));
+    assert_eq!(current.seconds(elapsed, false), Some(60));
+    assert_eq!(Playtime::new(true, true).seconds(elapsed, false), None);
+}
+
 /// 用指定的本地实例、Java 做只读回归，不登录、不运行游戏，也不保存启动或配置数据。
 #[test]
 #[ignore = "需要 KO_TEST_INSTANCE 指向 1.20.1 实例，KO_TEST_JAVA 指向本机 Java 21"]
@@ -2385,7 +2456,7 @@ fn add_content_during_launch_and_play() -> Result<()> {
 
         // 只模拟授权、启动与运行状态，内容安装走真实队列、缓存和文件提交。
         app.authorizing = Some(Play {
-            requested: None,
+            playtime: Playtime::default(),
             item: item.clone(),
             runtime: None,
             quick: None,

@@ -217,7 +217,7 @@ impl Launcher {
     /// 仅唤醒不需要二次操作。休眠会在校验后释放原文件，确认框必须显示真实目标。
     pub(super) fn request_hibernation(&mut self, item: &Instance) {
         if item.sleeping() {
-            let result = self.start_hibernation(item.clone(), false);
+            let result = self.start_hibernation(item.clone(), tasks::AfterWake::None);
             self.report(result);
         } else {
             self.sleep_request = Some(item.clone());
@@ -246,7 +246,7 @@ impl Launcher {
             });
         });
         if confirm {
-            let result = self.start_hibernation(item, false);
+            let result = self.start_hibernation(item, tasks::AfterWake::None);
             self.report(result);
         } else if !cancel && !response.should_close() {
             self.sleep_request = Some(item);

@@ -153,6 +153,81 @@ pub(super) fn alternate_ready(kind: DownloadKind, mirror: bool) -> bool {
     !recent(kind, mirror).1
 }
 
+/// 每个文件单独记录另一来源的状态，不能把一次换源算作对同一地址的重试。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SourceState {
+    Untried,
+    Retryable,
+    Failed,
+}
+
+pub(super) struct SourceAttempts {
+    pub(super) mirror: bool,
+    other: SourceState,
+    retries: std::ops::RangeInclusive<u64>,
+}
+
+impl SourceAttempts {
+    pub(super) fn new(first: bool, retries: u64) -> Self {
+        Self {
+            mirror: first,
+            other: SourceState::Untried,
+            // 两站共用额外请求的上限；重试为零时范围为空，但仍可首次访问另一站。
+            retries: 1..=retries,
+        }
+    }
+
+    /// 传输层最多主动换源一次。只有实际切换才占用备用源的首次访问机会。
+    pub(super) fn record_transfer(&mut self, actual_mirror: bool) {
+        if self.mirror != actual_mirror {
+            // 原站只是低速，并非永久失效；若再回到它，必须消耗一次网络重试。
+            self.other = SourceState::Retryable;
+            self.mirror = actual_mirror;
+        }
+    }
+
+    pub(super) fn after_failure(
+        &mut self,
+        kind: DownloadKind,
+        mirror_enabled: bool,
+        error: &anyhow::Error,
+    ) -> Option<u64> {
+        // 分片读写和本地文件错误与服务端无关，不能换源，也不能消耗网络重试次数。
+        if error.is::<std::io::Error>() {
+            return None;
+        }
+        // 镜像刚达到连续失败上限时仍能转向官方；反向切换必须重新检查镜像权限和冷却。
+        let can_switch = (self.mirror || mirror_enabled) && alternate_ready(kind, !self.mirror);
+        // 限流、缺失和校验失败都不能在原站重试。仅官方模式仍按原有上限重试临时故障。
+        let can_retry = super::download::transient(error)
+            && (!self.mirror || mirror_enabled && alternate_ready(kind, true));
+        self.advance(can_switch, can_retry)
+    }
+
+    /// 返回零表示立即首访备用源，正数是需要退避的重试序号，耗尽时交还原始错误。
+    fn advance(&mut self, can_switch: bool, can_retry: bool) -> Option<u64> {
+        // 优先换到可用的另一站；如果它已经失败过，只有临时故障才允许再次访问。
+        let switch = can_switch && self.other != SourceState::Failed;
+        let retry = if switch && self.other == SourceState::Untried {
+            0
+        } else if switch || can_retry {
+            self.retries.next()?
+        } else {
+            return None;
+        };
+        if switch {
+            // 换源后记住刚失败的站点能否重试，避免下一轮又请求缺失或已限流的地址。
+            self.other = if can_retry {
+                SourceState::Retryable
+            } else {
+                SourceState::Failed
+            };
+            self.mirror = !self.mirror;
+        }
+        Some(retry)
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct RateLimited(DownloadKind, u64);
 
@@ -263,6 +338,68 @@ impl Concurrency {
         self.totals = totals;
         self.baseline = None;
     }
+}
+
+#[test]
+fn zero_retries_allow_one_fallback_but_never_repeat_a_source() {
+    // 镜像缺少文件和临时断线都应立即转向官方；两站各试一次后不能再绕回镜像。
+    for temporary in [false, true] {
+        let mut attempts = SourceAttempts::new(true, 0);
+        assert_eq!(attempts.advance(true, temporary), Some(0));
+        assert!(!attempts.mirror);
+        assert_eq!(attempts.advance(true, true), None);
+    }
+
+    // 仅官方、备用源冷却和本地写盘失败均没有可用的换源机会。
+    let mut official = SourceAttempts::new(false, 0);
+    let missing = anyhow::anyhow!("文件缺失");
+    assert_eq!(official.after_failure(DownloadKind::Client, false, &missing), None);
+    let mut mirror = SourceAttempts::new(true, 0);
+    assert_eq!(mirror.advance(false, true), None);
+    let disk = anyhow::Error::from(std::io::Error::other("写盘失败")).context("无法写入游戏分片");
+    assert_eq!(mirror.after_failure(DownloadKind::Assets, true, &disk), None);
+}
+
+#[test]
+fn slow_probe_tracks_the_final_source_and_requires_a_retry_to_return() {
+    // 自适应选源可能从任一站起步。即使第二站刚连接就失败，零重试也不再访问任一站。
+    for first in [true, false] {
+        let mut attempts = SourceAttempts::new(first, 0);
+        attempts.record_transfer(!first);
+        assert_eq!(attempts.mirror, !first);
+        assert_eq!(attempts.advance(true, true), None);
+
+        // 有重试额度才可以再试低速原站；第二站的首次访问本身不扣额度。
+        let mut retry = SourceAttempts::new(first, 1);
+        retry.record_transfer(!first);
+        assert_eq!(retry.advance(true, false), Some(1));
+        assert_eq!(retry.mirror, first);
+        assert_eq!(retry.advance(true, true), None);
+
+        // 允许探测但实际没有换源时，仍可免费切到尚未请求的站点。
+        let mut unchanged = SourceAttempts::new(first, 0);
+        unchanged.record_transfer(first);
+        assert_eq!(unchanged.advance(true, false), Some(0));
+        assert_eq!(unchanged.mirror, !first);
+    }
+}
+
+#[test]
+fn source_fallback_preserves_the_shared_retry_budget() {
+    // 镜像永久失败后，额外的一次机会只给临时中断的官方源，不能再试已失败的镜像。
+    let mut attempts = SourceAttempts::new(true, 1);
+    assert_eq!(attempts.advance(true, false), Some(0));
+    assert_eq!(attempts.advance(true, true), Some(1));
+    assert!(!attempts.mirror);
+    assert_eq!(attempts.advance(true, true), None);
+
+    // 自适应选源先走官方时也遵循同一规则，两站都临时失败不会把重试上限翻倍。
+    let mut adaptive = SourceAttempts::new(false, 1);
+    assert_eq!(adaptive.advance(true, true), Some(0));
+    assert!(adaptive.mirror);
+    assert_eq!(adaptive.advance(true, true), Some(1));
+    assert!(!adaptive.mirror);
+    assert_eq!(adaptive.advance(true, true), None);
 }
 
 #[test]

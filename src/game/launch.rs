@@ -344,7 +344,7 @@ fn verified_paths(root: &Path, files: &[Artifact], job: &Job) -> Result<Vec<Path
 #[allow(clippy::too_many_arguments)]
 pub fn launch<'a>(
     root: &Path,
-    game_dir: &Path,
+    instance: &crate::library::Instance,
     metadata: &Value,
     java: &Runtime,
     player: &'a Player,
@@ -356,6 +356,8 @@ pub fn launch<'a>(
     console: &Console,
 ) -> Result<GameProcess<'a>> {
     job.check()?;
+    // 参数、工作目录和游戏内偏好始终指向任务启动时绑定的同一个实例。
+    let game_dir = &instance.game_dir();
     check_session(player)?;
     let major = super::required_java(metadata)?;
     // 推荐版本不阻止启动，但仍禁止未探测的便携快照、架构不符或已经失效的入口。
@@ -457,6 +459,8 @@ pub fn launch<'a>(
         fs::create_dir_all(checked_path(&natives, dir, true)?)?;
     }
 
+    // 文件与参数已验证，游戏目录也已就绪。启动前命令仍可取消，此时只在内存中合并偏好。
+    let preferences = crate::settings::GamePreferences::prepare(root, instance)?;
     // 参数始终按独立项传入，不拼接命令行。进程运行期间仅借用会话字段过滤输出，不写入日志对象。
     commands.before_launch(
         &java.path,
@@ -470,7 +474,7 @@ pub fn launch<'a>(
     let command = commands.game(&java.path, &args, game_dir)?;
     // 位置参数时代的窗口通常忽略宽高选项，Windows 可在首次显示时再校正客户区。
     let legacy_size = (cfg!(windows) && positional).then_some((options.width, options.height));
-    GameProcess::spawn(command, player, jvm, options, legacy_size, job, console)
+    GameProcess::spawn(command, player, jvm, options, legacy_size, preferences, job, console)
 }
 
 #[cfg(test)]

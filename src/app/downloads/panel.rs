@@ -145,8 +145,12 @@ impl Launcher {
             );
             let ui = &mut row;
             let progress = job.snapshot();
+            // 排队恢复和主动暂停是两个状态：前者会自动继续，点击暂停可撤回恢复请求。
+            let resuming = self.downloads.resumes.iter().any(|queued| queued.same_task(job));
             let phase = if job.cancelled() {
                 tr("正在取消")
+            } else if resuming {
+                t("排队中", "Queued")
             } else if job.paused() {
                 t("已暂停", "Paused")
             } else {
@@ -190,12 +194,16 @@ impl Launcher {
                     .on_hover_text(text);
             }
             if job.can_cancel() {
-                if pausable && toggle(ui, controls, job.paused()) {
-                    job.pause(!job.paused());
-                    ui.ctx().request_repaint();
-                }
+                let toggled = pausable && toggle(ui, controls, job.paused() && !resuming);
                 if cancel(ui, controls) {
                     job.cancel();
+                } else if toggled {
+                    // 等所有只读 UI 引用使用完再更改队列，避免底栏切换时误操作另一任务。
+                    let selected = job.clone();
+                    if self.downloads.toggle(selected) {
+                        self.save_downloads();
+                    }
+                    ui.ctx().request_repaint();
                 }
             }
             // 按字节传输的阶段单独显示大小，避免把 KiB 当作件数。分母未知时沿用等待动效。

@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     io::resume::{Part, range_total},
-    job::{Job, TrackedFile},
+    job::{Connection, Job, TrackedFile},
     mmc::Digest,
 };
 use anyhow::{Context, Result, ensure};
@@ -246,6 +246,8 @@ impl Source {
 struct Attempt {
     source: Source,
     kind: Option<DownloadKind>,
+    // 一份文件只持有一路连接许可。暂停可撤销许可，但不丢弃已打开的响应、摘要或断点。
+    connection: Option<Connection>,
     switch_to: Option<Source>,
     started: Instant,
     bytes: u64,
@@ -256,7 +258,7 @@ struct Attempt {
 async fn observed_transfer(
     client: &Client,
     origin: &Url,
-    source: Source,
+    mut selected: impl std::borrow::BorrowMut<Source>,
     limit: u64,
     expected: Option<&str>,
     sink: &mut impl Write,
@@ -269,14 +271,17 @@ async fn observed_transfer(
 ) -> Result<u64> {
     // 同时安装多个实例时，所有游戏文件、模组附件及分段仍共同遵守下载并发数。
     // 排队耗时不参与网络测速，连接释放后由作用域自动归还名额。
-    let _slot = if let (Some(_), Some(job)) = (kind, job) {
+    let connection = if let (Some(_), Some(job)) = (kind, job) {
         Some(crate::packs::game_slot(job).await?)
     } else {
         None
     };
+    // 加载器等入口仍按值传入来源；需要跟踪低速换源的调用方传入可回写的来源。
+    let source = *selected.borrow_mut();
     let mut attempt = Attempt {
         source,
         kind,
+        connection,
         switch_to,
         started: Instant::now(),
         bytes: 0,
@@ -302,6 +307,8 @@ async fn observed_transfer(
         exact,
     )
     .await;
+    // 换源请求发出前就已更新 source。即使第二站连接失败、没有速度样本，也要回传实际站点。
+    *selected.borrow_mut() = attempt.source;
     if let Some(kind) = kind
         && !job.is_some_and(Job::cancelled)
     {
@@ -382,6 +389,7 @@ async fn transfer(
         client,
         origin,
         attempt.source,
+        attempt.connection.as_ref(),
         large,
         limit,
         expected,
@@ -402,6 +410,14 @@ async fn transfer(
     let mut sample = (Instant::now(), received);
     let mut last_data = sample.0;
     loop {
+        // 同一个运行时可能同时挂起多个文件。逐个异步重排，先拿到许可的文件可以独自读完并归还。
+        if let Some(slot) = &attempt.connection && slot.ready().await? {
+            // 暂停和重新排队不是网络空闲，也不应触发低速探测。保留原字节位置与摘要状态。
+            last_data = Instant::now();
+            sample = (last_data, received);
+            attempt.started = last_data;
+            attempt.bytes = 0;
+        }
         // 用固定窗口判断低速，收到少量字节不能持续推迟检测。主动限速的任务不会因此换源。
         if let Some(other) = alternate
             && sample.0.elapsed() >= SAMPLE
@@ -427,6 +443,7 @@ async fn transfer(
                     client,
                     origin,
                     other,
+                    attempt.connection.as_ref(),
                     large,
                     limit,
                     expected,
@@ -452,7 +469,13 @@ async fn transfer(
         } else {
             stalled
         };
-        let next = timeout(duration, response.chunk()).await;
+        // 已挂起的读取再次被唤醒时也要复核许可。失效时不消费正文，重新排队并重置空闲计时。
+        let Some(next) = Connection::read(
+            attempt.connection.as_ref(),
+            timeout(duration, response.chunk()),
+        ).await else {
+            continue;
+        };
         if next.is_err() && alternate.is_some() && last_data.elapsed() < wait {
             continue;
         }
@@ -518,6 +541,7 @@ async fn request_body(
     client: &Client,
     origin: &Url,
     source: Source,
+    connection: Option<&Connection>,
     large: bool,
     limit: u64,
     expected: Option<&str>,
@@ -540,6 +564,10 @@ async fn request_body(
         file.source(source.mirror(), *offset);
     }
     let response = loop {
+        // 摘要复查、重定向或区间回退期间也可能暂停，每次发出请求前都先确认本路仍有许可。
+        if let Some(slot) = connection {
+            slot.ready().await?;
+        }
         let mut request = client
             .get(url.clone())
             .header(header::ACCEPT_ENCODING, "identity")
@@ -638,7 +666,7 @@ async fn request_body(
 pub(super) async fn mojang(
     client: &Client,
     url: &Url,
-    mirror: bool,
+    mut selected: impl std::borrow::BorrowMut<bool>,
     limit: u64,
     sha1: Option<&str>,
     sink: &mut impl Write,
@@ -650,7 +678,9 @@ pub(super) async fn mojang(
         official(url) && sha1.is_none_or(valid_sha1),
         "游戏资源地址或摘要无效。"
     );
-    let source = if mirror {
+    // 只需指定起点的清单、测速和元数据仍传布尔值，资源下载通过可变引用接收终点。
+    let mirror = *selected.borrow_mut();
+    let mut source = if mirror {
         Source::Mirror
     } else {
         Source::Official
@@ -670,10 +700,10 @@ pub(super) async fn mojang(
             )
         },
     );
-    observed_transfer(
+    let result = observed_transfer(
         client,
         url,
-        source,
+        &mut source,
         limit,
         sha1,
         sink,
@@ -684,7 +714,10 @@ pub(super) async fn mojang(
         part,
         exact,
     )
-    .await
+    .await;
+    // 先同步最终来源再原样返回结果，不能用问号提前丢掉失败请求的归属。
+    *selected.borrow_mut() = source.mirror();
+    result
 }
 
 /// 只接受清单中的两个官方 Maven 仓库。要求 URL 与原文完全一致，拒绝解析器会合并的

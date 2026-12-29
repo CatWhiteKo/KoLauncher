@@ -127,6 +127,8 @@ pub(super) struct Queue {
     log: Log,
     fault: Option<String>,
     resolving: Option<Task<Resolved>>,
+    // 已启动的任务保留断点、缓存锁和目标实例。手动继续只登记本次会话意图，不重复提交下载。
+    resumes: VecDeque<Job>,
     total: u64,
 }
 impl Queue {
@@ -164,6 +166,7 @@ impl Queue {
             log,
             fault,
             resolving: None,
+            resumes: VecDeque::new(),
             total: 0,
         }
     }
@@ -224,6 +227,32 @@ impl Queue {
     pub(super) fn resolver(&self) -> Option<&Job> {
         self.resolving.as_ref().map(|t| &t.job)
     }
+
+    /// 返回是否需要保存新的队列位置。只有只读解析阶段可退回等待区，实际安装保留自己的工作线程。
+    fn toggle(&mut self, job: Job) -> bool {
+        if self.resolver().is_some_and(|current| current.same_task(&job))
+            && let Some(mut entry) = self.log.active.take()
+        {
+            // 平台项目核对尚未写入目标，暂停时释放唯一的解析入口。继续后按原项目编号重新核对，
+            // 丢弃本轮接收端，避免旧的网络结果在后来被派发到不同的前台实例。
+            job.cancel();
+            self.resolving = None;
+            self.total = 0;
+            entry.held = true;
+            self.log.waiting.insert(0, entry);
+            return true;
+        }
+        // 正在排队恢复的工作线程仍停在检查点。再次点击暂停只撤回排队意图。
+        if let Some(index) = self.resumes.iter().position(|row| row.same_task(&job)) {
+            self.resumes.remove(index);
+        } else if job.paused() {
+            self.resumes.push_back(job);
+        } else {
+            job.pause(true);
+        }
+        false
+    }
+
     fn enqueue(&mut self, root: &Path, title: String, request: Request) -> Result<()> {
         ensure!(
             self.log.waiting.len() + self.parallel_count() + usize::from(self.active()) < 128,
@@ -268,6 +297,43 @@ impl Launcher {
     // 设置页与正在执行的任务始终读取同一份队列配置，零代表不限速。
     pub(crate) fn download_rate(&self) -> u32 {
         self.downloads.log.rate
+    }
+
+    /// 前后台切换只改变显示顺序，不能重复计算同一安装或解析任务。
+    fn installation_jobs(&self) -> impl Iterator<Item = &Job> + Clone {
+        let foreground = self.transfer.as_ref().map(Transfer::job)
+            .or_else(|| self.downloads.resolver());
+        self.downloads.running().map(Transfer::job)
+            .chain(foreground)
+    }
+
+    /// 设置绘制时会暂时移出 Launcher，必须使用调用方当前持有的设置对象枚举 Java 任务。
+    fn transfers<'a>(&'a self, settings: &'a Settings) -> impl Iterator<Item = &'a Job> + Clone {
+        self.installation_jobs().chain(settings.java_downloads())
+    }
+
+    /// 首次请求之前和运行中采用同一套分配规则。暂停、取消的任务不分走其他任务的带宽。
+    fn share_download_rate(&self, settings: &Settings, starting: Option<&Job>) {
+        // 启动中的资源补全也参与分配，但进程取消仍由运行管理负责。
+        let jobs = self.transfers(settings)
+            .chain(self.runs.values().filter_map(|play| play.preparing()))
+            .chain(starting);
+        let count = jobs.clone().filter(|job| !job.paused() && !job.cancelled()).count().max(1);
+        for job in jobs {
+            job.share_rate(self.download_rate(), count);
+        }
+    }
+
+    /// 先订阅实时连接上限、分配限速，再创建后台线程，避免首个响应或分段探测绕过用户设置。
+    pub(crate) fn download_job(&self, phase: &str, settings: &Settings) -> Job {
+        let job = Job::with_download_settings(
+            &self.ctx,
+            phase,
+            self.lib.download_limits(),
+            self.lib.download_sources(),
+        );
+        self.share_download_rate(settings, Some(&job));
+        job
     }
 
     pub(crate) fn set_download_rate(&mut self, rate: u32) -> Result<()> {
@@ -488,31 +554,15 @@ impl Launcher {
             self.downloads.total = std::mem::take(&mut entry.received);
             self.downloads.log.active = Some(entry);
         }
-        // 下载限速为所有传输共享，暂停的任务让出带宽。关窗通知每个任务安全结束。
-        let foreground = self
-            .transfer
-            .as_ref()
-            .map(Transfer::job)
-            .or_else(|| self.downloads.resolver());
-        let jobs = self
-            .downloads
-            .running()
-            .map(Transfer::job)
-            .chain(foreground);
-        // 首次启动时补全资源也会下载文件，设置变更后与安装任务一起实时分配带宽。
-        // 游戏进程的关停仍由运行管理负责，不能把取消安装的操作传给游戏。
-        let preparing = self.runs.values().filter_map(|play| play.preparing());
-        let count = jobs
-            .clone()
-            .chain(preparing.clone())
-            .filter(|job| !job.paused())
-            .count()
-            .max(1);
-        for job in preparing {
-            job.share_rate(self.download_rate(), count);
+        // 手动继续优先于尚未派发的安装。按任务身份而非底栏下标定位，切换前后台不丢请求。
+        if !self.closing && !self.downloads.resumes.is_empty() {
+            let mut resumes = std::mem::take(&mut self.downloads.resumes);
+            resume_installations(&mut resumes, self.installation_jobs(), self.lib.network().tasks);
+            self.downloads.resumes = resumes;
         }
-        for job in jobs {
-            job.share_rate(self.download_rate(), count);
+        // 离开设置页不终止 Java 安装，仍与前后台下载共同调速、采样并响应退出。
+        self.share_download_rate(&self.settings, None);
+        for job in self.transfers(&self.settings) {
             job.traffic();
             if self.closing {
                 job.cancel();
@@ -534,8 +584,8 @@ impl Launcher {
             || self.upgrade.is_some()
             || self.login.is_some()
             || self.downloads.resolver().is_some()
-            || self.downloads.parallel_count() + usize::from(self.downloads.active())
-                >= self.lib.network().tasks
+            // 暂停让出任务名额，但同一实例、同一游戏版本的写入冲突仍由下方完整队列判断。
+            || self.installation_jobs().filter(|job| !job.paused()).count() >= self.lib.network().tasks
             || self.settings.active()
             || self.before_download.is_some()
             || !self.warnings.is_empty()
@@ -608,7 +658,8 @@ impl Launcher {
             let picks = std::mem::take(&mut active.picks);
             return self.start_batch(target.lookup(&self.lib)?, loader.clone(), picks);
         }
-        let task = Task::start(&self.ctx, "核对项目版本", move |job| match request {
+        let job = self.download_job("核对项目版本", &self.settings);
+        let task = Task::spawn(job, move |job| match request {
             Request::Online {
                 target,
                 loader,
@@ -667,6 +718,49 @@ impl Launcher {
         }
         Ok(())
     }
+}
+
+/// 同时遵守任务上限和连接上限。若正在运行的任务实际卡在待恢复任务持有的缓存上，
+/// 先让持有者完成以打破循环等待；它的每一路网络传输仍须重新排队取得真实连接名额。
+fn resume_installations<'a>(
+    queue: &mut VecDeque<Job>,
+    jobs: impl Iterator<Item = &'a Job> + Clone,
+    limit: usize,
+) {
+    let mut available = limit.saturating_sub(jobs.clone().filter(|job| !job.paused()).count());
+    queue.retain(|job| {
+        // 取消、结束或换阶段时，旧线程的恢复请求不能误发给下一轮同名安装。
+        if !job.can_cancel() || !job.paused() || !jobs.clone().any(|live| live.same_task(job)) {
+            return false;
+        }
+        if available == 0 && !job.blocks_download() {
+            return true;
+        }
+        job.pause(false);
+        available = available.saturating_sub(1);
+        false
+    });
+}
+
+#[test]
+fn paused_installation_yields_and_resumes_in_order() {
+    // 只模拟两个独立任务与单任务上限，不触发下载、实例写入或真实计时。
+    let ctx = Context::default();
+    let first = Job::new(&ctx, "先开始的安装");
+    let other = Job::new(&ctx, "后开始的安装");
+    first.pause(true);
+    let mut queue = VecDeque::from([first.clone()]);
+    let jobs = [&first, &other];
+    resume_installations(&mut queue, jobs.into_iter(), 1);
+    assert!(first.paused() && queue.len() == 1);
+    // 另一任务暂停后原任务自动恢复，再次排队时取消则不能被自动唤醒。
+    other.pause(true);
+    resume_installations(&mut queue, jobs.into_iter(), 1);
+    assert!(!first.paused() && other.paused() && queue.is_empty());
+    queue.push_back(other.clone());
+    other.cancel();
+    resume_installations(&mut queue, jobs.into_iter(), 1);
+    assert!(queue.is_empty() && other.cancelled());
 }
 
 #[test]

@@ -67,17 +67,16 @@ impl Launcher {
             let preferred = preview.preferred.clone();
             preview.state = Some(State::Checking);
             preview.task = Some(Task::start(&self.ctx, "核对实例 Java", move |job| {
-                // 未经首次准备的实例没有权威清单，不能按游戏名称推测主版本。
-                let Some(metadata) = target.content_metadata(&root)? else {
-                    return Ok(State::Deferred);
-                };
-                let recommended = game::required_java(&metadata)?;
+                // 首次准备之前也能核验实例或全局指定的路径；只有自动匹配需要等待游戏清单。
+                let recommended = target.content_metadata(&root)?
+                    .as_ref().map(game::required_java).transpose()?;
                 let paths = preferred.iter().map(PathBuf::as_path);
-                // 与启动调用同一选择器，只查常规来源，绝不自动执行整盘发现的便携候选。
-                let runtime = java::select(java::Requirement::Game(recommended), paths, job)?;
-                Ok(match runtime {
-                    Some(runtime) => State::Ready(runtime),
-                    None => State::Missing(recommended),
+                // 与启动共用实例优先、全局次之的选择顺序，不推测未准备实例的推荐版本。
+                let rule = java::Requirement::Game(recommended.unwrap_or(0));
+                Ok(match (java::select(rule, paths, job)?, recommended) {
+                    (Some(runtime), _) => State::Ready(runtime),
+                    (None, Some(major)) => State::Missing(major),
+                    (None, None) => State::Deferred,
                 })
             }));
         }

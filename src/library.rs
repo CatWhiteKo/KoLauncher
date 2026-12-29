@@ -270,9 +270,16 @@ impl Instance {
             directory(&self.path) && directory(&self.game_dir()),
             "实例目录已变化，请刷新。"
         );
-        // Prism 或 MultiMC 可能在启动器运行期间切换了组件。启动前重新校验，不使用旧加载器打开新存档。
+        // 直接读取磁盘只得到目录名。附加库还需要按实际父目录重新生成扫描时的命名空间；
+        // 主库和尚未发布的暂存实例仍使用原目录名，不要求暂存区提前登记到实例库。
+        let mut current = Self::load(self.path.clone())?;
+        if self.id.contains('/') {
+            let parent = current.path.parent().context("实例目录没有上级目录。")?;
+            current.id = folders::attached_key(parent, &current.id);
+        }
+        // 保留完整比较，目录身份、UUID、原始配置摘要、游戏目录及组件任何一项变化都须刷新。
         ensure!(
-            Self::load(self.path.clone())? == *self,
+            current == *self,
             "实例配置已改变，请刷新实例库。"
         );
         let mut value = io::read_json(&self.path.join("version.json"))

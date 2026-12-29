@@ -2,6 +2,8 @@
 use super::*;
 use std::collections::BTreeSet;
 use tempfile::TempDir;
+mod curseforge;
+mod mods;
 const BASE: &str = "pack-files.json";
 
 pub(crate) fn record(stage: &Path, job: &Job) -> Result<()> {
@@ -43,6 +45,10 @@ pub(crate) struct Plan {
     use_new: BTreeSet<String>,
     omit: BTreeSet<String>,
     choices: BTreeMap<usize, Option<bool>>,
+    // 改名冲突在预览中只有一行，两份真实路径必须始终作为同一次选择处理。
+    replacements: BTreeMap<String, String>,
+    // 仅 CurseForge 整合包会生成候选来源表，其他来源不能接管玩家的独立安装记录。
+    merge_curse: bool,
 }
 
 /// 将用户状态与可替换资源分开。整合包附带的世界不能在更新时写入已有存档目录。
@@ -68,87 +74,12 @@ fn personal(path: &str) -> bool {
     )
 }
 
-/// 只改临时包的启停后缀，保留作者原始清单。每次比较重新把旧清单映射到实际文件名。
-fn disabled_mods(
-    item: &Instance,
-    next: &Instance,
-    before: &Tree,
-    base: &mut Tree,
-    incoming: &mut Tree,
-    job: &Job,
-) -> Result<()> {
-    let is_mod = |p: &str| p.starts_with(".minecraft/mods/") && p.ends_with(".jar");
-    let mut rename = Vec::new();
-    let mut unknown = Vec::new();
-    for path in before.keys().filter(|p| p.ends_with(".jar.disabled")) {
-        job.check()?;
-        let active = path.trim_end_matches(".disabled");
-        // 本地自行禁用的模组也可能首次进入新版包，同名时按禁用路径比较内容。
-        if !is_mod(active) || (!base.contains_key(active) && !incoming.contains_key(active)) {
-            continue;
-        }
-        ensure!(
-            !before.contains_key(active),
-            "本地同时存在启用和禁用文件，请先处理 {active}。"
-        );
-        if let Some(hash) = base.remove(active) {
-            base.insert(path.clone(), hash);
-        }
-        if incoming.contains_key(active) {
-            rename.push(active.to_owned());
-        } else if !incoming.contains_key(path) {
-            unknown.push(path);
-        }
-    }
-    // 同名文件直接映射。改名时只有新旧声明唯一对应才保留禁用状态。
-    if !unknown.is_empty() {
-        let mut candidates = BTreeMap::<String, Vec<&String>>::new();
-        for path in incoming
-            .keys()
-            .filter(|p| is_mod(p) && !before.contains_key(*p))
-        {
-            job.check()?;
-            for id in
-                packs::managed::mod_ids(&game::checked_path(&next.path, path, false)?, &next.loader)
-            {
-                candidates.entry(id).or_default().push(path);
-            }
-        }
-        for old in unknown {
-            job.check()?;
-            let ids =
-                packs::managed::mod_ids(&game::checked_path(&item.path, old, false)?, &item.loader);
-            let matches = ids
-                .iter()
-                .filter_map(|id| candidates.get(id))
-                .flatten()
-                .copied()
-                .collect::<BTreeSet<_>>();
-            ensure!(
-                matches.len() <= 1,
-                "存在多份提供同一 ID 的新版模组，无法确认 {old} 的禁用状态。"
-            );
-            if let Some(path) = matches.first() {
-                rename.push((*path).clone());
-            }
-        }
-    }
-    for path in rename {
-        let disabled = format!("{path}.disabled");
-        ensure!(
-            !incoming.contains_key(&disabled),
-            "候选整合包存在同名启用和禁用文件。"
-        );
-        let from = game::checked_path(&next.path, &path, false)?;
-        let to = game::checked_path(&next.path, &disabled, false)?;
-        packs::managed::move_new(&from, &to)?;
-        let hash = incoming.remove(&path).context("候选模组已改变。")?;
-        incoming.insert(disabled, hash);
-    }
-    Ok(())
-}
-
 impl Plan {
+    /// 界面同时展示本地文件和将要采用的新文件，不让用户凭旧文件名猜测替换目标。
+    pub(crate) fn replacement(&self, path: &str) -> Option<&str> {
+        self.replacements.get(path).map(String::as_str)
+    }
+
     /// None 表示不可编辑；可选行中的未决冲突必须由玩家指定取舍。
     pub(crate) fn choice(&self, index: usize) -> Option<Option<bool>> {
         self.choices.get(&index).copied()
@@ -159,10 +90,17 @@ impl Plan {
         };
         *state = Some(remote);
         let (kind, path) = &mut self.changes[index];
-        self.use_new.remove(path);
+        // 先撤回上一次选择的两端。选择本地时不发布新版，也不移走本地原件。
+        let replacement = self.replacements.get(path);
+        self.use_new.remove(replacement.unwrap_or(path));
         self.omit.remove(path);
         *kind = if !remote {
             Change::Keep
+        } else if let Some(next) = replacement {
+            // 只有用户明确采用新版，才允许在合并副本中排除改名前的本地文件。
+            self.omit.insert(path.clone());
+            self.use_new.insert(next.clone());
+            Change::Update
         } else if self.incoming.contains_key(path) {
             self.use_new.insert(path.clone());
             Change::Update
@@ -206,16 +144,15 @@ impl Plan {
         job.progress("比较当前实例与整合包", 0, 0);
         let before = scan(&item.path, None, job)?;
         let mut incoming = scan(&stage, None, job)?;
-        disabled_mods(&item, &next, &before, &mut base, &mut incoming, job)?;
         let pins: BTreeSet<_> = packs::managed::locked_files(&item.path)?
             .into_iter()
-            .map(|file| {
-                packs::local_file_key(&format!(
-                    ".minecraft/mods/{}",
-                    file.trim_end_matches(".disabled")
-                ))
-            })
+            .map(|file| mods::lock_key(&format!(".minecraft/mods/{file}")))
             .collect();
+        // 先识别改名和禁用状态，再做路径差异；配对的新路径不能另建一个无条件新增项。
+        let replacements = mods::reconcile(&item, &next, &before, &mut base, &mut incoming, &pins, job)?;
+        let paired: BTreeSet<_> = replacements.values().cloned().collect();
+        let merge_curse = new["source"] == "curseforge"
+            && (before.contains_key(curseforge::FILE) || incoming.contains_key(curseforge::FILE));
         let mut plan = Self {
             version: new["version"].as_str().unwrap_or(&next.version).to_owned(),
             item,
@@ -227,6 +164,8 @@ impl Plan {
             use_new: BTreeSet::new(),
             omit: BTreeSet::new(),
             choices: BTreeMap::new(),
+            replacements,
+            merge_curse,
         };
         let paths: BTreeSet<_> = plan
             .before
@@ -241,14 +180,23 @@ impl Plan {
             let remote = plan.incoming.get(&path);
             let original = base.get(&path);
             // 候选包有自己的临时身份，合并只保留本地身份，差异页不展示内部标识变化。
-            if local == remote || path == crate::library::identity::FILE {
+            if local == remote || path == crate::library::identity::FILE || paired.contains(&path)
+                || (merge_curse && path == curseforge::FILE)
+            {
                 continue;
             }
-            // 新版组件由平台清单指定。运行时记录必须同时失效，下次启动按新组件重新准备。
-            let change = if matches!(
+            // 即使旧文件不在原始包内，同 ID 的新文件也不能越过锁或与玩家的副本并存。
+            let change = if plan.replacements.contains_key(&path) {
+                if pins.contains(&mods::lock_key(&path)) {
+                    Change::Locked
+                } else {
+                    Change::Conflict
+                }
+            } else if matches!(
                 path.as_str(),
                 "modpack.json" | "mmc-pack.json" | BASE | "version.json" | "loader.json"
             ) {
+                // 新版组件由平台清单指定。运行时记录必须同时失效，下次启动按新组件重新准备。
                 if remote.is_none() {
                     Change::Remove
                 } else if local.is_none() {
@@ -270,7 +218,7 @@ impl Plan {
             } else if original.is_none() && remote.is_none() {
                 // 只存在于玩家目录的文件原样复制，不让未变动的本地锁阻止其他内容升级。
                 continue;
-            } else if pins.contains(&packs::local_file_key(path.trim_end_matches(".disabled"))) {
+            } else if pins.contains(&mods::lock_key(&path)) {
                 Change::Locked
             } else if original != local {
                 // 本地独有或修改过的配置优先保留。模组二进制有分歧时阻止混装两个版本。
@@ -387,6 +335,11 @@ impl Plan {
                 job.progress("准备更新实例", i, expected.len());
             }
         }
+        // 只有在两侧文件完成取舍、复制并验过摘要后，才根据实际落盘内容重建来源表。
+        // 更新后的表也纳入下方整树复查，失败时不会替换原实例。
+        if self.merge_curse {
+            curseforge::merge(&self, &source, &stage, &mut expected, job)?;
+        }
         ensure!(
             scan(&stage, None, job)? == expected,
             "更新暂存目录校验失败。"
@@ -501,5 +454,97 @@ fn history_upgrade_and_rollback() -> Result<()> {
     fs::write(saved.join("instance/.minecraft/mods/main.jar"), b"corrupt")?;
     assert!(restore(root, &previous, &backup, &job()).is_err());
     verify(root, &previous)?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn history_upgrade_renamed_mod_and_curse_sources() -> Result<()> {
+    // 用不同的真实 JAR 文件名和相同的 Fabric 主 ID 验证配对，不依赖线上目录或模拟扫描结果。
+    let jar = |id: &str, version: &str| -> Result<Vec<u8>> {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer.start_file("fabric.mod.json", zip::write::SimpleFileOptions::default())?;
+        writer.write_all(&serde_json::to_vec(&json!({"id":id, "version":version}))?)?;
+        Ok(writer.finish()?.into_inner())
+    };
+    let row = |name: &str, id: u64, bytes: &[u8]| {
+        json!({"file":name, "fileId":id, "sha1":hex::encode(sha1::Sha1::digest(bytes))})
+    };
+    let pack = |dir: &Path, release: &str| -> Result<Instance> {
+        fs::create_dir_all(dir.join(".minecraft/mods"))?;
+        let item = stage_mmc(dir, "Demo", &component_index("1.21.1", "fabric", "0.16.0")?)?;
+        io::write_json(&dir.join("modpack.json"), &json!({
+            "source":"curseforge", "project":"42", "release":release
+        }))?;
+        Ok(item)
+    };
+    let local = jar("example", "1")?;
+    let remote = jar("example", "2")?;
+    let old_lib = jar("library", "1")?;
+    let new_lib = jar("library", "2")?;
+    let job = || Job::new(&egui::Context::default(), "核对整合包升级");
+    for (take_pack, tracked) in [(false, true), (true, true), (true, false)] {
+        // 先记录作者原件，再禁用包内前置并自行安装两个模组，模拟真实的本地差异。
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let item = pack(&root.join("instances/Demo"), "1")?;
+        let mods = item.game_dir().join("mods");
+        fs::write(mods.join("old-lib.jar"), &old_lib)?;
+        fs::write(mods.join("removed.jar"), b"removed")?;
+        record(&item.path, &job())?;
+        fs::rename(mods.join("old-lib.jar"), mods.join("old-lib.jar.disabled"))?;
+        fs::write(mods.join("mine.jar"), &local)?;
+        fs::write(mods.join("personal.jar"), b"personal")?;
+        let personal = row("personal.jar", 31, b"personal");
+        io::write_json(&item.path.join(curseforge::FILE), &json!({
+            "1":row("mine.jar", 11, &local), "2":row("old-lib.jar", 21, &old_lib),
+            "3":personal, "4":row("removed.jar", 41, b"removed")
+        }))?;
+        let preview = || -> Result<Plan> {
+            let work = Builder::new().tempdir_in(root)?;
+            let next = pack(&work.path().join("candidate"), "2")?;
+            fs::write(next.game_dir().join("mods/renamed.jar"), &remote)?;
+            fs::write(next.game_dir().join("mods/new-lib.jar"), &new_lib)?;
+            if tracked {
+                io::write_json(&next.path.join(curseforge::FILE), &json!({
+                    "1":row("renamed.jar", 12, &remote), "2":row("new-lib.jar", 22, &new_lib)
+                }))?;
+            }
+            record(&next.path, &job())?;
+            Plan::compare(root, item.clone(), work, &job())
+        };
+        // 锁定时没有手动覆盖入口，解锁后同一行可来回切换，不能把新版再列为独立新增。
+        let locks = item.path.join("mod-locks.json");
+        io::write_json(&locks, &json!({"mine.jar":hex::encode(sha1::Sha1::digest(&local))}))?;
+        let locked = preview()?;
+        assert!(locked.blocked && locked.changes.iter().enumerate().any(|(index, (kind, path))|
+            *kind == Change::Locked && path.ends_with("/mine.jar") && locked.choice(index).is_none()
+        ));
+        io::write_json(&locks, &json!({}))?;
+        let mut plan = preview()?;
+        assert!(plan.blocked && !plan.changes.iter().any(|(_, path)| path.ends_with("/renamed.jar")));
+        let index = plan.changes.iter().position(|(kind, path)|
+            *kind == Change::Conflict && path.ends_with("/mine.jar")
+        ).context("没有找到改名冲突。")?;
+        plan.choose(index, !take_pack);
+        plan.choose(index, take_pack);
+        plan.apply(root, &item, &job())?;
+        // 验证最终文件和项目号一一对应：不继承已移除的旧记录，也不给未跟踪的新版捏造来源。
+        assert_eq!(mods.join("mine.jar").exists(), !take_pack);
+        assert_eq!(mods.join("renamed.jar").exists(), take_pack);
+        assert_eq!(fs::read(mods.join("new-lib.jar.disabled"))?, new_lib);
+        assert!(!mods.join("old-lib.jar.disabled").exists());
+        let records = io::read_json(&item.path.join(curseforge::FILE))?;
+        assert_eq!(records["3"], personal);
+        assert!(records.get("4").is_none());
+        if tracked {
+            assert_eq!(records["1"], if take_pack { row("renamed.jar", 12, &remote) } else { row("mine.jar", 11, &local) });
+            assert_eq!(records["2"]["file"], "new-lib.jar");
+            assert_eq!(records["2"]["fileId"], 22);
+            assert_eq!(records["2"]["disabled"], true);
+        } else {
+            assert!(records.get("1").is_none() && records.get("2").is_none());
+        }
+    }
     Ok(())
 }

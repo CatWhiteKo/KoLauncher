@@ -193,6 +193,11 @@ pub(super) fn namespace(parent: &Path) -> String {
     hex::encode(Sha256::digest(java::path_key(parent).as_bytes()))
 }
 
+/// 目录扫描和运行记录复核都从实际父目录计算前缀，绝不从已有标识中复制前缀。
+pub(super) fn attached_key(parent: &Path, name: &str) -> String {
+    format!("{}/{name}", namespace(parent))
+}
+
 pub(crate) fn key(root: &Path, path: &Path) -> Result<String> {
     let parent = parent(root, path)?;
     let name = path
@@ -203,7 +208,7 @@ pub(crate) fn key(root: &Path, path: &Path) -> Result<String> {
     if parent == instances(root) {
         Ok(name.to_owned())
     } else {
-        Ok(format!("{}/{name}", namespace(parent)))
+        Ok(attached_key(parent, name))
     }
 }
 
@@ -286,6 +291,10 @@ fn attached_instances_keep_separate_targets() -> Result<()> {
     for path in [&first, &second] {
         fs::create_dir_all(path.join(".minecraft"))?;
         super::stage_mmc(path, "demo", &pack)?;
+        // 模拟两个同名实例均已完成首次准备，后续必须各自读取自己的运行清单。
+        io::write_json(&path.join("version.json"), &serde_json::json!({
+            "id": "1.21.1", "attached": path == &second
+        }))?;
     }
     let mut lib = Library::open(root.clone())?;
     let mut folders = lib.folders().clone();
@@ -300,12 +309,23 @@ fn attached_instances_keep_separate_targets() -> Result<()> {
     let item = lib.instance(&id).unwrap().clone();
     assert_eq!(item.read_target(&root)?.path, second);
     assert_eq!(lib.instance("demo").unwrap().path, first);
+    assert_eq!(lib.instance("demo").unwrap().metadata()?["attached"], false);
+    assert_eq!(item.metadata()?["attached"], true);
+    // 命名空间与实际父目录必须一致，不能仅按末尾同名目录识别实例。
+    let mut wrong = item.clone();
+    wrong.id = attached_key(&root.join("instances"), "demo");
+    assert!(wrong.metadata().is_err());
     lib.record_play(&item, 37)?;
     assert_eq!(lib.play_seconds("demo"), 0);
     let changed = lib.rename_instance(&item, "changed")?;
     assert_eq!(lib.play_seconds(&changed), 37);
     assert_eq!(resolve(&root, &changed)?, other.join("changed"));
     assert!(first.join("instance.cfg").is_file());
+    // 即使名称空间正确，另一启动器更改配置后也不能沿用过期的扫描结果。
+    let renamed = lib.instance(&changed).unwrap();
+    let cfg = renamed.path.join("instance.cfg");
+    crate::mmc::save_instance(&cfg, Some(&fs::read(&cfg)?), "external")?;
+    assert!(renamed.metadata().is_err());
     // 只取消关联。再次启动后不可通过历史标识访问外部目录，其原始文件仍然存在。
     folders.extra.clear();
     lib.set_folders(folders)?;

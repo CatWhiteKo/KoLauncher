@@ -123,11 +123,11 @@ impl Settings {
         let result = liquid::content(ui, "settings-content", key, body, |ui| match dialog.page {
             Page::Game => super::game_ui::show(ui, body, &mut app.lib, dialog),
             Page::Java => {
-                // 清单缺失或尚未准备时没有版本规则，不启动全局扫描替代实例校验。
+                // 正常的未准备实例也可选择本机 Java；已有清单损坏时先修复，不绕过实例校验。
                 if !request && dialog.requirement.is_some() {
                     self.start_search(&ctx, &app.lib, true);
                 }
-                self.java_page(ui, body, &mut app.lib, dialog, busy)
+                self.java_page(ui, body, app, dialog, busy)
             }
             Page::Jvm => super::jvm::show(ui, body, &mut app.lib, dialog),
             Page::Behavior | Page::ModOptions | Page::Folders | Page::Network | Page::Services => {

@@ -456,12 +456,14 @@ impl<'a> GameProcess<'a> {
         target.record(line, false, &self.secrets, false);
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn spawn(
         mut command: Command,
         player: &'a Player,
         jvm: &'a [String],
         options: &'a Global,
         legacy_size: Option<(u16, u16)>,
+        preferences: crate::settings::GamePreferences<'_>,
         job: &Job,
         console: &Console,
     ) -> Result<Self> {
@@ -516,24 +518,29 @@ impl<'a> GameProcess<'a> {
             }
             None
         };
-        // 只有真正创建 Java 进程才进入不可取消阶段。不打印 Command 或其参数。
+        // 双管道、命令和显卡预约都已就绪。只有赢得最终提交权，才能写入 options.txt。
         job.commit()?;
         job.progress("正在启动", 0, 0);
-        // 暂停和取消检查都已完成，尽量缩短影响同路径其他程序的时间。偏好不可用时继续启动游戏。
-        #[cfg(windows)]
-        if let Some(startup) = gpu.as_mut()
-            && let Err(error) = startup.apply()
-        {
-            console.push(&format!("未应用 Windows 显卡偏好，沿用系统设置。{error:#}"), true);
-        }
-        let spawned_at = SystemTime::now();
-        let child = command.stdout(out).stderr(err).spawn().context(
-            if options.wrapper.trim().is_empty() {
-                "无法运行 Java，请检查所选运行时。"
-            } else {
-                "无法运行包装器，请检查全局设置中的包装器命令。"
-            },
-        )?;
+        // 偏好只包围真正的进程创建。创建失败恢复原文件，成功后即归游戏管理，不能因游戏崩溃而回滚。
+        let (spawned_at, child) = preferences.with_spawn(|| {
+            // 文件已发布才短暂调整系统显卡偏好，尽量缩短影响同路径其他程序的时间。
+            #[cfg(windows)]
+            if let Some(startup) = gpu.as_mut()
+                && let Err(error) = startup.apply()
+            {
+                console.push(&format!("未应用 Windows 显卡偏好，沿用系统设置。{error:#}"), true);
+            }
+            // 不打印命令或参数。包装器和 Java 分别报告本轮实际生效的设置入口。
+            let spawned_at = SystemTime::now();
+            let child = command.stdout(out).stderr(err).spawn().context(
+                if options.wrapper.trim().is_empty() {
+                    "无法运行 Java，请检查所选运行时。"
+                } else {
+                    options.wrapper_error()
+                },
+            )?;
+            Ok((spawned_at, child))
+        })?;
         // 仅统计时不追踪包装器的后代窗口；无窗口或无权限时最多观察两分钟。
         let control = options.maximize || options.hide_launcher || legacy_size.is_some();
         let measure = console.0.lock().expect("日志缓冲区锁异常").measure_launch && options.wrapper.trim().is_empty();

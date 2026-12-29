@@ -725,11 +725,7 @@ fn java_ui(
         .clicked()
     {
         for major in majors {
-            settings
-                .catalogs
-                .entry(major)
-                .or_default()
-                .load(ui.ctx(), major, true);
+            settings.load_catalog(app, major, true);
         }
     }
     Ok(selected)

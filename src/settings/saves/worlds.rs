@@ -154,13 +154,20 @@ fn client_format(root: &Path, mc: &str) -> Result<Option<i64>> {
     Ok(data["world_version"].as_i64().filter(|n| *n > 0))
 }
 
+/// 弹窗只读显示文字，启动保护只认真实目录和扫描时取得的物理编号；两个同名世界不会互相替代。
+pub(crate) struct DowngradeRisk {
+    pub(crate) dir: PathBuf,
+    pub(crate) identity: crate::library::DirectoryId,
+    pub(crate) warning: String,
+}
+
 /// 与世界列表复用同一套 NBT 限制。无法判断的条目明确标记，避免把坏档当成旧档。
 pub(crate) fn downgrade_risks(
     root: &Path,
     item: &Instance,
     mc: &str,
     job: &Job,
-) -> Result<Vec<String>> {
+) -> Result<Vec<DowngradeRisk>> {
     if !exists(&item.game_dir(), true)? {
         return Ok(Vec::new());
     }
@@ -173,22 +180,27 @@ pub(crate) fn downgrade_risks(
     for world in worlds {
         job.check()?;
         let name = world.title;
-        match (world.info.data_version, target) {
+        let warning = match (world.info.data_version, target) {
             (Some(from), Some(to)) if from > to => {
-                warnings.push(format!("{name}  ·  DataVersion {from} → {to}"))
+                format!("{name}  ·  DataVersion {from} → {to}")
             }
-            (Some(_), Some(_)) => (),
+            (Some(_), Some(_)) => continue,
             // 老客户端可能没有内嵌版本信息，只在存档明确标注同版本时视为匹配。
-            _ if world.error.is_none() && world.info.version == mc => (),
-            _ => warnings.push(format!(
+            _ if world.error.is_none() && world.info.version == mc => continue,
+            _ => format!(
                 "{name}  ·  {}",
                 if crate::locale::english() {
                     "Unknown world format"
                 } else {
                     "无法确认世界格式"
                 }
-            )),
-        }
+            ),
+        };
+        warnings.push(DowngradeRisk {
+            dir: world.dir,
+            identity: world.identity,
+            warning,
+        });
     }
     Ok(warnings)
 }

@@ -2,6 +2,7 @@
 use super::{files, guarded_dirs, jar_name};
 use crate::{
     io,
+    io::physical::{Physical, physical},
     job::Job,
     library::{DirectoryId, Instance},
     mmc::Digest,
@@ -12,7 +13,7 @@ use std::{
     fs::{self, File},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::SystemTime,
 };
 
 // 只保留最近几套整合包的轻量摘要。超出上限的文件仍参与本次诊断，下次重新计算。
@@ -38,62 +39,6 @@ struct Stamp {
     modified: Option<SystemTime>,
     created: Option<SystemTime>,
     physical: Option<Physical>,
-}
-
-#[derive(PartialEq, Eq)]
-struct Physical {
-    volume: u64,
-    number: u128,
-    changed: Duration,
-}
-
-#[cfg(windows)]
-fn physical(file: &File) -> Option<Physical> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_BASIC_INFO, FILE_ID_INFO, FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx,
-    };
-
-    // 直接查询已经过路径和链接校验的句柄。保留完整文件编号，避免截断 ReFS 的 128 位编号。
-    let mut id = FILE_ID_INFO::default();
-    let mut basic = FILE_BASIC_INFO::default();
-    // SAFETY: 两个输出区分别与对应的信息类匹配，句柄和独占缓冲区在同步调用期间始终有效。
-    if unsafe {
-        GetFileInformationByHandleEx(
-            file.as_raw_handle(),
-            FileIdInfo,
-            (&raw mut id).cast(),
-            size_of::<FILE_ID_INFO>() as u32,
-        ) == 0
-            || GetFileInformationByHandleEx(
-                file.as_raw_handle(),
-                FileBasicInfo,
-                (&raw mut basic).cast(),
-                size_of::<FILE_BASIC_INFO>() as u32,
-            ) == 0
-    } {
-        return None;
-    }
-    // ChangeTime 随内容或属性变更而更新，区别于可由复制工具还原的 LastWriteTime。
-    // Windows 从 1601 年起计 100 纳秒，转换成与 Unix 相同的时间基准，异常值不参与复用。
-    let ticks = basic.ChangeTime.checked_sub(116_444_736_000_000_000)?;
-    Some(Physical {
-        volume: id.VolumeSerialNumber,
-        number: u128::from_le_bytes(id.FileId.Identifier),
-        changed: Duration::from_nanos(u64::try_from(ticks).ok()?.checked_mul(100)?),
-    })
-}
-
-#[cfg(unix)]
-fn physical(meta: &fs::Metadata) -> Option<Physical> {
-    use std::os::unix::fs::MetadataExt;
-    // 同一路径原地改写并还原 mtime 时，设备号和 inode 不变，仍要比较纳秒级 ctime。
-    let nanos = u32::try_from(meta.ctime_nsec()).ok()?;
-    (nanos < 1_000_000_000).then_some(Physical {
-        volume: meta.dev(),
-        number: u128::from(meta.ino()),
-        changed: Duration::new(u64::try_from(meta.ctime()).ok()?, nanos),
-    })
 }
 
 impl Stamp {
@@ -147,19 +92,8 @@ impl Stamp {
     }
 
     fn reusable(&self, started: SystemTime) -> bool {
-        // 缺少稳定编号、修改时间或只提供粗粒度变更时间时，宁可下次重新读完文件。
-        // 刚写入的文件也先避开当前时钟刻度，避免等长覆盖恰好落在相同时间戳内。
-        self.modified.is_some()
-            && self.physical.as_ref().is_some_and(|info| {
-                info.volume != 0
-                    && info.number != 0
-                    && !info.changed.subsec_nanos().is_multiple_of(1_000_000)
-                    && started
-                        .duration_since(UNIX_EPOCH)
-                        .ok()
-                        .and_then(|now| now.checked_sub(info.changed))
-                        .is_some_and(|age| age >= Duration::from_secs(1))
-            })
+        // 模组诊断和降级保护都要求文件系统提供可信的物理身份及细粒度变更时间。
+        self.modified.is_some() && self.physical.as_ref().is_some_and(|info| info.reusable(started))
     }
 }
 

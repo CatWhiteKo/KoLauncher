@@ -26,7 +26,7 @@ use tokio::time::{sleep, timeout};
 use url::Url;
 
 pub(super) const MANIFEST: &str = "https://piston-meta.mojang.com/mc/game/version_manifest_v2.json";
-// 镜像失效时仍按原有次数切回官方，增加并发不应延长不可用镜像的等待。
+// 连续失败达到上限后，同类后续文件直接走官方，不影响当前文件首次回退官方。
 const MIRROR_FAILURE_LIMIT: usize = 6;
 
 /// 版本清单跟随实例库，搬动启动器后仍可使用已校验的离线缓存。
@@ -208,22 +208,15 @@ async fn json(
     let progress = job.track_file(&artifact.path, expected.unwrap_or(0), FileAction::Download);
     let mut bytes = Vec::new();
     let first = network::preferred(kind, mirror);
-    let retries = crate::library::network::retries();
-    for attempt in 0..=retries {
-        let via_mirror = if mirror && attempt % 2 == 1 && network::alternate_ready(kind, !first) {
-            !first
-        } else {
-            first
-        };
-        if attempt > 0 {
-            sleep(Duration::from_millis(600)).await;
-        }
+    let mut attempts = network::SourceAttempts::new(first, crate::library::network::retries());
+    loop {
+        // 换源和重试都重新检查取消，并从空缓冲区开始接收，不能拼接两次响应。
         job.check()?;
         bytes.clear();
         let result = download::mojang(
             client,
             &artifact.url,
-            via_mirror,
+            attempts.mirror,
             limit,
             Some(&artifact.sha1),
             &mut bytes,
@@ -231,19 +224,22 @@ async fn json(
             job,
             None,
         )
-        .await;
-        match result {
-            Ok(size) if expected.is_none_or(|n| n == size) => break,
-            Err(error)
-                if attempt < retries
-                    && (download::transient(&error)
-                        || (mirror && network::alternate_ready(kind, !via_mirror))) =>
-            {
-                eprintln!("游戏元数据下载失败，将重试，{error:#}")
+        .await
+        .and_then(|size| {
+            // 长度不符与摘要不符一样，可以向另一来源核实，但不反复请求同一份错误正文。
+            ensure!(expected.is_none_or(|n| n == size), "游戏元数据长度不匹配。");
+            Ok(())
+        });
+        let Err(error) = result else { break };
+        job.check()?;
+        match attempts.after_failure(kind, mirror, &error) {
+            // 备用源尚未访问过，直接切换，不等待同源重试的退避时间。
+            Some(0) => eprintln!("游戏元数据下载失败，将尝试另一来源，{error:#}"),
+            Some(_) => {
+                eprintln!("游戏元数据下载失败，将重试，{error:#}");
+                sleep(Duration::from_millis(600)).await;
             }
-            Err(error) => return Err(error).with_context(|| format!("{phase}失败。")),
-            Ok(_) if attempt < retries && mirror => eprintln!("游戏元数据长度不匹配，将重试。"),
-            Ok(_) => anyhow::bail!("{phase}失败，文件长度不匹配。"),
+            None => return Err(error).with_context(|| format!("{phase}失败。")),
         }
     }
     job.check()?;
@@ -287,7 +283,8 @@ async fn resource(
             && failures.get() < MIRROR_FAILURE_LIMIT
     };
     // 短期故障和速度只改变本次的首选来源，不修改已保存的偏好。
-    let first = network::preferred(kind, via_mirror());
+    let mut allow_probe = via_mirror();
+    let first = network::preferred(kind, allow_probe);
     // 共享摘要的大文件使用独占分片。若另一项恰好占用该分片，回退到独立的临时副本。
     let mut part = if size >= 1024 * 1024 {
         match crate::io::resume::Part::open(root, &file.sha1) {
@@ -301,34 +298,34 @@ async fn resource(
         None
     };
     let progress = job.track_file(name, size, FileAction::Download);
-    let tries = 1 + crate::library::network::retries();
-    for attempt in 0..tries {
-        if attempt > 1 {
-            sleep(Duration::from_millis(400 * (attempt - 1))).await;
+    let mut attempts = network::SourceAttempts::new(first, crate::library::network::retries());
+    let mut retry = 0;
+    loop {
+        // 首次换源没有退避；再次访问已经尝试过的站点才按重试序号递增等待。
+        if retry > 0 {
+            sleep(Duration::from_millis(400 * retry)).await;
         }
         job.check()?;
-        let alternate = if attempt % 2 == 0 { first } else { !first };
-        let from_mirror = via_mirror()
-            && if network::alternate_ready(kind, false) {
-                alternate && network::alternate_ready(kind, true)
-            } else {
-                network::alternate_ready(kind, true)
-            };
+        // 起点由外层选择；传输层若因低速切换，成功和失败都回写最后请求的站点。
+        let mut from_mirror = attempts.mirror;
         let mut temp = NamedTempFile::new_in(parent)?;
         let capacity = size.min(super::BLOCK as u64) as usize;
         let mut writer = BufWriter::with_capacity(capacity, temp.as_file_mut());
         let result = download::mojang(
             client,
             &file.url,
-            from_mirror,
+            &mut from_mirror,
             size,
             Some(&file.sha1),
             &mut writer,
-            Some((&progress, kind, attempt == 0 && via_mirror(), true)),
+            // 大文件低速探测只交给首次传输，失败后的来源切换由外层统一决定。
+            Some((&progress, kind, std::mem::take(&mut allow_probe), true)),
             job,
             part.as_mut(),
         )
         .await;
+        // 在长度校验及错误分流前同步换源，确保重试预算与镜像熔断都按实际站点结算。
+        attempts.record_transfer(from_mirror);
         let result = result.and_then(|received| {
             ensure!(received == size, "游戏文件大小不匹配。");
             Ok(())
@@ -352,24 +349,30 @@ async fn resource(
                 }
                 return Ok(());
             }
-            // 本地磁盘写入失败不能通过换源解决，立即上报并保留原文件。
-            Err(error)
-                if error.is::<std::io::Error>()
-                    || attempt + 1 == tries
-                    || error.is::<network::RateLimited>() && !via_mirror() =>
-            {
-                return Err(error);
-            }
             Err(error) => {
-                progress.received(0);
-                if from_mirror && !error.is::<super::network::RateLimited>() {
+                // 取消和本地写盘失败均直接退出，不重置进度，也不计入镜像故障。
+                job.check()?;
+                // 服务端限流由来源冷却时间处理，不能触发整类文件的镜像熔断。
+                if from_mirror
+                    && !error.is::<std::io::Error>()
+                    && network::check_rate_limit(kind, true).is_ok()
+                {
                     failures.set(failures.get() + 1);
                 }
-                eprintln!("下载 {} 失败，将重试，{error:#}", file.path);
+                // 先更新失败次数再选源，恰好达到上限时只允许转向官方，不再重试镜像。
+                let Some(next) = attempts.after_failure(kind, via_mirror(), &error) else {
+                    return Err(error);
+                };
+                progress.received(0);
+                retry = next;
+                if retry == 0 {
+                    eprintln!("下载 {} 失败，将尝试另一来源，{error:#}", file.path);
+                } else {
+                    eprintln!("下载 {} 失败，将重试，{error:#}", file.path);
+                }
             }
         }
     }
-    anyhow::bail!("文件重试次数已用尽。")
 }
 
 /// 服务端也需要 Mojang 声明的 Java 主版本和服务端摘要，未启动过的实例不必先下载安装客户端。

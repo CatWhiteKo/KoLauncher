@@ -107,12 +107,15 @@ impl Launcher {
 
     /// 上次结算值与当前进程的单调计时合并，未开启记录时只显示已有历史。
     fn seconds(&self, id: &str) -> u64 {
+        // 使用与退出结算相同的本局快照和暂停区间，避免暂停时仍累加、退出后数字又回退。
         let live = self
             .runs
             .get(id)
-            .filter(|p| p.options.record_time)
-            .and_then(|p| p.started)
-            .map_or(0, |start| start.elapsed().as_secs());
+            .and_then(|play| {
+                play.playtime
+                    .seconds(play.started?.elapsed(), self.lib.activity().paused)
+            })
+            .unwrap_or_default();
         self.lib.play_seconds(id).saturating_add(live)
     }
 }
@@ -152,6 +155,8 @@ enum Action {
     Launch,
     // 仅切换休眠状态。需要唤醒后进入游戏时仍走 Launch。
     Hibernate,
+    // 只由双击编辑触发，不放开休眠期间的普通设置入口。
+    WakeAndEdit,
     Stop,
     Mods,
     Settings,
@@ -175,6 +180,7 @@ impl Action {
             Self::Select
                 | Self::Launch
                 | Self::Hibernate
+                | Self::WakeAndEdit
                 | Self::Pin
                 | Self::Group
                 | Self::Bind
@@ -395,6 +401,17 @@ impl Launcher {
             && self.manual.is_empty()
     }
 
+    /// 双击先按偏好决定是否编辑，休眠状态只决定打开设置前是否需要恢复游戏目录。
+    fn double_click_action(&self, item: &Instance) -> Action {
+        if !self.lib.behavior().double_click_edit {
+            Action::Launch
+        } else if item.sleeping() {
+            Action::WakeAndEdit
+        } else {
+            Action::Settings
+        }
+    }
+
     fn allowed(&self, item: &Instance, action: Action) -> bool {
         if item.sleeping() && !action.available_asleep() {
             return false;
@@ -402,6 +419,7 @@ impl Launcher {
         match action {
             // 是否占用以及能否单独唤醒都由任务层决定，与自动唤醒启动分别判断。
             Action::Hibernate => self.can_hibernate(item),
+            Action::WakeAndEdit => item.sleeping() && self.can_hibernate(item),
             Action::Launch => self.can_launch(item) || self.runs.contains_key(&item.id),
             Action::Stop => self.runs.get(&item.id).and_then(Play::stop_label).is_some(),
             Action::Mods => self.target_access(&item.id).can_add() && !self.history_busy(&item.id),
@@ -471,6 +489,11 @@ impl Launcher {
             Action::Check => self.check_pack(item),
             // 右键可能操作未选中的行。直接交给业务层确认，不切换当前实例或追加启动。
             Action::Hibernate => self.request_hibernation(item),
+            // 复用唤醒的文件互斥与失败处理，不经过启动所需的账号检查。
+            Action::WakeAndEdit => {
+                let result = self.start_hibernation(item.clone(), tasks::AfterWake::Settings);
+                self.report(result);
+            }
             // 从模组页点选休眠实例时回到首页，不能借自动跟随选择的路径打开模组。
             Action::Select
                 if matches!(self.page, Page::Mods(_))
@@ -1509,17 +1532,8 @@ impl Launcher {
                     } else {
                         None
                     };
-                    chosen = Some((
-                        n,
-                        // 休眠实例不进入设置，即使偏好为双击编辑，也统一走自动唤醒启动。
-                        if double && !item.sleeping() && self.lib.behavior().double_click_edit {
-                            Action::Settings
-                        } else if double {
-                            Action::Launch
-                        } else {
-                            Action::Select
-                        },
-                    ));
+                    // 单击只选择实例；双击的后续动作与回车、启动按钮相互独立。
+                    chosen = Some((n, if double { self.double_click_action(item) } else { Action::Select }));
                 }
                 r.context_menu(|ui| {
                     if let Some(op) = self.instance_menu(ui, item, ShelfMenu::All) {
@@ -2350,11 +2364,13 @@ mod tests {
         app.perform(&item, Action::Hibernate);
         ensure!(app.sleep_request.as_ref() == Some(&item) && app.transfer.is_none(), "未等待用户确认。");
         let target = app.sleep_request.take().unwrap();
-        app.start_hibernation(target, false)?;
+        app.start_hibernation(target, tasks::AfterWake::None)?;
         wait(&mut app)?;
         let asleep = app.lib.instance(&app.current).unwrap().clone();
         assert!(asleep.sleeping() && app.allowed(&asleep, Action::Launch));
         assert!(!app.allowed(&asleep, Action::Mods) && !app.allowed(&asleep, Action::Settings));
+        // 默认双击仍指向启动；只核对动作，不创建游戏进程。
+        assert!(app.double_click_action(&asleep) == Action::Launch);
         let input = RawInput { screen_rect: Some(rect(0., 0., 790., 560.)), ..Default::default() };
         let frame = ctx.run(input, |ctx| app.frame(ctx));
         assert!(frame.shapes.iter().any(|s| {
@@ -2363,6 +2379,26 @@ mod tests {
         app.perform(&asleep, Action::Hibernate);
         wait(&mut app)?;
         assert!(app.lib.instance(&app.current) == Some(&item) && app.runs.is_empty());
+        assert!(app.settings.page_scope().is_none());
+
+        // 开启双击编辑后，普通实例直接进设置；休眠实例必须先还原，且不依赖任何账号。
+        let mut behavior = app.lib.behavior();
+        behavior.double_click_edit = true;
+        app.lib.set_behavior(behavior)?;
+        app.lib.accounts.clear();
+        assert!(app.double_click_action(&item) == Action::Settings);
+        app.start_hibernation(item.clone(), tasks::AfterWake::None)?;
+        wait(&mut app)?;
+        let asleep = app.lib.instance(&item.id).unwrap().clone();
+        let action = app.double_click_action(&asleep);
+        assert!(action == Action::WakeAndEdit);
+        app.perform(&asleep, action);
+
+        // 在主线程接收完成通知前切换选中行，设置仍须指向双击时的目标。
+        app.select_instance("模组测试");
+        wait(&mut app)?;
+        assert_eq!(app.settings.page_scope(), Some(item.id.as_str()));
+        assert!(app.authorizing.is_none() && app.runs.is_empty());
         Ok(())
     }
 

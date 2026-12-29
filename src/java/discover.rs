@@ -519,7 +519,7 @@ pub(crate) fn select<'a>(
     job.check()?;
     let recommended = requirement.major();
     ensure!(
-        recommended >= super::MIN_MAJOR,
+        requirement == Requirement::Game(0) || recommended >= super::MIN_MAJOR,
         "游戏要求的 Java 主版本不受支持。"
     );
     let mut attempted = HashSet::new();
@@ -533,6 +533,12 @@ pub(crate) fn select<'a>(
         {
             return Ok(Some(selected));
         }
+    }
+    // 首次准备之前只预览玩家明确选过的路径。没有版本清单就不探测系统候选，
+    // 更不能把 0 当作排序基准，误选本机最低版本并把它显示为将要使用的 Java。
+    if requirement == Requirement::Game(0) {
+        job.check()?;
+        return Ok(None);
     }
     // 先按补丁和构建号从新到旧查找受管推荐版。其他版本暂不执行，系统也可能装有推荐版。
     let mut managed_fallbacks = Vec::new();

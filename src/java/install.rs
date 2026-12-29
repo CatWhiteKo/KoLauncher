@@ -248,12 +248,8 @@ async fn receive(
                 request = request.header(header::RANGE, format!("bytes={offset}-"));
             }
         }
-        // 命中完整缓存时无需排队。归档的每次实际请求独立持有名额，分页清单不占用名额。
-        let _slot = if download {
-            Some(crate::packs::game_slot(job).await?)
-        } else {
-            None
-        };
+        // 命中完整缓存时无需排队。体检可能并行查询多个主版本，清单与归档每次请求共享全局名额。
+        let connection = crate::packs::game_slot(job).await?;
         let mut response = match timeout(wait, request.send()).await {
             Ok(Ok(response)) if response.status() == StatusCode::OK => {
                 if let Some((part, _)) = &mut target {
@@ -294,6 +290,8 @@ async fn receive(
             Ok(Err(reason)) => return Err(reason.without_url()).context("无法连接 Java 服务。"),
             Err(_) => bail!("连接 Java 服务超时。"),
         };
+        // 响应头等待期间也可能暂停，主请求重新获准后才允许借用余量探测分段。
+        connection.ready().await?;
         let size = full.or_else(|| response.content_length());
         ensure!(
             size.is_none_or(|n| n <= limit as u64),
@@ -317,7 +315,9 @@ async fn receive(
         {
             // 各段可能乱序到达，公共接收器已经计量网络流量，回调只累加进度。
             let mut done = 0u64;
+            // 主许可随首段独立归还，暂停后调低并发时其他区间无需等待整组完成。
             let result = parts
+                .with_primary(connection)
                 .write(response, &mut part.file, bytes, job, |count| {
                     done += count as u64;
                     job.download_progress("正在下载 Java", done, bytes);
@@ -358,7 +358,15 @@ async fn receive(
         let mut received = offset as usize;
         loop {
             job.check()?;
-            let chunk = match timeout(wait, response.chunk()).await {
+            // 清单和单路归档都在继续读取前重新确认名额，排队时间不计入单次读取超时。
+            connection.ready().await?;
+            let Some(next) = crate::job::Connection::read(
+                Some(&connection),
+                timeout(wait, response.chunk()),
+            ).await else {
+                continue;
+            };
+            let chunk = match next {
                 Ok(Ok(Some(bytes))) => bytes,
                 Ok(Ok(None)) => break,
                 _ if attempt < retries => continue 'request,

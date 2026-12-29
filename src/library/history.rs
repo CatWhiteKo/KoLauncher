@@ -5,6 +5,8 @@ use tempfile::Builder;
 use uuid::Uuid;
 use walkdir::WalkDir;
 mod doctor;
+mod protection;
+pub(crate) use protection::protect_worlds;
 mod recovery;
 pub(crate) mod space;
 pub(crate) mod upgrade;
@@ -163,7 +165,16 @@ fn stream_checked(
     expected_jar: Option<&str>,
     job: &Job,
 ) -> Result<String> {
-    let mut input = packs::open_local(source)?;
+    stream_file(&mut packs::open_local(source)?, destination, expected_jar, job)
+}
+
+/// 读取与身份检查共用同一个文件句柄，按路径重新打开可能已经不是刚刚检查的文件。
+fn stream_file(
+    input: &mut File,
+    destination: Option<&Path>,
+    expected_jar: Option<&str>,
+    job: &Job,
+) -> Result<String> {
     let meta = input.metadata()?;
     let mut output = destination.map(File::create_new).transpose()?;
     let mut hash = Sha256::new();
@@ -203,6 +214,16 @@ fn stream_checked(
 
 // 只根据实际遍历到的相对路径构造目标，按跨平台规则拦截大小写和组合字符冲突。
 fn scan(source: &Path, dest: Option<&Path>, job: &Job) -> Result<Tree> {
+    scan_with(source, dest, job, |_, path, target| stream(path, target, job))
+}
+
+/// 遍历、路径检查和目录结构始终一致。只有启动前复核旧保护副本使用专门的只读摘要策略。
+fn scan_with(
+    source: &Path,
+    dest: Option<&Path>,
+    job: &Job,
+    mut read: impl FnMut(&str, &Path, Option<&Path>) -> Result<String>,
+) -> Result<Tree> {
     let _guard = identify_directory(source)?;
     let mut tree = Tree::new();
     let mut keys = std::collections::HashSet::new();
@@ -234,7 +255,7 @@ fn scan(source: &Path, dest: Option<&Path>, job: &Job) -> Result<Tree> {
             }
             String::new()
         } else {
-            stream(&path, target.as_deref(), job)
+            read(&key, &path, target.as_deref())
                 .with_context(|| format!("读取或复制 {key} 失败。"))?
         };
         tree.insert(key, value);
@@ -293,12 +314,18 @@ fn describe(folder: &Path, item: &Instance, reason: &str, tree: Tree) -> Result<
     let bytes = serde_json::to_vec(&data)?;
     ensure!(bytes.len() as u64 <= MAX_INDEX, "实例文件清单过大。");
     io::write_atomic(&folder.join("snapshot.json"), &bytes)?;
-    Ok(PathBuf::from(format!(
-        "ko-{}-{}-{}",
+    // 降级保护按 UUID 快速定位，启动时无需反序列化其他实例和其他类型的所有清单。
+    // 普通备份保留可读名称，快照列表仍从清单读取标题和关联身份。
+    let stem = if reason == "降级保护" {
+        protection::stem(item)
+    } else {
         packs::instance_stem(item.id.rsplit('/').next().unwrap_or(&item.id))
             .chars()
             .take(36)
-            .collect::<String>(),
+            .collect::<String>()
+    };
+    Ok(PathBuf::from(format!(
+        "ko-{stem}-{}-{}",
         now.as_second(),
         Uuid::new_v4().simple()
     )))

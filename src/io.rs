@@ -1,5 +1,6 @@
 //! 本机文件读写、网络和子进程的公共约束。
 mod recycle;
+pub(crate) mod physical;
 pub(crate) mod space;
 pub(crate) mod resume;
 use crate::library::network::{Network, Mode};

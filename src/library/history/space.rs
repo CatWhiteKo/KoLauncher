@@ -157,7 +157,7 @@ fn home_guard(root: &Path, entry: &Entry) -> Result<File> {
     Ok(identify_directory(home)?.0)
 }
 
-fn recheck(item: &Entry) -> Result<(File, Manifest)> {
+pub(super) fn recheck(item: &Entry) -> Result<(File, Manifest)> {
     // 不允许将被替换的同名目录、外部备份或清单不匹配的快照当作确认对象。
     let (guard, id) = identify_directory(&item.path)?;
     let (current, manifest) = read_entry(&item.path)?;

@@ -28,7 +28,7 @@ pub const GAME_MAJORS: [u32; 5] = [25, 21, 17, 16, MIN_MAJOR];
 /// 游戏清单只提供选版建议，下载包身份和服务端安装器仍须精确校验。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Requirement {
-    /// 客户端优先使用玩家指定的运行时。0 只用于尚未指定游戏的全局设置页。
+    /// 客户端优先使用玩家指定的运行时。0 表示暂时没有推荐版（全局设置或尚未准备的实例）。
     Game(u32),
     /// 服务端安装器、指定构建等仍要求主版本一致，不能拿另一个版本替代。
     Exact(u32),

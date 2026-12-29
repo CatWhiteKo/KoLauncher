@@ -31,16 +31,16 @@ pub(super) fn identity(row: &Value, item: &Item) -> Result<(String, String)> {
     let project = text(&row["project_id"]);
     let release = text(&row["id"]);
     ensure!(
-        modrinth::id(project) && modrinth::id(release) && same_jar(row, item),
+        modrinth::id(project) && modrinth::id(release) && same_jar(row, item.size, &item.sha1),
         "Modrinth 返回的版本与本地文件不一致。"
     );
     Ok((project.to_owned(), release.to_owned()))
 }
 
-fn same_jar(row: &Value, item: &Item) -> bool {
+fn same_jar(row: &Value, size: u64, sha1: &str) -> bool {
     rows(&row["files"]).iter().any(|file| {
-        file["size"] == item.size
-            && text(&file["hashes"]["sha1"]).eq_ignore_ascii_case(&item.sha1)
+        file["size"] == size
+            && text(&file["hashes"]["sha1"]).eq_ignore_ascii_case(sha1)
             && text(&file["filename"])
                 .to_ascii_lowercase()
                 .ends_with(".jar")
@@ -73,6 +73,7 @@ pub(super) use downgrade::check_downgrade;
 mod ignored;
 pub(crate) use ignored::{ignore_revision, set_ignored};
 use ignored::Ignored;
+mod locked;
 
 /// 批量选择只需要旧发布的身份、时间、渠道及必须保留的精确依赖，避免把整份旧清单带出查询。
 struct Installed {
@@ -112,7 +113,10 @@ fn modrinth_versions(
         .iter()
         .find(|v| v["id"] == current && v["project_id"] == project.id)
         .context("已安装版本不在 Modrinth 发布列表中，无法安全比较。")?;
-    ensure!(same_jar(row, item), "当前模组与 Modrinth 发布文件不符。");
+    ensure!(
+        same_jar(row, item.size, &item.sha1),
+        "当前模组与 Modrinth 发布文件不符。"
+    );
     // 两个平台统一按正式、测试、预览依次编码。无法确认的渠道仍允许手动逐项挑选。
     let installed = Installed {
         id: current.to_owned(),
@@ -186,9 +190,8 @@ pub fn check(item: &Item, target: &Target, channel: Channel, job: &Job) -> Resul
 }
 
 /// 两种批量操作共用分组查询。服务明确限流时停止，网络不支持 POST 时沿用逐个查询。
-fn identify_group(chunk: &[Item], job: &Job) -> Result<Option<Value>> {
-    let hashes: Vec<_> = chunk
-        .iter()
+fn identify_group<'a>(items: impl Iterator<Item = &'a Item>, job: &Job) -> Result<Option<Value>> {
+    let hashes: Vec<_> = items
         .filter(|i| !i.locked && i.source.is_none())
         .map(|i| &i.sha1)
         .collect();
@@ -221,12 +224,14 @@ pub fn check_many(
 ) -> Result<()> {
     let ignored = Ignored::read(target)?;
     let mut done = 0;
+    // 预览和批量写入遵循同一锁定规则，包括不向平台发送同内容副本的摘要。
+    let protected = locked::protected(items);
     for chunk in items.chunks(30) {
         job.check()?;
-        let group = identify_group(chunk, job)?;
+        let group = identify_group(chunk.iter().filter(|item| !protected(item)), job)?;
         for item in chunk {
             job.check()?;
-            if item.locked {
+            if protected(item) {
                 done += 1;
                 job.progress(&item.name, done, items.len());
                 continue;
@@ -350,7 +355,7 @@ fn lookup(
         }
         // 相同文件重新发布不需要改写实例；同名但内容不同的版本仍可由用户选择。
         let identical = if source == Source::Modrinth {
-            same_jar(&row.data, item)
+            same_jar(&row.data, item.size, &item.sha1)
         } else {
             curse::File::from_release(&project, &row)?
                 .sha1
@@ -424,18 +429,23 @@ fn collect_updates<'a>(
     let ignored = Ignored::read(target)?;
     let mut pending = Vec::new();
     let mut pins_in_use = HashSet::new();
-    let mut seen = HashSet::new();
+    let protected = locked::protected(items);
+    // 锁定项目仍占用原安装记录，不能由另一份未锁定的同项目文件接管。
+    let mut seen: HashSet<_> = items.iter()
+        .filter(|item| item.locked)
+        .filter_map(|item| Some((item.source?, item.project.clone())))
+        .collect();
     let mut duplicates = HashSet::new();
     let mut checked = 0;
     for chunk in items.chunks(30) {
         job.check()?;
-        let group = identify_group(chunk, job)?;
+        let group = identify_group(chunk.iter().filter(|item| !protected(item)), job)?;
         for item in chunk {
             job.check()?;
             job.progress(&format!("检查更新 · {}", item.name), checked, items.len());
             checked += 1;
-            // 锁定的本地文件不发送摘要，也不进入候选替换队列。
-            if item.locked {
+            // 锁定项不发送摘要、不进入候选队列；待所有分组收齐后，再核对它对其他候选的约束。
+            if protected(item) {
                 summary.skipped += 1;
                 continue;
             }
@@ -496,7 +506,6 @@ fn collect_updates<'a>(
             }
         }
     }
-    job.progress("检查更新", checked, items.len());
     pending.retain(|candidate| {
         let key = (candidate.project.source, candidate.project.id.clone());
         if duplicates.contains(&key) {
@@ -509,13 +518,17 @@ fn collect_updates<'a>(
         }
         true
     });
+    // 锁定项可能在依赖之后、甚至在另一个分组。预览前统一补入其精确版本，查询失败则不进入写入阶段。
+    let local_pins = locked::protect(items, &pending, &mut pins_in_use, job)?;
+    job.progress("检查更新", checked, items.len());
     // 某个被精确锁定的项目保持原版时，其原版自身的锁定依赖也必须保留。每轮至少移出一项。
     loop {
         job.check()?;
         let count = pending.len();
         pending.retain(|candidate| {
-            if candidate.project.source == Source::Modrinth
-                && pins_in_use.contains(&candidate.installed.id)
+            if local_pins.contains(&candidate.item.file)
+                || (candidate.project.source == Source::Modrinth
+                    && pins_in_use.contains(&candidate.installed.id))
             {
                 pins_in_use.extend(candidate.installed.pinned.iter().cloned());
                 summary.skipped += 1;
@@ -747,6 +760,69 @@ pub fn update_all(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn locked_modrinth_pins_use_installed_release_and_fail_closed() -> Result<()> {
+        // 离线替代目录请求，核对 URL 中只有已装版本号，不允许按摘要识别锁定文件。
+        let sha1 = "ab".repeat(20);
+        let query = |row: &Value| {
+            locked::version_pins("Parent01", "Release1", 42, &sha1, |url| {
+                assert_eq!(url.as_str(), "https://api.modrinth.com/v2/version/Release1");
+                Ok(row.clone())
+            })
+        };
+        let mut row = json!({
+            "project_id":"Parent01", "id":"Release1",
+            "files":[{"filename":"parent.jar","size":42,"hashes":{"sha1":sha1}}],
+            "dependencies":[
+                {"dependency_type":"required","version_id":"Pinned01"},
+                {"dependency_type":"required","project_id":"Project1"},
+                {"dependency_type":"optional","version_id":"Option01"},
+                {"dependency_type":"embedded","version_id":"Inside01"},
+                {"dependency_type":"incompatible","version_id":"Blocked1"}
+            ]
+        });
+        // 只保留必需的精确发布。空清单合法，错误或缺失的声明不能降级为无约束。
+        assert_eq!(query(&row)?, vec!["Pinned01"]);
+        row["dependencies"] = json!([]);
+        assert!(query(&row)?.is_empty());
+        row["dependencies"] = Value::Null;
+        assert!(query(&row).is_err());
+        row["dependencies"] = json!([{"dependency_type":"required","version_id":"bad"}]);
+        assert!(query(&row).is_err());
+        // 即使声明合法，版本或附件串换以及网络失败也必须阻止继续更新。
+        row["dependencies"] = json!([]);
+        row["id"] = json!("Release2");
+        assert!(query(&row).is_err());
+        row["id"] = json!("Release1");
+        row["files"][0]["hashes"]["sha1"] = json!("cd".repeat(20));
+        assert!(query(&row).is_err());
+        assert!(locked::version_pins("Parent01", "Release1", 42, &sha1, |_| {
+            anyhow::bail!("离线模拟查询失败")
+        }).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn locked_local_declarations_only_protect_exact_providers() {
+        // 未登记主模组只能用本地声明约束已装提供者，不得扩大到同名的其他版本或宽松依赖。
+        let parent = crate::packs::jarinfo::Declarations::json(
+            &json!({
+                "id":"parent",
+                "depends":{"api":"=1.2.3", "lib":["2.0"], "range":">=1", "wild":"1.x"},
+                "breaks":{"other":"1.0"}
+            }),
+            false,
+            "1.0",
+        );
+        let required = locked::local_requirements([&parent]);
+        assert!(required("api", "1.2.3"));
+        assert!(required("lib", "2.0"));
+        assert!(!required("api", "1.2.4"));
+        for id in ["range", "wild", "other"] {
+            assert!(!required(id, "1.0"));
+        }
+    }
 
     /// 用同一批离线发布覆盖正式、测试及预览三种渠道，以及必需依赖的顺序与环路终止。
     #[test]

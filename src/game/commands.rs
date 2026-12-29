@@ -198,7 +198,9 @@ impl Commands {
             root: root.to_owned(),
             pre_load: Program::parse(&options.pre_load, root, "加载前命令")?,
             pre_launch: Program::parse(&options.pre_launch, root, "启动前命令")?,
-            wrapper: Program::parse(&options.wrapper, root, "包装器命令")?,
+            // 程序路径或引号错误会早于进程创建失败，两个阶段都应提示真正生效的配置入口。
+            wrapper: Program::parse(&options.wrapper, root, "包装器命令")
+                .context(options.wrapper_error())?,
             post_exit: Program::parse(&options.post_exit, root, "退出后命令")?,
             variables,
             environment,

@@ -108,18 +108,37 @@ impl Mod {
             incompatible: Vec::new(),
             required: Vec::new(),
         };
-        // 可选项和内嵌库不额外下载。必需和不兼容关系既可指向整个项目，也能精确到某一发布。
+        // 先按统一规则核实声明，再把安装所需的两类关系分开保存；不额外下载可选项和内嵌库。
+        for dependency in Self::checked_dependencies(row)? {
+            let output = match text(&dependency["dependency_type"]) {
+                "required" => &mut item.required,
+                "incompatible" => &mut item.incompatible,
+                _ => continue,
+            };
+            let project = &dependency["project_id"];
+            let version = &dependency["version_id"];
+            output.push(json!({"project_id":project, "version_id":version}));
+        }
+        // 同一清单里先处理明确版本的约束，防止先查询通用版本时错过只能按编号读取的发布。
+        item.required
+            .sort_by_key(|relation| relation["version_id"].is_null());
+        Ok(item)
+    }
+
+    /// 锁定的已装版本只需核实依赖，不应因旧附件不再适合新安装而丢失约束。
+    pub(super) fn checked_dependencies(row: &Value) -> Result<&[Value]> {
+        // 缺失、损坏或超限的清单不能视为空清单，否则会误放行被精确指定的前置。
         let relations = row["dependencies"]
             .as_array()
             .filter(|items| items.len() <= 2048)
             .context("Modrinth 模组依赖清单无效。")?;
         for dependency in relations {
-            let output = match text(&dependency["dependency_type"]) {
+            match text(&dependency["dependency_type"]) {
                 "optional" | "embedded" => continue,
-                "required" => &mut item.required,
-                "incompatible" => &mut item.incompatible,
+                "required" | "incompatible" => {}
                 _ => bail!("Modrinth 模组包含未知的依赖类型。"),
-            };
+            }
+            // 项目和版本可以只声明一个；只要提供了编号就必须合法，不能降格为宽松依赖。
             let project = &dependency["project_id"];
             let version = &dependency["version_id"];
             ensure!(
@@ -128,12 +147,8 @@ impl Mod {
                     && !(project.is_null() && version.is_null()),
                 "模组依赖缺少可核验的项目或版本编号，请在作者介绍中核对。"
             );
-            output.push(json!({"project_id":project, "version_id":version}));
         }
-        // 同一清单里先处理明确版本的约束，防止先查询通用版本时错过只能按编号读取的发布。
-        item.required
-            .sort_by_key(|relation| relation["version_id"].is_null());
-        Ok(item)
+        Ok(relations)
     }
 }
 

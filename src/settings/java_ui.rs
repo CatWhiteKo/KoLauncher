@@ -3,11 +3,12 @@
 use crate::locale::tr;
 use super::{Dialog, Settings, rows, widgets};
 use crate::{
+    app::Launcher,
     design::{
         self, ACCENT_FILL, BG, CORNER_RADIUS, DIVIDER, ERROR, MINT, MUTED, OUTLINE, SELECTED, TEXT,
         Tone, btn, centered, face, glyph, line, liquid, rect,
     },
-    game, java,
+    java,
     job::Task,
     library::Library,
 };
@@ -26,30 +27,10 @@ impl Settings {
         &mut self,
         ui: &mut Ui,
         mut area: Rect,
-        lib: &mut Library,
+        app: &mut Launcher,
         dialog: &mut Dialog,
         busy: bool,
     ) -> Result<()> {
-        if dialog.requirement.is_none() && dialog.metadata_error.is_empty() {
-            // 未准备的整合包在第一次启动时才取得官方推荐版，此前不猜测下载目录。
-            let info = rect(area.left(), area.center().y - 16., area.width(), 32.);
-            glyph(
-                ui,
-                "java",
-                centered(info.center() - vec2(0., 36.), 28.),
-                Color32::WHITE,
-            );
-            line(
-                ui,
-                info,
-                tr("首次启动时自动检测推荐的 Java 版本"),
-                16.,
-                true,
-                TEXT,
-                Align::Center,
-            );
-            return Ok(());
-        }
         let Some(requirement) = dialog.requirement else {
             // 清单缺失时禁止按猜测的主版本安装、选择或执行 Java。修复实例后原窗口可直接重试。
             let mut panel = widgets::pane(ui, area, "java-repair");
@@ -79,10 +60,10 @@ impl Settings {
                     });
                 });
             if retry {
+                let lib = &app.lib;
                 let instance = lib.instance(&dialog.scope).context("原实例已不存在。")?;
                 // 修复后以新清单重设游戏推荐版，不能复用修复前的下载目录或筛选条件。
-                let result = instance.metadata().and_then(|data| game::required_java(&data));
-                dialog.set_requirement(result.map(|major| Some(java::Requirement::Game(major))));
+                dialog.set_requirement(Self::instance_requirement(lib, instance));
                 if dialog.requirement.is_some() {
                     self.start_search(ui.ctx(), lib, true);
                 }
@@ -97,7 +78,7 @@ impl Settings {
             area.width(),
             if request { 56.0 } else { 54.0 },
         );
-        self.java_header(ui, header, lib, dialog, requirement)?;
+        self.java_header(ui, header, app, dialog, requirement)?;
         // 工具栏固定在列表上方，切换本机与下载模式时列表拥有相同的起始边界。
         ui.painter().hline(
             header.x_range(),
@@ -107,9 +88,10 @@ impl Settings {
         area.min.y = header.bottom() + 1.;
         if dialog.downloads {
             area.min.y += 8.;
-            return self.downloads(ui, area, lib, dialog, requirement);
+            return self.downloads(ui, area, app, dialog, requirement);
         }
 
+        let lib = &mut app.lib;
         // 搜索期间保留进度位置，列表行不会因查找结束而改变点击位置。
         if (self.scanning() || dialog.verify.is_some() || self.removing())
             && self.download.is_none()
@@ -200,7 +182,7 @@ impl Settings {
         &mut self,
         ui: &mut Ui,
         area: Rect,
-        lib: &mut Library,
+        app: &mut Launcher,
         dialog: &mut Dialog,
         requirement: java::Requirement,
     ) -> Result<()> {
@@ -231,7 +213,7 @@ impl Settings {
                 Tone::Tab,
                 catalog.loading.is_none(),
             ) {
-                catalog.load(ui.ctx(), dialog.major, true);
+                self.load_catalog(app, dialog.major, true);
             }
             right -= 46.0;
         } else if !request {
@@ -265,8 +247,8 @@ impl Settings {
                 Tone::Tab,
                 !self.scanning() && dialog.verify.is_none(),
             ) {
-                self.finish_java_write(lib)?;
-                self.refresh(ui.ctx(), lib);
+                self.finish_java_write(&mut app.lib)?;
+                self.refresh(ui.ctx(), &app.lib);
                 dialog.reveal = true;
             }
             right -= 44.0;
@@ -314,6 +296,10 @@ impl Settings {
         );
         // 游戏清单是推荐版，服务端是硬性要求。版本放在实例名之前，长名称只截断尾部。
         let version = match requirement {
+            // 首次准备的提示只占用推荐版标签，不再盖住本机选择、路径输入或下载列表。
+            java::Requirement::Game(0) if !dialog.scope.is_empty() && !dialog.downloads => {
+                tr("首次启动时自动检测推荐的 Java 版本").to_owned()
+            }
             java::Requirement::Game(0) => String::new(),
             java::Requirement::Game(major) => format!("{} Java {major}", tr("推荐")),
             java::Requirement::Exact(major) if crate::locale::english() => format!("Java {major} required"),
@@ -326,7 +312,7 @@ impl Settings {
             // 新游戏和服务端都可能尚无实例，按请求规则区分目标而不是检查空标识。
             let target = match requirement {
                 java::Requirement::Exact(_) => tr("服务端").to_owned(),
-                java::Requirement::Game(_) => lib.instance(&dialog.scope)
+                java::Requirement::Game(_) => app.lib.instance(&dialog.scope)
                     .map(|instance| instance.label().to_owned())
                     .unwrap_or_else(|| tr("安装加载器").to_owned()),
             };
@@ -528,7 +514,7 @@ impl Settings {
         let mut list = widgets::pane(ui, area, "local-java");
         let request = dialog.request.is_some();
         // 全局页保留不可用入口及其原因，实例和补选只展示本次实际可选的候选。
-        let global = !request && requirement == java::Requirement::Game(0);
+        let global = !request && dialog.scope.is_empty();
         let saved = if request {
             None
         } else {
@@ -661,7 +647,7 @@ impl Settings {
         &mut self,
         ui: &mut Ui,
         mut area: Rect,
-        lib: &mut Library,
+        app: &mut Launcher,
         dialog: &mut Dialog,
         requirement: java::Requirement,
     ) -> Result<()> {
@@ -743,8 +729,8 @@ impl Settings {
         .changed();
         area.min.y += 49.0;
 
-        let catalog = self.catalogs.entry(dialog.major).or_default();
-        catalog.load(ui.ctx(), dialog.major, false);
+        self.load_catalog(app, dialog.major, false);
+        let catalog = &self.catalogs[&dialog.major];
         if catalog.loading.is_some() {
             widgets::progress(
                 ui,
@@ -823,11 +809,75 @@ impl Settings {
         );
         if let Some(release) = selected {
             // 上一次发布的原始凭据尚未写回时不可用新任务覆盖。
-            self.finish_java_write(lib)?;
-            self.start_install(ui.ctx(), dialog, release);
+            self.finish_java_write(&mut app.lib)?;
+            self.start_install(app, dialog, release);
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+#[test]
+fn java_download_follows_live_network_budget() -> Result<()> {
+    use crate::job::Task;
+    // 只在临时库内变更下载参数。用空清单代替联网和实际安装，不启动任何 JVM。
+    let temp = tempfile::tempdir()?;
+    let lib = Library::open(temp.path().to_owned())?;
+    let mut app = Launcher::new(Context::default(), lib, None);
+    let mut settings = Settings::default();
+    app.lib.set_download_parallelism(1)?;
+    app.set_download_rate(128)?;
+    let install = app.download_job("Java 安装", &settings);
+    assert!(install.rate_limited() && install.download_parallelism() == 1);
+    settings.download = Some(Task::spawn(install.clone(), |_| anyhow::bail!("离线替代安装")));
+    // 设置绘制期间真实的设置对象不在 Launcher 中，新任务必须仍能对已运行的安装调速。
+    app.lib.set_download_parallelism(3)?;
+    app.set_download_rate(0)?;
+    let catalog = app.download_job("Java 清单", &settings);
+    assert!(!install.rate_limited() && install.download_parallelism() == 3);
+    settings.catalogs.entry(17).or_default().loading =
+        Some(Task::spawn(catalog.clone(), |_| Ok(Vec::new())));
+    app.set_download_rate(64)?;
+    let other = app.download_job("普通安装", &settings);
+    assert!(install.rate_limited() && catalog.rate_limited() && other.rate_limited());
+    settings.cancel();
+    assert!(install.cancelled() && catalog.cancelled() && !other.cancelled());
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn unprepared_instance_java_keeps_its_own_scope() -> Result<()> {
+    use crate::library;
+    // 使用临时 MMC 整合包，直接验证选择与写回，不执行系统 Java 或联网下载。
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("instances/pack");
+    std::fs::create_dir_all(path.join(".minecraft"))?;
+    let item = library::stage_mmc(&path, "pack", &library::component_index("1.20.1", "", "")?)?;
+    let mut lib = Library::open(temp.path().to_owned())?;
+    let global = temp.path().join("global-java");
+    lib.set_java("", Some(&global))?;
+    let mut settings = Settings::default();
+    let mut dialog = Dialog { scope: item.id.clone(), ..Dialog::default() };
+    dialog.set_requirement(Settings::instance_requirement(&lib, &item));
+    assert_eq!(dialog.requirement, Some(java::Requirement::Game(0)));
+    let local = temp.path().join("instance-java");
+    let chosen = java::Runtime {
+        path: local.clone(), major: 21, version: "21".into(),
+        vendor: String::new(), arch: String::new(), portable: false,
+    };
+    settings.choose(&mut dialog, &mut lib, Some(chosen))?;
+    assert_eq!(lib.java_preferences(&item.id).collect::<Vec<_>>(), [local.as_path(), global.as_path()]);
+    // 恢复继承只清除实例选择，首次准备后的推荐版不能反过来修改全局路径。
+    settings.choose(&mut dialog, &mut lib, None)?;
+    assert_eq!(lib.java_preferences(&item.id).collect::<Vec<_>>(), [global.as_path()]);
+    let version = path.join("version.json");
+    std::fs::write(&version, br#"{"id":"1.20.1","javaVersion":{"majorVersion":17}}"#)?;
+    assert_eq!(Settings::instance_requirement(&lib, &item)?, java::Requirement::Game(17));
+    // 已存在但不完整的清单不属于未准备状态，继续走修复入口。
+    std::fs::write(version, br#"{"id":"1.20.1"}"#)?;
+    assert!(Settings::instance_requirement(&lib, &item).is_err());
+    Ok(())
 }
 
 #[cfg(test)]

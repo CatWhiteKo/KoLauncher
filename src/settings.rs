@@ -13,7 +13,7 @@ mod network;
 mod connectivity;
 mod maintenance;
 mod game_ui;
-pub(crate) use game_ui::apply_game_preferences;
+pub(crate) use game_ui::GamePreferences;
 mod instance;
 mod java_ui;
 mod jvm;
@@ -92,7 +92,7 @@ struct Request {
 struct Dialog {
     serial: u64,
     scope: String,
-    // 未准备或清单损坏时没有可信规则；全局设置用 Game(0) 表示没有游戏推荐版。
+    // 仅清单错误时禁用选择。Game(0) 表示推荐版未知，写回实例还是全局始终由 scope 决定。
     requirement: Option<java::Requirement>,
     metadata_error: String,
     request: Option<Request>,
@@ -136,17 +136,17 @@ struct Dialog {
 
 impl Dialog {
     /// 打开设置、重读实例或修复清单后统一初始化下载页，不沿用旧版本的构建筛选。
-    fn set_requirement(&mut self, result: Result<Option<java::Requirement>>) {
+    fn set_requirement(&mut self, result: Result<java::Requirement>) {
         self.filter.clear();
         self.metadata_error.clear();
         self.requirement = match result {
-            Ok(requirement) => requirement,
+            Ok(requirement) => Some(requirement),
             Err(error) => {
                 self.metadata_error = format!("{error:#}");
                 None
             }
         };
-        // 游戏和服务端都从清单指定的主版本开始；全局页保留原来的首个目录。
+        // 有推荐版时直接定位到对应目录，否则只展示首个可浏览的目录，不自动下载或写入偏好。
         self.major = match self.requirement {
             Some(java::Requirement::Game(0)) => java::GAME_MAJORS[0],
             Some(requirement) => requirement.major(),
@@ -276,16 +276,6 @@ struct Catalog {
 }
 
 impl Catalog {
-    fn load(&mut self, ctx: &egui::Context, major: u32, refresh: bool) {
-        if self.loading.is_some() || (!refresh && (self.loaded || !self.error.is_empty())) {
-            return;
-        }
-        self.error.clear();
-        self.loading = Some(Task::start(ctx, "正在获取 Java 版本", move |job| {
-            java::releases(major, job)
-        }));
-    }
-
     fn poll(&mut self) {
         let Some(result) = Task::take(&mut self.loading) else {
             return;
@@ -440,12 +430,12 @@ impl Settings {
         }
     }
 
-    /// 初次打开和刷新实例共用同一份游戏规则，未准备时保留空值而不是放宽到全局范围。
-    fn instance_requirement(lib: &Library, item: &Instance) -> Result<Option<java::Requirement>> {
-        item.content_metadata(&lib.root)?
-            .as_ref()
-            .map(|metadata| game::required_java(metadata).map(java::Requirement::Game))
-            .transpose()
+    /// 只有两份运行记录均不存在、且实例身份复核成功时才允许在无推荐版的状态下设置 Java。
+    fn instance_requirement(lib: &Library, item: &Instance) -> Result<java::Requirement> {
+        match item.content_metadata(&lib.root)? {
+            Some(metadata) => game::required_java(&metadata).map(java::Requirement::Game),
+            None => Ok(java::Requirement::Game(0)),
+        }
     }
 
     /// 首次启动补齐运行记录时组件选择未变，保留当前下载来源和待发布的本地文件。
@@ -513,7 +503,7 @@ impl Settings {
         }
         // 组件损坏时只禁用依赖版本清单的 Java 操作。其余设置及实例目录仍可打开，以便玩家修复。
         let requirement = if id.is_empty() {
-            Ok(Some(java::Requirement::Game(0)))
+            Ok(java::Requirement::Game(0))
         } else {
             let instance = lib.instance(id).context("原实例已不存在。")?;
             Self::instance_requirement(lib, instance)
@@ -540,7 +530,7 @@ impl Settings {
                 java::Requirement::Game(_) => id,
                 java::Requirement::Exact(_) => "",
             };
-            self.push(ctx, lib, scope, Ok(Some(requirement)), Some(Request { reply, job }), None);
+            self.push(ctx, lib, scope, Ok(requirement), Some(Request { reply, job }), None);
         }
     }
 
@@ -549,7 +539,7 @@ impl Settings {
         ctx: &egui::Context,
         lib: &Library,
         id: &str,
-        requirement: Result<Option<java::Requirement>>,
+        requirement: Result<java::Requirement>,
         request: Option<Request>,
         requested_page: Option<Page>,
     ) {
@@ -630,6 +620,26 @@ impl Settings {
             || matches!(&self.pending_write, Some(JavaWrite::FinishRemoval { plan, .. }) if affected(plan))
     }
 
+    /// 只暴露网络任务的控制句柄，不把本机 Java 扫描、校验或回收计入带宽分配。
+    pub(crate) fn java_downloads(&self) -> impl Iterator<Item = &Job> + Clone {
+        self.download.iter().map(|task| &task.job).chain(
+            self.catalogs.values().filter_map(|catalog| catalog.loading.as_ref().map(|task| &task.job))
+        )
+    }
+
+    /// 下载页和体检共用同一份分页清单，去重之后才为真正发出的请求分配带宽。
+    fn load_catalog(&mut self, app: &Launcher, major: u32, refresh: bool) {
+        if self.catalogs.get(&major).is_some_and(|catalog| {
+            catalog.loading.is_some() || (!refresh && (catalog.loaded || !catalog.error.is_empty()))
+        }) {
+            return;
+        }
+        let job = app.download_job("正在获取 Java 版本", self);
+        let catalog = self.catalogs.entry(major).or_default();
+        catalog.error.clear();
+        catalog.loading = Some(Task::spawn(job, move |job| java::releases(major, job)));
+    }
+
     /// 主程序退出前需要等写盘和偏好回写完成。查找及清单任务没有持久化副作用，可直接取消。
     pub fn active(&self) -> bool {
         self.download.is_some() || self.removing() || self.cleaning.is_some()
@@ -674,8 +684,8 @@ impl Settings {
     }
 
     pub fn cancel(&mut self) {
-        if let Some(task) = &self.download {
-            task.job.cancel();
+        for job in self.java_downloads() {
+            job.cancel();
         }
         self.dialogs.clear();
         self.confirm = None;
@@ -909,7 +919,7 @@ impl Settings {
         Ok(())
     }
 
-    fn start_install(&mut self, ctx: &egui::Context, dialog: &mut Dialog, release: Release) {
+    fn start_install(&mut self, app: &Launcher, dialog: &mut Dialog, release: Release) {
         let Some(requirement) = dialog.requirement else { return };
         // 游戏补选与普通设置都允许切换主版本。构建仍须来自当前目录，服务端仍要求精确版本。
         if self.active()
@@ -930,9 +940,9 @@ impl Settings {
         } else {
             Destination::Scope(dialog.scope.clone())
         });
-        self.download = Some(Task::start(ctx, "正在准备", move |job| {
-            java::install(&release, job)
-        }));
+        // 无论来自全局、实例还是启动补选，都在同一套网络预算下安装指定构建。
+        let job = app.download_job("正在准备", self);
+        self.download = Some(Task::spawn(job, move |job| java::install(&release, job)));
     }
 
     /// 任何新的安装或回收之前都要先收尾上一笔，以免覆盖仍待恢复的回收记录。失败后不重复移动文件。

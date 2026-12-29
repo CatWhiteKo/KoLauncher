@@ -505,6 +505,12 @@ pub(crate) fn tr(source: &'static str) -> &'static str {
         "启动前命令" => "Before launch",
         "Java 和游戏文件就绪后运行" => "Runs when Java and game files are ready",
         "包装器命令" => "Wrapper",
+        "无法运行包装器，请检查「实例设置 → 游戏 → 自定义命令 → 包装器命令」。" => {
+            "Cannot run the wrapper. Check Instance settings → Game → Custom commands → Wrapper."
+        }
+        "无法运行包装器，请检查「全局设置 → 游戏 → 自定义命令 → 包装器命令」。" => {
+            "Cannot run the wrapper. Check Global settings → Game → Custom commands → Wrapper."
+        }
         "程序及参数后自动追加 Java 路径和游戏参数" => {
             "Appends the Java path and game arguments automatically"
         }

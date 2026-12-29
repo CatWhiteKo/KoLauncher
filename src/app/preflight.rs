@@ -70,9 +70,13 @@ pub(super) fn before_change(
     job.progress("检查存档版本", 0, 0);
     let risks = crate::settings::saves::downgrade_risks(root, &item, mc, job)?;
     let protected = !risks.is_empty();
-    if protected && ask(hooks, job, &item, mc, risks)? == Choice::Copy {
-        let id = duplicate(root, &item, job)?;
-        return Instance::load(crate::library::folders::resolve(root, &id)?);
+    if protected {
+        // 手动换版仍展示每个风险世界，玩家可以明确要求在副本内变更组件。
+        let warnings = risks.into_iter().map(|risk| risk.warning).collect();
+        if ask(hooks, job, &item, mc, warnings)? == Choice::Copy {
+            let id = duplicate(root, &item, job)?;
+            return Instance::load(crate::library::folders::resolve(root, &id)?);
+        }
     }
     // 需要降级保护时只生成一份完整快照，无须再执行相同的自动备份。
     if protected || backup {
@@ -104,11 +108,11 @@ pub(super) fn before_play(root: &Path, item: &Instance, job: &Job) -> Result<dia
     crate::io::space::require(destination, 1)?;
     tempfile::tempfile_in(destination).context("无法写入游戏目录，请检查磁盘和访问权限。")?;
 
-    // 存档格式过新或无法判定时，直接执行原来的「备份后继续」。快照未安全发布绝不进入游戏。
+    // 存档格式过新或无法判定时必须有可恢复副本。只有全部风险世界均未变化才允许复用。
     let risks = crate::settings::saves::downgrade_risks(root, item, &item.version, job)?;
     if !risks.is_empty() {
-        job.progress("备份可能不兼容的存档", 0, 0);
-        archive::save_reason(root, item, "降级保护", job)
+        let worlds = risks.iter().map(|risk| (risk.dir.as_path(), risk.identity));
+        archive::protect_worlds(root, item, worlds, job)
             .context("无法完成存档保护备份，已停止启动。")?;
     }
 
@@ -148,8 +152,10 @@ fn silent_launch_protects_world_before_play() -> Result<()> {
 
     // 构造无法确认兼容性的世界，验证无须交互就会创建包含原始文件的完整保护快照。
     let world = game.join("saves/Test");
-    fs::create_dir_all(&world)?;
+    fs::create_dir_all(world.join("region"))?;
     fs::write(world.join("level.dat"), b"unknown format")?;
+    let region = world.join("region/r.0.0.mca");
+    fs::write(&region, b"first")?;
     let versions = root.join("versions/1.20.1");
     fs::create_dir_all(&versions)?;
     let mut client = zip::ZipWriter::new(fs::File::create(versions.join("1.20.1.jar"))?);
@@ -164,6 +170,27 @@ fn silent_launch_protects_world_before_play() -> Result<()> {
     let backup = snapshots[0].path.join("instance/.minecraft/saves/Test/level.dat");
     assert_eq!(fs::read(backup)?, b"unknown format");
     assert!(job.can_cancel());
+
+    // 快进服务器或停留在主菜单只改变日志，不应反复复制同一个整合包。
+    fs::write(game.join("latest.log"), b"new run")?;
+    before_play(root, &item, &job)?;
+    assert_eq!(archive::list(root, &item.id, &job)?.len(), 1);
+
+    // 不动 level.dat，等长替换区块仍须建立新的完整副本，不能仅比较世界名、时间或大小。
+    fs::write(&region, b"later")?;
+    before_play(root, &item, &job)?;
+    let snapshots = archive::list(root, &item.id, &job)?;
+    assert_eq!(snapshots.len(), 2);
+    let saved = snapshots[0].path.join("instance/.minecraft/saves/Test/region/r.0.0.mca");
+    assert_eq!(fs::read(&saved)?, b"later");
+    // 无论快照里的存档损坏还是其他文件损坏，整实例恢复都会失败，必须重新保护。
+    fs::write(saved, b"wrong")?;
+    before_play(root, &item, &job)?;
+    let snapshots = archive::list(root, &item.id, &job)?;
+    assert_eq!(snapshots.len(), 3);
+    fs::write(snapshots[0].path.join("instance/.minecraft/mods/example.jar"), b"broken")?;
+    before_play(root, &item, &job)?;
+    assert_eq!(archive::list(root, &item.id, &job)?.len(), 4);
 
     // 临时库里用同名文件模拟备份目录不可用。不能跳过失败的备份，也不能改写原存档。
     let home = root.join("snapshots");

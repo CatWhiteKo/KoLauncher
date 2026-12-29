@@ -8,12 +8,11 @@ use crate::{
 
 pub(super) struct Dialog {
     item: Option<Instance>,
-    new_name: String,
     entries: Vec<archive::Entry>,
     loading: Option<Task<Vec<archive::Entry>>>,
-    picking: Option<Task<Option<archive::Entry>>>,
+    picking: Option<Task<Option<Restore>>>,
     copy_name: Option<String>,
-    restore: Option<archive::Entry>,
+    restore: Option<Restore>,
     // 回收确认与恢复确认互斥，始终保存用户选中时的目录编号和清单摘要。
     discard: Option<archive::Entry>,
     changing: Option<Task<(PathBuf, Option<bool>)>>,
@@ -21,6 +20,66 @@ pub(super) struct Dialog {
     // 崩溃入口只预选与上次正常退出记录匹配的自动快照，不默认选取最新备份。
     good_run: Option<String>,
     error: String,
+}
+
+// 名称草稿只属于本次选中的备份，取消确认或改选时不能沿用上一次填写的名称。
+struct Restore {
+    entry: archive::Entry,
+    suggested_name: String,
+    new_name: String,
+}
+
+impl Restore {
+    /// 原位恢复的资格与后台一致。没有当前实例、没有身份或仅目录名相同，都只能另建实例。
+    fn original<'a>(&self, current: Option<&'a Instance>) -> Option<&'a Instance> {
+        current.filter(|item| self.entry.uuid.as_ref() == Some(&item.uuid))
+    }
+
+    // 本地列表已有清单中的原目录名，不在绘制期间逐个打开实例文件。
+    fn snapshot(entry: &archive::Entry) -> Self {
+        Self { entry: entry.clone(), suggested_name: entry.id.clone(), new_name: String::new() }
+    }
+
+    // 外部备份可能来自仅改过显示名的实例。沿用后台选择任务，仅读取固定位置的限长配置。
+    fn from_folder(path: PathBuf) -> Result<Self> {
+        let entry = archive::entry(&path)?;
+        let config = game::checked_path(&path, "instance/instance.cfg", false)?;
+        let bytes = crate::io::read_limited(&config, 256 * 1024)?;
+        let name = crate::mmc::instance_name(&bytes, &entry.id)?;
+        // 显示名仅用于新建建议，不参与原实例身份判断，也不作为恢复路径。
+        let suggested_name = if Instance::validate_name(&name).is_ok() {
+            name.trim().to_owned()
+        } else {
+            entry.id.clone()
+        };
+        Ok(Self { entry, suggested_name, new_name: String::new() })
+    }
+}
+
+#[test]
+fn foreign_backup_only_restores_as_new() -> Result<()> {
+    // 同名实例也必须按 UUID 区分。只在临时目录中创建外部备份，不执行任何覆盖或回收。
+    let sandbox = tempfile::tempdir()?;
+    let root = sandbox.path();
+    let source = root.join("instances/original");
+    let destination = root.join("backups");
+    std::fs::create_dir_all(source.join(".minecraft"))?;
+    std::fs::create_dir(&destination)?;
+    let pack = crate::library::component_index("1.20.1", "", "")?;
+    let item = crate::library::stage_mmc(&source, "备份原名", &pack)?;
+    let job = Job::new(&Context::default(), "检查恢复入口");
+    let backup = archive::save(root, &item, Some(&destination), &job)?;
+    let mut restore = Restore::from_folder(backup)?;
+    assert_eq!(restore.suggested_name, "备份原名");
+    assert!(restore.original(Some(&item)).is_some());
+    assert!(restore.original(None).is_none());
+    // 任一身份不匹配或缺失，都不允许从确认页选中替换原实例。
+    let mut other = item.clone();
+    other.uuid = uuid::Uuid::new_v4().to_string();
+    assert!(restore.original(Some(&other)).is_none());
+    restore.entry.uuid = None;
+    assert!(restore.original(Some(&item)).is_none());
+    Ok(())
 }
 
 pub(super) enum Operation {
@@ -217,7 +276,6 @@ impl Launcher {
             discard: None,
             changing: None,
             item,
-            new_name: String::new(),
             entries: vec![],
             loading: Some(Task::start(
                 &self.ctx,
@@ -263,7 +321,7 @@ impl Launcher {
                         let mut matches = entries.iter()
                             .filter(|entry| entry.good_run.as_ref() == Some(run));
                         if let Some(entry) = matches.next() && matches.next().is_none() {
-                            d.restore = Some(entry.clone());
+                            d.restore = Some(Restore::snapshot(entry));
                         }
                     }
                     d.entries = entries;
@@ -305,29 +363,42 @@ impl Launcher {
                     }
                     close = button(ui, "", tr("取消"), false).clicked();
                 });
-            } else if let Some(entry)=&d.restore {
-                if d.good_run.is_some() && entry.good_run == d.good_run {
+            } else if let Some(restore) = &mut d.restore {
+                let entry = &restore.entry;
+                // 只有清单明确属于当前实例时，才显示原地替换入口及该实例的正常退出匹配提示。
+                // 与后台恢复校验一致：同名目录、缺失身份和全局入口都不能授权覆盖。
+                let original = restore.original(d.item.as_ref());
+                if original.is_some() && d.good_run.is_some() && entry.good_run == d.good_run {
                     ui.colored_label(MINT, if english(){"Matches the last successful exit"}else{"与上次正常退出记录匹配"});
                 }
                 ui.add(Label::new(format!("{}   ·   {}",entry.id,entry.label)).wrap());
-                if d.item.is_none() {
-                    // 全局入口只可新建，绝不根据旧目录名覆盖碰巧同名的实例。
-                    ui.colored_label(AMBER, if english(){"Only restore trusted backups. Existing instances will be kept."}else{"请仅恢复可信备份。现有实例将保留。"});
-                    let valid = dialogs::instance_name_field(ui, &mut d.new_name, &entry.id);
+                let Some(item) = original else {
+                    // 跨实例导入与备份中心共用新建流程，不借用当前实例的名称或替换警告。
+                    let warning = if d.item.is_some() {
+                        local("备份与当前实例的标识不匹配，不会替换当前实例。请仅恢复可信备份。",
+                            "The backup does not match this instance and will not replace it. Only restore trusted backups.")
+                    } else {
+                        local("请仅恢复可信备份。现有实例将保留。", "Only restore trusted backups. Existing instances will be kept.")
+                    };
+                    ui.add(Label::new(RichText::new(warning).color(AMBER)).wrap());
+                    let valid = dialogs::instance_name_field(ui, &mut restore.new_name, &restore.suggested_name);
                     ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true),|ui|{
                         if ui.add_enabled_ui(valid && self.transfer.is_none(),|ui| button(ui,"copy",if english(){"Restore as new"}else{"恢复为新实例"},true)).inner.clicked(){
-                            let name = if d.new_name.trim().is_empty() {entry.id.clone()} else {d.new_name.trim().to_owned()};
+                            let name = if restore.new_name.trim().is_empty() {
+                                restore.suggested_name.clone()
+                            } else {
+                                restore.new_name.trim().to_owned()
+                            };
                             create = Some((entry.clone(), name));
                         }
                         if button(ui,"",tr("取消"),false).clicked(){close=true;}
                     });
                     return;
-                }
+                };
                 ui.colored_label(AMBER,if english(){"Replacing the instance will also replace its worlds. A snapshot will preserve the current state. Only use trusted backups."}else{"替换原实例会同时替换存档。当前版本会自动保留为快照。请仅恢复可信来源的备份。"});
                 ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true),|ui|{
                     // 单独恢复时沿用受信任的本机实例名，目录冲突由发布流程避让。原实例保留原样。
-                    if let Some(item) = &d.item
-                        && button(ui,"copy",if english(){"Restore as new"}else{"恢复为新实例"},true).clicked() {
+                    if button(ui,"copy",if english(){"Restore as new"}else{"恢复为新实例"},true).clicked() {
                         let prefix = if english() { "Restored" } else { "已恢复" };
                         let name = format!("{prefix} · {}", item.name.chars().take(26).collect::<String>());
                         create = Some((entry.clone(), name));
@@ -364,7 +435,7 @@ impl Launcher {
                     if icon(ui,"download",tr("从备份恢复…")).clicked() && d.picking.is_none(){
                         d.error.clear();
                         d.picking=Some(Task::start(ctx,"读取备份",move |_| {
-                            rfd::FileDialog::new().set_title(tr("从备份恢复…")).pick_folder().map(|p|archive::entry(&p)).transpose()
+                            rfd::FileDialog::new().set_title(tr("从备份恢复…")).pick_folder().map(Restore::from_folder).transpose()
                         }));
                     }
                 });
@@ -404,7 +475,7 @@ impl Launcher {
                         let (_, row) = ui.allocate_space(vec2(ui.available_width(), height));
                         match snapshot_row(ui, row, entry, d.item.is_none(), narrow) {
                             Some(RowAction::Folder) => self.folder(&entry.path),
-                            Some(RowAction::Restore) => d.restore = Some(entry.clone()),
+                            Some(RowAction::Restore) => d.restore = Some(Restore::snapshot(entry)),
                             Some(RowAction::Pin) => change = Some((entry.clone(), false)),
                             Some(RowAction::Trash) => d.discard = Some(entry.clone()),
                             None => (),
@@ -418,7 +489,6 @@ impl Launcher {
         });
         if close || result.should_close() {
             if d.discard.take().is_some() || d.restore.take().is_some() || d.copy_name.take().is_some() {
-                d.new_name.clear();
                 self.history = Some(d);
             }
         } else if let Some((entry, recycle)) = change {
@@ -504,26 +574,31 @@ impl Launcher {
                             color,
                             Align::Min,
                         );
-                        line(
-                            ui,
-                            rect(
-                                row.left() + 124.,
-                                row.top(),
-                                row.width() - if choice.is_some() { 194. } else { 128. },
-                                28.,
-                            ),
-                            path,
-                            14.,
-                            false,
-                            TEXT,
-                            Align::Min,
-                        );
                         let mut hover = row;
                         if choice.is_some() {
                             hover.max.x -= 66.;
                         }
-                        ui.interact(hover, ui.id().with(i), Sense::hover())
-                            .on_hover_text(path);
+                        let names = rect(hover.left() + 124., hover.top(), hover.width() - 128., 28.);
+                        let details = ui.interact(hover, ui.id().with(i), Sense::hover());
+                        if let Some(next) = plan.replacement(path) {
+                            // 同一模组改名时并排列出本地与包内文件，保留两侧版本号，按钮只决定这一对的去留。
+                            let left = names.with_max_x(names.center().x - 10.);
+                            let right = names.with_min_x(names.center().x + 10.);
+                            let old_name = path.rsplit('/').next().unwrap_or(path);
+                            let new_name = next.rsplit('/').next().unwrap_or(next);
+                            crate::design::middle_line(ui, left, old_name, 14., false, TEXT);
+                            glyph(ui, "forward", centered(names.center(), 14.), MUTED);
+                            crate::design::middle_line(ui, right, new_name, 14., false, TEXT);
+                            // 窄窗口省略文件名中段，悬停仍可核对两份实际路径及其来源。
+                            details.on_hover_text(if en {
+                                format!("Local: {path}\nPack: {next}")
+                            } else {
+                                format!("本地：{path}\n整合包：{next}")
+                            });
+                        } else {
+                            line(ui, names, path, 14., false, TEXT, Align::Min);
+                            details.on_hover_text(path);
+                        }
                         // 只在有分歧的可替换文件旁显示两种选择，保留本地或采用包内状态。
                         if let Some(state) = choice {
                             let controls = ui
