@@ -9,7 +9,7 @@ use super::{
     matches_file, sha1, valid_id, valid_sha1,
 };
 use crate::{
-    io::{async_client, read_json, run, write_atomic, write_json},
+    io::{async_client, check_files, read_json, run, write_atomic, write_json},
     job::{FileAction, Job, TrackedFile},
     mmc,
 };
@@ -208,16 +208,25 @@ fn dependencies(profile: &Value) -> Result<&[Value]> {
     Ok(libraries)
 }
 
-/// 使用 MMC 的坐标语义决定本地位置。即使坐标字符串不同，最终路径相同也不得重复。
-fn dependency(root: &Path, name: &str, seen: &mut HashSet<String>) -> Result<(PathBuf, String)> {
+/// 按 MMC 坐标解析相对路径。即使坐标字符串不同，最终路径相同也不得重复。
+fn dependency_relative(name: &str, seen: &mut HashSet<String>) -> Result<String> {
     ensure!(name.len() <= 360, "加载器依赖坐标过长。");
     let (relative, _) = mmc::gradle(name)?;
     ensure!(
         seen.insert(relative.to_ascii_lowercase()),
         "加载器清单包含重复依赖。"
     );
-    let path = checked_path(root, &format!("loader-libraries/{relative}"), false)?;
-    Ok((path, relative))
+    Ok(relative)
+}
+
+/// 安装和启动使用同一缓存根，实际读写前逐级检查路径，拒绝链接和目录联接。
+fn dependency_path(root: &Path, relative: &str) -> Result<PathBuf> {
+    checked_path(root, &format!("loader-libraries/{relative}"), false)
+}
+
+fn dependency(root: &Path, name: &str, seen: &mut HashSet<String>) -> Result<(PathBuf, String)> {
+    let relative = dependency_relative(name, seen)?;
+    Ok((dependency_path(root, &relative)?, relative))
 }
 
 /// Fabric 和 Quilt 直接在依赖条目中声明摘要，下载地址只能由官方仓库和坐标拼成。
@@ -380,7 +389,7 @@ pub fn prepare_loader(
     mc: &str,
     loader: &str,
     version: &str,
-    java: Option<&Path>,
+    java: Option<&crate::java::Runtime>,
     job: &Job,
 ) -> Result<Option<TempDir>> {
     let config = config_path(game_dir)?;
@@ -572,21 +581,30 @@ pub(super) fn apply_locked(
 
 /// 启动及修复均重新按坐标定位共享依赖，核验实际长度和散列，不从锁定文件读取绝对路径。
 fn locked_paths(root: &Path, libs: &[Value], job: &Job) -> Result<Vec<PathBuf>> {
-    let mut seen = HashSet::new();
-    let mut paths = Vec::with_capacity(libs.len());
-    job.progress("校验加载器依赖", 0, libs.len());
+    // 按锁定顺序统一去重，不让并发任务竞争同一份坐标集合。
+    let mut seen = HashSet::with_capacity(libs.len());
+    let mut pending = Vec::with_capacity(libs.len());
     for lib in libs {
         job.check()?;
         let name = field(lib, "name")?;
-        let (path, _) = dependency(root, name, &mut seen)?;
-        let size = lib["size"].as_u64().context("加载器依赖缺少大小。")?;
-        ensure!(
-            (1..=LIBRARY_LIMIT).contains(&size)
-                && matches_file(&path, size, field(lib, "sha1")?, job)?,
-            "加载器依赖缺失或校验失败，{name}。"
-        );
-        paths.push(path);
-        job.progress("校验加载器依赖", paths.len(), libs.len());
+        let relative = dependency_relative(name, &mut seen)?;
+        pending.push((name, relative, lib));
     }
-    Ok(paths)
+
+    // 路径检查和完整文件散列都在受限并发内进行；返回顺序仍由锁决定，不受完成先后影响。
+    check_files(
+        &pending,
+        "校验加载器依赖",
+        job,
+        |(name, relative, lib)| {
+            let path = dependency_path(root, relative)?;
+            let size = lib["size"].as_u64().context("加载器依赖缺少大小。")?;
+            ensure!(
+                (1..=LIBRARY_LIMIT).contains(&size)
+                    && matches_file(&path, size, field(lib, "sha1")?, job)?,
+                "加载器依赖缺失或校验失败，{name}。"
+            );
+            Ok(path)
+        },
+    )
 }

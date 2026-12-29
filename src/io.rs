@@ -84,6 +84,62 @@ pub fn regular(meta: &fs::Metadata) -> bool {
     !meta.is_symlink()
 }
 
+/// 模组清单、原版文件和加载器共用同一组校验线程。始终按输入顺序返回，不能按完成顺序重排类路径。
+pub(crate) fn check_files<Item: Sync, Output: Send>(
+    files: &[Item],
+    phase: &str,
+    job: &crate::job::Job,
+    check: impl Fn(&Item) -> Result<Output> + Sync,
+) -> Result<Vec<Output>> {
+    use rayon::prelude::*;
+    use std::sync::{LazyLock, Mutex};
+
+    // 并发数独立于网络下载上限。多开时只由一个批次借用线程池，避免一个暂停任务堵住其他实例。
+    static WORKERS: LazyLock<Option<Mutex<rayon::ThreadPool>>> = LazyLock::new(|| {
+        let count = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(4);
+        if count == 1 {
+            return None;
+        }
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(count)
+            .thread_name(|index| format!("ko-file-check-{index}"))
+            .build()
+            .inspect_err(|error| eprintln!("无法创建文件校验线程池，改用顺序校验：{error}"))
+            .map(Mutex::new)
+            .ok()
+    });
+
+    job.check()?;
+    let total = files.len();
+    job.progress(phase, 0, total);
+    // 只在报告进度时短暂串行，磁盘访问和摘要计算均在锁外；大包不必为每个小文件重绘。
+    let completed = Mutex::new(0usize);
+    let interval = total.div_ceil(100).max(1);
+    let verify = |item: &Item| {
+        job.check()?;
+        let value = check(item)?;
+        let mut done = completed.lock().expect("文件校验进度锁异常");
+        *done += 1;
+        if *done == total || done.is_multiple_of(interval) {
+            job.progress(phase, *done, total);
+        }
+        Ok(value)
+    };
+    // 只有一个文件、线程不可用或其他任务已占用线程池时，直接由当前后台任务执行相同的检查。
+    let checked = if total > 1
+        && let Some(workers) = WORKERS.as_ref()
+        && let Ok(pool) = workers.try_lock()
+    {
+        pool.install(|| files.par_iter().map(&verify).collect::<Result<Vec<_>>>())
+    } else {
+        files.iter().map(verify).collect()
+    };
+    job.check()?;
+    checked
+}
+
 pub fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>> {
     // 同时限制元数据与实际读取长度，以防文件在读取期间被换成超大文件。
     let meta = fs::symlink_metadata(path)?;

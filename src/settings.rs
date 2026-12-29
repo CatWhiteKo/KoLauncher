@@ -84,7 +84,7 @@ pub(crate) enum Command {
 
 /// 请求和设置分开建模。新游戏或整合包未发布时没有实例标识，不能把它的选择误写成全局配置。
 struct Request {
-    reply: Sender<PathBuf>,
+    reply: Sender<java::Resolved>,
     job: Job,
 }
 
@@ -92,10 +92,9 @@ struct Request {
 struct Dialog {
     serial: u64,
     scope: String,
-    required: u32,
+    // 未准备或清单损坏时没有可信规则；全局设置用 Game(0) 表示没有游戏推荐版。
+    requirement: Option<java::Requirement>,
     metadata_error: String,
-    // 未准备的实例尚无可信 Java 主版本。此状态与运行清单损坏、全局任意版本选择分开处理。
-    deferred_java: bool,
     request: Option<Request>,
     page: Page,
     // 实例工具只在主页面中初始化，全局与 Java 补选不持有实例资源。
@@ -105,6 +104,7 @@ struct Dialog {
     game: Option<game_ui::Editor>,
     draft: Option<jvm::Draft>,
     downloads: bool,
+    // 游戏推荐版仅决定初始下载目录，切换目录不会改变本机选择规则。
     major: u32,
     filter: String,
     manual: bool,
@@ -135,8 +135,43 @@ struct Dialog {
 }
 
 impl Dialog {
+    /// 打开设置、重读实例或修复清单后统一初始化下载页，不沿用旧版本的构建筛选。
+    fn set_requirement(&mut self, result: Result<Option<java::Requirement>>) {
+        self.filter.clear();
+        self.metadata_error.clear();
+        self.requirement = match result {
+            Ok(requirement) => requirement,
+            Err(error) => {
+                self.metadata_error = format!("{error:#}");
+                None
+            }
+        };
+        // 游戏和服务端都从清单指定的主版本开始；全局页保留原来的首个目录。
+        self.major = match self.requirement {
+            Some(java::Requirement::Game(0)) => java::GAME_MAJORS[0],
+            Some(requirement) => requirement.major(),
+            None => 0,
+        };
+    }
+
     fn id(&self) -> Id {
         Id::new(("java-settings", self.serial))
+    }
+
+    /// 实例设置和游戏补选都从推荐版开始浏览，允许随后主动改选其他版本。
+    fn open_downloads(&mut self) {
+        // 全局设置保留上次浏览或体检指定的目录，服务端固定在要求的主版本。
+        if let Some(java::Requirement::Game(recommended)) = self.requirement
+            && recommended != 0
+            && self.major != recommended
+        {
+            self.major = recommended;
+            self.filter.clear();
+        }
+        // 切换到下载页后不再接收上一次手输路径的核验结果。
+        self.verify = None;
+        self.error.clear();
+        self.downloads = true;
     }
 
     /// 目录内部的返回只释放浏览状态。顶栏箭头和 Esc 共用层级，下载任务不受影响。
@@ -163,12 +198,12 @@ impl Dialog {
             .is_some_and(|request| !request.job.cancelled())
     }
 
-    /// 结束时释放发送端。等待者只会收到这次明确选定的绝对路径，关闭后不会复活旧请求。
-    fn respond(&mut self, path: &Path) {
+    /// 返回完整快照和选择来源。任务将在使用前复核快照，取消或跨窗口复用不能更改偏好。
+    fn respond(&mut self, runtime: Runtime, explicit: bool) {
         if let Some(request) = self.request.take()
             && !request.job.cancelled()
         {
-            let _ = request.reply.send(path.to_owned());
+            let _ = request.reply.send(java::Resolved { runtime, explicit });
         }
         self.closed = true;
     }
@@ -195,8 +230,8 @@ enum JavaWrite {
     FinishRemoval { moved: bool, plan: Removal },
 }
 
-/// 常规探测与便携扫描各有进度和代数。补选页已完成常规探测，只启动只读扫描；
-/// 此时打开设置可以单独补上系统探测，不重启正在遍历磁盘的任务。
+/// 常规探测与便携扫描各有进度和代数。补选已查过自动候选，只需补充只读扫描。
+/// 此时打开普通设置可以补上常规探测，多个窗口共享已启动的任务，不重复遍历磁盘。
 struct Search {
     task: Option<Task<()>>,
     found: Receiver<Runtime>,
@@ -341,6 +376,11 @@ pub struct Settings {
 }
 
 impl Settings {
+    /// 首页按此代数失效本机 Java 缓存。切换配置路径不代表磁盘上的运行时发生了变化。
+    pub(crate) fn java_revision(&self) -> u64 {
+        self.revision
+    }
+
     /// 命令面板跳转复用原设置页面及维护任务，避免新建第二份空间扫描。
     pub(crate) fn open_storage(&mut self, ctx: &egui::Context, lib: &mut Library) -> Result<()> {
         self.open(ctx, lib, "", Some(Page::Launcher))?;
@@ -385,7 +425,7 @@ impl Settings {
         }
     }
 
-    /// 更换原版或加载器后重新读取 Java 要求，丢弃旧组件和旧核验结果，保留该实例其他编辑。
+    /// 更换原版或加载器后重新读取 Java 推荐版，丢弃旧组件和旧核验结果，保留该实例其他编辑。
     pub(crate) fn refresh_version(&mut self, lib: &Library, id: &str) {
         self.refresh_runtime(lib, id);
         for dialog in &mut self.dialogs {
@@ -398,6 +438,14 @@ impl Settings {
                 tools.catalog = None;
             }
         }
+    }
+
+    /// 初次打开和刷新实例共用同一份游戏规则，未准备时保留空值而不是放宽到全局范围。
+    fn instance_requirement(lib: &Library, item: &Instance) -> Result<Option<java::Requirement>> {
+        item.content_metadata(&lib.root)?
+            .as_ref()
+            .map(|metadata| game::required_java(metadata).map(java::Requirement::Game))
+            .transpose()
     }
 
     /// 首次启动补齐运行记录时组件选择未变，保留当前下载来源和待发布的本地文件。
@@ -415,22 +463,7 @@ impl Settings {
             dialog.clear_input();
             dialog.downloads = false;
             dialog.reveal = true;
-            dialog.deferred_java = false;
-            match item
-                .content_metadata(&lib.root)
-                .and_then(|v| v.as_ref().map(game::required_java).transpose())
-            {
-                Ok(Some(major)) => {
-                    dialog.major = major;
-                    dialog.required = major;
-                    dialog.metadata_error.clear();
-                }
-                Ok(None) => {
-                    dialog.deferred_java = true;
-                    dialog.metadata_error.clear();
-                }
-                Err(error) => dialog.metadata_error = format!("{error:#}"),
-            }
+            dialog.set_requirement(Self::instance_requirement(lib, item));
         }
     }
 
@@ -479,32 +512,35 @@ impl Settings {
             return Ok(());
         }
         // 组件损坏时只禁用依赖版本清单的 Java 操作。其余设置及实例目录仍可打开，以便玩家修复。
-        let required = if id.is_empty() {
-            Ok(Some(0))
+        let requirement = if id.is_empty() {
+            Ok(Some(java::Requirement::Game(0)))
         } else {
             let instance = lib.instance(id).context("原实例已不存在。")?;
-            instance
-                .content_metadata(&lib.root)
-                .and_then(|value| value.as_ref().map(game::required_java).transpose())
+            Self::instance_requirement(lib, instance)
         };
         // 确认新目标存在后才离开原页，避免诊断中的失效链接清空正在编辑的设置。
         self.leave_page(lib)?;
-        self.push(ctx, lib, id, required, None, page);
+        self.push(ctx, lib, id, requirement, None, page);
         Ok(())
     }
 
-    /// 自动匹配无结果时由启动或加载器任务调用。多个任务即使针对同一实例也分别持有自己的回复。
+    /// 补选规则由调用方指定。新游戏安装和服务端都可能没有实例标识，不能据此猜测版本策略。
     pub fn request(
         &mut self,
         ctx: &egui::Context,
         lib: &Library,
         id: &str,
-        major: u32,
-        reply: Sender<PathBuf>,
+        requirement: java::Requirement,
+        reply: Sender<java::Resolved>,
         job: Job,
     ) {
         if !job.cancelled() {
-            self.push(ctx, lib, id, Ok(Some(major)), Some(Request { reply, job }), None);
+            // 服务端只接收本次选择，不借用同名游戏实例的配置或跨窗口自动回复。
+            let scope = match requirement {
+                java::Requirement::Game(_) => id,
+                java::Requirement::Exact(_) => "",
+            };
+            self.push(ctx, lib, scope, Ok(Some(requirement)), Some(Request { reply, job }), None);
         }
     }
 
@@ -513,34 +549,14 @@ impl Settings {
         ctx: &egui::Context,
         lib: &Library,
         id: &str,
-        required: Result<Option<u32>>,
+        requirement: Result<Option<java::Requirement>>,
         request: Option<Request>,
         requested_page: Option<Page>,
     ) {
         // 实例与全局从相同的游戏页进入。只有启动或安装时的 Java 补选需要直接展示运行时。
         let game = request.is_none();
-        let deferred_java = matches!(required, Ok(None));
-        let (required, major, metadata_error) = match required {
-            Ok(Some(required)) => {
-                if !game {
-                    self.start_search(ctx, lib, false);
-                }
-                (
-                    required,
-                    if required == 0 {
-                        java::GAME_MAJORS[0]
-                    } else {
-                        required
-                    },
-                    String::new(),
-                )
-            }
-            // 首次启动前和错误态都不猜测版本，也不进入全局版的下载选择。
-            Ok(None) => (0, 0, String::new()),
-            Err(error) => (0, 0, format!("{error:#}")),
-        };
         self.serial += 1;
-        let dialog = Dialog {
+        let mut dialog = Dialog {
             serial: self.serial,
             requested_page,
             page: if game { Page::Game } else { Page::Java },
@@ -552,18 +568,17 @@ impl Settings {
                 None
             },
             scope: id.to_owned(),
-            required,
-            major,
-            metadata_error,
-            deferred_java,
             manual: request.is_some(),
             focus_path: request.is_some(),
             request,
             reveal: true,
             ..Dialog::default()
         };
+        dialog.set_requirement(requirement);
         // 内嵌页沿用主画布的图层，只有独立窗口才参与浮层排序。
         if dialog.request.is_some() {
+            // 受管版和系统版已按任务规则查过，只补充尚未探测的便携候选。
+            self.start_search(ctx, lib, false);
             ctx.move_to_top(LayerId::new(Order::Middle, dialog.id()));
         }
         self.dialogs.push(dialog);
@@ -702,6 +717,8 @@ impl Settings {
 
     fn refresh(&mut self, ctx: &egui::Context, lib: &Library) {
         self.cancel_search();
+        // 手动重扫使首页缓存失效，但不虚构路径变更；current 仍只淘汰被替换或移除的入口。
+        self.revision += 1;
         self.start_search(ctx, lib, true);
     }
 
@@ -826,23 +843,44 @@ impl Settings {
         }
     }
 
-    fn verify(&mut self, ctx: &egui::Context, dialog: &mut Dialog, path: PathBuf, expected: u32) {
+    /// 路径输入与文件选择只看实测结果。点击便携候选时还要锁定玩家看到的主版本。
+    fn verify(
+        &mut self,
+        ctx: &egui::Context,
+        dialog: &mut Dialog,
+        path: PathBuf,
+        advertised_major: Option<u32>,
+    ) {
+        let Some(requirement) = dialog.requirement else { return };
         self.retain_current_choice(dialog);
         dialog.error.clear();
         dialog.verify_revision = self.revision;
         dialog.verify = Some(Task::start(ctx, "正在检查所选 Java", move |job| {
-            let java = java::probe(&path, job)?;
-            let wanted = if expected == 0 {
-                format!("Java {} 或更高版本", java::MIN_MAJOR)
-            } else {
-                format!("Java {expected}")
-            };
+            let runtime = java::probe(&path, job)?;
+            // release 只用于列出候选。核对的是玩家点击的便携版本，不是游戏推荐版。
             ensure!(
-                java.compatible(expected),
-                "所选路径没有可用的 {wanted}（{}）。",
-                std::env::consts::ARCH
+                advertised_major.is_none_or(|major| major == runtime.major),
+                "{}", tr("便携 Java 的实际主版本与列表不符，请重新查找。")
             );
-            Ok(java)
+            // 所有入口共用实际运行规则。游戏推荐版不是下限，只有服务端会因指定主版本不同而拒绝。
+            if !requirement.accepts(&runtime) {
+                if let java::Requirement::Exact(major) = requirement
+                    && runtime.major != major
+                {
+                    if crate::locale::english() {
+                        anyhow::bail!("The server requires Java {major}.");
+                    }
+                    anyhow::bail!("服务端需要 Java {major}。");
+                }
+                // 路径已通过真实探测，剩余的基础条件与本机列表的禁用原因保持一致。
+                let reason = if runtime.major < java::MIN_MAJOR {
+                    tr("需要 Java 8 或更高版本")
+                } else {
+                    tr("处理器架构不匹配")
+                };
+                anyhow::bail!("{reason}");
+            }
+            Ok(runtime)
         }));
     }
 
@@ -850,7 +888,7 @@ impl Settings {
         &mut self,
         dialog: &mut Dialog,
         lib: &mut Library,
-        path: Option<&Path>,
+        runtime: Option<Runtime>,
     ) -> Result<()> {
         self.retain_current_choice(dialog);
         dialog.verify = None;
@@ -859,24 +897,25 @@ impl Settings {
                 dialog.waiting() && !self.removing(),
                 "当前补选已结束或 Java 正在移除。"
             );
-            ensure!(path.is_some(), "需要选择对应的 Java 运行环境。");
-        }
-        if dialog.request.is_none() || !dialog.scope.is_empty() {
+            // 补选后任务仍可能失败、取消或改在副本中执行，交给任务成功后再写入偏好。
+            dialog.respond(runtime.context("需要选择对应的 Java 运行环境。")?, true);
+        } else {
+            // 普通设置直接保存，传入空值即恢复全局自动匹配或实例继承。
             self.finish_java_write(lib)?;
-            lib.set_java(&dialog.scope, path)?;
+            lib.set_java(&dialog.scope, runtime.as_ref().map(|selected| selected.path.as_path()))?;
         }
         dialog.clear_input();
         dialog.reveal = true;
-        if dialog.request.is_some()
-            && let Some(path) = path
-        {
-            dialog.respond(path);
-        }
         Ok(())
     }
 
     fn start_install(&mut self, ctx: &egui::Context, dialog: &mut Dialog, release: Release) {
-        if self.active() || (dialog.required != 0 && dialog.required != release.major) {
+        let Some(requirement) = dialog.requirement else { return };
+        // 游戏补选与普通设置都允许切换主版本。构建仍须来自当前目录，服务端仍要求精确版本。
+        if self.active()
+            || release.major != dialog.major
+            || !requirement.accepts_major(release.major)
+        {
             return;
         }
         dialog.clear_input();
@@ -949,32 +988,25 @@ impl Settings {
             if matches!(&destination, Some(Destination::Scope(id)) if id == &dialog.scope) {
                 dialog.reveal = true;
             }
+            // 先确认请求仍在等待，且玩家没有改选其他路径；按窗口规则核验已安装的实际运行时。
+            let Some(requirement) = dialog.requirement else { continue };
             if !dialog.waiting()
                 || dialog.manual_choice
                 || dialog.verify.is_some()
                 || dialog.picker.is_some()
                 || !dialog.path.is_empty()
-                || !java.compatible(dialog.required)
+                || !requirement.accepts(&java)
             {
                 continue;
             }
-            // 已有实例可以使用其他窗口刚装好的兼容构建，但不覆盖其偏好。
-            // 新实例尚无目录标识，发布时会绑定补选结果，因此只接受本窗口的主动选择。
+            // 本窗口明确选择的构建不必等于游戏推荐版。其他窗口只在恰好装好推荐版时
+            // 才能自动回复已有实例，不能替玩家选择其他主版本，也不能串用未绑定实例的请求。
             let requested = matches!(&destination, Some(Destination::Request { serial, .. }) if *serial == dialog.serial);
-            if !requested && dialog.scope.is_empty() {
+            if !requested && (dialog.scope.is_empty() || java.major != requirement.major()) {
                 continue;
             }
-            if requested
-                && !dialog.scope.is_empty()
-                && let Err(error) = lib.set_java(&dialog.scope, Some(&java.path))
-            {
-                // 未能写入用户明确选择的实例，保留该窗口和发送端，允许重试或改选。
-                dialog.error = format!("无法保存所选 Java，{error:#}");
-                dialog.manual_choice = true;
-                status = status.and(Err(error));
-                continue;
-            }
-            dialog.respond(&java.path);
+            // 仅发起下载的窗口算主动补选，其他等待者不得把临时命中写成独立偏好。
+            dialog.respond(java.clone(), requested);
         }
         status
     }
@@ -1012,8 +1044,8 @@ impl Settings {
             && let Some(file) = result?
         {
             dialog.path = file.display().to_string();
-            let expected = dialog.required;
-            self.verify(ctx, dialog, file, expected);
+            // 用户直接指定程序，没有便携列表声明的主版本，按窗口规则核验真实 JVM。
+            self.verify(ctx, dialog, file, None);
         }
         if let Some(result) = Task::take(&mut dialog.directory)
             && let Some(path) = result?
@@ -1050,8 +1082,8 @@ impl Settings {
                     self.verified.remove(&id);
                 }
             }
-            self.insert_runtime(runtime, lib);
-            self.choose(dialog, lib, Some(&path))?;
+            self.insert_runtime(runtime.clone(), lib);
+            self.choose(dialog, lib, Some(runtime))?;
         }
         Ok(())
     }

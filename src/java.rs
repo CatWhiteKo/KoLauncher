@@ -15,15 +15,53 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub use arguments::{parse_arguments, physical_mib};
-pub use discover::{discover, discover_portable, select};
+pub use discover::{discover, discover_portable};
+pub(crate) use discover::select;
 pub use install::{Release, install, releases};
 pub use inventory::{installation_receipt, trash_installation};
 pub use runtime::{managed_path, probe};
 
-/// 官方历史客户端从 Java 8 起运行。全局下载页列出各代游戏用过的主版本，
-/// 实例则始终以版本清单为准，后续更高版本不必先等全局页增加标签才能安装。
+/// 官方历史客户端从 Java 8 起运行。下载页以常用主版本为入口，实例的推荐版始终取自清单。
 pub const MIN_MAJOR: u32 = 8;
 pub const GAME_MAJORS: [u32; 5] = [25, 21, 17, 16, MIN_MAJOR];
+
+/// 游戏清单只提供选版建议，下载包身份和服务端安装器仍须精确校验。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Requirement {
+    /// 客户端优先使用玩家指定的运行时。0 只用于尚未指定游戏的全局设置页。
+    Game(u32),
+    /// 服务端安装器、指定构建等仍要求主版本一致，不能拿另一个版本替代。
+    Exact(u32),
+}
+
+impl Requirement {
+    /// 推荐版本决定自动匹配的第一顺位，也是下载列表的初始选项。
+    pub(crate) fn major(self) -> u32 {
+        match self {
+            Self::Game(major) | Self::Exact(major) => major,
+        }
+    }
+
+    /// 只过滤启动器本身不支持的版本及不符合精确约束的构建，不用游戏推荐版拦截玩家选择。
+    pub(crate) fn accepts_major(self, major: u32) -> bool {
+        major >= MIN_MAJOR
+            && match self {
+                Self::Game(_) => true,
+                Self::Exact(expected) => major == expected,
+            }
+    }
+
+    /// 仅用于自动选版。先匹配推荐版，再按距离尝试更高版本，最后才尝试最接近的低版本。
+    fn auto_priority(self, major: u32) -> (bool, u32) {
+        let recommended = self.major();
+        (major < recommended, major.abs_diff(recommended))
+    }
+
+    /// 手动选择、自动查找和启动前复核必须给出相同的结论。便携候选仍须单独执行真实探测。
+    pub(crate) fn accepts(self, candidate: &Runtime) -> bool {
+        self.accepts_major(candidate.major) && candidate.compatible(0)
+    }
+}
 
 /// 本地候选的快照。磁盘扫描只读 release，便携候选需在用户明确选择后执行 probe。
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -36,8 +74,21 @@ pub struct Runtime {
     pub portable: bool,
 }
 
+/// 查找结果与本次操作绑定。只有玩家在本窗口亲自补选，任务成功后才允许更新目标实例。
+pub(crate) struct Resolved {
+    pub runtime: Runtime,
+    pub explicit: bool,
+}
+
+impl Resolved {
+    /// 自动匹配和其他任务刚好下载的同版 Java 仅供临时使用，不改写偏好。
+    pub(crate) fn preference(self) -> Option<PathBuf> {
+        self.explicit.then_some(self.runtime.path)
+    }
+}
+
 impl Runtime {
-    /// 0 仅用于全局设置页。本机架构必须匹配，指定实例时严格遵守清单，不能用高版本替代 Java 8。
+    /// 0 仅检查运行时基础条件；非零用于精确构建校验，不接受其他主版本。
     pub fn compatible(&self, required: u32) -> bool {
         !self.path.as_os_str().is_empty()
             && self.major >= MIN_MAJOR
@@ -151,6 +202,36 @@ impl Jvm {
         )?);
         Ok(args)
     }
+}
+
+/// 覆盖客户端跨版本选择与精确校验的边界，不读取本机配置或执行 JVM。
+#[cfg(test)]
+#[test]
+fn java_selection_version_and_architecture() {
+    let mut runtime = Runtime {
+        path: PathBuf::from(runtime::JAVA),
+        major: 21,
+        version: "21".to_owned(),
+        vendor: String::new(),
+        arch: runtime::architecture(std::env::consts::ARCH),
+        portable: false,
+    };
+    // 允许用 21 启动推荐 17 的客户端，但不能用它冒充下载的 17 或服务端指定的 17。
+    assert!(Requirement::Game(17).accepts(&runtime));
+    assert!(Requirement::Game(21).accepts(&runtime));
+    assert!(!Requirement::Exact(17).accepts(&runtime));
+    assert!(!runtime.compatible(17));
+    assert!(Requirement::Exact(21).accepts(&runtime));
+    // 明确指定的低版本同样可以尝试。自动选择不能因为放开限制而优先挑中它。
+    assert!(Requirement::Game(25).accepts(&runtime));
+    let mut majors = [8, 25, 16, 21, 17];
+    majors.sort_by_key(|major| Requirement::Game(17).auto_priority(*major));
+    assert_eq!(majors, [17, 21, 25, 16, 8]);
+    // 架构不符或不满足启动器自身最低版本要求时仍然拒绝。
+    runtime.arch.clear();
+    assert!(!Requirement::Game(17).accepts(&runtime));
+    assert!(Requirement::Game(0).accepts_major(8));
+    assert!(!Requirement::Game(0).accepts_major(7));
 }
 
 /// 只使用内存中的配置和参数，不读取玩家数据、不探测或启动实际 JVM。

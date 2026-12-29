@@ -2,6 +2,7 @@
 use super::*;
 use crate::locale::tr;
 mod gallery;
+mod java_preview;
 
 /// 只在展示时换算单位，运行中继续按秒累加。很短的游戏不会被四舍五入成从未运行。
 fn time_label(seconds: u64, hours_only: bool) -> String {
@@ -136,6 +137,8 @@ pub(super) struct Sidebar {
     pub(super) landing: Option<Landing>,
     // 自动风景只用于详情和设置，列表始终按紧凑图文行绘制。
     pub(super) scenes: gallery::Scenes,
+    // 仅保留当前详情页的一份探测结果，不写回实例配置，也不阻塞每帧绘制。
+    pub(super) java_preview: java_preview::Preview,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -2076,19 +2079,8 @@ impl Launcher {
     }
 
     fn environment(&mut self, ui: &mut Ui, area: Rect, item: &Instance) {
-        // 三个入口显示当前实例的实际有效值。没有实例级配置就沿用全局值。
-        let java = self.lib.preferred(&item.id);
-        let path = java.as_deref().map(|p| p.display().to_string());
-        let runtime = java
-            .as_deref()
-            .map(|p| {
-                p.parent()
-                    .and_then(Path::parent)
-                    .and_then(Path::file_name)
-                    .and_then(|x| x.to_str())
-                    .unwrap_or(tr("指定路径"))
-            })
-            .unwrap_or(tr("自动选择"));
+        // 显示实际选用的 Java 版本，悬停时可核对供应商和完整路径。
+        let (runtime, java_tip) = self.java_summary(item);
         // 未指定内存时明确显示自动分配。读取失败保留进入修正页面的入口。
         let heap = match self
             .lib
@@ -2115,7 +2107,7 @@ impl Launcher {
         };
         use crate::settings::Page as SettingsPage;
         let fields = [
-            ("kit-java", "Java", runtime, SettingsPage::Java),
+            ("kit-java", "Java", runtime.as_str(), SettingsPage::Java),
             (
                 "kit-memory",
                 tr("内存分配"),
@@ -2144,11 +2136,7 @@ impl Launcher {
             } else {
                 rect(panel.left(), panel.top() + i * step, panel.width(), step)
             };
-            let info = if n == 0 {
-                path.as_deref().unwrap_or(value)
-            } else {
-                value
-            };
+            let info = if n == 0 { java_tip.as_str() } else { value };
             let tip = format!("{title}  {info}");
             let response = hit(ui, cell, ("runtime", key), &tip);
             response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), &tip));
@@ -2159,7 +2147,7 @@ impl Launcher {
             let inner = cell.shrink2(vec2(7., 0.));
             let ink = liquid::mix(TEXT, MINT, heat);
             let (center, side) = if wide {
-                // 为图标、可编辑数值和字段名成组居中。超长 Java 目录名保留首尾，悬停看完整路径。
+                // 图标、数值和字段名成组居中。超长构建号保留首尾，悬停看完整路径。
                 let size = (inner.height() * 0.37).clamp(29., 51.);
                 let start = inner.center().y - (size + 48.) * 0.5;
                 let value_box = rect(inner.left(), start + size + 6., inner.width(), 22.);

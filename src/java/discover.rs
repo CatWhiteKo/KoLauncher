@@ -2,7 +2,7 @@
 //! 其他磁盘位置由 portable 单独只读扫描，不能直接成为自动执行的候选。
 
 use super::{
-    Runtime, path_key, portable,
+    Requirement, Runtime, path_key, portable,
     runtime::{self, JAVA, Managed, candidate, probe_candidate},
 };
 use crate::job::Job;
@@ -28,7 +28,7 @@ fn probe_pool() -> Result<ThreadPool> {
 }
 
 /// 本地构建按完整数字版本和构建号比较。先收集名字，自动选择命中后不再读取更早版本的文件。
-fn managed_versions(required: u32, job: &Job) -> Vec<Managed> {
+fn managed_versions(job: &Job) -> Vec<Managed> {
     let Some(root) = runtime::root().filter(|path| runtime::plain_dir(path)) else {
         return Vec::new();
     };
@@ -40,7 +40,7 @@ fn managed_versions(required: u32, job: &Job) -> Vec<Managed> {
         let Some(version) = entry.file_name().to_str().and_then(Managed::parse) else {
             continue;
         };
-        if (required == 0 || version.parts[0] == required) && runtime::plain_dir(&entry.path()) {
+        if runtime::plain_dir(&entry.path()) {
             versions.push(version);
         }
     }
@@ -479,7 +479,7 @@ pub(super) fn candidates(
         }
     }
     if list_all {
-        for version in managed_versions(0, job) {
+        for version in managed_versions(job) {
             if let Some(path) = version.entry() {
                 append(path);
             }
@@ -510,48 +510,94 @@ fn try_probe(path: &Path, job: &Job) -> Option<Runtime> {
         .ok()
 }
 
-/// 优先使用显式设置，其次从新到旧尝试启动器安装的同主版本构建，最后按稳定顺序从系统查找。
-pub fn select<'a>(
-    required: u32,
+/// 先尊重用户的显式顺序。只有这些路径都不可用，才在受管目录与系统中做自动匹配。
+pub(crate) fn select<'a>(
+    requirement: Requirement,
     preferred: impl IntoIterator<Item = &'a Path>,
     job: &Job,
 ) -> Result<Option<Runtime>> {
     job.check()?;
+    let recommended = requirement.major();
     ensure!(
-        required >= super::MIN_MAJOR,
+        recommended >= super::MIN_MAJOR,
         "游戏要求的 Java 主版本不受支持。"
     );
     let mut attempted = HashSet::new();
-    let mut attempt = |path: PathBuf| {
-        if !attempted.insert(path_key(&path)) {
-            return None;
-        }
-        try_probe(&path, job).filter(|runtime| runtime.compatible(required))
-    };
-    // 服务端可依次指定控制台和源实例的候选。路径去重后再探测，不重复启动同一份 Java。
+    // 先按实例、全局的顺序核验。只要客户端运行时可用，就不因主版本不同而替换玩家的选择。
     for path in preferred {
         job.check()?;
-        if let Some(selected) = candidate(path, true).and_then(&mut attempt) {
+        if let Some(entry) = candidate(path, true)
+            && attempted.insert(path_key(&entry))
+            && let Some(selected) = try_probe(&entry, job)
+            && requirement.accepts(&selected)
+        {
             return Ok(Some(selected));
         }
     }
-    for managed in managed_versions(required, job) {
+    // 先按补丁和构建号从新到旧查找受管推荐版。其他版本暂不执行，系统也可能装有推荐版。
+    let mut managed_fallbacks = Vec::new();
+    for managed in managed_versions(job) {
         job.check()?;
-        if let Some(selected) = managed.entry().and_then(&mut attempt) {
+        let major = managed.parts[0];
+        if !requirement.accepts_major(major) {
+            continue;
+        }
+        let Some(entry) = managed.entry() else {
+            continue;
+        };
+        if !attempted.insert(path_key(&entry)) {
+            continue;
+        }
+        if major != recommended {
+            managed_fallbacks.push((major, entry));
+        } else if let Some(selected) = try_probe(&entry, job).filter(|entry| entry.compatible(major)) {
             return Ok(Some(selected));
         }
     }
     // 其他实例的私人路径只供设置页枚举，不参与本次自动核验，更不能优先于系统运行环境。
     let paths = candidates(&[], false, &mut attempted, job);
     job.check()?;
-    // find_map_first 按源顺序选取，不能因为某个旧版启动较快就覆盖前面的首选项。
-    let result = probe_pool()?.install(|| {
+    // 推荐版一旦按来源顺序命中即可短路。每条路径独占一个备用槽，不加锁也不重复执行 JVM。
+    let mut alternatives = vec![None; paths.len()];
+    let exact = probe_pool()?.install(|| {
         paths
             .par_iter()
-            .find_map_first(|path| try_probe(path, job).filter(|entry| entry.compatible(required)))
+            .zip(alternatives.par_iter_mut())
+            .find_map_first(|(path, alternative)| {
+                let runtime = try_probe(path, job)?;
+                if runtime.compatible(recommended) {
+                    return Some(runtime);
+                }
+                if requirement.accepts(&runtime) {
+                    *alternative = Some(runtime);
+                }
+                None
+            })
     });
     job.check()?;
-    Ok(result)
+    if exact.is_some() {
+        return Ok(exact);
+    }
+    // 没有推荐版时所有候选都已检查，主版本相同则取原始来源顺序靠前的一项。
+    let system = alternatives
+        .into_iter()
+        .flatten()
+        .min_by_key(|runtime| requirement.auto_priority(runtime.major));
+    // 两类来源按相同规则比较，稳定排序保留同代最新构建优先，平手优先受管版。
+    managed_fallbacks.sort_by_key(|(major, _)| requirement.auto_priority(*major));
+    for (major, path) in managed_fallbacks {
+        if system.as_ref().is_some_and(|runtime| {
+            requirement.auto_priority(runtime.major) < requirement.auto_priority(major)
+        }) {
+            break;
+        }
+        job.check()?;
+        if let Some(runtime) = try_probe(&path, job).filter(|entry| entry.compatible(major)) {
+            return Ok(Some(runtime));
+        }
+    }
+    job.check()?;
+    Ok(system)
 }
 
 /// 设置页可以边找边选。系统探测和便携扫描分别结束，已选路径的可用状态由系统探测结果决定。

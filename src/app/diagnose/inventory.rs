@@ -65,15 +65,14 @@ fn save(path: &Path, value: &impl Serialize) -> Result<()> {
 }
 
 impl Inventory {
-    /// 复用启动检查已核验的摘要，避免再打开整套 JAR。
-    pub(in crate::app) fn from_items(items: &[packs::managed::Item]) -> Self {
-        Self(Some(
-            items
-                .iter()
-                .filter(|m| m.enabled)
-                .map(|m| (m.file.clone(), m.sha1.clone()))
-                .collect(),
-        ))
+    /// 启动只需要启用文件的 SHA-1。明确查无模组才记录空表，失败或取消由启动流程单独处理。
+    pub(in crate::app) fn for_launch(
+        root: &Path,
+        item: &Instance,
+        job: &crate::job::Job,
+    ) -> Result<Self> {
+        let enabled = packs::managed::launch_inventory(root, item, job)?;
+        Ok(Self(Some(enabled)))
     }
 
     /// 固定本次实际启动的组件，游玩期间改过的设置不能算到这次游戏上。
@@ -250,4 +249,74 @@ fn detects_active_jar_changes() {
         now.changes(&last).map(|(_, name)| name).collect::<Vec<_>>(),
         ["new.jar", "same.jar", "old.jar"]
     );
+}
+
+#[cfg(test)]
+#[test]
+fn launch_inventory_tracks_enabled_jars() -> Result<()> {
+    use crate::{job::Job, library};
+    use anyhow::Context;
+
+    // 只在临时实例库内构造样本。首次运行没有游戏目录或 mods 时，必须是已完成的空清单。
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let path = root.join("instances/launch");
+    let game = path.join(".minecraft");
+    fs::create_dir_all(&game)?;
+    let item = library::stage_mmc(
+        &path,
+        "launch",
+        &library::component_index("1.20.1", "", "")?,
+    )?;
+    let job = Job::new(&egui::Context::default(), "启动诊断");
+    let inventory = || {
+        Inventory::for_launch(&root, &item, &job)?
+            .0
+            .context("未完成扫描")
+    };
+    let parked = path.join("parked");
+    fs::rename(&game, &parked)?;
+    assert!(inventory()?.is_empty() && !game.exists());
+    fs::rename(&parked, &game)?;
+    let mods = game.join("mods");
+    assert!(inventory()?.is_empty() && !mods.exists());
+
+    // 类型冲突不能被当成零模组。来源记录损坏则与本次只读诊断无关，也不需要有效 ZIP。
+    fs::write(&mods, b"not a directory")?;
+    assert!(inventory().is_err());
+    fs::rename(&mods, path.join("not-mods"))?;
+    fs::create_dir_all(mods.join("nested"))?;
+    fs::write(path.join("modrinth.json"), b"not json")?;
+    fs::write(mods.join("nested/skip.jar"), b"nested")?;
+    fs::write(mods.join("skip.jar.disabled"), b"disabled")?;
+    let active = mods.join("active.JAR");
+    fs::write(&active, b"abc")?;
+    let expected = |bytes: &[u8]| {
+        BTreeMap::from([(
+            "active.JAR".to_owned(),
+            hex::encode(sha1::Sha1::digest(bytes)),
+        )])
+    };
+    assert_eq!(inventory()?, expected(b"abc"));
+    assert_eq!(inventory()?, expected(b"abc"));
+
+    // 同名等长替换并还原原修改时间，随后禁用、重新启用和移走，不能沿用旧摘要或旧集合。
+    let modified = active.metadata()?.modified()?;
+    fs::rename(&active, path.join("previous"))?;
+    fs::write(&active, b"xyz")?;
+    fs::File::options()
+        .write(true)
+        .open(&active)?
+        .set_modified(modified)?;
+    assert_eq!(inventory()?, expected(b"xyz"));
+    let disabled = mods.join("active.JAR.disabled");
+    fs::rename(&active, &disabled)?;
+    assert!(inventory()?.is_empty());
+    fs::rename(&disabled, &active)?;
+    assert_eq!(inventory()?, expected(b"xyz"));
+    fs::rename(&active, path.join("removed"))?;
+    assert!(inventory()?.is_empty());
+    job.cancel();
+    assert!(inventory().is_err());
+    Ok(())
 }

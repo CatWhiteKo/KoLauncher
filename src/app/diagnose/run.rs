@@ -67,6 +67,9 @@ impl Boundary {
 
 pub(in crate::app) struct Run {
     game_id: Option<DirectoryId>,
+    // 版本跟随本次进程，不在退出时重新读取可能已被玩家修改的设置或版本清单。
+    selected_java: u32,
+    recommended_java: u32,
     // 首次运行允许游戏目录尚未创建，无法读取或目录类型不符时仍然禁止后续读取。
     first_run: bool,
     logs: [Option<Boundary>; 2],
@@ -77,6 +80,7 @@ pub(in crate::app) struct Findings {
     pub(super) cause: Cause,
     pub(super) evidence: Option<(String, String)>,
     pub(super) comparison: Comparison,
+    pub(super) java_hint: Option<String>,
 }
 
 impl Findings {
@@ -103,6 +107,7 @@ impl Run {
         item: &Instance,
         inventory: Inventory,
         java: &crate::java::Runtime,
+        recommended_java: u32,
         jvm: &[String],
     ) -> Self {
         let guard = item.cover_guard().ok();
@@ -119,6 +124,8 @@ impl Run {
         });
         Self {
             game_id: dir.map(|(_, id)| id),
+            selected_java: java.major,
+            recommended_java,
             first_run,
             logs,
             session: inventory.session(item, java, jvm),
@@ -198,6 +205,8 @@ impl Run {
             cause: Cause::Unknown,
             evidence: None,
             comparison: Comparison::default(),
+            // 只有非主动的异常退出会进入此处。版本不同只提供排查线索，不替代日志中的故障原因。
+            java_hint: super::java_hint(self.selected_java, self.recommended_java),
         };
         // 缺失日志、文件权限异常或实例被替换时，仍然保留本次进程的控制台与退出信息。
         if let Err(error) = self.disk(item, child, &mut result) {

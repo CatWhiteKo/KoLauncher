@@ -3,7 +3,10 @@
 
 pub(crate) mod labels;
 pub(crate) mod history;
+mod launch;
 pub(crate) mod profiles;
+// 启动诊断只公开文件名和摘要，不能由这份只读快照构造管理操作需要的 Item。
+pub(crate) use launch::launch_inventory;
 // 界面统一从 managed 引入展示类型，无需访问私有的归档读取模块。
 pub use super::jarinfo::{EmbeddedMod, Environment};
 use super::{Source, Target, files, install, jarinfo, modrinth, numeric_id, text};
@@ -88,7 +91,14 @@ struct Location {
     _guards: Vec<File>,
 }
 
-fn locate(root: &Path, target: &Target) -> Result<Option<Location>> {
+// 目录保护由只读启动清单和完整管理扫描共用。只有管理操作还需要绑定组件文件及安装记录。
+struct GuardedDirs {
+    mods: Option<PathBuf>,
+    ids: Vec<DirectoryId>,
+    handles: Vec<File>,
+}
+
+fn guarded_dirs(root: &Path, target: &Target) -> Result<GuardedDirs> {
     let instances = crate::library::folders::parent(root, &target.path)?;
     ensure!(
         target
@@ -101,30 +111,46 @@ fn locate(root: &Path, target: &Target) -> Result<Option<Location>> {
     let game = target.game_dir();
     let mods = game.join("mods");
     // 一级一级检查父目录，不能通过联接、符号链接或云端占位目录间接进入其他实例。
-    let mut directories = Vec::new();
-    let mut guards = Vec::new();
+    let mut checked = GuardedDirs {
+        mods: None,
+        ids: Vec::with_capacity(5),
+        handles: Vec::with_capacity(5),
+    };
     for path in [root, instances, &target.path, &game, &mods] {
-        if path == mods && !files::exists(path, true)? {
-            // 原版用户可能还没有安装过模组。只读扫描不为其创建任何文件夹。
-            install::verify_target(root, target)?;
-            return Ok(None);
+        if path == game || path == mods {
+            // 首次启动可能还没有游戏目录，原版实例也可能没有 mods。只读检查不创建目录。
+            if !files::exists(path, true)? {
+                return Ok(checked);
+            }
+        } else {
+            files::check_dir(path)?;
         }
-        files::check_dir(path)?;
         let (guard, id) = identify_directory(path)?;
-        directories.push(id);
-        guards.push(guard);
+        checked.ids.push(id);
+        checked.handles.push(guard);
     }
+    checked.mods = Some(mods);
+    Ok(checked)
+}
+
+fn locate(root: &Path, target: &Target) -> Result<Option<Location>> {
+    let checked = guarded_dirs(root, target)?;
+    let Some(mods) = checked.mods else {
+        // 管理页仍要求游戏目录存在并核验组件，即使没有安装任何模组也不放宽目标验证。
+        install::verify_target(root, target)?;
+        return Ok(None);
+    };
     let pack = files::identity(&target.path.join("mmc-pack.json"))?;
     let index = install::verify_target(root, target)?;
     Ok(Some(Location {
         key: Arc::new(InstanceKey {
             path: target.path.clone(),
-            directories,
+            directories: checked.ids,
             index,
             pack,
         }),
         mods,
-        _guards: guards,
+        _guards: checked.handles,
     }))
 }
 

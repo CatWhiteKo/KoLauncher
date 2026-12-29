@@ -97,7 +97,7 @@ struct Installer<'a> {
     options: &'a Options,
     // 仅已准备的现有实例提供运行清单。新整合包和首启前的内容操作只依赖 MMC 组件。
     vanilla: Option<&'a Value>,
-    java: Option<&'a Path>,
+    java: Option<&'a crate::java::Runtime>,
     prompt: &'a dyn Fn(Manual),
     job: &'a Job,
     replacement: Option<Replacement<'a>>,
@@ -1588,7 +1588,7 @@ pub(super) fn run(
     preview: &super::Preview,
     selected: &[u64],
     vanilla: Option<&Value>,
-    java: Option<&Path>,
+    java: Option<&crate::java::Runtime>,
     options: &Options,
     prompt: &dyn Fn(Manual),
     job: &Job,

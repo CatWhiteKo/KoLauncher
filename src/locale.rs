@@ -300,6 +300,8 @@ pub(crate) fn tr(source: &'static str) -> &'static str {
         "自动选择" => "Auto",
         "自动分配" => "Auto",
         "检查配置" => "Check settings",
+        "检测中…" => "Checking…",
+        "待选择" => "Select",
         "内存分配" => "Memory",
         "游戏窗口" => "Game window",
         "选择 Java" => "Select Java",
@@ -553,10 +555,10 @@ pub(crate) fn tr(source: &'static str) -> &'static str {
             "Separate arguments with spaces or new lines, e.g. -XX:+UseG1GC"
         }
         "含空格的值用引号括起" => "Quote values containing spaces",
-        "首次启动时会自动检测所需的 Java 版本" => {
-            "Java requirements will be detected on first launch"
+        "首次启动时自动检测推荐的 Java 版本" => {
+            "The recommended Java version will be detected on first launch"
         }
-        "无法确认此实例所需的 Java 版本" => "Cannot detect the required Java version",
+        "无法确认此实例推荐的 Java 版本" => "Cannot determine the recommended Java version",
         "修复后重新检查" => "Check again after repair",
         "选择要安装的 Java 小版本" => "Choose a Java build",
         "取消本次操作" => "Cancel",
@@ -568,7 +570,6 @@ pub(crate) fn tr(source: &'static str) -> &'static str {
         "重新查找本机 Java" => "Scan for Java",
         "指定本机 Java 路径" => "Set Java path",
         "本机 Java" => "Local Java",
-        "选择 Java 安装加载器" => "Choose Java to install the loader",
         "输入 Java 目录或程序路径，按回车确认" => {
             "Enter a Java folder or executable path and press Enter"
         }
@@ -579,12 +580,14 @@ pub(crate) fn tr(source: &'static str) -> &'static str {
         "全局路径不可用，启动时自动匹配" => {
             "Global path unavailable. Java will be selected on launch."
         }
-        "根据游戏要求选择可用版本" => "Choose a runtime that meets game requirements",
+        "依次尝试推荐版、最接近的更高版、最接近的更低版" => {
+            "Recommended first, then next higher, then next lower"
+        }
         "正在检查已选 Java…" => "Checking selected Java…",
         "已选 Java 不可用" => "Selected Java unavailable",
         "游戏、启动或安装任务正在使用 Java" => "Java is in use",
         "请等待 Java 安装完成" => "Wait for Java installation to finish",
-        "未找到匹配的 Java 运行环境" => "No matching Java runtimes",
+        "未找到可用的 Java 运行环境" => "No usable Java runtimes found",
         "筛选小版本或构建号" => "Filter by version or build",
         "正在获取可用版本…" => "Loading available builds…",
         "官方暂未提供适合本机的 Java 运行环境" => {
@@ -596,6 +599,9 @@ pub(crate) fn tr(source: &'static str) -> &'static str {
         "处理器架构不匹配" => "Incompatible processor architecture",
         "启动器目录" => "Launcher folder",
         "选用时检查此便携运行环境" => "Check this portable runtime when selected",
+        "便携 Java 的实际主版本与列表不符，请重新查找。" => {
+            "The portable Java runtime's major version differs from the listing. Scan again."
+        }
         "正在移到回收站…" => "Moving to trash…",
         // 账号与登录
         "我的实例" => "Instances",
@@ -797,7 +803,7 @@ pub(crate) fn tr(source: &'static str) -> &'static str {
         "首次启动时确认" => "On first launch",
         "更换 Minecraft 版本" => "Change Minecraft version",
         "选择加载器与构建版本" => "Choose loader and build",
-        "所需运行环境" => "Required runtime",
+        "推荐运行环境" => "Recommended runtime",
         "管理此实例的 Java" => "Manage Java for this instance",
         "首次启动时自动下载游戏文件并准备加载器" => {
             "Game files and loader will be prepared on first launch"

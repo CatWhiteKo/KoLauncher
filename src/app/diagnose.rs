@@ -36,8 +36,24 @@ pub(super) struct Report {
     cause: Cause,
     evidence: Option<(String, String)>,
     comparison: inventory::Comparison,
+    java_hint: Option<String>,
     // 只在确实使用了外部库时记住当时的选项，应用修复前与当前值再次核对。
     custom_glfw: Option<crate::global::NativeLib>,
+}
+
+/// 版本差异本身不能证明崩溃原因。只说明本轮所选版本和游戏推荐版，不自动切换或下载。
+fn java_hint(selected: u32, recommended: u32) -> Option<String> {
+    (selected != recommended).then(|| {
+        if english() {
+            format!(
+                "Java {selected} was selected. The game recommends Java {recommended}. Check the version in Instance Settings → Java."
+            )
+        } else {
+            format!(
+                "本次选用 Java {selected}，游戏推荐 Java {recommended}。请在「实例设置 → Java」中核对版本。"
+            )
+        }
+    })
 }
 
 // 由具体错误签名判断问题，不能把普通的 Java 版本信息、模组清单或 GLFW 文件名误判为异常。
@@ -285,6 +301,7 @@ impl Launcher {
             cause,
             evidence,
             comparison,
+            java_hint,
         } = findings;
         let status = match status.code() {
             #[cfg(windows)]
@@ -302,6 +319,7 @@ impl Launcher {
             cause,
             evidence,
             comparison,
+            java_hint,
             custom_glfw: (cause == Cause::Glfw && options.glfw.enabled)
                 .then(|| options.glfw.clone()),
         });
@@ -348,6 +366,10 @@ impl Launcher {
             Cause::Unknown if comparison.mods_changed => {
                 Some(("mods", tr("模组管理"), Some(SettingsPage::Mods)))
             }
+            // 没有更具体的故障线索时，沿用诊断窗口的主操作，直接进入出错实例的 Java 设置。
+            Cause::Unknown if report.java_hint.is_some() => {
+                Some(("java", tr("选择 Java"), Some(SettingsPage::Java)))
+            }
             Cause::Unknown | Cause::Native => {
                 Some(("log", tr("其他日志"), Some(SettingsPage::Logs)))
             }
@@ -360,7 +382,13 @@ impl Launcher {
             ui.add(Label::new(RichText::new(&info).color(MUTED)).truncate())
                 .on_hover_text(info);
             ui.add_space(6.);
-            ui.add(Label::new(advice).wrap());
+            // 字节码错误的通用建议已经要求核对版本，有本次具体版本时只显示一次。
+            if report.cause != Cause::Java || report.java_hint.is_none() {
+                ui.add(Label::new(advice).wrap());
+            }
+            if let Some(hint) = &report.java_hint {
+                ui.add(Label::new(hint).wrap());
+            }
             // 只展示本次命中的脱敏输出，不按行号查询之后可能已替换的控制台。
             if report.evidence.is_some()
                 || !comparison.changes.is_empty()
@@ -515,6 +543,12 @@ impl Launcher {
 #[cfg(test)]
 #[test]
 fn distinguishes_game_crash_causes() {
+    // 高于或低于推荐版都只补充排查信息，版本相同时不重复提示，也不能据此认定故障原因。
+    assert!(java_hint(17, 17).is_none());
+    for (selected, recommended) in [(21, 17), (17, 21)] {
+        let hint = java_hint(selected, recommended).expect("跨版本异常退出应提示核对 Java");
+        assert!(hint.contains("Java 21") && hint.contains("Java 17"));
+    }
     let console = game::Console::default();
     console.push("Java version 21; GLFW library glfw.dll loaded", false);
     assert_eq!(

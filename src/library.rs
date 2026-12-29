@@ -449,7 +449,7 @@ pub fn publish_game(
     version: &Value,
     name: &str,
     loader: Option<&LoaderSelection>,
-    java: Option<&Path>,
+    java: Option<&java::Runtime>,
     job: &Job,
 ) -> Result<String> {
     job.check()?;
@@ -1303,10 +1303,12 @@ impl Library {
         .map(PathBuf::as_path)
     }
 
-    pub fn preferred(&self, id: &str) -> Option<PathBuf> {
+    /// 首页与启动任务使用相同的手选顺序。保留全局候选，以便实例路径失效时继续核验。
+    pub(crate) fn java_preferences(&self, id: &str) -> impl Iterator<Item = &Path> {
         self.choice(id)
-            .or_else(|| self.choice(""))
-            .map(Path::to_owned)
+            .filter(|_| !id.is_empty())
+            .into_iter()
+            .chain(self.choice(""))
     }
 
     pub fn locations(&self) -> Vec<PathBuf> {

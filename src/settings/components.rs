@@ -333,7 +333,7 @@ impl Components {
             (logo, load_title, build, "", tr("选择加载器与构建版本")),
             (
                 "java",
-                tr("所需运行环境"),
+                tr("推荐运行环境"),
                 major.as_str(),
                 "",
                 tr("管理此实例的 Java"),

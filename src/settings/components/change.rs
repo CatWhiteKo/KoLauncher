@@ -100,7 +100,7 @@ pub(crate) fn publish_change(
     version: &Value,
     item: &Instance,
     loader: Option<&LoaderSelection>,
-    java: Option<&Path>,
+    java: Option<&crate::java::Runtime>,
     job: &Job,
 ) -> Result<String> {
     job.check()?;

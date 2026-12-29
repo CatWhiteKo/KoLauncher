@@ -30,8 +30,8 @@ impl Settings {
         dialog: &mut Dialog,
         busy: bool,
     ) -> Result<()> {
-        if dialog.deferred_java {
-            // 未准备的整合包在第一次启动时才取得官方 Java 要求，此前不允许按猜测版本下载运行时。
+        if dialog.requirement.is_none() && dialog.metadata_error.is_empty() {
+            // 未准备的整合包在第一次启动时才取得官方推荐版，此前不猜测下载目录。
             let info = rect(area.left(), area.center().y - 16., area.width(), 32.);
             glyph(
                 ui,
@@ -42,7 +42,7 @@ impl Settings {
             line(
                 ui,
                 info,
-                tr("首次启动时会自动检测所需的 Java 版本"),
+                tr("首次启动时自动检测推荐的 Java 版本"),
                 16.,
                 true,
                 TEXT,
@@ -50,7 +50,7 @@ impl Settings {
             );
             return Ok(());
         }
-        if !dialog.metadata_error.is_empty() {
+        let Some(requirement) = dialog.requirement else {
             // 清单缺失时禁止按猜测的主版本安装、选择或执行 Java。修复实例后原窗口可直接重试。
             let mut panel = widgets::pane(ui, area, "java-repair");
             let mut retry = false;
@@ -62,7 +62,7 @@ impl Settings {
                         let row = widgets::slot(ui, 36.0);
                         glyph(ui, "notice", centered(row.center(), 30.0), ERROR);
                         ui.label(
-                            RichText::new(tr("无法确认此实例所需的 Java 版本"))
+                            RichText::new(tr("无法确认此实例推荐的 Java 版本"))
                                 .font(face(16.0, true))
                                 .color(TEXT),
                         );
@@ -80,22 +80,16 @@ impl Settings {
                 });
             if retry {
                 let instance = lib.instance(&dialog.scope).context("原实例已不存在。")?;
-                match instance
-                    .metadata()
-                    .and_then(|data| game::required_java(&data))
-                {
-                    Ok(required) => {
-                        dialog.required = required;
-                        dialog.major = required;
-                        dialog.metadata_error.clear();
-                        self.start_search(ui.ctx(), lib, true);
-                    }
-                    Err(error) => dialog.metadata_error = format!("{error:#}"),
+                // 修复后以新清单重设游戏推荐版，不能复用修复前的下载目录或筛选条件。
+                let result = instance.metadata().and_then(|data| game::required_java(&data));
+                dialog.set_requirement(result.map(|major| Some(java::Requirement::Game(major))));
+                if dialog.requirement.is_some() {
+                    self.start_search(ui.ctx(), lib, true);
                 }
                 ui.ctx().request_repaint();
             }
             return Ok(());
-        }
+        };
         let request = dialog.request.is_some();
         let header = rect(
             area.left(),
@@ -103,7 +97,7 @@ impl Settings {
             area.width(),
             if request { 56.0 } else { 54.0 },
         );
-        self.java_header(ui, header, lib, dialog)?;
+        self.java_header(ui, header, lib, dialog, requirement)?;
         // 工具栏固定在列表上方，切换本机与下载模式时列表拥有相同的起始边界。
         ui.painter().hline(
             header.x_range(),
@@ -113,7 +107,7 @@ impl Settings {
         area.min.y = header.bottom() + 1.;
         if dialog.downloads {
             area.min.y += 8.;
-            return self.downloads(ui, area, lib, dialog);
+            return self.downloads(ui, area, lib, dialog, requirement);
         }
 
         // 搜索期间保留进度位置，列表行不会因查找结束而改变点击位置。
@@ -147,24 +141,24 @@ impl Settings {
             self.transfer(ui, footer);
             area.max.y -= 50.0;
         } else if request {
-            let text = format!("{} {}", tr("下载 Java"), dialog.required);
+            // 游戏补选可以切换主版本，不把推荐版写成唯一下载目标。服务端只允许挑选指定版本的构建。
+            let (text, tip) = match requirement {
+                java::Requirement::Game(_) => (
+                    tr("下载 Java").to_owned(),
+                    tr("选择并安装 Java 版本"),
+                ),
+                java::Requirement::Exact(major) => (
+                    format!("{} {major}", tr("下载 Java")),
+                    tr("选择要安装的 Java 小版本"),
+                ),
+            };
             let mut button = widgets::pane(ui, footer, "request-download");
             if self.removing() {
                 button.disable();
             }
-            if btn(
-                &button,
-                footer,
-                "download",
-                &text,
-                tr("选择要安装的 Java 小版本"),
-                Tone::Primary,
-            )
-            .clicked()
-            {
-                dialog.verify = None;
-                dialog.error.clear();
-                dialog.downloads = true;
+            if btn(&button, footer, "download", &text, tip, Tone::Primary).clicked() {
+                dialog.open_downloads();
+                ui.ctx().request_repaint();
             }
             area.max.y -= 50.0;
         }
@@ -172,15 +166,16 @@ impl Settings {
             return Ok(());
         }
         // 先按当前快照绘制，之后再修改列表。这样新增、移除和手动验证不会在迭代中改变下标。
-        let action = self.local_list(ui, area, lib, dialog, busy);
+        let action = self.local_list(ui, area, lib, dialog, requirement, busy);
         match action {
             Some(Action::Automatic) => self.choose(dialog, lib, None)?,
             Some(Action::Choose(index)) => {
                 let runtime = self.choices[index].runtime.clone();
                 if runtime.portable {
-                    self.verify(ui.ctx(), dialog, runtime.path, runtime.major);
+                    // 探测结果要与玩家点击的便携版本一致，不与游戏推荐版比较。
+                    self.verify(ui.ctx(), dialog, runtime.path, Some(runtime.major));
                 } else {
-                    self.choose(dialog, lib, Some(&runtime.path))?;
+                    self.choose(dialog, lib, Some(runtime))?;
                 }
             }
             Some(Action::Remove(index)) if !busy && !self.active() => {
@@ -207,6 +202,7 @@ impl Settings {
         area: Rect,
         lib: &mut Library,
         dialog: &mut Dialog,
+        requirement: java::Requirement,
     ) -> Result<()> {
         let request = dialog.request.is_some();
         let mut left = area.left();
@@ -256,9 +252,7 @@ impl Settings {
             .on_disabled_hover_text(tr("请先等待当前 Java 任务结束"))
             .clicked()
             {
-                dialog.downloads = true;
-                dialog.verify = None;
-                dialog.error.clear();
+                dialog.open_downloads();
                 ui.ctx().request_repaint();
             }
             right = download.left() - 6.;
@@ -301,36 +295,44 @@ impl Settings {
             right -= 50.0;
         }
 
-        // 标题只显示当前范围需要的版本；全局下载页由分段控件切换主版本。
-        let title = match (dialog.downloads, dialog.required) {
-            (false, _) if !request => tr("本机 Java").to_owned(),
-            (false, _) => tr("选择 Java").to_owned(),
-            (true, 0) => tr("下载 Java").to_owned(),
-            (true, major) => format!("{} {major}", tr("下载 Java")),
+        // 下载页通过分段控件指示当前浏览版本，标题旁只展示推荐版或服务端要求。
+        let title = if dialog.downloads {
+            tr("下载 Java")
+        } else if request {
+            tr("选择 Java")
+        } else {
+            tr("本机 Java")
         };
         let used = line(
             ui,
             rect(left, area.top(), right - left, area.height()),
-            &title,
+            title,
             17.0,
             true,
             TEXT,
             Align::Min,
         );
+        // 游戏清单是推荐版，服务端是硬性要求。版本放在实例名之前，长名称只截断尾部。
+        let version = match requirement {
+            java::Requirement::Game(0) => String::new(),
+            java::Requirement::Game(major) => format!("{} Java {major}", tr("推荐")),
+            java::Requirement::Exact(major) if crate::locale::english() => format!("Java {major} required"),
+            java::Requirement::Exact(major) => format!("需要 Java {major}"),
+        };
         let detail = if dialog.downloads {
-            format!("Azul Zulu JRE   {}", std::env::consts::ARCH)
+            let source = format!("Azul Zulu JRE   {}", std::env::consts::ARCH);
+            if version.is_empty() { source } else { format!("{version}   ·   {source}") }
         } else if request {
-            lib.instance(&dialog.scope)
-                .map(|instance| instance.label().to_owned())
-                .unwrap_or_else(|| tr("安装加载器").to_owned())
-        } else if dialog.required > 0 {
-            if crate::locale::english() {
-                format!("Java {} required", dialog.required)
-            } else {
-                format!("需要 Java {}", dialog.required)
-            }
+            // 新游戏和服务端都可能尚无实例，按请求规则区分目标而不是检查空标识。
+            let target = match requirement {
+                java::Requirement::Exact(_) => tr("服务端").to_owned(),
+                java::Requirement::Game(_) => lib.instance(&dialog.scope)
+                    .map(|instance| instance.label().to_owned())
+                    .unwrap_or_else(|| tr("安装加载器").to_owned()),
+            };
+            if version.is_empty() { target } else { format!("{version}   ·   {target}") }
         } else {
-            String::new()
+            version
         };
         let span = right - left - used - 12.0;
         if !detail.is_empty() && span >= 54.0 {
@@ -404,8 +406,8 @@ impl Settings {
             && !dialog.path.trim().is_empty()
         {
             let location = PathBuf::from(dialog.path.trim());
-            let expected = dialog.required;
-            self.verify(ui.ctx(), dialog, location, expected);
+            // 与文件选择器共用探测规则，手输路径没有额外的候选主版本约束。
+            self.verify(ui.ctx(), dialog, location, None);
         }
         let pick = centered(area.right_center() - vec2(22.0, 0.0), 36.0);
         if widgets::tool(
@@ -488,8 +490,8 @@ impl Settings {
         );
     }
 
-    /// 跟随全局只选中一行，副标题显示当前实际来源，兼容性由实例要求决定。
-    fn inherited_text(&self, lib: &Library, required: u32) -> String {
+    /// 跟随全局只选中一行，副标题显示实测的全局入口，不把便携扫描当作核验结果。
+    fn inherited_text(&self, lib: &Library, requirement: java::Requirement) -> String {
         let Some(global) = lib.choice("") else {
             return tr("自动匹配").to_owned();
         };
@@ -498,8 +500,11 @@ impl Settings {
             .iter()
             .find(|v| !v.runtime.portable && java::references(global, &v.runtime.path))
         {
-            return if choice.runtime.compatible(required) {
+            // 全局入口符合基础条件就直接沿用，只有不可用时才回退到自动匹配。
+            return if requirement.accepts(&choice.runtime) {
                 format!("Java {}   {}", choice.title(), choice.runtime.vendor)
+            } else if crate::locale::english() {
+                format!("Auto (global: Java {})", choice.title())
             } else {
                 format!("自动匹配（全局为 Java {}）", choice.title())
             };
@@ -517,11 +522,13 @@ impl Settings {
         area: Rect,
         lib: &Library,
         dialog: &mut Dialog,
+        requirement: java::Requirement,
         busy: bool,
     ) -> Option<Action> {
         let mut list = widgets::pane(ui, area, "local-java");
         let request = dialog.request.is_some();
-        let required = dialog.required;
+        // 全局页保留不可用入口及其原因，实例和补选只展示本次实际可选的候选。
+        let global = !request && requirement == java::Requirement::Game(0);
         let saved = if request {
             None
         } else {
@@ -535,7 +542,7 @@ impl Settings {
         let unavailable = saved.is_some()
             && active.is_none_or(|n| {
                 let runtime = &self.choices[n].runtime;
-                runtime.portable || !runtime.compatible(required)
+                runtime.portable || !requirement.accepts(runtime)
             });
         let mut action = None;
         let mut has_compatible = false;
@@ -545,14 +552,14 @@ impl Settings {
             .show(&mut list, |ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
                 if !request {
-                    let (symbol, title, detail) = if dialog.scope.is_empty() {
+                    let (symbol, title, detail) = if global {
                         (
                             "automatic",
                             tr("自动匹配"),
-                            tr("根据游戏要求选择可用版本").to_owned(),
+                            tr("依次尝试推荐版、最接近的更高版、最接近的更低版").to_owned(),
                         )
                     } else {
-                        ("inherit", tr("跟随全局"), self.inherited_text(lib, required))
+                        ("inherit", tr("跟随全局"), self.inherited_text(lib, requirement))
                     };
                     let row = rows::Local::plain(symbol, title, &detail, saved.is_none(), true);
                     if row.draw(ui, &mut dialog.reveal).choose {
@@ -576,8 +583,8 @@ impl Settings {
                 }
                 for (index, item) in self.choices.iter().enumerate() {
                     let selected = active == Some(index);
-                    let compatible = item.runtime.compatible(required);
-                    if (selected && unavailable) || (required != 0 && !compatible) {
+                    let compatible = requirement.accepts(&item.runtime);
+                    if (selected && unavailable) || (!global && !compatible) {
                         continue;
                     }
                     has_compatible |= compatible;
@@ -639,7 +646,7 @@ impl Settings {
                     line(
                         ui,
                         rect(space.left(), space.center().y + 20.0, space.width(), 24.0),
-                        tr("未找到匹配的 Java 运行环境"),
+                        tr("未找到可用的 Java 运行环境"),
                         14.0,
                         false,
                         MUTED,
@@ -656,12 +663,23 @@ impl Settings {
         mut area: Rect,
         lib: &mut Library,
         dialog: &mut Dialog,
+        requirement: java::Requirement,
     ) -> Result<()> {
         let mut start = area.left();
         let mut reset = false;
-        if dialog.required == 0 {
+        // 全局、实例和游戏补选共用主版本目录；服务端不展示切换控件，只列出指定主版本的构建。
+        if let java::Requirement::Game(recommended) = requirement {
+            let mut majors: Vec<_> = java::GAME_MAJORS
+                .into_iter()
+                .filter(|major| requirement.accepts_major(*major))
+                .collect();
+            // 推荐版不在常用列表中时按降序插入，保留它两侧的版本；全局页没有推荐版。
+            if requirement.accepts_major(recommended) && !majors.contains(&recommended) {
+                let position = majors.partition_point(|major| *major > recommended);
+                majors.insert(position, recommended);
+            }
             // 同一行给搜索框保留输入和清空的空间。宽度不足时先只显示数字，再把筛选移到下一行。
-            let count = java::GAME_MAJORS.len() as f32;
+            let count = majors.len() as f32;
             let padding = 8.0 + (count - 1.0) * 2.0;
             let room = area.width() - padding - 12.0 - 210.0;
             let stacked = room < count * 44.0;
@@ -683,13 +701,10 @@ impl Settings {
                 )
             };
             let selected = dialog.major;
-            if let Some(index) = java::GAME_MAJORS
-                .iter()
-                .position(|major| *major == selected)
-            {
+            if let Some(index) = majors.iter().position(|major| *major == selected) {
                 liquid::selection(ui, ui.id().with("java-major"), slot_at(index), ACCENT_FILL);
             }
-            for (index, major) in java::GAME_MAJORS.into_iter().enumerate() {
+            for (index, major) in majors.into_iter().enumerate() {
                 let slot = slot_at(index);
                 let tone = if selected == major {
                     Tone::Selected
@@ -701,7 +716,9 @@ impl Settings {
                 } else {
                     format!("Java {major}")
                 };
-                if btn(ui, slot, "", &label, "", tone).clicked() && dialog.major != major {
+                // 只标明推荐项。切换目录只改变构建列表，不改写实际选择。
+                let tip = if major == recommended { tr("推荐") } else { "" };
+                if btn(ui, slot, "", &label, tip, tone).clicked() && dialog.major != major {
                     dialog.major = major;
                     dialog.filter.clear();
                     reset = true;

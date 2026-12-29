@@ -42,8 +42,8 @@ pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
         "notice",
         t("检测并显示模组冲突", "Detect mod conflicts"),
         t(
-            "在模组列表和启动检查中提示模组声明的冲突。",
-            "Show declared conflicts in the mod list and launch checks.",
+            "在模组列表中标记模组声明的冲突。",
+            "Show declared conflicts in the mod list.",
         ),
         &mut prefs.conflicts,
     );

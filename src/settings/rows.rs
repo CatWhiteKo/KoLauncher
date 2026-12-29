@@ -7,7 +7,7 @@ use crate::{
         ACCENT_FILL, AMBER, CORNER_RADIUS, DIVIDER, ERROR, HOVER, MINT, MUTED, OUTLINE, SELECTED,
         TEXT, centered, face, glyph, hit, line, liquid, rect, row_highlight,
     },
-    java::{MIN_MAJOR, Release},
+    java::{MIN_MAJOR, Release, Requirement},
 };
 use egui::*;
 
@@ -64,7 +64,7 @@ impl<'a> Local<'a> {
             tr("正在移到回收站")
         } else if item.runtime.major < MIN_MAJOR {
             tr("需要 Java 8 或更高版本")
-        } else if !item.runtime.compatible(0) {
+        } else if !Requirement::Game(0).accepts(&item.runtime) {
             tr("处理器架构不匹配")
         } else if item.managed.is_some() {
             tr("启动器目录")
@@ -133,6 +133,7 @@ impl<'a> Local<'a> {
                 remove: false,
             };
         }
+        // 保留真实的不可用原因、来源和完整路径，不因游戏推荐版不同附加提示。
         let response = response.on_hover_text(self.tooltip());
         let active = response.has_focus() || (response.hovered() && self.enabled);
         let painter = ui.painter();
@@ -160,7 +161,7 @@ impl<'a> Local<'a> {
             Stroke::new(1.0_f32, DIVIDER.gamma_multiply(1. - opacity)),
         );
 
-        // 警告色始终优先于选中状态，不可用的运行时只显示提示。
+        // 只有失效的已选入口显示警告，正常的本机版本和继承行保留各自的图标。
         let tint = if self.symbol == "notice" {
             AMBER
         } else {

@@ -1034,7 +1034,7 @@ pub fn install(
     preview: &Preview,
     selected: &[u64],
     vanilla: Option<&Value>,
-    java: Option<&Path>,
+    java: Option<&crate::java::Runtime>,
     options: &Options,
     prompt: &dyn Fn(Manual),
     job: &Job,

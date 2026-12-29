@@ -544,7 +544,8 @@ mod tests {
             loader,
             version,
             |metadata, job| {
-                crate::java::select(game::required_java(metadata)?, preferred.as_deref(), job)?
+                let requirement = crate::java::Requirement::Exact(game::required_java(metadata)?);
+                crate::java::select(requirement, preferred.as_deref(), job)?
                     .context("联网安装验证需要本机 Java 21。")
             },
             &job,

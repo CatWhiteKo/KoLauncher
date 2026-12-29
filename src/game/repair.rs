@@ -54,7 +54,7 @@ pub fn repair_loader(
     metadata: &Value,
     loader: &str,
     loader_version: &str,
-    select_java: impl FnOnce() -> Result<PathBuf>,
+    select_java: impl FnOnce() -> Result<crate::java::Runtime>,
     job: &Job,
 ) -> Result<Option<LoaderRepair>> {
     job.check()?;
@@ -124,7 +124,7 @@ pub fn repair_loader(
         mc,
         loader,
         loader_version,
-        java.as_deref(),
+        java.as_ref(),
         job,
     )?;
     job.check()?;

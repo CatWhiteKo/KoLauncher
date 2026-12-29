@@ -338,7 +338,7 @@ pub(crate) fn install_forge_server(
     // 仅在 Mojang 摘要证明该输入不完整时重试，复用同一暂存目录中已核实的依赖。
     let retries = crate::library::network::retries();
     for attempt in 0..=retries {
-        let result = run_installer(&runtime.path, work, major, Some(stage), job);
+        let result = run_installer(&runtime, major, work, Some(stage), job);
         job.check()?;
         if !incomplete_mapping(stage, &installation, &metadata, job)? {
             result?;

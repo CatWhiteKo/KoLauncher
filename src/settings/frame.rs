@@ -40,13 +40,14 @@ impl Settings {
         busy: bool,
     ) {
         let bounds = ctx.content_rect().shrink(10.0);
-        // 缺少 Java 时不留整页空白。多项可选或切到构建列表时按内容扩展，其他窗口仍可操作。
+        // 按实际可选行数计算高度。客户端包含所有可用主版本，服务端仍只计指定版本。
+        let Some(requirement) = dialog.requirement else { return };
         let count = self
             .choices
             .iter()
-            .filter(|entry| entry.runtime.compatible(dialog.required))
-            .count()
-            .min(3);
+            .filter(|entry| requirement.accepts(&entry.runtime))
+            .take(3)
+            .count();
         let height = if dialog.downloads {
             440.0
         } else {
@@ -122,7 +123,8 @@ impl Settings {
         let result = liquid::content(ui, "settings-content", key, body, |ui| match dialog.page {
             Page::Game => super::game_ui::show(ui, body, &mut app.lib, dialog),
             Page::Java => {
-                if !request && !dialog.deferred_java && dialog.metadata_error.is_empty() {
+                // 清单缺失或尚未准备时没有版本规则，不启动全局扫描替代实例校验。
+                if !request && dialog.requirement.is_some() {
                     self.start_search(&ctx, &app.lib, true);
                 }
                 self.java_page(ui, body, &mut app.lib, dialog, busy)

@@ -13,7 +13,7 @@ use super::{
     read_limited, required_java, sha1, valid_id,
 };
 use crate::{
-    io::{async_client, java_command, run, write_atomic, write_json},
+    io::{async_client, check_files, java_command, run, write_atomic, write_json},
     java,
     job::{FileAction, Job},
     mmc,
@@ -596,16 +596,20 @@ fn check_entry<'a>(profile: &'a Value, mc: &str, loader: &str, version: &str) ->
     Ok(main)
 }
 
-/// 启动安装器前重新核验 Java 主版本和架构，避免长时间下载后执行已被替换的程序。
+/// 重新探测并核对已确认的程序，而不是重新选版。下载期间更换入口或原地升级均须重新选择。
 fn run_installer(
-    java: &Path,
+    selected: &java::Runtime,
+    recommended: u32,
     work: &Path,
-    major: u32,
     server: Option<&Path>,
     job: &Job,
 ) -> Result<()> {
-    let runtime = java::probe(java, job)?;
-    ensure!(runtime.compatible(major), "所选 Java {major} 已不可用。");
+    let runtime = java::probe(&selected.path, job)?;
+    ensure!(
+        runtime == *selected && runtime.compatible(selected.major),
+        "所选 Java {} 已变化或不可用，请重新选择。",
+        selected.major
+    );
     job.check()?;
     let mut command = java_command(&runtime.path);
     for variable in ["HOME", "APPDATA", "LOCALAPPDATA", "USERPROFILE"] {
@@ -638,15 +642,21 @@ fn run_installer(
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                if server.is_some() && !status.success() {
-                    job.check()?;
+                // 取消不作为失败。只有安装器实际报错才提示核对版本，正常结束不打断后续启动。
+                job.check()?;
+                if status.success() {
+                    return Ok(());
+                }
+                if server.is_some() {
                     bail!("服务端安装器退出（{status}）。{}", server::diagnostic(work));
                 }
-                ensure!(
-                    status.success(),
-                    "官方加载器安装失败（{status}），请检查 Java 和 Maven 站点连接。"
-                );
-                return job.check();
+                if runtime.major != recommended {
+                    bail!(
+                        "官方加载器安装失败（{status}）。本次选用 Java {}，游戏推荐 Java {recommended}。请核对 Java 版本和 Maven 站点连接。",
+                        runtime.major
+                    );
+                }
+                bail!("官方加载器安装失败（{status}），请检查 Java 和 Maven 站点连接。");
             }
             Ok(None) => {}
             Err(reason) => {
@@ -673,7 +683,7 @@ pub(super) fn prepare(
     mc: &str,
     loader: &str,
     version: &str,
-    java: &Path,
+    java: &java::Runtime,
     job: &Job,
 ) -> Result<TempDir> {
     ensure!(
@@ -689,6 +699,11 @@ pub(super) fn prepare(
     ensure!(vanilla["id"] == mc, "加载器与本机游戏版本不一致。");
     let plan = Plan::parse(&vanilla)?;
     let major = required_java(&vanilla)?;
+    // 客户端不因版本不同阻止安装；服务端在自己的入口继续精确核对清单版本。
+    ensure!(
+        !java.portable && java::Requirement::Game(major).accepts(java),
+        "所选 Java 不可用，请检查运行时路径和架构。"
+    );
     let client_path = format!("versions/{mc}/{mc}.jar");
     let client = plan
         .files
@@ -737,7 +752,7 @@ pub(super) fn prepare(
     }
     drop(installer);
     job.progress(&format!("安装 {title} {version} 并应用客户端补丁"), 0, 0);
-    run_installer(java, work, major, None, job)?;
+    run_installer(java, major, work, None, job)?;
 
     // 发布前按真正的启动规则验证所有依赖和参数。失败时保留先前的加载器配置。
     job.progress(&format!("校验 {title} 客户端依赖"), 0, 0);
@@ -815,9 +830,12 @@ fn verify_generated(lock: &Value, base: &Path, job: &Job) -> Result<()> {
         .as_array()
         .filter(|items| items.len() <= EXTRA_LIMIT)
         .context("加载器补丁记录无效。")?;
-    for (index, item) in records.iter().enumerate() {
-        job.check()?;
-        job.progress("校验加载器补丁", index, records.len());
+    // 没有额外补丁时不切换进度阶段。补丁只需核验，不能进入 JVM 类路径。
+    if records.is_empty() {
+        return Ok(());
+    }
+    check_files(records, "校验加载器补丁", job, |item| {
+        // 每项都从独占目录重新检查路径，并按安装时锁定的长度及摘要核验完整内容。
         let relative = field(item, "path")?;
         let size = item["size"].as_u64().context("加载器补丁缺少长度。")?;
         let path = checked_path(base, relative, false)?;
@@ -828,14 +846,12 @@ fn verify_generated(lock: &Value, base: &Path, job: &Job) -> Result<()> {
                 && matches_file(&path, size, field(item, "sha1")?, job)?,
             "加载器补丁 {relative} 缺失或校验失败，请修复实例。"
         );
-    }
-    if !records.is_empty() {
-        job.progress("校验加载器补丁", records.len(), records.len());
-    }
+        Ok(())
+    })?;
     Ok(())
 }
 
-/// 恢复官方坐标，逐个核验实际 JAR。不能将未声明的本地文件加入模块路径。
+/// 恢复官方坐标，按清单顺序返回通过核验的 JAR。不能将未声明的本地文件加入模块路径。
 fn dependencies(profile: &Value, base: &Path, job: &Job) -> Result<Vec<PathBuf>> {
     let libs = profile["libraries"]
         .as_array()
@@ -844,33 +860,42 @@ fn dependencies(profile: &Value, base: &Path, job: &Job) -> Result<Vec<PathBuf>>
         (1..=256).contains(&libs.len()),
         "加载器依赖清单为空或过大。"
     );
-    let mut paths = Vec::with_capacity(libs.len());
-    let mut seen = HashSet::new();
-    job.progress("校验加载器依赖", 0, libs.len());
+    // 先按声明顺序核对坐标与官方路径，并在整个批次中拒绝大小写不同的重复目标。
+    let mut seen = HashSet::with_capacity(libs.len());
+    let mut pending = Vec::with_capacity(libs.len());
     for library in libs {
         job.check()?;
         let name = field(library, "name")?;
         let (relative, _) = mmc::gradle(name)?;
         let artifact = &library["downloads"]["artifact"];
-        let hash = field(artifact, "sha1")?.to_ascii_lowercase();
-        let size = artifact["size"]
-            .as_u64()
-            .context("Forge 依赖缺少文件大小。")?;
-        let path = checked_path(base, &relative, false)?;
-        // 外部安装器自行获取的依赖只记录本机校验结果，不将其重复计入启动器下载量。
-        let activity = job.track_file(&relative, size, FileAction::Verify);
         ensure!(
-            artifact["path"] == relative
-                && seen.insert(relative.to_ascii_lowercase())
-                && (1..=JAR_LIMIT).contains(&size)
-                && matches_file(&path, size, &hash, job)?,
+            artifact["path"] == relative && seen.insert(relative.to_ascii_lowercase()),
             "加载器依赖缺失或校验失败，{name}。"
         );
-        activity.finish();
-        paths.push(path);
-        job.progress("校验加载器依赖", paths.len(), libs.len());
+        pending.push((name, relative, artifact));
     }
-    Ok(paths)
+
+    // 同一任务内并行检查各级目录及文件正文，按输入顺序还原类路径，避免改变模块覆盖关系。
+    check_files(
+        &pending,
+        "校验加载器依赖",
+        job,
+        |(name, relative, artifact)| {
+            let hash = field(artifact, "sha1")?.to_ascii_lowercase();
+            let size = artifact["size"]
+                .as_u64()
+                .context("Forge 依赖缺少文件大小。")?;
+            let path = checked_path(base, relative, false)?;
+            // 外部安装器自行获取的依赖只记录本机校验结果，不将其重复计入启动器下载量。
+            let activity = job.track_file(relative, size, FileAction::Verify);
+            ensure!(
+                (1..=JAR_LIMIT).contains(&size) && matches_file(&path, size, &hash, job)?,
+                "加载器依赖缺失或校验失败，{name}。"
+            );
+            activity.finish();
+            Ok(path)
+        },
+    )
 }
 
 /// 限定为客户端启动目标、游戏版本和加载器信息。游戏账号、令牌以及目录仍由原版参数负责。

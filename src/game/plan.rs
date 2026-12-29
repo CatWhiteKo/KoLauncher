@@ -93,7 +93,7 @@ pub(super) fn official(url: &Url) -> bool {
         )
 }
 
-/// 设置、启动与加载器安装共用原版 Java 要求。部分早期清单（例如 1.6.4）发布时
+/// 从原版清单读取推荐主版本。客户端用于自动选择，服务端安装器仍精确核对。部分早期清单发布时
 /// 没有 javaVersion 字段，只对仍使用旧式参数串的清单按 Mojang 的 jre-legacy 选择 Java 8。
 pub fn required_java(metadata: &Value) -> Result<u32> {
     if metadata.get("javaVersion").is_none()

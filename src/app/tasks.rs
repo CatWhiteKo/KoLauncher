@@ -9,18 +9,20 @@ use std::{process::ExitStatus, sync::Arc};
 pub(super) enum Prompt {
     Java {
         id: String,
-        major: u32,
-        reply: Sender<PathBuf>,
+        requirement: java::Requirement,
+        reply: Sender<java::Resolved>,
         job: Job,
     },
     Review(update_review::Review),
     Check(preflight::Question),
     Manual(packs::Manual),
     // 每项独立通知，取消剩余下载时也能从待安装列表准确移除成功项。
-    Installed(String, Arc<install_cart::Pick>),
+    Installed(String, Arc<install_cart::Pick>, Option<PathBuf>),
     // 两份本机运行记录提交成功后刷新已打开的设置，即使随后取消启动也能看到已准备的组件。
     Prepared(String),
-    Playing(Job, Instant, Sender<game::Stop>),
+    // 以启动任务而不是当前界面选择为准，确保并行启动时首页显示各自实际采用的 JVM。
+    Runtime(Job, java::Runtime),
+    Playing(Job, Instant, Sender<game::Stop>, Option<PathBuf>),
     StopDelayed(Job, Option<String>),
     WindowReady(Job),
 }
@@ -61,7 +63,8 @@ impl ServerJava {
             preferred,
             hooks: self.0,
         };
-        selection.resolve(version, job).map(|(runtime, _)| runtime)
+        let requirement = java::Requirement::Exact(game::required_java(version)?);
+        selection.resolve(requirement, job).map(|selected| selected.runtime)
     }
 }
 
@@ -77,7 +80,7 @@ impl Selection {
     fn new(app: &Launcher, id: &str) -> Self {
         Self {
             id: id.to_owned(),
-            preferred: app.lib.preferred(id).into_iter().collect(),
+            preferred: app.lib.java_preferences(id).map(Path::to_owned).collect(),
             hooks: app.hooks.clone(),
         }
     }
@@ -90,7 +93,7 @@ impl Selection {
         version: &Value,
         first_launch: bool,
         job: &Job,
-    ) -> Result<(String, Option<java::Runtime>)> {
+    ) -> Result<(String, Option<java::Resolved>)> {
         inst.check_repair_target(root)?;
         // 已准备实例的手动修复可以替换运行记录。首次准备只允许无覆盖地创建新记录。
         let initial = first_launch || inst.needs_preparation()?;
@@ -107,10 +110,10 @@ impl Selection {
             &inst.loader_version,
             || {
                 // Forge 安装器可能需要用户手选运行时。同一次启动只应弹出一次选择框。
-                let runtime = self.resolve(version, job)?.0;
-                let path = runtime.path.clone();
-                selected = Some(runtime);
-                Ok(path)
+                let resolved = self.installer(version, job)?;
+                let runtime = resolved.runtime.clone();
+                selected = Some(resolved);
+                Ok(runtime)
             },
             job,
         )?;
@@ -131,32 +134,48 @@ impl Selection {
         Ok((id, selected))
     }
 
-    fn resolve(&self, version: &Value, job: &Job) -> Result<(java::Runtime, bool)> {
-        let major = game::required_java(version)?;
-        job.progress(&format!("查找 Java {major}"), 0, 0);
+    /// 补丁安装器和游戏使用相同的选择规则。推荐版本只影响自动排序，不要求玩家再确认。
+    fn installer(&self, version: &Value, job: &Job) -> Result<java::Resolved> {
+        let recommended = game::required_java(version)?;
+        self.resolve(java::Requirement::Game(recommended), job)
+    }
+
+    /// 只有本机没有可用的候选时才补选，不能因为玩家选的版本不同就要求下载推荐版。
+    fn resolve(
+        &self,
+        requirement: java::Requirement,
+        job: &Job,
+    ) -> Result<java::Resolved> {
+        job.progress("查找 Java 运行环境", 0, 0);
         let paths = self.preferred.iter().map(PathBuf::as_path);
-        if let Some(runtime) = java::select(major, paths, job)? {
-            return Ok((runtime, false));
+        if let Some(runtime) = java::select(requirement, paths, job)? {
+            return Ok(java::Resolved { runtime, explicit: false });
         }
-        job.progress(&format!("等待选择 Java {major}"), 0, 0);
+        job.progress("等待选择 Java 运行环境", 0, 0);
         let (reply, receiver) = mpsc::channel();
         self.hooks.send(Prompt::Java {
             id: self.id.clone(),
-            major,
+            requirement,
             reply,
             job: job.clone(),
         });
         loop {
             job.check()?;
             match receiver.recv_timeout(Duration::from_millis(100)) {
-                Ok(path) => {
-                    // 用户补选后再次检查入口，不能只凭扫描到的 release 文件运行未知程序。
-                    let runtime = java::probe(&path, job)?;
-                    ensure!(runtime.compatible(major), "请选择适用的 Java {major}。");
-                    return Ok((runtime, true));
+                Ok(selected) => {
+                    // 补选期间可执行文件可能发生变化。即使主版本相同，也不能静默换成另一份 JVM。
+                    let runtime = java::probe(&selected.runtime.path, job)?;
+                    ensure!(
+                        runtime == selected.runtime && requirement.accepts(&runtime),
+                        "所选 Java 已变化或不适用，请重新选择。"
+                    );
+                    return Ok(selected);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => anyhow::bail!("任务已取消。"),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    job.cancel();
+                    anyhow::bail!("任务已取消。");
+                }
             }
         }
     }
@@ -175,6 +194,8 @@ pub(super) struct Play {
     // 点击启动时取单调时间，跨登录窗口和下载任务传递；暂停统计时不采集。
     requested: Option<Instant>,
     pub item: Instance,
+    // 从本轮启动任务接收，游戏运行期间修改设置不应改变首页正在使用的 Java。
+    pub(super) runtime: Option<java::Runtime>,
     // 每个启动任务独占一次快速进入目标，取消或结束后随任务释放。
     quick: Option<crate::settings::saves::Quick>,
     pub started: Option<Instant>,
@@ -190,8 +211,6 @@ pub(super) struct Play {
 }
 
 enum PlayResult {
-    Copy(String),
-    ManageMods,
     Exited(
         ExitStatus,
         bool,
@@ -509,6 +528,7 @@ impl Launcher {
             requested: (options.record_time && !self.lib.activity().paused).then(Instant::now),
             quick,
             item,
+            runtime: None,
             started: None,
             stop: None,
             stop_state: StopState::Ready,
@@ -549,8 +569,6 @@ impl Launcher {
         let game_dir = play.item.game_dir();
         let item = play.item.clone();
         let options = Arc::clone(&play.options);
-        // 与本轮启动绑定，等待授权或准备文件期间不会改变检查范围。
-        let detect_conflicts = self.lib.mod_preferences().conflicts;
         let jvm = std::mem::take(&mut play.jvm);
         let selection = play.selection.clone();
         let quick=play.quick.take();
@@ -591,23 +609,20 @@ impl Launcher {
             job.check()?;
             let metadata = item.metadata()?;
             let prepared_at = Instant::now();
-            let java = match prepared {
-                Some(runtime) => runtime,
-                None => selection.resolve(&metadata, job)?.0,
+            let recommended = game::required_java(&metadata)?;
+            // 首次准备已经核验过 Java 时直接复用；版本与推荐值不同也不要求确认。
+            let selected = match prepared {
+                Some(selected) => selected,
+                None => selection.resolve(java::Requirement::Game(recommended), job)?,
             };
+            let java = &selected.runtime;
+            selection.hooks.send(Prompt::Runtime(job.clone(), java.clone()));
+            console.push(&format!("Java {} · {} · {}", java.version, java.vendor, java.arch), false);
             let java_ready = Instant::now();
-            let (choice, inventory) =
-                preflight::before_play(&root, &item, &jvm, &selection.hooks, detect_conflicts, job)?;
-            match choice {
-                preflight::Choice::Copy => {
-                    return Ok(PlayResult::Copy(preflight::duplicate(&root, &item, job)?));
-                }
-                preflight::Choice::Mods => return Ok(PlayResult::ManageMods),
-                preflight::Choice::Continue => (),
-                preflight::Choice::Cancel => anyhow::bail!("任务已取消。"),
-            }
+            // 普通实例和整合包走同一条无确认启动路径；完整依赖分析只在管理模组时执行。
+            let inventory = preflight::before_play(&root, &item, job)?;
             // 记录启动前的日志边界，防止上一次运行留下的错误干扰本次分析。
-            let mut run = diagnose::Run::begin(&item, inventory, &java, &jvm);
+            let mut run = diagnose::Run::begin(&item, inventory, java, recommended, &jvm);
             // 验证最新 servers.dat 或世界目录身份，登录、下载或准备期间发生变化则中止直达。
             let destination=quick.map(|q|q.arguments(&item,&metadata)).transpose()?;
             // 仅在通过所有启动检查后应用用户选中的偏好，避免取消启动也改写游戏选项。
@@ -617,7 +632,7 @@ impl Launcher {
                 &root,
                 &game_dir,
                 &metadata,
-                &java,
+                java,
                 &player,
                 &jvm,
                 &options,
@@ -630,9 +645,11 @@ impl Launcher {
             console.push("已启动游戏进程", false);
             // Java 启动成功才交付本轮停止通道，准备阶段继续使用原有的任务取消机制。
             let (stop, requests) = mpsc::channel();
-            selection
-                .hooks
-                .send(Prompt::Playing(job.clone(), started, stop));
+            // 成功创建进程后才记录本窗口手动补选的 Java。统计仍使用本次真正启动的版本。
+            let java_major = java.major;
+            selection.hooks.send(Prompt::Playing(
+                job.clone(), started, stop, selected.preference(),
+            ));
             // 仅成功创建进程才推进模组清单。诊断附属文件不可用时不打断游戏。
             run.started(&item, &child, &console);
             let mut window = None;
@@ -660,11 +677,11 @@ impl Launcher {
             // 用工作线程的单调时钟结算。即使主窗口暂时没有绘制，也不会把等待重绘的时间算进去。
             let elapsed = started.elapsed();
             // 磁盘读取、脱敏和分析留在本次启动线程内，且不计入游戏时长。
-            // 保留实际等待耗时，首次安装或玩家响应预检提示也归入对应阶段。
+            // 首次准备和自动创建保护快照的耗时分别归入对应阶段。
             let sample = requested.map(|start| {
                 let millis = |a: Instant, b: Instant| b.saturating_duration_since(a).as_millis() as u64;
                 library::activity::LaunchSample {
-                    version: item.version.clone(), java: java.major,
+                    version: item.version.clone(), java: java_major,
                     stages: [
                         millis(start,authorized), millis(authorized,prepared_at), millis(prepared_at,java_ready),
                         millis(java_ready,checked), millis(checked,started),
@@ -772,16 +789,12 @@ impl Launcher {
                 let id = library::preferences::publish_deferred(&root, mc, name, loader.as_ref(), job)?;
                 return Ok(Completed::Published { id, java: None });
             }
-            // 所有加载器共享已核验的原版文件。安装需要 Java 时只使用本次清单所要求的主版本。
+            // 安装与启动读取同一份官方清单；把实际选中的运行时传给安装器，避免下载期间换版。
             let version = game::install(&root, &entry, job)?;
             match request {
                 GameRequest::Install { .. } | GameRequest::Change { .. } => {
-                    let (java, picked) = if uses_java {
-                        let (runtime, explicit) = selection.resolve(&version, job)?;
-                        (Some(runtime.path), explicit)
-                    } else {
-                        (None, false)
-                    };
+                    let selected = uses_java.then(|| selection.installer(&version, job)).transpose()?;
+                    let java = selected.as_ref().map(|choice| &choice.runtime);
                     // 先完成下载及运行时补选，再按请求类型在各自的事务中提交。
                     let id = match request {
                         GameRequest::Install { name, loader, .. } => library::publish_game(
@@ -789,7 +802,7 @@ impl Launcher {
                             &version,
                             &name,
                             loader.as_ref(),
-                            java.as_deref(),
+                            java,
                             job,
                         )?,
                         GameRequest::Change { inst, loader, mc } => {
@@ -806,7 +819,7 @@ impl Launcher {
                                 &version,
                                 &inst,
                                 loader.as_ref(),
-                                java.as_deref(),
+                                java,
                                 job,
                             )?
                         }
@@ -815,13 +828,16 @@ impl Launcher {
                     // 仅当用户在安装期间手动补选 Java，才把该路径写入操作目标。
                     Ok(Completed::Published {
                         id,
-                        java: java.filter(|_| picked),
+                        java: selected.and_then(java::Resolved::preference),
                     })
                 }
                 GameRequest::Repair(inst) => {
                     // 显式修复沿用已登记的组件，在用户可取消的下载完成后统一提交。
-                    let (id, _) = selection.repair(&root, &inst, &version, false, job)?;
-                    Ok(Completed::Published { id, java: None })
+                    let (id, selected) = selection.repair(&root, &inst, &version, false, job)?;
+                    Ok(Completed::Published {
+                        id,
+                        java: selected.and_then(java::Resolved::preference),
+                    })
                 }
             }
         });
@@ -1186,7 +1202,7 @@ impl Launcher {
             };
             let java = if let Some(selection) = selection {
                 let metadata = vanilla.as_ref().context("目标实例已变化，请重新选择。")?;
-                Some(selection.resolve(metadata, job)?.0.path)
+                Some(selection.installer(metadata, job)?)
             } else {
                 None
             };
@@ -1195,7 +1211,7 @@ impl Launcher {
                 &pack,
                 &chosen,
                 vanilla.as_ref(),
-                java.as_deref(),
+                java.as_ref().map(|selected| &selected.runtime),
                 &options,
                 &|manual| hooks.send(Prompt::Manual(manual)),
                 job,
@@ -1205,7 +1221,10 @@ impl Launcher {
             }
             // 到达这里时，整合包和 MMC 索引已一起发布，UI 只需重新读取实例目录。
             let id = crate::library::folders::key(&root, &path)?;
-            Ok(Completed::Published { id, java: None })
+            Ok(Completed::Published {
+                id,
+                java: java.and_then(java::Resolved::preference),
+            })
         });
         let mut transfer = Transfer::new(title, task);
         transfer.target = target_id;
@@ -1642,9 +1661,7 @@ impl Launcher {
                             selection
                                 .as_ref()
                                 .context("资源安装不支持修改 Java。")?
-                                .resolve(metadata, &child)?
-                                .0
-                                .path,
+                                .installer(metadata, &child)?,
                         );
                     }
                     // 同一实例顺序发布，下载、冲突检查、依赖复用与单项安装一致。失败仅回退当前项目。
@@ -1653,7 +1670,7 @@ impl Launcher {
                         &pack,
                         &[],
                         vanilla.as_ref(),
-                        java.as_deref(),
+                        java.as_ref().map(|selected| &selected.runtime),
                         &options,
                         &prompt,
                         &child,
@@ -1688,7 +1705,9 @@ impl Launcher {
                     );
                     item = current;
                 }
-                hooks.send(Prompt::Installed(item.id.clone(), pick));
+                // 首次成功发布加载器后再保存补选。之后的模组无需重复提交同一路径。
+                let preference = java.take().and_then(java::Resolved::preference);
+                hooks.send(Prompt::Installed(item.id.clone(), pick, preference));
             }
             Ok(Completed::BatchResult(
                 format!("已安装 {} 个{label}", total - failed.len()),
@@ -1915,7 +1934,11 @@ impl Launcher {
         // 采用有类型的任务结果。后台 UI 请求经同一事件队列到达，避免不同操作共享 Java 或缺件结果。
         while let Ok(event) = self.events.try_recv() {
             match event {
-                Prompt::Installed(id, pick) => {
+                Prompt::Installed(id, pick, preference) => {
+                    if let Some(path) = preference {
+                        let saved = self.lib.set_java(&id, Some(&path));
+                        self.report(saved);
+                    }
                     self.downloaded_pick(&id, &pick);
                     // 通知可能在切换窗口后到达，始终按原实例与类别移除已成功的选择。
                     if let Some(cart) = self.carts.get_mut(&(id, pick.project.kind)) {
@@ -1938,18 +1961,28 @@ impl Launcher {
                 }
                 Prompt::Java {
                     id,
-                    major,
+                    requirement,
                     reply,
                     job,
                 } => {
                     progress::close(&self.ctx);
                     self.settings
-                        .request(&self.ctx, &self.lib, &id, major, reply, job);
+                        .request(&self.ctx, &self.lib, &id, requirement, reply, job);
                 }
                 Prompt::Prepared(id) => {
+                    // 首页可能在后台。首次写入 version.json 不一定触发 MMC 索引刷新。
+                    self.sidebar.java_preview.invalidate(&id);
                     self.settings.refresh_runtime(&self.lib, &id);
                 }
-                Prompt::Playing(job, started, stop) => {
+                Prompt::Runtime(job, runtime) => {
+                    // 已取消或被替换的任务不能把探测结果写入新一轮启动。
+                    if let Some(play) = self.runs.values_mut().find(|play| {
+                        play.task.as_ref().is_some_and(|task| task.job.same_task(&job))
+                    }) {
+                        play.runtime = Some(runtime);
+                    }
+                }
+                Prompt::Playing(job, started, stop, preference) => {
                     if let Some(play) = self
                         .runs
                         .values_mut()
@@ -1957,12 +1990,20 @@ impl Launcher {
                     {
                         play.started = Some(started);
                         play.stop = Some(stop);
+                        // 只更新当前启动任务所属的实例，准备期间用户已另行指定的路径优先。
+                        let saved_java = preference
+                            .filter(|_| self.lib.java_preferences(&play.item.id)
+                                .eq(play.selection.preferred.iter().map(PathBuf::as_path)))
+                            .map(|path| self.lib.set_java(&play.item.id, Some(&path)));
                         // 只有真实进程成功创建且允许记录时长才更新最近游玩时间。
                         if play.options.record_time && !self.lib.activity().paused {
                             let saved = self.lib.place(&play.item, |placement| {
                                 placement.played = Some(jiff::Timestamp::now().as_millisecond());
                             });
                             self.report(saved);
+                        }
+                        if let Some(result) = saved_java {
+                            self.report(result);
                         }
                         if self.transfer.is_none() && job.tracks_install() {
                             progress::close(&self.ctx);
@@ -2154,22 +2195,6 @@ impl Launcher {
                     return;
                 }
             }
-            Ok(PlayResult::Copy(copy)) => {
-                let scan = self.lib.scan();
-                if self.report(scan).is_some() && self.lib.instance(&copy).is_some() {
-                    self.log_view = None;
-                    self.instances_changed();
-                    self.filter.clear();
-                    self.select_instance(&copy);
-                    self.sidebar.reveal = true;
-                }
-                return;
-            }
-            Ok(PlayResult::ManageMods) => {
-                self.log_view = None;
-                self.open_mods(&play.item);
-                return;
-            }
             Ok(PlayResult::Cleaned) => {}
             Err(error) => {
                 // 启动或脚本失败时不误计时长，不触发正常退出策略。
@@ -2294,6 +2319,37 @@ impl Launcher {
     }
 }
 
+/// 用指定的本地实例、Java 做只读回归，不登录、不运行游戏，也不保存启动或配置数据。
+#[test]
+#[ignore = "需要 KO_TEST_INSTANCE 指向 1.20.1 实例，KO_TEST_JAVA 指向本机 Java 21"]
+fn java_selection_local_1201() -> Result<()> {
+    let path = std::env::var_os("KO_TEST_INSTANCE").context("请提供测试实例目录。")?;
+    let instance = Instance::load(PathBuf::from(path))?;
+    let metadata = instance.metadata()?;
+    let recommended = game::required_java(&metadata)?;
+    assert_eq!(instance.version, "1.20.1");
+    assert_eq!(recommended, 17);
+
+    // 关闭接收端，意外补选或询问跨版本确认都会立即失败，测试不能依赖玩家点击。
+    let context = Context::default();
+    let job = Job::new(&context, "检查本机 Java 选择");
+    let (send, events) = mpsc::channel();
+    drop(events);
+    let preferred = PathBuf::from(std::env::var_os("KO_TEST_JAVA").context("请提供 Java 21。")?);
+    let selection = Selection {
+        id: instance.id,
+        preferred: vec![preferred.clone()],
+        hooks: Hooks { send, ctx: context },
+    };
+    // 从首次准备入口走完整的客户端选择流程；该入口曾在找到 Java 21 后再次弹出确认。
+    let selected = selection.installer(&metadata, &job)?;
+    let runtime = &selected.runtime;
+    assert!(!selected.explicit && !runtime.portable && java::references(&preferred, &runtime.path));
+    assert_eq!(runtime.major, 21);
+    assert!(!job.cancelled());
+    Ok(())
+}
+
 #[test]
 fn add_content_during_launch_and_play() -> Result<()> {
     fn wait(app: &mut Launcher) -> Result<()> {
@@ -2331,6 +2387,7 @@ fn add_content_during_launch_and_play() -> Result<()> {
         app.authorizing = Some(Play {
             requested: None,
             item: item.clone(),
+            runtime: None,
             quick: None,
             started: None,
             stop: None,

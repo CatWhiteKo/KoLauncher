@@ -2,13 +2,13 @@
 
 use super::{
     Commands, Console, GameProcess, checked_path, field, loader, matches_file, online,
-    plan::{CLIENT_MAIN, Plan},
+    plan::{Artifact, CLIENT_MAIN, Plan},
     tweaks,
 };
 use crate::{
     account::{Player, client_id},
     global::Global,
-    java::Runtime,
+    java::{Requirement, Runtime},
     job::Job,
     mmc,
 };
@@ -325,6 +325,21 @@ fn check_session(player: &Player) -> Result<()> {
     Ok(())
 }
 
+/// 按清单并行核对原版依赖。每次都读取实际内容，不把可伪造的大小和时间戳当作可执行文件的凭据。
+fn verified_paths(root: &Path, files: &[Artifact], job: &Job) -> Result<Vec<PathBuf>> {
+    crate::io::check_files(files, "校验游戏文件", job, |file| {
+        // 逐级检查路径后再打开文件，任一文件缺失或摘要不符都不能交给 Java。
+        let path = checked_path(root, &file.path, false)?;
+        let size = file.size.context("游戏依赖缺少预期大小。")?;
+        ensure!(
+            matches_file(&path, size, &file.sha1, job)?,
+            "游戏文件 {} 缺失或校验失败，请修复实例。",
+            file.path
+        );
+        Ok(path)
+    })
+}
+
 /// 启动任务完成运行时探测和账号验证后，再核对一次快照与实例是否匹配，防止错用其他实例的结果。
 #[allow(clippy::too_many_arguments)]
 pub fn launch<'a>(
@@ -343,10 +358,13 @@ pub fn launch<'a>(
     job.check()?;
     check_session(player)?;
     let major = super::required_java(metadata)?;
-    // 便携版扫描只读取 release，尚未执行过该程序。必须先由 Java 子系统探测并返回真实快照。
+    // 推荐版本不阻止启动，但仍禁止未探测的便携快照、架构不符或已经失效的入口。
     ensure!(
-        !java.portable && java.compatible(major) && java.path.is_absolute() && java.path.is_file(),
-        "此实例需要 Java {major}，请检查所选运行时。"
+        !java.portable
+            && Requirement::Game(major).accepts(java)
+            && java.path.is_absolute()
+            && java.path.is_file(),
+        "所选 Java 不可用，请检查运行时路径和架构。"
     );
     let plan = Plan::parse(metadata)?;
     let mut parts = Parts {
@@ -358,17 +376,9 @@ pub fn launch<'a>(
     };
     let mut logging = None;
 
-    // 启动前核验将进入 JVM 的全部 JAR 与日志配置。资源对象只在安装和修复时批量验证。
-    job.progress("校验游戏文件", 0, plan.files.len());
-    for (index, file) in plan.files.iter().enumerate() {
-        job.check()?;
-        let path = checked_path(root, &file.path, false)?;
-        let size = file.size.context("游戏依赖缺少预期大小。")?;
-        ensure!(
-            matches_file(&path, size, &file.sha1, job)?,
-            "游戏文件 {} 缺失或校验失败，请修复实例。",
-            file.path
-        );
+    // 全部核验通过后按原始清单顺序组装 JVM 类路径。美术资源仍只在安装和修复时批量验证。
+    let paths = verified_paths(root, &plan.files, job)?;
+    for (file, path) in plan.files.iter().zip(paths) {
         if plan.is_native(&file.path) {
             // 压缩的本机库只作解压输入，不能让它遮蔽类路径中的同名 Java 类。
         } else if file.path.ends_with(".jar") {
@@ -377,7 +387,6 @@ pub fn launch<'a>(
             logging =
                 Some(Url::from_file_path(path).map_err(|_| anyhow::anyhow!("日志文件路径无效。"))?);
         }
-        job.progress("校验游戏文件", index + 1, plan.files.len());
     }
     loader::apply(root, game_dir, metadata, &mut parts, job)?;
 
@@ -469,6 +478,38 @@ mod tests {
     use super::*;
     use crate::account::Account;
     use serde_json::json;
+
+    #[test]
+    fn launch_files_keep_order_and_reject_changes() -> Result<()> {
+        // 使用大小不同的本机样本，即使首项较慢，它仍必须排在类路径最前面。
+        let sandbox = tempfile::tempdir()?;
+        let root = sandbox.path().canonicalize()?;
+        let job = Job::new(&egui::Context::default(), "并行校验");
+        let mut files = Vec::new();
+        let mut expected = Vec::new();
+        for (name, size) in [("large.jar", 262144), ("small.jar", 8), ("last.jar", 32)] {
+            let data = vec![1; size];
+            let path = root.join(name);
+            fs::write(&path, &data)?;
+            files.push(Artifact {
+                url: Url::from_file_path(&path).unwrap(),
+                path: name.to_owned(),
+                size: Some(size as u64),
+                sha1: crate::game::sha1(&data)?,
+            });
+            expected.push(path);
+        }
+        assert_eq!(verified_paths(&root, &files, &job)?, expected);
+        assert_eq!(job.snapshot().done, files.len());
+        // 同长度篡改仍必须失败，取消的任务也不能继续组装类路径。
+        fs::write(&expected[1], [2; 8])?;
+        let error = verified_paths(&root, &files, &job).unwrap_err();
+        assert!(error.to_string().contains("small.jar"));
+        job.cancel();
+        let error = verified_paths(&root, &files, &job).unwrap_err();
+        assert!(error.to_string().contains("取消"));
+        Ok(())
+    }
 
     #[test]
     fn launch_arguments_merge_forge_flags_and_isolate_account_tokens() -> Result<()> {
