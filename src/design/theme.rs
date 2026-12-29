@@ -3,7 +3,7 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-// 设计基准独立于个性化设置。界面显示 100% 时使用原尺寸的 90%，系统 DPI 由 egui 另行叠加。
+// 默认窗口在 100% 下沿用原有设计基准，系统 DPI 由 egui 另行叠加。
 const BASE_UI_SCALE: f32 = 0.90;
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -276,6 +276,61 @@ struct Background {
     dim: u8,
 }
 impl Look {
+    /// 根据客户区而非显示器分辨率分配空间，拖动分屏线和点击最大化走相同的计算。
+    fn window_scale(&self, desktop: Vec2) -> f32 {
+        // 面积增长时，一部分空间用于增加可见信息，另一部分用于放大控件。
+        // 宽高都翻倍时控件只放大到约 1.41 倍；小于默认窗口时不主动缩小。
+        let area = desktop.x * desktop.y / (INITIAL_WINDOW.x * INITIAL_WINDOW.y);
+        let growth = area.max(1.).sqrt().sqrt();
+        // 将基础倍率收敛到有限档位，避免每拖动一个像素都重新生成整套字形。
+        let base = ((BASE_UI_SCALE * growth * 40.).round() / 40.).min(1.60);
+        let preferred = base * (1. + self.zoom.clamp(-20, 25) as f32 / 100.);
+        // 仅在分屏放不下时临时让出空间，保证侧栏、四个操作和底部任务条同时可用。
+        // 上限向下取整，避免越过布局边界。回到大窗口时仍从用户原始设置计算。
+        let fit = (desktop.x / 704.).min(desktop.y / 500.);
+        preferred.min(((fit * 50.).floor() / 50.).max(0.72))
+    }
+
+    /// 在布局前统一转换窗口与同帧输入，不用上一帧的全屏矩形绘制刚刚吸附的窗口。
+    pub(crate) fn fit_window(&self, ctx: &Context, input: &mut RawInput) {
+        let Some(screen) = input.screen_rect.filter(Rect::is_positive) else {
+            // 最小化时没有有效客户区，保留恢复前的倍率。
+            return;
+        };
+        // 原始矩形已扣除系统 DPI 和旧的应用倍率。只还原后者，避免跨屏时重复放大。
+        let previous = ctx.zoom_factor();
+        let scale = self.window_scale((screen.size() * previous).round());
+        if previous == scale {
+            return;
+        }
+        // 在 egui 开始本帧之前更新倍率。视口坐标、绘制范围和已入队的点击必须同步变换。
+        let ratio = previous / scale;
+        let transform = emath::TSTransform::from_scaling(ratio);
+        ctx.options_mut(|options| options.zoom_factor = scale);
+        input.screen_rect = Some(transform * screen);
+        if let Some(viewport) = input.viewports.get_mut(&input.viewport_id) {
+            viewport.inner_rect = viewport.inner_rect.map(|bounds| transform * bounds);
+            viewport.outer_rect = viewport.outer_rect.map(|bounds| transform * bounds);
+            viewport.monitor_size = viewport.monitor_size.map(|size| size * ratio);
+        }
+        // 触摸与鼠标共用同一命中区。只换算以逻辑像素为单位的滚动，不改变行数或页数。
+        for event in &mut input.events {
+            match event {
+                Event::PointerMoved(pos)
+                | Event::PointerButton { pos, .. }
+                | Event::Touch { pos, .. } => {
+                    *pos = transform * *pos;
+                }
+                Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    delta,
+                    ..
+                } => *delta *= ratio,
+                _ => {}
+            }
+        }
+    }
+
     pub(crate) fn apply(&self, ctx: &Context, image: Option<TextureHandle>) {
         // 纹理由启动器后台解码后单次上传。主题插件不持有窗口上下文，避免引用循环。
         let now = ctx.input(|i| i.time);
@@ -317,14 +372,9 @@ impl Look {
             visuals.window_shadow.color = shadow;
             visuals.popup_shadow.color = shadow;
         });
-        // 每次从保存的百分比重新计算，切换主题、背景或动效时不会重复缩小。
-        let scale = BASE_UI_SCALE * (1. + self.zoom.clamp(-20, 25) as f32 / 100.);
+        // 创建窗口时还没有客户区尺寸。运行中只请求下一帧，由输入阶段按最新窗口统一换算。
         if ctx.cumulative_pass_nr() == 0 {
-            // 首帧还没有可用于换算的上一帧尺寸，在读取窗口与鼠标坐标前直接初始化比例。
-            ctx.options_mut(|options| options.zoom_factor = scale);
-        } else {
-            // 运行中沿用 egui 的帧间缩放，让绘制、弹窗与点击区域在同一帧切换。
-            ctx.set_zoom_factor(scale);
+            ctx.options_mut(|options| options.zoom_factor = self.window_scale(INITIAL_WINDOW));
         }
         ctx.request_repaint();
     }
@@ -373,9 +423,49 @@ fn ui_scale_keeps_user_percentage_and_dpi() {
         look.zoom = offset;
         look.apply(&ctx, None);
         let mut input = RawInput::default();
-        input.viewports.get_mut(&ViewportId::ROOT).unwrap().native_pixels_per_point = Some(1.5);
+        input.screen_rect = Some(Rect::from_min_size(
+            Pos2::ZERO,
+            INITIAL_WINDOW / ctx.zoom_factor(),
+        ));
+        input
+            .viewports
+            .get_mut(&ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(1.5);
+        look.fit_window(&ctx, &mut input);
         let frame = ctx.run(input, |_| {});
         assert!((frame.pixels_per_point - expected * 1.5).abs() < 0.0001);
         assert_eq!(look.zoom, offset);
     }
+}
+
+#[test]
+fn snapping_preserves_pointer_and_restores_zoom() {
+    // 用同一上下文在全屏、左右分屏和最小窗口之间切换，验证不会把上一次的倍率再次乘进去。
+    let ctx = Context::default();
+    let look = Look {
+        zoom: 25,
+        ..Default::default()
+    };
+    let full = vec2(2560., 1392.);
+    let half = vec2(1280., 1392.);
+    assert!(look.window_scale(full) > look.window_scale(half));
+    for desktop in [INITIAL_WINDOW, full, half, MIN_WINDOW, INITIAL_WINDOW] {
+        let screen = Rect::from_min_size(Pos2::ZERO, desktop / ctx.zoom_factor());
+        let mut input = RawInput {
+            screen_rect: Some(screen),
+            events: vec![Event::PointerMoved(screen.center())],
+            ..Default::default()
+        };
+        look.fit_window(&ctx, &mut input);
+        let scaled = input.screen_rect.unwrap();
+        // 画布覆盖原客户区，鼠标仍落在同一物理位置，连续重绘不应引起倍率振荡。
+        assert!((scaled.size() * ctx.zoom_factor() - desktop).length() < 0.01);
+        assert!(scaled.width() >= 702. && scaled.height() >= 498.);
+        assert!(matches!(input.events[0], Event::PointerMoved(pos) if pos == scaled.center()));
+        look.fit_window(&ctx, &mut input);
+        assert_eq!(input.screen_rect, Some(scaled));
+    }
+    assert_eq!(ctx.zoom_factor(), 1.125);
+    assert_eq!(look.zoom, 25);
 }

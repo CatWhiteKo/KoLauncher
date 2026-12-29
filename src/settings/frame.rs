@@ -91,10 +91,19 @@ impl Settings {
     ) {
         let ctx = ui.ctx().clone();
         let request = dialog.request.is_some();
-        if !request {
+        let pad = if request {
+            // 独立的 Java 补选窗口没有侧栏和横幅，保留原来的窗口内边距。
+            18.
+        } else {
             super::navigation::sidebar(ui, &mut body, dialog);
             // 自带来源切换的三个栏目将整行宽度留给工具，其他栏目在标题右侧展示当前作用域的风景。
             let tools = matches!(dialog.page, Page::Mods | Page::Resources | Page::Shaders);
+            // 来源栏右端预留 16；普通页按侧栏分配后的净宽计算一次，标题、目录操作和正文共用。
+            let pad = if tools {
+                16.
+            } else {
+                padding(body, dialog.page)
+            };
             let h = if tools {
                 (body.height() * 0.10).clamp(48., 64.)
             } else if dialog.page == Page::Launcher {
@@ -105,12 +114,12 @@ impl Settings {
             };
             let top = rect(body.left(), body.top(), body.width(), h);
             body.min.y = top.bottom() + if tools { 14. } else { 8. };
-            header(ui, top, app, dialog, tools);
+            header(ui, top, app, dialog, tools, pad);
             if tools && dialog.tools.is_some() {
                 super::instance::header_action(ui, top, app, dialog);
             }
-        }
-        let pad = if request { 18. } else { padding(body) };
+            pad
+        };
         body = body.shrink2(vec2(pad, 0.0));
         body.max.y -= if request { 18.0 } else { 8.0 };
         if !dialog.error.is_empty() {
@@ -249,16 +258,39 @@ impl Settings {
     }
 }
 
-/// 标题和正文始终沿同一条基线起排，最窄窗口让出更多空间给输入框。
-fn padding(area: Rect) -> f32 {
-    // 按右侧区域连续变化，避免在最小窗口附近突然改变标题和正文的左边距。
-    (area.width() * 0.028).clamp(14., 32.)
+/// 按右侧工作区分配两边留白，横幅仍铺到窗口边缘。
+fn padding(area: Rect, page: Page) -> f32 {
+    // 半屏优先保留输入框和实例继承操作的空间，只对以表单为主的栏目增加边距。
+    let base = (area.width() * 0.024).clamp(14., 32.);
+    match page {
+        Page::Game
+        | Page::Behavior
+        | Page::ModOptions
+        | Page::Folders
+        | Page::Network
+        | Page::Services
+        | Page::Launcher
+        | Page::About => {
+            // 表单超过常规双列宽度后仅吸收新增宽度的四分之一，其余对称分给两侧。
+            // 这样宽屏下标签和开关不会远离，超宽屏的长路径与说明仍能获得更多空间。
+            let extra = (area.width() - 2. * base - 1000.).max(0.);
+            base + extra * 0.375
+        }
+        // Java 列表、JVM 参数编辑器、下载源表格及实例工具等沿用完整工作区。
+        _ => base,
+    }
 }
 
 /// 返回由主标题栏统一处理，栏目右侧只保留目录和当前操作。
-fn header(ui: &Ui, area: Rect, app: &mut crate::app::Launcher, dialog: &mut Dialog, tools: bool) {
+fn header(
+    ui: &Ui,
+    area: Rect,
+    app: &mut crate::app::Launcher,
+    dialog: &mut Dialog,
+    tools: bool,
+    pad: f32,
+) {
     let mid = area.center().y;
-    let pad = padding(area);
     let title = dialog.page.heading();
     let size = if tools {
         24.
@@ -286,11 +318,9 @@ fn header(ui: &Ui, area: Rect, app: &mut crate::app::Launcher, dialog: &mut Dial
         design::settings_banner(ui, area, image, pad + width + 14.);
         Tone::Glass
     };
-    let folder = if tools {
-        centered(pos2(area.right() - 28., mid), 32.)
-    } else {
-        centered(pos2(area.right() - pad - 18., mid), 36.)
-    };
+    // 目录按钮按自身半宽回退，右边缘对齐正文，工具栏仍给来源切换留出独立间距。
+    let button = if tools { 32. } else { 36. };
+    let folder = centered(pos2(area.right() - pad - button * 0.5, mid), button);
     // 模组工具栏已提供对应 mods 目录，避免在相邻两行展示外观相同、目标不同的文件夹。
     if dialog.page != Page::Mods
         && let Err(error) = directory_action(ui, folder, &app.lib, dialog, tone)

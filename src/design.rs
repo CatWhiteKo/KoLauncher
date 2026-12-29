@@ -13,6 +13,11 @@ use egui::{
 };
 use std::sync::Arc;
 
+// 初始尺寸和系统允许的最小尺寸都以桌面逻辑像素表示，不随应用内的缩放偏好改变。
+// 600 宽能进入高 DPI 屏幕的左右分屏，360 高能进入 768 高桌面的上下分屏。
+pub(crate) const INITIAL_WINDOW: Vec2 = Vec2::new(1040., 720.);
+pub(crate) const MIN_WINDOW: Vec2 = Vec2::new(600., 360.);
+
 /// 所有主题、交互状态和自绘控件共用这一处圆角，逻辑尺寸随界面缩放。
 /// egui 将圆角限制为短边的一半，细轨道和短进度段不会出现重叠。
 pub const CORNER_RADIUS: CornerRadius = CornerRadius::same(12);

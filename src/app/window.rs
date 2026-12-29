@@ -38,51 +38,54 @@ impl MastLayout {
         let space = (6. + 7. * density).round();
         let divider = bar.right() - 12. - 3. * caption - space;
         let gear = rect(divider - space - 34., bar.top() + 9., 34., 34.);
-        // 始终保留昵称。长名字在两端保留字符，全名可悬停查看，不占用导航的空间。
-        let nick = measure(user, 14.).min((44. + 96. * density).round());
-        let account = rect(
-            gear.left() - space - 48. - nick,
-            bar.top() + 8.,
-            48. + nick,
-            36.,
-        );
-        // 用户名和运行数量各有独立预算。运行数越多就按实际数字位宽扩展。
+        // 先扣除标志、运行数量、头像和导航两端的拖动留白，剩余宽度由品牌、导航和昵称共享。
         let run_width = if count == 0 {
             0.
         } else {
             40. + measure(&count.to_string(), 14.)
         };
-        let brand_right = bar.left() + 56. + measure("KoLauncher", 18.);
-        let budget = account.left() - 2. * (space + 6.) - run_width;
-        let labels = names.map(|s| measure(s, 15.));
-        let horizontal = labels.map(|w| w + 27.);
-        let minimum = horizontal.iter().sum::<f32>() + 4. * 14.;
-        // 优先保住横排图文。剩余空间确实不够时把图标放到文字上方，仍然保留四个名称。
-        let brand = budget - brand_right - 12. >= minimum;
-        let start = if brand {
-            brand_right + 12.
-        } else {
-            bar.left() + 56.
-        };
-        let running = rect(start, bar.top() + 10., run_width, 32.);
-        let available = budget - start;
-        let stacked = available < minimum;
+        let origin = bar.left() + 56.;
+        let account_right = gear.left() - space;
+        let budget = account_right - 48. - origin - run_width - 2. * (space + 6.);
+        // 按当前语言测量横排图文。先收起品牌字样，再压缩长昵称，保留首尾仍放不下时才改为上下排。
+        let wordmark = measure("KoLauncher", 18.) + 12.;
+        let nick_min = 44.;
+        let preferred_nick = measure(user, 14.).min((nick_min + 96. * density).round());
+        let horizontal = names.map(|name| measure(name, 15.) + 27.);
+        let tab_count = names.len() as f32;
+        let minimum_padding = tab_count * 18.;
+        let minimum = horizontal.iter().sum::<f32>() + minimum_padding;
+        let brand = budget >= wordmark + minimum + preferred_nick;
+        let stacked = budget < minimum + preferred_nick.min(nick_min);
         let spans = if stacked {
-            names.map(|s| measure(s, 13.).max(22.))
+            names.map(|name| measure(name, 13.).max(22.))
         } else {
             horizontal
         };
-        // 只把剩余空间均分到每个标签两侧，短标题不再按照最长标题占位。
-        let padding = ((available - spans.iter().sum::<f32>()) * 0.25).min(30. + 6. * density);
-        let total = spans.iter().sum::<f32>() + 4. * padding;
-        // 基于品牌、活动入口和账号之间的可用区域居中。宽屏下也为右侧操作保留呼吸空间。
-        let mut left = ((running.right() + account.left() - total) * 0.5).round();
+        // 用最终排布重新分配昵称宽度，叠排省下的空间可用于显示更多字符，账号右边缘保持不动。
+        let brand_width = if brand { wordmark } else { 0. };
+        let running = rect(origin + brand_width, bar.top() + 10., run_width, 32.);
+        let nav_and_nick = budget - brand_width;
+        let content = spans.iter().sum::<f32>();
+        let nick = preferred_nick.min((nav_and_nick - content - minimum_padding).max(nick_min));
+        let account = rect(account_right - 48. - nick, bar.top() + 8., 48. + nick, 36.);
+        // 宽屏逐步增加等量内边距和标签间隙，超宽窗口不再拉长点击区。
+        let available = nav_and_nick - nick;
+        let wide = ((width - 1160.) / 800.).clamp(0., 1.);
+        let padding = ((available - content) / tab_count).min(30. + 6. * density + 24. * wide);
+        let inset = (2. + 4. * wide).round();
+        let total = content + tab_count * padding;
+        // 半屏在两组入口之间居中；宽屏逐渐对齐窗口中线，偏移不超过两侧实际剩余的空白。
+        let center = (running.right() + account.left()) * 0.5;
+        let slack = ((available - total) * 0.5).max(0.);
+        let shift = (bar.center().x - center).clamp(-slack, slack) * (wide * 2.).min(1.);
+        let mut left = (center + shift - total * 0.5).round();
         let tabs = spans.map(|span| {
             let w = span + padding;
             let area = rect(
-                left + 2.,
+                left + inset,
                 bar.top() + if stacked { 4. } else { 8. },
-                w - 4.,
+                w - 2. * inset,
                 if stacked { 44. } else { 36. },
             );
             left += w;

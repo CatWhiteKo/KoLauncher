@@ -906,6 +906,11 @@ impl Launcher {
 
 #[cfg(not(windows))]
 impl eframe::App for Launcher {
+    fn raw_input_hook(&mut self, ctx: &Context, input: &mut RawInput) {
+        // eframe 与 Windows 原生入口共用同一套分屏比例和输入坐标。
+        self.lib.activity().look.fit_window(ctx, input);
+    }
+
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.frame(ctx);
     }

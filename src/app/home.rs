@@ -3,6 +3,7 @@ use super::*;
 use crate::locale::tr;
 mod gallery;
 mod java_preview;
+mod layout;
 mod recent;
 
 /// 只在展示时换算单位，运行中继续按秒累加。很短的游戏不会被四舍五入成从未运行。
@@ -797,7 +798,9 @@ impl Launcher {
             // 放大界面后依然保留搜索与分组，优先让出正文的操作空间。
             (218. - (790. - area.width()) * 0.21).clamp(185., 218.)
         } else {
-            (area.width() * 0.245).min(area.width() - 730.).min(306.)
+            // 全屏时给长实例名多留几列字符。超过常规窗口后侧栏只吸收新增宽度的一小部分。
+            let limit = (306. + (area.width() - 1248.).max(0.) * 0.05).min(348.);
+            (area.width() * 0.245).min(area.width() - 730.).min(limit)
         };
         // 动画边界独立于目标排版，收起时图标立刻可用，展开时按边界逐步露出完整名称。
         let wide = rect(area.left(), area.top() + 52., width, area.height() - 52.);
@@ -1649,23 +1652,23 @@ impl Launcher {
     }
 
     pub(super) fn home(&mut self, ui: &mut Ui, area: Rect) {
-        // 顶栏与底部任务条已经占位。标题、运行参数和常用工具共用一条左基线，宽屏只延伸风景。
+        // 排版使用扣除顶栏、实例索引和任务条后的真实可用区域。
         let canvas = area.with_min_y(area.top() + 52.);
-        let inset = (canvas.width() * 0.044)
-            .min(canvas.height() * 0.055)
-            .clamp(16., 48.);
-        let width = (canvas.width() - inset * 2.)
-            .min(canvas.height() * 1.95)
-            .min(1220.);
-        let height = (canvas.height() - inset).min(width * 0.66 + 240.).min(920.);
-        let view = rect(canvas.center().x - width * 0.5, canvas.top(), width, height);
-        let gap = (height * 0.043).clamp(12., 38.);
-        // 只让画面占用右上角。上沿紧贴导航，右沿贴窗，向左和向下逐渐回到画布色。
-        let banner = (height * 0.44).min(398.);
-        let landscape = canvas
-            .with_min_x(canvas.right() - (canvas.width() * 0.74).min(banner * 2.65))
-            .with_max_y(canvas.top() + banner);
         let item = self.lib.instance(&self.current);
+        let layout::Layout {
+            view,
+            landscape,
+            heading,
+            launch,
+            tools,
+            environment,
+            worlds,
+            shortcuts,
+        } = layout::Layout::measure(
+            canvas,
+            ui.ctx().content_rect().bottom(),
+            item.is_some_and(Instance::sleeping),
+        );
         // 搜索不改变原选择。空库或目标被隐藏时，不保留可点击的世界或任何启动入口。
         let Some(item) = item.filter(|_| !self.sidebar.filtered_out).cloned() else {
             self.sidebar.recent = Default::default();
@@ -1677,8 +1680,8 @@ impl Launcher {
             } else {
                 tr("没有匹配的实例")
             };
-            let center = view.center() + vec2(0., gap);
-            let title = rect(view.left(), center.y - 61., width, 43.);
+            let center = canvas.center();
+            let title = rect(view.left(), center.y - 61., view.width(), 43.);
             line(ui, title, heading, 36., true, TEXT, Align::Center);
             if item.is_none() {
                 // 两个创建来源作为一组居中，英文名称也保留完整的内边距。
@@ -1709,19 +1712,6 @@ impl Launcher {
         };
         // 整组命中区绑定实例和本轮目录快照。鼠标按下后即使同名目录被换入，松开也不会操作新实例。
         let target = Id::new(("home-instance", &item.uuid, self.lib.icon_revision()));
-        // 启动始终在名称下方，停止、唤醒和登录中沿用同一命中区域。休眠时将仅有的一组操作移向画布中央。
-        let sleeping = item.sleeping();
-        let baseline = if sleeping {
-            height * 0.61
-        } else {
-            banner - gap * 1.12
-        };
-        let size = vec2(
-            (width * 0.24).clamp(150., 208.),
-            (height * 0.08).clamp(46., 56.),
-        );
-        let launch = Rect::from_min_size(pos2(view.left(), view.top() + baseline - size.y), size);
-        let heading = view.with_max_y(launch.top() - (gap * 0.68).max(10.));
         self.instance_cover(ui, heading, landscape, &item, target);
         let mut surface = ui.new_child(
             UiBuilder::new()
@@ -1730,51 +1720,32 @@ impl Launcher {
         );
         let ui = &mut surface;
         self.launch_button(ui, launch, &item);
-        // 常用操作紧跟启动键，给右边的风景留出未被文字和边框打断的空间。
-        let start = launch.right() + (width * 0.022).clamp(10., 23.);
-        let span = if sleeping {
-            390.
-        } else {
-            (width * 0.35).clamp(232., 316.)
-        };
-        let tools = rect(start, launch.top(), span.min(view.right() - start), size.y);
         self.instance_tools(ui, tools, &item);
-        if sleeping {
+        if item.sleeping() {
             self.sidebar.recent = Default::default();
             return;
         }
 
-        // 参数只占一行，下面留给最近的世界和常用工具；最小窗口也不需要滚动才能启动或查看存档。
-        let strip = rect(
-            view.left(),
-            view.top() + banner,
-            width,
-            (height * 0.134).clamp(54., 108.),
-        );
-        let lower = view.with_min_y(strip.bottom() + gap);
+        // 不同排布共用同一组操作和焦点标识。分屏只改变区域，不切换实例或重置查询。
         let mut details = ui.new_child(
             UiBuilder::new()
                 .id_salt(("instance-links", &item.uuid))
-                .max_rect(view.with_min_y(strip.top())),
+                .max_rect(view.with_min_y(environment.top())),
         );
         // 替换文件期间冻结所有会进入配置或打开目录的入口，不能把操作交给正在移动的目录。
         if self.history_busy(&item.id) {
             details.disable();
         }
-        self.environment(&mut details, strip, &item);
-        let gutter = (width * 0.062).clamp(22., 76.);
-        let divide = lower.center().x;
-        let worlds = lower.with_max_x(divide - gutter * 0.5);
-        let shortcuts = lower.with_min_x(divide + gutter * 0.5);
+        self.environment(&mut details, environment, &item);
         self.recent_worlds(&mut details, worlds, &item);
         self.shortcuts(&mut details, shortcuts, &item);
     }
 
-    /// 图形操作与分组菜单都使用启动键右侧的同一个区域，不影响主操作位置。
+    /// 图文工具栏和可选的分组菜单共用独立一行，切换显示方式不移动启动键。
     fn instance_tools(&mut self, ui: &mut Ui, tools: Rect, item: &Instance) {
         let sleeping = item.sleeping();
         if self.lib.behavior().menu_bar {
-            // 使用菜单自身的焦点顺序和弹出逻辑。菜单文字和休眠摘要绝不越过启动键。
+            // 使用菜单自身的焦点顺序和弹出逻辑，休眠摘要只占菜单右侧的剩余位置。
             let mut bar = ui.new_child(
                 UiBuilder::new()
                     .id_salt("instance-menu-bar")
@@ -1806,37 +1777,47 @@ impl Launcher {
             return;
         }
 
-        // 最后一格留给“更多”。休眠时用压缩摘要取代不可用的工具。
-        let height = (tools.height() - 4.)
-            .clamp(38., 50.)
-            .min(tools.width() / 5.);
-        let top = tools.center().y - height * 0.5;
-        let extra = gallery::tool(
-            ui,
-            rect(tools.right() - height, top, height, height),
-            "more",
-            tr("更多实例操作"),
-        );
+        // 四个同级操作等宽平分整行；最右侧为独立的更多菜单，分隔线和间隙不属于任何按钮。
+        let gap = (tools.width() * 0.012).clamp(4., 14.);
+        let more = tools.with_min_x(tools.right() - tools.height());
+        let actions = tools.with_max_x(more.left() - gap * 2.);
+        if sleeping {
+            gallery::sleep_summary(ui, actions, item, TEXT);
+        } else {
+            self.instance_actions(ui, actions, item, gap);
+            let divider = tools.shrink2(vec2(0., tools.height() * 0.28));
+            ui.painter().vline(
+                more.left() - gap,
+                divider.y_range(),
+                Stroke::new(1_f32, DIVIDER),
+            );
+        }
+        // 按从左到右的顺序注册焦点。菜单仍使用原有的权限判断、快捷键和弹出逻辑。
+        let extra = gallery::tool(ui, more, "more", "", tr("更多实例操作"));
         Popup::menu(&extra).show(|ui| {
             if let Some(action) = self.instance_menu(ui, item, ShelfMenu::More) {
                 self.perform(item, action);
             }
         });
-        if sleeping {
-            gallery::sleep_summary(ui, tools.with_max_x(extra.rect.left() - 8.), item, TEXT);
-            return;
-        }
+    }
 
+    /// 四个主工具始终同时显示图标和操作名。最小窗口也保留各自的整块点击区。
+    fn instance_actions(&mut self, ui: &mut Ui, area: Rect, item: &Instance, gap: f32) {
         let actions = [
             (Action::Mods, "kit-mods", tr("模组管理")),
             (Action::Settings, "kit-settings", tr("实例设置")),
             (Action::Logs, "kit-terminal", tr("实时日志")),
             (Action::Folder, "kit-folder", tr("游戏目录")),
         ];
-        // 四枚彩色像素图标和更多菜单等距排布，文字说明留给悬停和辅助功能。
-        let step = (tools.width() - height) / actions.len() as f32;
+        let step = (area.width() + gap) / actions.len() as f32;
+        let english = crate::locale::english();
         for (index, (action, key, title)) in actions.into_iter().enumerate() {
-            let zone = rect(tools.left() + step * index as f32, top, height, height);
+            let zone = rect(
+                area.left() + step * index as f32,
+                area.top(),
+                step - gap,
+                area.height(),
+            );
             let mut child = ui.new_child(
                 UiBuilder::new()
                     .id_salt(("instance-action", &item.uuid, key))
@@ -1845,7 +1826,13 @@ impl Launcher {
             if !self.allowed(item, action) {
                 child.disable();
             }
-            let response = gallery::tool(&child, zone, key, title);
+            // 只给英文长标题提供备选短名，是否需要缩短由工具栏按照字体实际宽度判断。
+            let short = match action {
+                Action::Settings if english => "Settings",
+                Action::Folder if english => "Folder",
+                _ => title,
+            };
+            let response = gallery::tool(&child, zone, key, short, title);
             if !child.is_enabled() {
                 let reason = if self.history_busy(&item.id) {
                     tr("实例或相关任务正在使用中")
@@ -1931,12 +1918,12 @@ impl Launcher {
         }
         let (size, row_h, head, last) = chosen.expect("至少有一档标题字号");
         let measure = |value: &str| text_width(value, size);
-        // 名称和版本作为一个整体在启动键上方居中，短窗口先压缩间距，再决定是否允许两行。
+        // 名称和版本作为一个整体靠近主操作。限制额外间距，避免全屏和休眠时标题远离启动键。
         let fitted = gallery::title_tail(last, space, measure);
         let rows = if head.is_empty() { 1. } else { 2. };
         let height = row_h * rows + 28.;
         let room = (area.height() - height).max(0.);
-        let last_y = area.top() + room * 0.78 + row_h * (rows - 1.);
+        let last_y = area.top() + room - (room * 0.22).min(22.) + row_h * (rows - 1.);
         let title = rect(left, last_y, space, row_h);
         let bounds = title.with_min_y(last_y - row_h * (rows - 1.));
         let head_width = measure(head);
@@ -2106,26 +2093,44 @@ impl Launcher {
                 SettingsPage::Studio,
             ),
         ];
-        // 一条连续的参数带替代多张卡片。分隔线不进入点击区，也不延长到圆角边缘。
+        // 参数共用同一块底色。横条直接平分；独立面板放四项时用两行两列，只有三项时逐行显示。
         ui.painter().rect_filled(area, CORNER_RADIUS, SURFACE);
         let count = if timed {
             fields.len()
         } else {
             fields.len() - 1
         };
-        let width = area.width() / count as f32;
+        let columns = if area.height() < 128. {
+            count
+        } else if timed {
+            2
+        } else {
+            1
+        };
+        let rows = count / columns;
+        let width = area.width() / columns as f32;
+        let height = area.height() / rows as f32;
         let padding = (width * 0.078).clamp(8., 26.);
-        let side = (width * 0.174).min(area.height() * 0.43).clamp(20., 34.);
-        let wide = area.height() >= 63. && width >= 172.;
-        for (index, (key, title, value, page)) in fields.into_iter().take(count).enumerate() {
-            let cell = rect(
-                area.left() + width * index as f32,
-                area.top(),
-                width,
-                area.height(),
+        let side = (width * 0.174).min(height * 0.43).clamp(20., 34.);
+        let wide = height >= 62. && width >= 172.;
+        // 列分隔线避开行间留白，行分隔线两端内收。点击热区不会跨过这些边界。
+        for row in 1..rows {
+            ui.painter().hline(
+                area.shrink2(vec2(padding, 0.)).x_range(),
+                area.top() + height * row as f32,
+                Stroke::new(1_f32, DIVIDER),
             );
-            if index > 0 {
-                let span = cell.shrink2(vec2(0., area.height() * 0.26));
+        }
+        for (index, (key, title, value, page)) in fields.into_iter().take(count).enumerate() {
+            let column = index % columns;
+            let cell = rect(
+                area.left() + width * column as f32,
+                area.top() + height * (index / columns) as f32,
+                width,
+                height,
+            );
+            if column > 0 {
+                let span = cell.shrink2(vec2(0., height * 0.26));
                 ui.painter()
                     .vline(cell.left(), span.y_range(), Stroke::new(1_f32, DIVIDER));
             }
@@ -2139,15 +2144,34 @@ impl Launcher {
             let down = liquid::feedback(ui, &response);
             row_highlight(ui, response.id, zone.shrink(down), active, HOVER);
 
-            // 宽列把标题和数值放在图标右边，窄列让数值独占一行，不截断窗口宽高或小时与分钟。
-            let (center, label) = if wide {
+            // 单列时图标与参数名靠左，数值靠右；四项面板和横条共享图文布局。
+            let (center, label, align) = if columns == 1 {
                 let inner = cell.shrink2(vec2(padding, 0.));
+                let caption = inner
+                    .with_min_x(inner.left() + side + 12.)
+                    .with_max_x(inner.center().x);
+                line(ui, caption, title, 14., false, MUTED, Align::Min);
+                let value = inner.with_min_x(caption.right() + 6.);
+                (
+                    inner.left_center() + vec2(side * 0.5, 0.),
+                    value,
+                    Align::Max,
+                )
+            } else if wide {
+                // 限制图文组的最大跨度，宽屏下整组居中，数值变化不会带着图标左右跳动。
+                let span = (width - 2. * padding).min(180.);
+                let inner = Rect::from_center_size(cell.center(), vec2(span, height));
                 let text = inner.with_min_x(inner.left() + side + (padding * 0.62).clamp(7., 14.));
                 let heading = rect(text.left(), text.center().y - 23., text.width(), 20.);
                 line(ui, heading, title, 13., false, MUTED, Align::Min);
                 let value = rect(text.left(), text.center().y, text.width(), 23.);
-                (inner.left_center() + vec2(side * 0.5, 0.), value)
+                (
+                    inner.left_center() + vec2(side * 0.5, 0.),
+                    value,
+                    Align::Min,
+                )
             } else {
+                // 窄列让数值独占一行，避免图标挤掉窗口宽高或时长。
                 let center = cell.center() - vec2(0., 11.);
                 let value = rect(
                     cell.left() + 4.,
@@ -2155,7 +2179,7 @@ impl Launcher {
                     width - 8.,
                     21.,
                 );
-                (center, value)
+                (center, value, Align::Center)
             };
             let icon = centered(
                 center + vec2(0., -2. * heat + down),
@@ -2171,21 +2195,13 @@ impl Launcher {
                     .x
                     .ceil()
             };
-            let size = if wide && measure(value, 17.) <= label.width() {
+            let size = if (wide || columns == 1) && measure(value, 17.) <= label.width() {
                 17.
             } else {
                 14.
             };
             let fitted = fit_middle(value, label.width(), |part| measure(part, size));
-            line(
-                ui,
-                label,
-                &fitted,
-                size,
-                true,
-                ink,
-                if wide { Align::Min } else { Align::Center },
-            );
+            line(ui, label, &fitted, size, true, ink, align);
             if response.clicked() {
                 if page == SettingsPage::Studio {
                     // 时长直达当前实例的本月日历，不跳到与时长无关的启动性能图。
@@ -2264,7 +2280,13 @@ impl Launcher {
         ];
         let (header, body) = gallery::section(area);
         line(ui, header, tr("常用工具"), 20., true, TEXT, Align::Min);
-        let size = body.size() / vec2(3., 2.);
+        // 矮而宽的栏目用一排六项，优先保住工具名称。常规窗口和窄栏仍用两排三项。
+        let columns = if body.height() < 132. && body.width() >= 456. {
+            6
+        } else {
+            3
+        };
+        let size = body.size() / vec2(columns as f32, (shortcuts.len() / columns) as f32);
         let labeled = size.y >= 62.;
         let side = if labeled {
             (size.y * 0.45).clamp(26., 46.)
@@ -2273,7 +2295,7 @@ impl Launcher {
         };
         for (index, (key, title, short, destination)) in shortcuts.into_iter().enumerate() {
             // 矮窗只保留图标，按钮区域大小不随名称长短改变。目录快捷方式在提示里列出实际目标。
-            let offset = vec2((index % 3) as f32, (index / 3) as f32) * size;
+            let offset = vec2((index % columns) as f32, (index / columns) as f32) * size;
             let zone = Rect::from_min_size(body.min + offset, size).shrink(2.);
             let mut child = ui.new_child(UiBuilder::new().id_salt(key).max_rect(zone));
             if matches!(destination, Destination::History) && !self.allowed(item, Action::History) {

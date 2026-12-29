@@ -87,8 +87,8 @@ fn run(library: library::Library, icon: IconData, profile: Option<Instant>) -> R
         .with_icon(icon)
         .with_decorations(false)
         .with_resizable(true)
-        .with_inner_size([1040., 720.])
-        .with_min_inner_size([790., 560.])
+        .with_inner_size(design::INITIAL_WINDOW)
+        .with_min_inner_size(design::MIN_WINDOW)
         .with_clamp_size_to_monitor_size(true)
         .with_drag_and_drop(true);
     let options = eframe::NativeOptions {

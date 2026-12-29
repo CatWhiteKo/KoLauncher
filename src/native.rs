@@ -169,7 +169,7 @@ impl View {
         // egui_winit 创建窗口时会乘上界面缩放。先将桌面逻辑尺寸换算为界面坐标，
         // 保持初始窗口和最小窗口大小不变，让缩放只影响窗口内的排版和控件。
         let zoom = ctx.zoom_factor();
-        let mut size = egui::vec2(1040., 720.) / zoom;
+        let mut size = design::INITIAL_WINDOW / zoom;
         let mut builder = egui::ViewportBuilder::default()
             .with_title("KoLauncher")
             .with_app_id("kolauncher")
@@ -177,7 +177,7 @@ impl View {
             .with_visible(false)
             .with_decorations(false)
             .with_resizable(true)
-            .with_min_inner_size(egui::vec2(790., 560.) / zoom)
+            .with_min_inner_size(design::MIN_WINDOW / zoom)
             .with_drag_and_drop(true);
         if let Some(monitor) = events
             .primary_monitor()
@@ -253,6 +253,8 @@ impl View {
             false,
         );
         let mut raw = self.input.take_egui_input(&self.window);
+        // 以本次真实客户区排版，系统分屏、最大化和跨 DPI 拖动均在绘制前完成换算。
+        app.lib.activity().look.fit_window(ctx, &mut raw);
         // egui 在静置后的首帧及延迟重绘估算中也使用当前帧间隔，动画仍按真实时间推进。
         raw.predicted_dt = self.interval.as_secs_f32();
         // WebView2 获得焦点后，普通按键不会再进入 winit。只把退出弹层的 Esc 交还给 egui。

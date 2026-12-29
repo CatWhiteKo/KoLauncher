@@ -271,9 +271,9 @@ pub(super) fn sleep_summary(ui: &Ui, area: Rect, item: &Instance, color: Color32
     }
 }
 
-/// 操作栏使用主题前景色。文字说明始终对应同一个命中区，鼠标按压只改变图标，不让相邻入口跳动。
-pub(super) fn tool(ui: &Ui, area: Rect, key: &str, title: &str) -> Response {
-    let response = hit(ui, area, ("scene-tool", key), title);
+/// 图标和常显文字作为整体居中，共用命中区和键盘焦点。只有短名和省略号需要悬停补充全称。
+pub(super) fn tool(ui: &Ui, area: Rect, key: &str, short: &str, title: &str) -> Response {
+    let response = hit(ui, area, ("scene-tool", key), "");
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), title));
     let hot = ui.is_enabled() && (response.hovered() || response.has_focus());
     let heat = liquid::ease(ui.ctx(), response.id.with("lift"), hot);
@@ -287,17 +287,45 @@ pub(super) fn tool(ui: &Ui, area: Rect, key: &str, title: &str) -> Response {
             StrokeKind::Inside,
         );
     }
-    // 图标围绕按钮中心轻微浮动，不挤占相邻操作。键盘焦点与鼠标悬停具有相同的反馈。
-    let side = (area.height() * 0.60).clamp(23., 29.);
-    let center = area.center() - vec2(0., 2.5 * heat - down);
+    // 窄窗先缩小图文间距和图标，给四字标题保留稳定宽度。更多菜单没有文字，图标仍居中。
+    let compact = area.width() < 118. && !short.is_empty();
+    let side = if compact {
+        20.
+    } else {
+        (area.height() * 0.56).clamp(22., 29.)
+    };
+    let ink = liquid::mix(TEXT, MINT, heat);
+    let mut center = area.center();
+    let mut needs_tip = short.is_empty();
+    if !short.is_empty() {
+        // 先排完整名称，给两侧各留四个点。仅当文字确实放不下时才使用短名。
+        let gap = if compact { 6. } else { 10. };
+        let font = if compact { 14. } else { 16. };
+        let layout = |text: &str| {
+            ui.painter()
+                .layout_no_wrap(text.into(), face(font, true), ink)
+        };
+        let mut label = layout(title);
+        if short != title && side + gap + label.size().x + 8. > area.width() {
+            label = layout(short);
+            needs_tip = true;
+        }
+        // 图标向左让出文字和间距的一半，使图文组合与点击区的水平中心重合。
+        center.x -= (gap + label.size().x) * 0.5;
+        let origin = pos2(center.x + side * 0.5 + gap, center.y - label.size().y * 0.5);
+        ui.painter()
+            .with_clip_rect(area.intersect(ui.clip_rect()))
+            .galley(origin, label, ink);
+    }
+    // 图标只在自己的位置浮动，文字基线和相邻按钮不会跟着按压或悬停移动。
+    center.y += down - 2.5 * heat;
     let size = side * (1. + heat * 0.07 - down * 0.09);
-    glyph(
-        ui,
-        key,
-        centered(center, size),
-        liquid::mix(TEXT, MINT, heat),
-    );
-    response
+    glyph(ui, key, centered(center, size), ink);
+    if needs_tip {
+        response.on_hover_text(title)
+    } else {
+        response
+    }
 }
 
 /// 版本行使用对应的方块与加载器图案。无需同一行反复写 Minecraft，短窗口先保留游戏版本。

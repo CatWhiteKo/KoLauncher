@@ -232,15 +232,19 @@ impl WorldTile {
     fn draw(&self, ui: &Ui, area: Rect, featured: bool, now: i64, launchable: bool) -> Response {
         let world = &self.world;
         let time = last_played(world.played, now);
-        let detail = [
-            world.mode.map(tr).unwrap_or_default(),
-            &world.version,
-            &time,
-        ]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join("  ·  ");
+        let metadata = [world.mode.map(tr).unwrap_or_default(), &world.version]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        // 宽行会把最近游玩时间单独对齐，窄行与悬停提示则沿用包含时间的完整说明。
+        let detail = if metadata.is_empty() {
+            time.clone()
+        } else if time.is_empty() {
+            metadata.clone()
+        } else {
+            format!("{metadata}  ·  {time}")
+        };
         let action = if world.quick.is_none() {
             tr("管理存档")
         } else if launchable {
@@ -292,19 +296,31 @@ impl WorldTile {
             let info = rect(name.left(), name.bottom() + 2., name.width(), 21.);
             line(ui, info, &detail, 13., false, MUTED, Align::Center);
         } else if area.height() >= 46. {
+            // 全屏或纵向分屏的世界列表中，时间靠近进入按钮，保留左侧名称与版本的共同起点。
+            let (text, label) = if area.width() >= 440. && !metadata.is_empty() && !time.is_empty()
+            {
+                let stamp = text.with_min_x(text.right() - 124.);
+                line(ui, stamp, &time, 14., false, MUTED, Align::Max);
+                (text.with_max_x(stamp.left() - 12.), &metadata)
+            } else {
+                // 窄列优先保留最近一次游玩时间，完整信息仍可通过悬停查看。
+                let width = ui
+                    .painter()
+                    .layout_no_wrap(detail.clone(), face(13., false), MUTED)
+                    .size()
+                    .x;
+                (
+                    text,
+                    if width <= text.width() {
+                        &detail
+                    } else {
+                        &time
+                    },
+                )
+            };
             let name = rect(text.left(), text.center().y - 22., text.width(), 23.);
             middle_line(ui, name, &world.title, 17., true, TEXT);
             let info = rect(text.left(), text.center().y + 2., text.width(), 20.);
-            let width = ui
-                .painter()
-                .layout_no_wrap(detail.clone(), face(13., false), MUTED)
-                .size()
-                .x;
-            let label = if width <= info.width() {
-                &detail
-            } else {
-                &time
-            };
             line(ui, info, label, 13., false, MUTED, Align::Min);
         } else {
             middle_line(ui, text, &world.title, 15., true, TEXT);

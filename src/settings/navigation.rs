@@ -210,11 +210,13 @@ fn entry(ui: &Ui, row: Rect, page: Page, current: Page, compact: bool) -> bool {
     response.clicked() && !selected
 }
 
-/// 侧栏占满窗口高度。空间有限时先收起文字，再让导航独立滚动，正文始终拥有固定的编辑宽度。
+/// 侧栏占满窗口高度。宽度不足时收起文字，高度不足时让导航独立滚动。
 pub(super) fn sidebar(ui: &mut Ui, body: &mut Rect, dialog: &mut Dialog) {
-    let compact = body.width() < 790.;
+    // 展开时给英文粗体标签、图标和两侧热区留足宽度，宽屏下侧栏不跟着窗口无限增长。
+    let width = (body.width() * 0.18).clamp(196., 248.);
+    // 与实例库一样优先给右侧留出 730，放不下完整侧栏时直接沿用 60 宽的图标栏。
+    let compact = body.width() - width < 730.;
     // 以目标宽度布局，图标和文字按滑动边界裁剪。不同设置窗口各自保持进度。
-    let width = (body.width() * 0.198).clamp(174., 204.);
     let wide = rect(body.left(), body.top(), width, body.height());
     let visible = liquid::rail(ui, "settings-rail", wide, compact);
     let rail = if compact {
@@ -235,16 +237,18 @@ pub(super) fn sidebar(ui: &mut Ui, body: &mut Rect, dialog: &mut Dialog) {
     ui.shrink_clip_rect(visible.intersect(rail));
     let groups = if global { GLOBAL } else { INSTANCE };
     // 每组共用相同的行距。仅当总高度超过视口时才需要滚动条。
-    // 上下外边距对称。窄栏留出两边的图标热区，各组间的留白大于组内行距。
-    let short = rail.height() < 450.;
-    let side = if compact { 7. } else { 9. };
+    // 横向半屏先收紧上下边距和分隔线，图标栏保持固定热区，展开后两边留白随栏宽增长。
+    let short = rail.height() < 500.;
+    let side = if compact {
+        7.
+    } else {
+        (rail.width() * 0.05).round()
+    };
     let list = rail.shrink2(vec2(side, if short { 7. } else { 12. }));
     let gap = if short {
         10.
-    } else if rail.height() < 540. {
-        14.
     } else {
-        18.
+        (rail.height() * 0.024).clamp(14., 28.)
     };
     let count = groups.iter().map(|group| group.len()).sum::<usize>() as f32;
     // 组名先于可点击行让出高度。只剩图标时使用分隔线，各组不占用额外的标题行。
@@ -255,9 +259,10 @@ pub(super) fn sidebar(ui: &mut Ui, body: &mut Rect, dialog: &mut Dialog) {
     } else {
         gap * (groups.len() - 1) as f32
     };
-    // 窄屏的图标行可以更紧凑，在 125% 缩放的最小窗口也能直接看到 Java 和内存入口。
-    let minimum = if compact { 27. } else { 32. };
-    let step = ((list.height() - space) / count).clamp(minimum, 43.);
+    // 矮窗优先容纳实例设置的全部 13 项；高窗逐渐放宽行距，剩余空间仍交给底部山景。
+    let minimum = if compact { 27. } else { 30. };
+    let maximum = (rail.height() * 0.052).clamp(43., 50.);
+    let step = ((list.height() - space) / count).clamp(minimum, maximum);
     let free = list.height() - count * step - space;
     if !compact {
         valley(ui, rail, free);
