@@ -10,6 +10,7 @@ use std::io::Write;
 use tempfile::TempDir;
 
 pub(crate) mod continuity;
+pub(super) mod maps;
 
 const BLOCK: u64 = 4 * 1024 * 1024;
 const MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024;
@@ -475,6 +476,7 @@ impl Vault {
         }
         // 允许世界已被移走，损坏的清单单独报告，其他历史点依然可以取回。
         let mut known = HashSet::new();
+        let start = view.rows.len();
         for id in ids {
             job.check()?;
             let data = match Manifest::read(home, &policy.key, &id) {
@@ -514,9 +516,16 @@ impl Vault {
                 automatic: data.automatic,
                 pinned,
                 pinnable: writable,
+                comparable: false,
                 picture: Picture::default(),
                 icon,
             });
+        }
+        // 只统计该批次中实际读出的清单；损坏项和其他世界不能让单个快照获得比较入口。
+        if policy.key.generation.is_some() && view.rows.len() - start >= 2 {
+            for row in &mut view.rows[start..] {
+                row.comparable = true;
+            }
         }
         Ok(())
     }

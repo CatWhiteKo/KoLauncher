@@ -26,6 +26,7 @@ mod preflight;
 mod update_review;
 mod progress;
 mod tasks;
+mod trial;
 mod downloads;
 pub(crate) use downloads::MAX_DOWNLOAD_RATE;
 mod wardrobe;
@@ -138,6 +139,8 @@ pub struct Launcher {
     diagnoses: VecDeque<diagnose::Report>,
     // 关闭诊断不等于放弃排查，随对应控制台保留到该实例下次启动。
     saved_reports: HashMap<String, diagnose::Report>,
+    // 手动现场采集、故障历史和脱敏导出共用独立弹层，始终绑定用户发起请求时的实例。
+    diagnostic_panel: Option<diagnose::Panel>,
     review: Option<update_review::Review>,
     checks: VecDeque<preflight::Question>,
     running_open: bool,
@@ -177,6 +180,8 @@ pub struct Launcher {
     before_download: Option<(packs::Project, packs::Release)>,
     preview: Option<Confirmation>,
     rename: Option<dialogs::Rename>,
+    // 临时启动没有配置写入入口。实例被替换时，连同未完成的 Java 探测一起丢弃。
+    trial: Option<trial::Draft>,
     warnings: VecDeque<String>,
     // 同帧完成的任务分别入队，成功回执与错误提示共用独立于下载行的展示区。
     alerts: alerts::Queue,
@@ -223,6 +228,7 @@ impl Launcher {
             auto_exit: Default::default(),
             diagnoses: VecDeque::new(),
             saved_reports: HashMap::new(),
+            diagnostic_panel: None,
             review: None,
             checks: VecDeque::new(),
             running_open: false,
@@ -252,6 +258,7 @@ impl Launcher {
             before_download: None,
             preview: None,
             rename: None,
+            trial: None,
             warnings: VecDeque::new(),
             alerts: alerts::Queue::default(),
             closing: false,
@@ -450,6 +457,9 @@ impl Launcher {
         if self.rename.as_ref().is_some_and(|draft| stale(&draft.item)) {
             self.rename = None;
         }
+        if self.trial.as_ref().is_some_and(|draft| stale(&draft.item)) {
+            self.trial = None;
+        }
         if self.sleep_request.as_ref().is_some_and(&mut stale) {
             self.sleep_request = None;
         }
@@ -589,6 +599,20 @@ impl Launcher {
             return;
         }
         match command {
+            Command::HostWorld(world) => {
+                // 复用命令入口对完整实例快照和占用状态的检查。只有设置页成功交接才切换主导航。
+                if self.closing || self.settings.page_scope() != Some(item.id.as_str()) {
+                    return;
+                }
+                let result = self.studio.host_world(
+                    &self.ctx, &mut self.lib, &mut self.settings, item, world,
+                );
+                if result.is_ok() {
+                    self.switch(Page::Servers);
+                    self.ctx.request_discard("从世界列表进入开服工作区");
+                }
+                self.report(result);
+            }
             Command::Quick(target)=>{
                 self.select_instance(&item.id);
                 let result=self.start_target(item,Some(target));
@@ -643,13 +667,14 @@ impl Launcher {
         !self.closing && !self.lobby.active() && !self.downloads_busy() && self.runs.is_empty() && self.login.is_none()
             && self.history_change.is_none() && !self.updater.downloading() && !self.pending_blocks()
             && self.authorizing.is_none() && !self.settings.active() && !self.studio.busy()
+            && self.diagnostic_panel.is_none() && self.trial.is_none()
             && !self.covers.busy() && !self.favorites.writing() && !self.wardrobe.writing() && self.doctor.is_none()
     }
 
     /// 只在首页和主页面设置停稳后交还闲置内存。下载、授权、游戏和文件写入期间不整理。
     #[cfg(windows)]
     pub(crate) fn idle_workspace(&self) -> Option<Id> {
-        if self.wardrobe.open || !self.warnings.is_empty() || self.rename.is_some()
+        if self.wardrobe.open || !self.warnings.is_empty() || self.rename.is_some() || self.trial.is_some()
             || self.log_view.is_some() || self.has_status_bar() || !self.can_update_launcher()
         {
             return None;
@@ -700,6 +725,20 @@ impl Launcher {
             Ok(true) => self.instances_changed(),
             Ok(false) => (),
             Err(error) => self.warn(error),
+        }
+        // 比较工具可能在离页后完成。只刷新本批修改的目标列表，不重新扫描整个实例库。
+        if let Some((target, changed)) = self.studio.compared.take()
+            && self.lib.instance(&target.id) == Some(&target)
+        {
+            for kind in changed {
+                if kind == Kind::Mod {
+                    self.settings.refresh_mods(ctx, &self.lib, &target.id);
+                    self.refresh_installed(&target);
+                    self.lobby.invalidate_joinable();
+                } else {
+                    self.settings.refresh_media(&target.id, kind);
+                }
+            }
         }
         // 共享世界停服或玩家返回主菜单时立即撤销邀请，切换页面不影响检测。
         self.poll_room(ctx);
@@ -884,6 +923,7 @@ impl Launcher {
         }
         self.show_palette(ctx);
         self.dialogs(ctx);
+        self.show_diagnostic_tools(ctx);
         if self.closing
             || self.authorizing.is_some()
             || !self.runs.is_empty()

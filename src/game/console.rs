@@ -2,6 +2,7 @@
 //! 读取复用该实例已有的后台等待线程，不创建依赖其他进程关闭写端才能退出的阻塞线程。
 
 mod lan;
+mod milestones;
 
 use super::window::GameWindow;
 use crate::{account::Player, global::Global, job::Job};
@@ -28,6 +29,9 @@ type Line = (u64, bool, Arc<str>);
 
 #[derive(Default)]
 struct History {
+    // 这里只借用本轮直属 Java 的内核对象，不缓存可被复用的裸 PID；清空日志不改变进程归属。
+    #[cfg(windows)]
+    diagnostic_java: std::sync::Weak<std::os::windows::io::OwnedHandle>,
     lines: VecDeque<Line>,
     // 每次启动、清空都换一个轻量身份。冻结的视图不必强引用整个旧控制台。
     generation: Arc<()>,
@@ -45,6 +49,8 @@ struct History {
     // 只保留一项驻留内存峰值，复用实时监控采样，不增加系统调用。
     peak: Option<u64>,
     measure_launch: bool,
+    // 与滚动队列分离，玩家清空或暂停日志不会把已经观察到的耗时重置。
+    milestones: Option<milestones::Clock>,
 }
 
 /// 仅同一次启动的前台与后台持有同一缓冲区。下一次启动由调用方创建新实例。
@@ -52,6 +58,24 @@ struct History {
 pub struct Console(Arc<Mutex<History>>);
 
 impl Console {
+    /// 供手动诊断使用。等待任务销毁后弱引用失效，旧控制台不能重新发现或附加到其他进程。
+    #[cfg(windows)]
+    pub(crate) fn diagnostic_java(&self) -> Option<Arc<std::os::windows::io::OwnedHandle>> {
+        self.0.lock().expect("日志缓冲区锁异常").diagnostic_java.upgrade()
+    }
+
+    /// 诊断包只借用最近的脱敏行。即使用户配置了很大的显示上限也不克隆整份队列。
+    pub(crate) fn diagnostic_tail(&self) -> Vec<Line> {
+        let history = self.0.lock().expect("日志缓冲区锁异常");
+        let mut bytes = 0;
+        let mut lines = history.lines.iter().rev().take(3000).take_while(|line| {
+            bytes += line.2.len();
+            bytes <= 2 * 1024 * 1024
+        }).cloned().collect::<Vec<_>>();
+        lines.reverse();
+        lines
+    }
+
     pub(crate) fn configured(settings: crate::library::preferences::Behavior) -> Self {
         Self(Arc::new(Mutex::new(History {
             limits: Some((settings.console_lines, settings.stop_at_limit)),
@@ -61,6 +85,11 @@ impl Console {
 
     pub(crate) fn track_launch(&self, enabled: bool) {
         self.0.lock().expect("日志缓冲区锁异常").measure_launch = enabled;
+    }
+
+    pub(crate) fn game_marks(&self) -> crate::library::activity::GameMarks {
+        self.0.lock().expect("日志缓冲区锁异常").milestones.as_ref()
+            .map(|clock| clock.marks).unwrap_or_default()
     }
 
     pub(crate) fn peak(&self) -> Option<u64> {
@@ -129,12 +158,15 @@ impl Console {
 
         // 只解析本次子进程管道中已通过脱敏的正文，排除启动器提示和磁盘诊断回放。
         let renderer = if game_output { renderer_name(visible) } else { None };
-        // 所有文本处理都在锁外完成。锁内仅更新状态和有界队列，不等待游戏或 UI。
+        // 清理和脱敏都在锁外完成。锁内仅在需要时匹配首轮阶段，不等待游戏或 UI。
         let text: Arc<str> = Arc::from(visible);
         let mut history = self.0.lock().expect("日志缓冲区锁异常");
         // 即使用户设置了到达上限停止显示，稍后才初始化的渲染器仍应更新到运行列表。
         if renderer.is_some() {
             history.renderer = renderer;
+        }
+        if game_output && let Some(clock) = &mut history.milestones {
+            clock.observe(visible);
         }
         // 放宽行数限制的同时仍给异常的大行保留独立内存保护。停止只冻结显示，管道持续排空。
         let (limit, stop) = history.limits.unwrap_or((MAX_LINES, false));
@@ -464,6 +496,18 @@ pub struct GameProcess<'a> {
 }
 
 impl<'a> GameProcess<'a> {
+    /// 直接复制 Child 持有的真实句柄，不按名称查找进程；包装器绝不登记为游戏。
+    #[cfg(windows)]
+    pub(crate) fn bind_diagnostic_java(&self) -> io::Result<Option<Arc<std::os::windows::io::OwnedHandle>>> {
+        use std::os::windows::io::AsHandle;
+        if self.wrapped {
+            return Ok(None);
+        }
+        let handle = Arc::new(self.child.as_handle().try_clone_to_owned()?);
+        self.console.0.lock().expect("日志缓冲区锁异常").diagnostic_java = Arc::downgrade(&handle);
+        Ok(Some(handle))
+    }
+
     /// 只有直属 Java 的编号才能用于查找本轮 hs_err_pid 日志，不猜测包装器启动的子进程。
     pub(crate) fn java_pid(&self) -> Option<u32> {
         (!self.wrapped).then(|| self.child.id())
@@ -557,6 +601,12 @@ impl<'a> GameProcess<'a> {
                     options.wrapper_error()
                 },
             )?;
+            // 不把启动器收尾和主线程调度时间混入游戏的相对计时；包装器自身的日志不能代表游戏。
+            let started = Instant::now();
+            let mut history = console.0.lock().expect("日志缓冲区锁异常");
+            if history.measure_launch && options.wrapper.trim().is_empty() {
+                history.milestones = Some(milestones::Clock::new(started));
+            }
             Ok((spawned_at, child))
         })?;
         // 仅统计时不追踪包装器的后代窗口；无窗口或无权限时最多观察两分钟。

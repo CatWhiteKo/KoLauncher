@@ -10,6 +10,7 @@ mod worlds;
 pub(super) use worlds::{Catalog, Edits};
 pub(crate) use worlds::{RecentWorld, downgrade_risks, recent_worlds};
 pub(crate) use worlds::timeline::continuity;
+pub(super) use worlds::timeline::sync_identity;
 
 /// 初次检查和玩家的启动前命令执行后共用。同步工具可能保留目录名、替换世界内容。
 pub(crate) fn protect_for_launch(root: &Path, item: &Instance, job: &Job) -> Result<()> {
@@ -33,8 +34,11 @@ pub(crate) fn protect_for_launch(root: &Path, item: &Instance, job: &Job) -> Res
 }
 
 /// 由退出任务在游戏进程释放存档后调用，独立于整实例快照开关。
-pub(crate) fn auto_backup(game: &Path, job: &Job) -> Result<Vec<String>> {
-    worlds::timeline::auto_backup(game, job)
+pub(crate) fn auto_backup(root: &Path, item: &Instance, job: &Job) -> Result<Vec<String>> {
+    // 退出收尾可能晚于目录置换。仅凭路径不能取得新实例的自动备份、旧记录轮换权限。
+    let _guard = guard(item)?;
+    ensure!(item.read_target(root)? == *item, "实例身份已变化，已停止世界自动备份。");
+    worlds::timeline::auto_backup(&item.game_dir(), job)
 }
 
 use super::widgets;
@@ -57,6 +61,105 @@ use std::{
 /// 跨设备同步只接受可读取的世界，复用同一套 NBT 解码与解压上限。
 pub(super) fn validate_world(path: &Path) -> Result<()> {
     worlds::metadata(path).map(|_| ())
+}
+
+/// 世界行只交出本轮扫描的身份，真正的读取和复制留给开服后台任务。
+#[derive(Clone)]
+pub(crate) struct ServerWorld {
+    pub(super) dir: PathBuf,
+    pub(super) identity: crate::library::DirectoryId,
+    pub(super) fingerprint: [u8; 32],
+    pub(super) title: String,
+}
+
+impl ServerWorld {
+    /// 世界列表和设置容器在同一帧交接一次；临时数据既不序列化，也不进入快速启动参数。
+    fn request(self, ctx: &Context, item: &Instance) {
+        ctx.data_mut(|data| {
+            data.insert_temp(Id::new("host-instance-world"), Some((item.clone(), self)));
+        });
+    }
+
+    pub(super) fn take(ctx: &Context) -> Option<(Instance, Self)> {
+        ctx.data_mut(|data| data.remove_temp::<Option<(Instance, Self)>>(Id::new("host-instance-world")))
+            .flatten()
+    }
+}
+
+/// 服务端复制、实例环境替换和同步复用存档模块的进程内占位及 Java 字节锁。
+/// 只持有已有锁，源世界没有锁时绝不新建；提交前再检查是否有游戏刚刚打开世界。
+pub(crate) struct ServerSession(Option<datapacks::Session>);
+
+impl ServerSession {
+    pub(crate) fn open(world: &Path) -> Result<Self> {
+        Ok(Self(datapacks::Session::existing(world)?))
+    }
+
+    pub(crate) fn check(&self, world: &Path) -> Result<()> {
+        if let Some(session) = &self.0 {
+            return session.check(world);
+        }
+        ensure!(!exists(&world.join("session.lock"), false)?, "复制期间世界已被打开。");
+        Ok(())
+    }
+}
+
+/// 两种玩家来源都只认可存档指定的 UUID，不把当前登录的账号映射到已有背包。
+pub(super) enum ServerPlayer {
+    Embedded(uuid::Uuid, Vec<u8>),
+    Separate(uuid::Uuid),
+}
+
+/// 单人引用与玩家档用同一套 UUID 解码规则。整数数组必须恰好包含四个大端整数。
+fn server_uuid(raw: nbt::Tag<'_>) -> Result<uuid::Uuid> {
+    let id = if raw.kind() == 11 {
+        uuid::Uuid::from_slice(raw.map_array(11)?)?
+    } else {
+        uuid::Uuid::parse_str(&raw.text()?)?
+    };
+    ensure!(!id.is_nil(), "玩家 UUID 无效。");
+    Ok(id)
+}
+
+/// 只认玩家根复合标签中的身份；缺少、重复或同时存在两套标识时不推测背包归属。
+fn server_player_id(player: nbt::Tag<'_>) -> Result<uuid::Uuid> {
+    match player.map_fields(["UUID", "uuid"])? {
+        [Some(raw), None] | [None, Some(raw)] => server_uuid(raw),
+        _ => anyhow::bail!("玩家档缺少唯一的 UUID。"),
+    }
+}
+
+/// 入口已限制磁盘和解压大小，这里再校验完整 NBT 边界及独立档与文件名的对应关系。
+pub(super) fn validate_server_player(bytes: &[u8], expected: uuid::Uuid) -> Result<()> {
+    let player = nbt::Tag::root(bytes)?;
+    ensure!(server_player_id(player)? == expected, "独立玩家档身份与文件名不符。");
+    Ok(())
+}
+
+/// 只改内存副本。两种来源同时出现时一并交给转服流程，不能在这里悄悄丢弃内嵌记录。
+pub(super) fn server_level(bytes: &[u8], players: bool) -> Result<(Vec<u8>, Vec<ServerPlayer>)> {
+    let root = nbt::Tag::root(bytes)?;
+    let data = root.get("Data")?.context("存档缺少 Data 标签。")?;
+    let [embedded, separate] = data.map_fields(["Player", "singleplayer_uuid"])?;
+    let mut sources = Vec::new();
+    if embedded.is_none() && separate.is_none() {
+        return Ok((bytes.to_vec(), sources));
+    }
+    // 不带玩家时不解析私人字段。保留时只把原复合载荷加上独立根头，未知模组字段原样保留。
+    if players && let Some(player) = embedded {
+        let id = server_player_id(player)?;
+        let mut record = vec![10, 0, 0];
+        record.extend_from_slice(player.payload());
+        sources.push(ServerPlayer::Embedded(id, record));
+    }
+    // 独立引用指定实际存储布局和必须存在的玩家，不以登录账号或目录中的第一个文件代替。
+    if players && let Some(raw) = separate {
+        sources.push(ServerPlayer::Separate(server_uuid(raw)?));
+    }
+    // 所有模式均移除单人专用字段；选中的记录只写往新服的独立玩家目录。
+    let cleaned = data.rewrite(&[("Player", None), ("singleplayer_uuid", None)])?;
+    let payload = root.rewrite(&[("Data", Some((10, &cleaned)))])?;
+    Ok((nbt::with_root(bytes, &payload)?, sources))
 }
 
 /// 与世界元数据读取保持相同的 32 MiB 上限，磁盘文件和解压结果分别限长。

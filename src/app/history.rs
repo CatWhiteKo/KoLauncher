@@ -43,6 +43,8 @@ struct Restore {
     entry: archive::Entry,
     suggested_name: String,
     new_name: String,
+    // 回退范围只属于本次快照确认，换一条记录或从外部目录打开时必须重新选择。
+    environment_only: bool,
 }
 
 impl Restore {
@@ -53,7 +55,7 @@ impl Restore {
 
     // 本地列表已有清单中的原目录名，不在绘制期间逐个打开实例文件。
     fn snapshot(entry: &archive::Entry) -> Self {
-        Self { entry: entry.clone(), suggested_name: entry.id.clone(), new_name: String::new() }
+        Self { entry: entry.clone(), suggested_name: entry.id.clone(), new_name: String::new(), environment_only: false }
     }
 
     // 外部备份可能来自仅改过显示名的实例。沿用后台选择任务，仅读取固定位置的限长配置。
@@ -68,7 +70,7 @@ impl Restore {
         } else {
             entry.id.clone()
         };
-        Ok(Self { entry, suggested_name, new_name: String::new() })
+        Ok(Self { entry, suggested_name, new_name: String::new(), environment_only: false })
     }
 }
 
@@ -135,6 +137,7 @@ pub(super) enum Operation {
     StableTest(archive::StableTest),
     Save(Option<PathBuf>),
     Restore(archive::Entry),
+    Environment(archive::Entry),
     Upgrade(archive::upgrade::Plan),
 }
 
@@ -476,6 +479,30 @@ impl Launcher {
                     });
                     return;
                 };
+                // 只有本机受管记录才提供局部回退。两种模式互斥，窄窗用自然换行保留完整的操作含义。
+                if entry.usage.manageable {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(&mut restore.environment_only, false, local("完整实例", "Full instance"));
+                        ui.selectable_value(&mut restore.environment_only, true, local("仅游戏环境", "Game environment only"));
+                    });
+                }
+                if restore.environment_only {
+                    ui.add(Label::new(RichText::new(local(
+                        "只回退游戏版本、加载器、模组及模组配置。保留当前存档、截图和游玩记录，并在回退前创建完整快照。",
+                        "Roll back the game version, loader, mods and mod configs. Keep current worlds, screenshots and play history. A full snapshot will be saved first."
+                    )).color(MINT)).wrap());
+                    ui.add(Label::new(RichText::new(local(
+                        "旧环境可能无法安全打开新版世界，请仅使用可信快照。",
+                        "Older versions may damage newer worlds. Use only trusted snapshots."
+                    )).color(AMBER)).wrap());
+                    ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true), |ui| {
+                        if button(ui, "history", local("回退游戏环境", "Roll back environment"), true).clicked() {
+                            action = Some(Operation::Environment(entry.clone()));
+                        }
+                        close = button(ui, "", tr("取消"), false).clicked();
+                    });
+                    return;
+                }
                 ui.colored_label(AMBER,if english(){"Replacing the instance will also replace its worlds. A snapshot will preserve the current state. Only use trusted backups."}else{"替换原实例会同时替换存档。当前版本会自动保留为快照。请仅恢复可信来源的备份。"});
                 ui.with_layout(Layout::right_to_left(Align::Center).with_main_wrap(true),|ui|{
                     // 单独恢复时沿用受信任的本机实例名，目录冲突由发布流程避让。原实例保留原样。
@@ -630,18 +657,32 @@ impl Launcher {
                 Change::Update => ("refresh", TEXT, if en { "Replace" } else { "替换" }),
                 Change::Remove => ("trash", AMBER, if en { "Remove" } else { "移除" }),
                 Change::Keep => ("shield", MUTED, if en { "Keep local" } else { "保持本地" }),
+                Change::Extension => ("user", MINT, if en { "Keep extra" } else { "保留扩展" }),
+                Change::Merge => ("settings", MINT, if en { "Merge keys" } else { "按键合并" }),
                 Change::Locked => ("mod-lock", ERROR, if en { "Locked" } else { "版本锁定" }),
                 Change::Conflict => ("notice", ERROR, if en { "Conflict" } else { "文件冲突" }),
             };
+            // 配置冲突占两行，第一行定位文件及键，第二行同时呈现当前值和新版值；其余预览保持紧凑。
+            let height = if plan.setting(0).is_some() { 44. } else { 28. };
             ScrollArea::vertical()
                 .id_salt("pack-file-diff")
                 .max_height((ctx.content_rect().height() - 260.).clamp(100., 370.))
-                .show_rows(ui, 28., plan.changes.len(), |ui, range| {
+                .show_rows(ui, height, plan.changes.len(), |ui, range| {
                     for i in range {
                         let choice = plan.choice(i);
                         let (kind, path) = &plan.changes[i];
-                        let (icon, color, label) = style(*kind);
-                        let (_, row) = ui.allocate_space(vec2(ui.available_width(), 28.));
+                        let setting = plan.setting(i);
+                        let by_key = setting.is_some();
+                        let (icon, color, label) = if by_key {
+                            match choice.flatten() {
+                                None => ("notice", ERROR, local("键冲突", "Key conflict")),
+                                Some(false) => ("shield", MINT, local("本地值", "Local value")),
+                                Some(true) => ("download", MINT, local("包内值", "Pack value")),
+                            }
+                        } else {
+                            style(*kind)
+                        };
+                        let (_, row) = ui.allocate_space(vec2(ui.available_width(), height));
                         glyph(
                             ui,
                             icon,
@@ -650,7 +691,7 @@ impl Launcher {
                         );
                         line(
                             ui,
-                            rect(row.left() + 30., row.top(), 89., 28.),
+                            rect(row.left() + 30., row.top(), 89., height),
                             label,
                             14.,
                             true,
@@ -661,9 +702,32 @@ impl Launcher {
                         if choice.is_some() {
                             hover.max.x -= 66.;
                         }
-                        let names = rect(hover.left() + 124., hover.top(), hover.width() - 128., 28.);
+                        let names = rect(hover.left() + 124., hover.top(), (hover.width() - 128.).max(1.), height);
                         let details = ui.interact(hover, ui.id().with(i), Sense::hover());
-                        if let Some(next) = plan.replacement(path) {
+                        if let Some((key, current, next)) = setting {
+                            let filename = path.rsplit('/').next().unwrap_or(path);
+                            let title = format!("{filename}  ·  {key}");
+                            crate::design::middle_line(ui, names.with_max_y(names.center().y), &title, 14., false, TEXT);
+                            // 两侧各自截短，避免过长的本地值把作者值和操作挤出窄窗口。
+                            let values = names.with_min_y(names.center().y);
+                            let half = values.center().x;
+                            for (area, icon, value) in [
+                                (values.with_max_x(half - 3.), "shield", current),
+                                (values.with_min_x(half + 3.), "download", next),
+                            ] {
+                                glyph(ui, icon, centered(area.left_center() + vec2(7., 0.), 13.), MUTED);
+                                if area.width() > 20. {
+                                    crate::design::middle_line(ui, area.with_min_x(area.left() + 18.), value, 13., false, MUTED);
+                                }
+                            }
+                            details.on_hover_text(format!("{path}\n{key}\n{}: {current}\n{}: {next}",
+                                local("本地", "Local"), local("整合包", "Pack")));
+                        } else if *kind == Change::Merge && let Some((count, keys)) = plan.merged_keys(path) {
+                            let filename = path.strip_prefix(".minecraft/config/").unwrap_or(path);
+                            crate::design::middle_line(ui, names, &format!("{filename}  ·  {count}"), 14., false, TEXT);
+                            details.on_hover_text(format!("{path}\n{}\n{keys}",
+                                local("仅作者修改的键", "Keys changed only by the author")));
+                        } else if let Some(next) = plan.replacement(path) {
                             // 同一模组改名时并排列出本地与包内文件，保留两侧版本号，按钮只决定这一对的去留。
                             let left = names.with_max_x(names.center().x - 10.);
                             let right = names.with_min_x(names.center().x + 10.);
@@ -691,7 +755,9 @@ impl Launcher {
                                     false,
                                     48.,
                                     "shield",
-                                    if en {
+                                    if by_key {
+                                        local("此键保留本地值或删除状态", "Keep this local value or deletion")
+                                    } else if en {
                                         "Keep local state"
                                     } else {
                                         "保留本地状态"
@@ -701,7 +767,9 @@ impl Launcher {
                                     true,
                                     16.,
                                     "download",
-                                    if en {
+                                    if by_key {
+                                        local("此键采用包内值或删除状态", "Use this pack value or deletion")
+                                    } else if en {
                                         "Use pack state (including removal)"
                                     } else {
                                         "采用整合包状态，包括移除"
@@ -709,7 +777,8 @@ impl Launcher {
                                 ),
                             ] {
                                 let tone = if state == Some(remote) {
-                                    Tone::Selected
+                                    // 这里没有外层分段滑块，选中值需要独立底色，不能仅依靠文字颜色。
+                                    Tone::Active
                                 } else {
                                     Tone::Tab
                                 };

@@ -15,12 +15,17 @@ fn identity(side: Environment) -> (&'static str, &'static str) {
 pub(super) struct Filter {
     side: Option<Environment>,
     nested: bool,
+    // 只保留筛选意图，不跨扫描复用文件归属。None 为两层，true 为作者原件，false 为个人扩展。
+    pub(super) author: Option<bool>,
 }
 impl Filter {
     pub(super) fn active(self) -> bool {
-        self.side.is_some() || self.nested
+        self.side.is_some() || self.nested || self.author.is_some()
     }
     pub(super) fn icon(self) -> &'static str {
+        if let Some(author) = self.author {
+            return if author { "package" } else { "user" };
+        }
         self.side
             .map(|s| identity(s).0)
             .unwrap_or(if self.nested { "nested" } else { "tag" })
@@ -34,10 +39,12 @@ impl Filter {
     pub(super) fn menu(&mut self, ui: &mut Ui, items: &[Item]) -> bool {
         let before = *self;
         if ui
-            .selectable_label(!self.active(), tr("全部运行环境"))
+            .selectable_label(self.side.is_none() && !self.nested, tr("全部运行环境"))
             .clicked()
         {
-            *self = Self::default();
+            // 运行侧与整合包归属为独立维度，重置其中一个不能清空另一个。
+            self.side = None;
+            self.nested = false;
         }
         for side in [
             Environment::Client,

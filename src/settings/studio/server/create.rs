@@ -5,13 +5,17 @@ use std::io::{Read, Write};
 
 mod online;
 mod publish;
+pub(super) use publish::destination;
 mod review;
 mod template;
+mod world;
 
 #[derive(Default)]
 pub(super) struct Creator {
     // 本地核心授权绑定库和完整实例身份。复核会临时取走清单，不能依赖清单辨认同名替换。
     origin: Option<(PathBuf, Instance)>,
+    // 仅由世界行附带这份快照。新建普通服务端和另一个世界都不继承玩家数据授权。
+    world: Option<world::Selection>,
     scanning: Option<Task<review::Plan>>,
     creating: Option<Task<Created>>,
     plan: Option<review::Plan>,
@@ -345,6 +349,26 @@ fn progress<T>(ui: &mut Ui, area: Rect, current: Option<(usize, &Instance)>, tas
 }
 
 impl Creator {
+    pub(super) fn from_world(ctx: &Context, lib: &Library, item: Instance, world: saves::ServerWorld) -> Self {
+        // 使用全新草稿，不把上次手选的可执行 JAR、模板或输出目录带给新的世界。
+        let mut creator = Self::default();
+        creator.rescan(ctx, lib, &item);
+        creator.world = Some(world::Selection { source: world, players: world::Players::Omit });
+        creator
+    }
+
+    pub(super) fn world_header(&mut self, ui: &mut Ui, area: Rect) -> bool {
+        let idle = self.job().is_none();
+        let Some(selection) = &mut self.world else { return false };
+        if selection.header(ui, area, idle) {
+            // 显式移除存档后回到普通开服，后续切换来源不再带入这份世界。
+            self.world = None;
+            self.preview = None;
+            ui.ctx().request_repaint();
+        }
+        true
+    }
+
     pub(super) fn revisit(&mut self) {
         self.preview = None;
         self.recheck = self
@@ -405,16 +429,16 @@ impl Creator {
         self.instance_filter.clear();
     }
 
-    fn rescan(&mut self, ui: &Ui, lib: &Library, item: &Instance) {
+    fn rescan(&mut self, ctx: &Context, lib: &Library, item: &Instance) {
         self.prepare_scan(&lib.root, item);
         let root = lib.root.clone();
         let source = item.clone();
         self.scanning = Some(Task::start(
-            ui.ctx(),
+            ctx,
             t("读取实例", "Reading instance"),
             move |job| review::scan(root, source, job),
         ));
-        ui.ctx().request_repaint();
+        ctx.request_repaint();
     }
 
     /// 直接点风景即可切换实例。右上角的重读操作单独命中，不会同时打开画廊。
@@ -427,6 +451,18 @@ impl Creator {
         item: &Instance,
     ) -> bool {
         landscape(ui, area, index, item, true);
+        // 刷新始终只重读当前实例，无论是否附带世界都不能触发来源切换。
+        let refresh = centered(area.right_top() + vec2(-22., 22.), 32.);
+        if btn(ui, refresh, "refresh", "", t("重新读取实例", "Rescan instance"), Tone::Glass).clicked() {
+            self.rescan(ui.ctx(), lib, item);
+            return true;
+        }
+        // 世界来自实例自己的 saves，不能通过更换实例封面把它挂到另一个游戏或加载器上。
+        if self.world.is_some() {
+            ui.interact(area.with_max_x(area.right() - 40.), ui.id().with("world-instance"), Sense::hover())
+                .on_hover_text(instance_tip(item));
+            return false;
+        }
         let target = area.with_max_x(area.right() - 40.);
         let tip = format!(
             "{}\n{}",
@@ -460,20 +496,6 @@ impl Creator {
             self.choosing = true;
             self.instance_filter.clear();
             ui.ctx().request_repaint();
-            return true;
-        }
-        let refresh = centered(area.right_top() + vec2(-22., 22.), 32.);
-        if btn(
-            ui,
-            refresh,
-            "refresh",
-            "",
-            t("重新读取实例", "Rescan instance"),
-            Tone::Glass,
-        )
-        .clicked()
-        {
-            self.rescan(ui, lib, item);
             return true;
         }
         false
@@ -710,8 +732,8 @@ impl Creator {
             line(ui, bounds, &summary, 13., false, MUTED, Align::Max);
             ui.interact(bounds, ui.id().with("copy-summary"), Sense::hover())
                 .on_hover_text(t(
-                    "仅统计从实例复制的文件",
-                    "Files copied from the instance only",
+                    "只统计已选模组和配置，不含存档及核心",
+                    "Selected mods and configs only, excluding world and server core",
                 ));
             right = bounds.left() - 10.;
         }
@@ -727,7 +749,7 @@ impl Creator {
             self.preview = Some(parent.clone());
             let target = publish::destination(lib, parent);
             packs::check_local(&target.parent)?;
-            self.preview = Some(target.available(&publish::title(item))?);
+            self.preview = Some(target.available(&publish::title(item, self.world.as_ref()))?);
         }
         let preview = self.preview.as_ref().map(|path| path.display().to_string());
         let hover = preview
@@ -813,6 +835,12 @@ impl Creator {
             progress(ui, area, current, task);
             return Ok(());
         }
+        // 即使同名实例已经补回，也要求用户从新的世界列表重新选择，不能悄悄变成无存档创建。
+        if self.world.is_some() && current.is_none_or(|(_, item)| self.source_changed(&lib.root, item)) {
+            line(ui, area, t("实例已变化，请重新选择世界", "Instance changed. Select the world again."),
+                14., false, AMBER, Align::Center);
+            return Ok(());
+        }
         if current.is_none() {
             // 来源消失或休眠时一并解除授权，保留用户选择的上级目录，不再保留旧服的预计路径。
             self.plan = None;
@@ -857,7 +885,7 @@ impl Creator {
                 if id != selected
                     && let Some(source) = lib.instance(&id)
                 {
-                    self.rescan(ui, lib, source);
+                    self.rescan(ui.ctx(), lib, source);
                 }
                 ui.ctx().request_repaint();
             }
@@ -879,7 +907,7 @@ impl Creator {
                     Align::Center,
                 );
             } else if switched {
-                self.rescan(ui, lib, item);
+                self.rescan(ui.ctx(), lib, item);
             } else if let Some(plan) = self.plan.take() {
                 // 复核期间移走清单，取消或读取失败时只允许手动重扫，不会回退到旧授权。
                 self.recheck = false;
@@ -980,8 +1008,19 @@ impl Creator {
             let plan = self.plan.as_ref().context("请先重新读取实例。")?;
             let core = self.core.clone().context("请选择核心来源。")?;
             let parent = self.destination.clone().context("请选择上级目录。")?;
+            if self.world.is_some() {
+                // 独立副本不能嵌入已有服务端或自动备份区，避免下次停服把整个新服再归档进去。
+                let chosen = PathBuf::from(crate::java::path_key(&parent));
+                let nested = lib.servers().iter().filter_map(|server| server_root(&server.entry).ok())
+                    .any(|folder| chosen.starts_with(crate::java::path_key(folder)));
+                ensure!(
+                    !nested && !chosen.starts_with(crate::java::path_key(&lib.root.join("server-backups"))),
+                    "{}", t("请选择现有服务端和备份库之外的目录。", "Choose a folder outside existing servers and backups.")
+                );
+            }
             let target = publish::destination(lib, parent);
             let selected = plan.selected();
+            let world = self.world.clone();
             let root = lib.root.clone();
             let source = item.clone();
             // 仅检查当前源实例和全局运行时，不让上一个服务端的独立 Java 影响新服。
@@ -1009,6 +1048,7 @@ impl Creator {
                     &core,
                     &target,
                     selected,
+                    world.as_ref(),
                     |metadata, job| java.resolve(preferred, metadata, job),
                     job,
                 )?;

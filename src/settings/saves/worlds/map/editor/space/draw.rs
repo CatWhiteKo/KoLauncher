@@ -301,7 +301,7 @@ impl Editor {
             let color = if self.preview.is_some() { ICE } else { GOLD };
             wire(&p, &view, b, color, 1.85);
             // 标记两角，改动任意坐标后立刻在对应的方块中心跟随。
-            if !self.history_preview()
+            if !self.fixed_preview() && !self.placing()
                 && let Some(corners) = self.corners
             {
                 for (i, point) in corners.iter().enumerate() {
@@ -350,6 +350,13 @@ impl Editor {
         if let Some(hit) = hover {
             let editing = !compare && self.preview.is_none();
             let mut color = LIGHT;
+            if editing && self.placing() {
+                // 虚框仅表示下一次单击的落点，真实方块则在后台校验后用原有三维补丁渲染。
+                let anchor = if ui.input(|input| input.modifiers.shift) { hit.pos } else { hit.adjacent() };
+                if let Some(bounds) = self.placement_bounds(Some(anchor)) {
+                    wire(&p, &view, bounds, ICE, 1.25);
+                }
+            }
             if editing && self.space.tool == Instrument::Remove {
                 color = CUT;
             }

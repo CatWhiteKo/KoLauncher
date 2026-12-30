@@ -163,6 +163,8 @@ impl Launcher {
             || !self.diagnoses.is_empty()
             || self.upgrade.is_some()
             || self.rename.is_some()
+            || self.trial.is_some()
+            || self.diagnostic_panel.is_some()
             || self.transfer.is_some()
         {
             return;
@@ -197,9 +199,10 @@ impl Launcher {
     pub(super) fn awaiting_interaction(&self) -> bool {
         self.pending_blocks() || self.draft_exit != DraftExit::Idle
             || self.login.is_some() || self.authorizing.is_some() || self.palette.is_some()
-            || self.rename.is_some() || self.remove.is_some() || self.export.is_some()
+            || self.rename.is_some() || self.remove.is_some() || self.export.is_some() || self.trial.is_some()
             || self.sidebar.edit.is_some() || self.sidebar.updates.is_some() || self.sleep_request.is_some()
             || self.history.is_some() || self.doctor.is_some() || self.review.is_some()
+            || self.diagnostic_panel.is_some()
             || self.before_download.is_some() || self.preview.is_some() || self.upgrade.is_some()
             || !self.manual.is_empty() || !self.checks.is_empty() || self.mod_dialog_active()
             || !self.warnings.is_empty() || !self.diagnoses.is_empty() || self.running_open
@@ -279,6 +282,8 @@ impl Launcher {
             self.review_dialog(ctx);
         } else if let Some(request) = self.manual.front().cloned() {
             self.missing_files(ctx, &request);
+        } else if self.trial.is_some() {
+            self.trial_dialog(ctx);
         } else if !self.diagnoses.is_empty() {
             self.show_diagnosis(ctx);
         } else if self.running_open && !self.runs.is_empty() {

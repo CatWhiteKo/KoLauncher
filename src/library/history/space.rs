@@ -139,7 +139,7 @@ fn managed_name(item: &Entry) -> bool {
         && instance_id(name)
 }
 
-fn home_guard(root: &Path, entry: &Entry) -> Result<File> {
+pub(super) fn home_guard(root: &Path, entry: &Entry) -> Result<File> {
     // 用户可能在确认框打开期间卸载磁盘或切换实例目录，提交前重新解析受管根。
     let home = entry.path.parent().context("快照父目录无效。")?;
     if home != game::checked_path(root, "snapshots", true)? {

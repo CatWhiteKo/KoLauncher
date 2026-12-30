@@ -683,7 +683,9 @@ impl Launcher {
                     rect(tools, y, 34., 34.),
                     "close",
                     "",
-                    if play.finishing() {
+                    if play.syncing() {
+                        if crate::locale::english() { "Cancel pending world sync" } else { "取消尚未提交的存档同步" }
+                    } else if play.finishing() {
                         tr("取消退出后命令")
                     } else {
                         tr("取消启动")
@@ -775,9 +777,43 @@ impl Launcher {
             .saved_reports
             .get(&view.id)
             .is_some_and(|report| self.lib.instance(&view.id) == Some(&report.item));
-        if total > 0 || stopped || report_available || view.frozen.is_some() {
+        // 诊断快捷入口借用状态栏，不缩短关键词输入区；清空、暂停或没有输出时仍能查看历史。
+        let diagnostic_item = self.lib.instance(&view.id).filter(|item| !item.sleeping());
+        if total > 0 || stopped || report_available || view.frozen.is_some() || diagnostic_item.is_some() {
             let english = crate::locale::english();
             let (_, mut status) = ui.allocate_space(vec2(ui.available_width(), 28.));
+            if let Some(item) = diagnostic_item {
+                #[cfg(windows)]
+                if recording {
+                    // 包装器、准备阶段和已退出进程不具备安全采集条件，不能把其他 Java 当作本轮游戏。
+                    let managed = self.runs.get(&view.id).is_some_and(|play| {
+                        &play.item == item && play.started.is_some() && play.runtime.is_some()
+                            && play.options.wrapper.trim().is_empty()
+                    }) && console.and_then(game::Console::diagnostic_java).is_some();
+                    let tip = match (managed, english) {
+                        (true, false) => "卡死现场诊断 · 使用本轮 JDK 采集三次线程快照",
+                        (true, true) => "Hang diagnostics · take three thread snapshots with this JDK",
+                        (false, false) => "仅可采集本轮直接受管的 Java 进程",
+                        (false, true) => "Requires a directly managed JVM from this launch",
+                    };
+                    if LogView::tool(ui, rect(status.left(), status.top(), 28., 28.), "flame", tip, Tone::Plain, managed) {
+                        Launcher::request_thread_samples(ui.ctx(), item);
+                    }
+                    status.min.x += 33.;
+                }
+                if LogView::tool(ui, rect(status.left(), status.top(), 28., 28.), "history",
+                    if english { "Crash history" } else { "崩溃历史" }, Tone::Plain, true)
+                {
+                    Launcher::request_crash_history(ui.ctx(), item);
+                }
+                status.min.x += 33.;
+                if LogView::tool(ui, rect(status.left(), status.top(), 28., 28.), "package",
+                    if english { "Preview redacted diagnostics" } else { "生成脱敏诊断包预览" }, Tone::Plain, true)
+                {
+                    Launcher::request_live_bundle(ui.ctx(), item);
+                }
+                status.min.x += 33.;
+            }
             if report_available {
                 let tip = if english {
                     "Reopen crash report"

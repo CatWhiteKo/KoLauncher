@@ -394,6 +394,8 @@ impl Launcher {
             .or_else(|| self.downloads.resolver());
         self.downloads.running().map(Transfer::job)
             .chain(foreground)
+            // 联机副本虽然从房间页发起，也要与普通整合包共用任务名额、带宽与取消机制。
+            .chain(self.lobby.publish_job())
     }
 
     /// 确认框本身不发起传输。若用户刚调低上限，须等其他在途安装退出再启动下一阶段。
@@ -449,6 +451,7 @@ impl Launcher {
 
     pub(crate) fn downloads_busy(&self) -> bool {
         self.transfer.is_some()
+            || self.lobby.publish_job().is_some()
             || self.preview.is_some()
             || self.upgrade.is_some()
             || self.downloads.active()

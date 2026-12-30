@@ -263,7 +263,10 @@ impl Components {
                 &mut body,
                 tool(128.),
                 "copy",
-                "跨版本迁移模组到新实例 · 未登记模组仅向 Modrinth 提交 SHA-1",
+                crate::packs::migration::wording(
+                    "跨版本迁移模组到新实例 · 未登记模组仅向 Modrinth 提交 SHA-1",
+                    "Migrate mods to a new instance · Only SHA-1 hashes of untracked mods go to Modrinth",
+                ),
                 Tone::Tab,
                 !busy,
             )
@@ -366,10 +369,12 @@ impl Components {
                 },
             );
             let label = |x: f32, w: f32| rect(row.left() + x, row.top(), w, row.height());
-            line(&body, label(48., 130.), title, 15., true, TEXT, Align::Min);
+            // 英文名称更长，三行统一给标题留足宽度。分屏时仍给具体构建号和最右侧入口留白。
+            let details = if crate::locale::english() && row.width() >= 530. { 222. } else { 182. };
+            line(&body, label(48., details - 10. - 48.), title, 15., true, TEXT, Align::Min);
             line(
                 &body,
-                label(182., row.width() - if tag.is_empty() { 227. } else { 337. }),
+                label(details, row.width() - details - if tag.is_empty() { 45. } else { 155. }),
                 detail,
                 15.,
                 false,

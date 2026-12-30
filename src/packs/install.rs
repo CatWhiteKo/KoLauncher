@@ -637,7 +637,7 @@ impl Installer<'_> {
                 || previous.get(&id).is_some()
                 || replacing.is_some_and(|update| update.item.source.is_some());
             if track {
-                record[&id] = json!({"file":file.name, "fileId":file.id, "sha1":file.sha1});
+                record[&id] = file.installed_record(&file.name)?;
                 // 只跟踪由本次单模组安装新增的依赖，复用的玩家文件和包内文件不能误标。
                 if kind==Kind::Mod && self.plan.kind==Kind::Mod && (
                     replacing.is_some_and(|r| r.item.automatic()) ||
@@ -1638,9 +1638,14 @@ pub(super) fn run(
             && instance.extra_lite.as_deref() == preview.extra_lite(),
         "整合包组件与确认时不一致。"
     );
-    // 仅在线整合包记录作者文件摘要。比较版本时不从玩家当前目录反推原始内容。
+    // 仅在在线整合包的独占暂存区登记作者层、配置键摘要和原文件清单。新装及升级共用此入口，
+    // 不从已运行实例补采基线，也不把本机改动、配置正文或下载凭据写进作者记录。
     if !plan.project.is_empty() {
         crate::library::history::upgrade::record(&stage, job)?;
+    } else if matches!(&plan.payload, Payload::Bundle(_) | Payload::Curse(_)) {
+        // 本地 .mrpack 和 CurseForge ZIP 只登记原包模组层，不据文件名猜测发行身份。
+        // MMC 目录迁移可能已经包含玩家自行安装的内容，不能把它们标成作者原件。
+        crate::library::history::upgrade::record_archive(&stage, job)?;
     }
     // 更新候选只移动到调用方的临时工作区，等待差异确认，不发布到实例列表。
     if let Some(destination) = upgrade {

@@ -71,7 +71,32 @@ impl Channel {
     }
 }
 
-pub(super) struct Picker {
+/// 创建页只持有一种编辑流程。主导航离开时仍由原有的 loader_picker 清理所有未完成查询。
+pub(super) enum Picker {
+    Version(Box<Version>),
+    Projects(Box<create::Draft>),
+}
+
+impl Picker {
+    pub(super) fn new(ctx: &Context, mc: &str) -> Self {
+        Self::Version(Box::new(Version::new(ctx, mc)))
+    }
+
+    pub(super) fn game(&self) -> Option<&Version> {
+        match self {
+            Self::Version(picker) => Some(picker),
+            Self::Projects(_) => None,
+        }
+    }
+
+    /// 已有原版实例的目录筛选仍只使用加载器，不会进入新建流程。
+    pub(super) fn mod_filter(&mut self, ui: &mut Ui, area: Rect) -> Option<String> {
+        let Self::Version(picker) = self else { return None };
+        picker.mod_filter(ui, area)
+    }
+}
+
+pub(super) struct Version {
     mc: String,
     // 草稿和本次游戏版本一起保存，切换构建列表、重试查询时都不会丢失。
     instance_name: String,
@@ -93,7 +118,7 @@ enum Action {
     Back,
 }
 
-fn picture(kind: ModLoader) -> &'static str {
+pub(super) fn picture(kind: ModLoader) -> &'static str {
     match kind {
         ModLoader::Fabric => "loader-fabric",
         ModLoader::Quilt => "loader-quilt",
@@ -102,8 +127,8 @@ fn picture(kind: ModLoader) -> &'static str {
     }
 }
 
-impl Picker {
-    pub(super) fn new(ctx: &Context, mc: &str) -> Self {
+impl Version {
+    fn new(ctx: &Context, mc: &str) -> Self {
         let kinds = [
             ModLoader::Fabric,
             ModLoader::Quilt,
@@ -492,7 +517,7 @@ fn compact_create_title_uses_picked_version() -> Result<()> {
     let ctx = Context::default();
     configure(&ctx);
     let mut app = Launcher::new(ctx.clone(), Library::open(temp.path().to_owned())?, None);
-    app.loader_picker = Some(Picker {
+    app.loader_picker = Some(Picker::Version(Box::new(Version {
         mc: "1.20.1".into(),
         instance_name: "我的实例".into(),
         channels: [
@@ -513,7 +538,7 @@ fn compact_create_title_uses_picked_version() -> Result<()> {
         detail: None,
         filter: String::new(),
         reset: true,
-    });
+    })));
     // 精确搜索仅将光标移到 1.20，未点击或按回车前不应切换安装目标。
     app.catalog.editing = true;
     app.catalog.filter = "1.20".into();
@@ -785,7 +810,7 @@ impl Channel {
 
 // 原版实例第一次安装模组时先验证目标游戏版本有哪些可用加载器。
 // 此处只决定目录筛选，不在浏览期间改写实例或创建新实例。
-impl Picker {
+impl Version {
     pub(super) fn mod_filter(&mut self, ui: &mut Ui, area: Rect) -> Option<String> {
         // 独立页面和设置面板共享此处。按可用宽高压缩行距，适配放大界面和底栏任务。
         let width = (area.width() - 16.).min(432.);

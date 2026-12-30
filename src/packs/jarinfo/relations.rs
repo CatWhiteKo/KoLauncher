@@ -21,6 +21,8 @@ pub(in crate::packs) struct Rule {
     pub(in crate::packs) range: Value,
     pub(in crate::packs) conflict: bool,
     pub(in crate::packs) optional: bool,
+    // 适用侧属于单条依赖而非模组本身；同一 ID 在两侧可以各有独立的版本范围。
+    pub(in crate::packs) sides: [bool; 2],
     maven: bool,
 }
 
@@ -71,6 +73,7 @@ impl Declarations {
                         range: rule,
                         conflict: key != "depends",
                         optional: key == "conflicts",
+                        sides: [true; 2],
                         maven: false,
                     });
                 }
@@ -98,6 +101,32 @@ impl Declarations {
         data
     }
 
+    /// 诊断和导出共用同一条 Forge / NeoForge 解析规则，调用方再决定检查哪些运行侧。
+    pub(in crate::packs) fn forge_rule(dep: &toml::Value) -> Option<Rule> {
+        let field = |key: &str| dep.get(key).and_then(toml::Value::as_str);
+        let id = label(field("modId")?)?;
+        // NeoForge 用类型区分必需、选装和冲突；Forge 的 mandatory 只控制是否必需。
+        let (conflict, optional) = match field("type") {
+            Some("incompatible") => (true, false),
+            Some("discouraged") => (true, true),
+            Some("optional") => (false, true),
+            Some("required") => (false, false),
+            None => (false, dep.get("mandatory").and_then(toml::Value::as_bool) == Some(false)),
+            _ => return None,
+        };
+        // 缺省声明适用于双端；保留原始 Maven 范围，不能按组件编号把多条声明合并。
+        let side = field("side").unwrap_or("BOTH").trim();
+        let range = field("versionRange").and_then(label).unwrap_or_else(|| "*".into());
+        Some(Rule {
+            id,
+            range: Value::String(range),
+            conflict,
+            optional,
+            sides: [!side.eq_ignore_ascii_case("SERVER"), !side.eq_ignore_ascii_case("CLIENT")],
+            maven: true,
+        })
+    }
+
     pub(super) fn forge(table: &toml::Table, manifest_version: Option<&str>) -> Self {
         let mut data = Self::default();
         let mods = table.get("mods").and_then(toml::Value::as_array);
@@ -121,34 +150,10 @@ impl Declarations {
                 .and_then(toml::Value::as_array);
             data.providers.push((id, version, false));
             for dep in deps.into_iter().flatten().take(256) {
-                let field = |s: &str| dep.get(s).and_then(toml::Value::as_str);
-                let Some(id) = field("modId").and_then(label) else {
-                    continue;
-                };
-                if field("side").is_some_and(|s| s.eq_ignore_ascii_case("SERVER")) {
-                    continue;
+                // 普通诊断、更新和前置补齐只检查客户端，避免把服务端专属要求带进启动流程。
+                if let Some(rule) = Self::forge_rule(dep) && rule.sides[0] {
+                    data.rules.push(rule);
                 }
-                let (conflict, optional) = match field("type") {
-                    Some("incompatible") => (true, false),
-                    Some("discouraged") => (true, true),
-                    Some("optional") => (false, true),
-                    Some("required") => (false, false),
-                    None => (
-                        false,
-                        dep.get("mandatory").and_then(toml::Value::as_bool) == Some(false),
-                    ),
-                    _ => continue,
-                };
-                let range = field("versionRange")
-                    .and_then(label)
-                    .unwrap_or_else(|| "*".into());
-                data.rules.push(Rule {
-                    id,
-                    range: Value::String(range),
-                    conflict,
-                    optional,
-                    maven: true,
-                });
             }
         }
         data

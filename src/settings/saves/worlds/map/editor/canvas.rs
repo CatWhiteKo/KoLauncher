@@ -31,7 +31,7 @@ fn handle(frame: Rect, pos: Pos2, scale: f64) -> Option<[bool; 2]> {
 }
 
 /// 将确认过的范围整体放回视图，给四角手柄及尺寸标签留出外边距。
-fn fit(camera: &mut Camera, area: Rect, b: Selection) {
+pub(super) fn fit(camera: &mut Camera, area: Rect, b: Selection) {
     let [w, _, d] = b.size();
     camera.center = [0, 2].map(|axis| (f64::from(b.min[axis]) + f64::from(b.max[axis]) + 1.) * 0.5);
     camera.scale = ((f64::from(area.width()) / w as f64).min(f64::from(area.height()) / d as f64)
@@ -51,6 +51,7 @@ impl Editor {
             return;
         }
         self.invalidate();
+        self.blueprints = None;
         self.dragging = false;
         self.tool = Tool::Pan;
         let bounds = plan.brush.bounds;
@@ -123,7 +124,7 @@ impl Editor {
                 icon,
                 tip,
                 tone(self.tool == tool),
-                tool != Tool::Select || !self.history_preview(),
+                tool != Tool::Select || !self.fixed_preview(),
             ) {
                 self.tool = tool;
                 self.dragging = false;
@@ -268,11 +269,12 @@ impl Editor {
         }
         if !self.history_preview() && self.preview.as_ref().is_none_or(|p| !p.original) {
             // 草稿以 X、Y、Z 排序，只扫描指定 X，由高到低选出 Z 对应的第一格。
-            let column = self
-                .space
-                .draft
-                .changes
-                .range([x, i32::MIN, i32::MIN]..=[x, i32::MAX, i32::MAX]);
+            // 蓝图预览还没有并入草稿，坐标读数要跟随计划中刚出现的屋顶，而不是旧地表。
+            let visible = self.preview.as_ref()
+                .filter(|_| self.blueprint_preview())
+                .and_then(|preview| preview.plan.direct.as_deref())
+                .unwrap_or(&self.space.draft.changes);
+            let column = visible.range([x, i32::MIN, i32::MIN]..=[x, i32::MAX, i32::MAX]);
             if let Some((&pos, _)) = column.rev().find(|(pos, _)| pos[2] == z) {
                 return Some(pos[1]);
             }
@@ -293,6 +295,18 @@ impl Editor {
         self.invalidate();
         self.drag_offset = [0; 2];
         let [x, z] = cell(camera, area, point);
+        if self.placing() {
+            // 地表单击与三维点上表面一致；切片直接使用当前 Y，Shift 则明确指向地表自身。
+            self.dragging = false;
+            if let Some(height) = self.active_y(atlas, x, z) {
+                let offset = i32::from(self.layer.is_none() && !extend);
+                self.set_anchor([x, height.saturating_add(offset), z]);
+            } else {
+                self.error = Some(t("请点击已加载的地表或切换到切片。", "Pick loaded terrain or use a slice.").into());
+            }
+            return;
+        }
+        self.select_blueprint_area();
         if let Some(mut corners) = self.corners {
             let bounds = Selection::between(corners[0], corners[1]);
             if resize
@@ -371,7 +385,7 @@ impl Editor {
                 .and_then(|b| handle(project(camera, area, b), pos, camera.scale));
             ui.ctx().set_cursor_icon(match self.tool {
                 Tool::Pan => CursorIcon::Grab,
-                Tool::Select if resize.is_some() => {
+                Tool::Select if resize.is_some() && !self.placing() => {
                     if resize.is_some_and(|[x, z]| x == z) {
                         CursorIcon::ResizeNwSe
                     } else {
@@ -496,13 +510,9 @@ impl Editor {
                 .as_ref()
                 .is_none_or(|(v, y, _, _)| *v != version || *y != self.layer)
             {
-                let mut mask = region::Mask::new(bounds);
-                for &point in self.space.draft.changes.keys() {
-                    mask.mark(point, false);
-                }
                 let handle = ui.ctx().load_texture(
                     "三维草稿投影",
-                    mask.paint(self.layer, ""),
+                    region::changes_image(&self.space.draft.changes, bounds, self.layer),
                     TextureOptions::NEAREST,
                 );
                 self.space.projection = Some((version, self.layer, bounds, handle));
@@ -517,6 +527,18 @@ impl Editor {
             }
         } else {
             self.space.projection = None;
+        }
+        // 未核对前只显示半透明的真实材料投影；预览成功后由计划的精确改动取代它。
+        if self.preview.is_none()
+            && let Some(bounds) = self.placement_bounds(None)
+            && let Some(texture) = self.placement_image(ui.ctx())
+        {
+            painter.image(
+                texture,
+                project(camera, area, bounds),
+                rect(0., 0., 1., 1.),
+                Color32::from_white_alpha(175),
+            );
         }
         // 放大到一格可分辨时自动显示方块细线，区块粗线由工具栏开关控制。
         if camera.scale >= 9. {
@@ -563,7 +585,7 @@ impl Editor {
                 }
                 painter.rect_stroke(frame, 0, Stroke::new(3.6_f32, INK), StrokeKind::Middle);
                 painter.rect_stroke(frame, 0, Stroke::new(1.7_f32, EDGE), StrokeKind::Middle);
-                if !self.history_preview() {
+                if !self.fixed_preview() && !self.placing() {
                     for corner in [frame.min, frame.right_top(), frame.left_bottom(), frame.max] {
                         painter.rect(
                             centered(corner, 8.),

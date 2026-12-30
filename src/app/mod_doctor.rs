@@ -12,12 +12,15 @@ pub(super) struct Dialog {
     checking: bool,
     trial: Trial,
     plan: Option<Plan>,
+    // 原实例的最近故障是初始参照；没有参照时，仅在玩家确认复现后才固定本轮特征。
+    reference: Option<diagnose::Signature>,
+    observed: Option<diagnose::Signature>,
     finished: bool,
     error: String,
 }
 enum Output {
     Plan(Plan),
-    Copy(String),
+    Copy(String, Option<diagnose::Signature>),
     Prepared,
 }
 enum Action {
@@ -38,6 +41,10 @@ impl Launcher {
             checking: false,
             trial: Trial::new(items),
             plan: None,
+            reference: self.saved_reports.get(&item.id)
+                .filter(|report| &report.item == item)
+                .and_then(diagnose::Report::signature),
+            observed: None,
             finished: false,
             error: String::new(),
         });
@@ -69,6 +76,16 @@ impl Launcher {
                 .is_some_and(|t| t.same_directory(item) && t.uuid == item.uuid)
         {
             d.finished = true;
+            d.observed = None;
+        }
+    }
+
+    /// 完成通知先于本次异常诊断。其他并行进程、原实例和旧轮次都不能影响当前问题的回答。
+    pub(super) fn doctor_crash(&mut self, item: &Instance, observed: Option<diagnose::Signature>) {
+        if let Some(dialog) = &mut self.doctor
+            && dialog.finished && dialog.copy.as_ref() == Some(item)
+        {
+            dialog.observed = observed;
         }
     }
     pub(super) fn doctor_dialog(&mut self, ctx: &Context) {
@@ -113,7 +130,7 @@ impl Dialog {
     fn complete(&mut self, app: &mut Launcher, output: Output) -> Result<()> {
         match output {
             Output::Plan(p) => self.plan = Some(p),
-            Output::Copy(id) => {
+            Output::Copy(id, reference) => {
                 app.lib.scan()?;
                 app.instances_changed();
                 let copy = app.lib.instance(&id).context("无法读取新建的测试副本。")?;
@@ -122,6 +139,7 @@ impl Dialog {
                     "副本身份没有正确隔离。"
                 );
                 self.copy = Some(copy.clone());
+                self.reference = reference;
             }
             Output::Prepared => {
                 let copy = self.copy.as_ref().context("测试副本不存在。")?;
@@ -158,6 +176,9 @@ impl Dialog {
                 }));
             }
             Action::Copy => {
+                // 本窗口已有新一轮控制台时，正常退出或无指纹不能回退到磁盘上的陈旧异常。
+                let reference = self.reference.clone();
+                let lookup = reference.is_none() && !app.consoles.contains_key(&item.id);
                 self.task = Some(Task::start(&app.ctx, tr("创建隔离副本"), move |job| {
                     // 截取显示名时给补充说明预留 UTF-16 单元，实际目录由实例库自动避让重名。
                     let name = format!(
@@ -165,10 +186,17 @@ impl Dialog {
                         if english() { "Test" } else { "排错" },
                         item.name.chars().take(28).collect::<String>()
                     );
-                    library::history::duplicate_test(&root, &item, &name, job).map(Output::Copy)
+                    let reference = if lookup { diagnose::last_signature(&item) } else { reference };
+                    job.check()?;
+                    let id = library::history::duplicate_test(&root, &item, &name, job)?;
+                    Ok(Output::Copy(id, reference))
                 }));
             }
             Action::Answer(reproduced) => {
+                if reproduced && self.reference.is_none() {
+                    self.reference = self.observed.clone();
+                }
+                self.observed = None;
                 self.finished = false;
                 self.trial.answer(reproduced);
             }
@@ -180,6 +208,7 @@ impl Dialog {
                     "不能在原实例中执行二分排错。"
                 );
                 let trial = self.trial.clone();
+                self.observed = None;
                 self.finished = false;
                 self.task = Some(Task::start(&app.ctx, tr("准备测试模组"), move |job| {
                     // 只在锁定新副本物理目录后切换 JAR，任何变化都需要重新核对。
@@ -256,7 +285,19 @@ fn draw(ui: &mut Ui, ctx: &Context, d: &Dialog) -> Option<Action> {
                     let trial=&d.trial;
                     if let Some(note)=trial.result{ui.colored_label(AMBER,tr(note));}else{
                         ui.label(if english(){format!("Round {}  ·  Active {} / {}",trial.round,trial.test.len(),trial.files.len())}else{format!("第 {} 轮  ·  启用 {} / {}",trial.round,trial.test.len(),trial.files.len())});
-                        ui.colored_label(MUTED,if d.finished{tr("本轮是否复现了原来的故障？若遇到其他错误，请重试或结束排错。")}else if trial.round==1{tr("先用全部模组复测，退出游戏后再反馈结果。")}else{tr("本轮自动保留所选模组声明的必需依赖。")});
+                        if d.finished && let (Some(reference), Some(observed)) = (&d.reference, &d.observed) {
+                            // 只给出证据提示，不预选答案；不同错误也不能自动算作未复现。
+                            let matching = reference == observed;
+                            let note = match (matching, english()) {
+                                (true, false) => format!("指纹相同 · {}。请确认实际故障是否复现。", observed.short()),
+                                (true, true) => format!("Matching signature · {}. Did the same issue recur?", observed.short()),
+                                (false, false) => format!("故障指纹不同 · {} → {}。可能遇到其他错误，建议重试。", reference.short(), observed.short()),
+                                (false, true) => format!("Different signature · {} → {}. This may be another fault. Try again.", reference.short(), observed.short()),
+                            };
+                            ui.add(Label::new(RichText::new(note).color(if matching { MINT } else { AMBER })).wrap());
+                        } else {
+                            ui.colored_label(MUTED,if d.finished{tr("本轮是否复现了原来的故障？若遇到其他错误，请重试或结束排错。")}else if trial.round==1{tr("先用全部模组复测，退出游戏后再反馈结果。")}else{tr("本轮自动保留所选模组声明的必需依赖。")});
+                        }
                     }
                     let list=if trial.result.is_some(){&trial.group}else{&trial.test};
                     for index in list{ui.add(Label::new(&trial.files[*index].0).wrap().selectable(true));}

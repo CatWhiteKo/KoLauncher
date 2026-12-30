@@ -1,11 +1,13 @@
 //! 准备阶段只保存本次差异。拿到进程创建的提交权后才发布，失败时只撤回自己写入的文件。
-use super::{Profile, merge, options_path};
+use super::{Profile, merge, options_path, supports_chords};
 use crate::{
     io,
     library::{DirectoryId, Instance, identify_directory},
-    packs::{managed::move_new, open_local},
+    packs::open_local,
+    settings::publication::Publication,
 };
 use anyhow::{Context as _, Result, ensure};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{ErrorKind, Read},
@@ -15,14 +17,30 @@ use std::{
 
 /// 同名、等长甚至内容相同的替换文件也不能接管；物理编号只在本轮启动内比较。
 #[derive(PartialEq, Eq)]
-struct Snapshot {
+pub(in crate::settings) struct Snapshot {
     identity: (u64, u128),
     modified: SystemTime,
-    bytes: Vec<u8>,
+    pub(in crate::settings) bytes: Vec<u8>,
+}
+
+/// 预览跨帧只需要本机文件身份和原文指纹，不把服务器地址、聊天设置等原文带入键位表。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::settings) struct OptionsVersion {
+    identity: (u64, u128),
+    modified: SystemTime,
+    digest: [u8; 32],
 }
 
 impl Snapshot {
-    fn read(path: &Path) -> Result<Option<Self>> {
+    pub(in crate::settings) fn version(&self) -> OptionsVersion {
+        OptionsVersion {
+            identity: self.identity,
+            modified: self.modified,
+            digest: Sha256::digest(&self.bytes).into(),
+        }
+    }
+
+    pub(in crate::settings) fn read(path: &Path) -> Result<Option<Self>> {
         // 只有真正不存在才允许新建；复用本地文件校验，拒绝链接、设备及被替换的路径。
         match fs::symlink_metadata(path) {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -87,7 +105,7 @@ impl<'a> GamePreferences<'a> {
             .map_or(&[][..], |original| original.bytes.as_slice());
         let text = std::str::from_utf8(bytes)
             .context("options.txt 不是有效的 UTF-8 文本，未修改原文件。")?;
-        let Some(output) = merge(text, profile) else {
+        let Some(output) = merge(text, profile, supports_chords(instance)) else {
             return Ok(Self(None));
         };
         ensure!(
@@ -128,60 +146,63 @@ impl<'a> GamePreferences<'a> {
             );
             Ok(())
         };
+        Snapshot::publish(&change.path, change.before.as_ref(), change.output, check_target, spawn)
+    }
+}
+
+impl Snapshot {
+    /// 两个入口都必须提供自己的目标复核。只有启动入口持有进程创建闭包，排序只提交已预览的原文差异。
+    pub(in crate::settings) fn publish<Output>(
+        path: &Path,
+        before: Option<&Self>,
+        output: String,
+        check_target: impl Fn() -> Result<()>,
+        finish: impl FnOnce() -> Result<Output>,
+    ) -> Result<Output> {
         check_target()?;
+        let game = path.parent().context("无法定位 options.txt 的目录。")?;
+        ensure!(path == game.join("options.txt") && output.len() as u64 <= io::MAX_CONFIG,
+            "游戏选项目标或内容大小无效。");
         // 新文件先在同盘独占目录写完并关闭，取得发布前的物理编号；原件留作进程创建失败时恢复。
         let stage = tempfile::Builder::new()
             .prefix(".ko-options-")
-            .tempdir_in(&game)
+            .tempdir_in(game)
             .context("无法创建 options.txt 的临时目录。")?;
-        let original = stage.path().join("options.txt");
+        let _stage = identify_directory(stage.path())?;
         let next = stage.path().join("next");
-        io::write_atomic(&next, change.output.as_bytes()).context("无法暂存游戏内偏好。")?;
+        io::write_atomic(&next, output.as_bytes()).context("无法暂存游戏内偏好。")?;
         let written = Snapshot::read(&next)?.context("暂存的游戏内偏好已丢失。")?;
         ensure!(
-            written.bytes == change.output.as_bytes(),
+            written.bytes == output.as_bytes(),
             "暂存的游戏内偏好已被修改。"
         );
         // 后续只需要已核对身份的文件快照，不在启动期间重复持有合并文本。
-        drop(change.output);
+        drop(output);
 
-        // 临近发布再复核一次。所有改名都禁止覆盖，避免把并发创建的同名文件直接替换掉。
+        // 已有文件用同卷交换保留原件，不存在时只允许独占新增。前后都核验文件身份和原文。
         check_target()?;
-        Snapshot::verify(&change.path, change.before.as_ref())?;
-        if change.before.is_some() {
-            move_new(&change.path, &original).context("无法保留原 options.txt，已停止启动。")?;
-        }
-        let mut published = false;
+        Snapshot::verify(path, before)?;
+        let mut publication = Publication::new(path, &next);
         let result = (|| {
-            // 移动后复查原件，封住首次检查与改名之间同名文件被替换的窗口。
-            Snapshot::verify(&original, change.before.as_ref())?;
-            move_new(&next, &change.path).context("无法发布 options.txt，未覆盖已有文件。")?;
-            published = true;
-            Snapshot::verify(&change.path, Some(&written))?;
-            spawn()
+            publication.apply(before.is_some()).context("无法发布 options.txt。")?;
+            if let Some(original) = publication.original() {
+                Snapshot::verify(original, before)?;
+            }
+            check_target()?;
+            Snapshot::verify(path, Some(&written))?;
+            finish()
         })();
         let Err(error) = result else {
             return result;
         };
 
-        // 失败只撤回本轮发布的文件。原先缺失时移回暂存目录即可，绝不删除后来出现的同名文件。
-        let restore = (|| -> Result<()> {
-            check_target()?;
-            if published {
-                Snapshot::verify(&original, change.before.as_ref())?;
-                Snapshot::verify(&change.path, Some(&written))?;
-                move_new(&change.path, &next).context("无法撤回本轮写入的 options.txt。")?;
-                // 若撤回瞬间被外部替换，优先将外部文件原样放回，不能用旧配置覆盖它。
-                if let Err(conflict) = Snapshot::verify(&next, Some(&written)) {
-                    move_new(&next, &change.path).context("外部文件已变化，无法放回原位置。")?;
-                    return Err(conflict);
-                }
-            }
-            if change.before.is_some() {
-                move_new(&original, &change.path).context("无法恢复原 options.txt。")?;
-            }
-            Ok(())
-        })();
+        // 进程创建或调序提交失败，只撤回本轮发布的那一份文件；并发出现的外部内容不参与回退。
+        let restore = check_target().and_then(|()| {
+            publication.restore(
+                |original| Snapshot::verify(original, before),
+                |staged| Snapshot::verify(staged, Some(&written)),
+            )
+        });
         if let Err(reason) = restore {
             // 回退受阻时不能让暂存目录自动清理原件；同时保留进程错误和可人工恢复的位置。
             let recovery = stage.keep();

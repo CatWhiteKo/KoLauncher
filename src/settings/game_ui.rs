@@ -3,6 +3,8 @@ mod preferences;
 #[cfg(windows)]
 mod adapters;
 pub(crate) use preferences::{GamePreferences, Profile as GameProfile};
+// 资源包排序与键位合并都操作 options.txt，共用同一份快照和禁止覆盖的发布流程。
+pub(super) use preferences::{OptionsFile, OptionsVersion, write};
 
 use super::{Dialog, widgets};
 use crate::locale::tr;
@@ -117,6 +119,17 @@ impl Editor {
 
 /// 只有此处提交整组偏好。快速键入合并写盘，启动和关闭窗口会同步刷新。
 pub(super) fn flush(dialog: &mut Dialog, lib: &mut Library) -> Result<()> {
+    // 资源包调序也会发布同一个 options.txt。即使从未打开游戏参数页，启动也不能抢读待复核的顺序。
+    if let Some(tools) = &mut dialog.tools {
+        tools.media.guard_order()?;
+    }
+    // 键位写入独立于启动参数草稿。启动取快照、离页和退出前都要先收齐这笔已确认的偏好。
+    if let Some(editor) = &mut dialog.game {
+        editor.preferences.finish_binding(true)?;
+        if dialog.closed || dialog.page != super::Page::Game {
+            editor.preferences.leave_bindings();
+        }
+    }
     let Some(editor) = dialog.game.as_mut().filter(|e| e.pending) else {
         return Ok(());
     };
@@ -135,6 +148,8 @@ pub(super) fn poll_file(dialog: &mut Dialog, lib: &mut Library) -> Result<()> {
     let Some(editor) = dialog.game.as_mut() else {
         return Ok(());
     };
+    // 即使已经返回偏好首页或切换分区，仍将异步保存失败交给同一个设置窗口。
+    editor.preferences.finish_binding(false)?;
     if let Some(result) = Task::take(&mut editor.picker)
         && let Some((kind, path)) = result?
     {
@@ -210,7 +225,7 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
     let result = if editor.section == Section::Preferences {
         editor.preferences.show(ui, mode, &mut pane, lib, &dialog.scope)
     } else {
-        editor.preferences = preferences::View::default();
+        editor.preferences.leave_preferences();
         ScrollArea::vertical()
             .id_salt(editor.section)
             .auto_shrink([false, false])

@@ -296,7 +296,7 @@ impl Panel {
                 && self.sessions.get(&server.id).is_some_and(|s| {
                     !matches!(
                         s.status(),
-                        details::Status::Missing | details::Status::BackingUp
+                        details::Status::Missing | details::Status::BackingUp | details::Status::Restoring
                     ) && !s.overview_visible()
                 })
         });
@@ -582,15 +582,11 @@ impl Panel {
         } else {
             t("导入服务端", "Import server")
         };
-        line(
-            ui,
-            header.with_min_x(header.left() + if back { 42. } else { 0. }),
-            title,
-            22.,
-            true,
-            TEXT,
-            Align::Min,
-        );
+        // 世界名和玩家选项占用原有标题栏，最矮窗口仍给模组列表和创建按钮保留完整空间。
+        let caption = header.with_min_x(header.left() + if back { 42. } else { 0. });
+        if !self.creating || !self.creator.world_header(ui, caption) {
+            line(ui, caption, title, 22., true, TEXT, Align::Min);
+        }
         if let Some(found) = &self.choices {
             ScrollArea::vertical()
                 .id_salt("server-entries")
@@ -649,6 +645,7 @@ impl Panel {
         if let Some(task) = &self.discovering {
             working(&mut pane, task);
         } else if self.creating || self.choices.is_some() {
+            let busy = busy || self.sessions.values().any(|state| state.backup.is_some() || state.pending.is_some());
             action = self.setup(&mut pane, lib, busy, java)?.or(action);
         } else if empty {
             // 空库的创建和导入都会新增 Java 绑定，回收期间不让用户先选完文件再被拒绝。
@@ -721,7 +718,7 @@ impl Panel {
         if let Some(action) = action {
             // 备份写入外部目录，与创建和工具页读写使用相同互斥条件。停服与发送命令不受影响。
             ensure!(
-                !busy || !matches!(action, Action::Backup),
+                !busy || !matches!(action, Action::Backup | Action::Restore(_)),
                 "请等待当前文件任务完成。"
             );
             self.apply(ui.ctx(), lib, action)?;

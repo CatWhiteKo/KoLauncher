@@ -5,9 +5,13 @@ use tempfile::Builder;
 use uuid::Uuid;
 use walkdir::WalkDir;
 mod doctor;
+mod environment;
+pub(crate) use environment::restore_environment;
 mod protection;
 pub(crate) use protection::protect_worlds;
 mod recovery;
+mod replacement;
+use replacement::Original;
 pub(crate) mod space;
 pub(crate) mod upgrade;
 pub(crate) use doctor::{StableRun, StableTest, duplicate_stable, duplicate_test};
@@ -19,15 +23,22 @@ pub(crate) const GOOD_RUN: &str = "last-good-run.json";
 // 目录以空字符串记入清单，普通文件保存 SHA-256，确保空目录也能恢复。
 type Tree = BTreeMap<String, String>;
 const MAX_INDEX: u64 = 64 * 1024 * 1024;
+
+/// 后台进度直接显示在任务栏和安装明细，不把译文写入快照原因或文件索引。
+fn phase(zh: &'static str, en: &'static str) -> &'static str {
+    if crate::locale::english() { en } else { zh }
+}
+
+// 写清单时借用已有摘要树，读取时拥有自己的树。这样目录移动后可直接用原摘要核实可疑文件。
 #[derive(Serialize, Deserialize)]
-struct Manifest {
+struct Manifest<Inventory = Tree> {
     id: String,
     // 缺少身份的备份只能恢复为独立副本，绝不能靠旧目录名决定替换哪个实例。
     uuid: Option<String>,
     version: String,
     reason: String,
     created: String,
-    tree: Tree,
+    tree: Inventory,
 }
 #[derive(Clone)]
 pub(crate) struct Entry {
@@ -65,6 +76,8 @@ fn read_entry(path: &Path) -> Result<(Entry, Manifest)> {
     }
     let reason = match manifest.reason.as_str() {
         "恢复前" => crate::locale::tr("恢复前"),
+        "环境回退前" if crate::locale::english() => "Before environment rollback",
+        "环境回退前" => "环境回退前",
         "手动快照" => crate::locale::tr("手动快照"),
         "整合包更新前" => crate::locale::tr("整合包更新前"),
         "备份" => crate::locale::tr("备份"),
@@ -186,10 +199,32 @@ fn stream_file(
     expected_jar: Option<&str>,
     job: &Job,
 ) -> Result<String> {
+    // 校验启动前扫描的版本时并行计算 JAR 摘要，未要求校验的普通快照不增加哈希开销。
+    let mut jar = expected_jar.map(|_| sha1::Sha1::new());
+    let digest = stream_blocks(input, destination, job, |block| {
+        if let Some(jar) = &mut jar {
+            jar.update(block);
+        }
+    })?;
+    if let (Some(expected), Some(actual)) = (expected_jar, jar) {
+        ensure!(
+            hex::encode(actual.finalize()) == expected,
+            "测试模组已发生变化，请重新检查。"
+        );
+    }
+    Ok(digest)
+}
+
+/// 安装时基线与文件摘要共用一个已验证的只读句柄，不为模组分层再次扫描整包。
+fn stream_blocks(
+    input: &mut File,
+    destination: Option<&Path>,
+    job: &Job,
+    mut observe: impl FnMut(&[u8]),
+) -> Result<String> {
     let meta = input.metadata()?;
     let mut output = destination.map(File::create_new).transpose()?;
     let mut hash = Sha256::new();
-    let mut jar = expected_jar.map(|_| sha1::Sha1::new());
     let mut buffer = vec![0u8; 128 * 1024];
     let mut size = 0;
     loop {
@@ -198,10 +233,10 @@ fn stream_file(
         if count == 0 {
             break;
         }
+        // 持续追加的日志不能让一次复制无限跟读，也不能突破核算时的单文件长度。
+        ensure!(count as u64 <= meta.len() - size, "文件在复制期间增长，请重试。");
         hash.update(&buffer[..count]);
-        if let Some(jar) = &mut jar {
-            jar.update(&buffer[..count]);
-        }
+        observe(&buffer[..count]);
         if let Some(file) = &mut output {
             file.write_all(&buffer[..count])?;
         }
@@ -214,12 +249,6 @@ fn stream_file(
     if let Some(file) = output {
         file.set_modified(meta.modified()?)?;
     }
-    if let (Some(expected), Some(actual)) = (expected_jar, jar) {
-        ensure!(
-            hex::encode(actual.finalize()) == expected,
-            "测试模组已发生变化，请重新检查。"
-        );
-    }
     Ok(hex::encode(hash.finalize()))
 }
 
@@ -228,16 +257,46 @@ fn scan(source: &Path, dest: Option<&Path>, job: &Job) -> Result<Tree> {
     scan_with(source, dest, job, |_, path, target| stream(path, target, job))
 }
 
-/// 遍历、路径检查和目录结构始终一致。只有启动前复核旧保护副本使用专门的只读摘要策略。
+/// 普通扫描、保护副本和安装基线共用路径校验，各自只决定如何读取普通文件。
 fn scan_with(
     source: &Path,
     dest: Option<&Path>,
     job: &Job,
     mut read: impl FnMut(&str, &Path, Option<&Path>) -> Result<String>,
 ) -> Result<Tree> {
-    let _guard = identify_directory(source)?;
     let mut tree = Tree::new();
+    let progress = if dest.is_some() {
+        phase("复制实例文件", "Copying instance files")
+    } else {
+        phase("核对文件摘要", "Checking file hashes")
+    };
+    visit_tree(source, progress, job, |key, path, directory| {
+        let target = dest.map(|folder| folder.join(&key));
+        let value = if directory {
+            if let Some(folder) = target {
+                fs::create_dir(folder)?;
+            }
+            String::new()
+        } else {
+            read(&key, path, target.as_deref())
+                .with_context(|| format!("读取或复制 {key} 失败。"))?
+        };
+        tree.insert(key, value);
+        Ok(())
+    })?;
+    Ok(tree)
+}
+
+/// 替换前后都从真实目录枚举；复核时可以逐项消费物理凭据，不必再分配一棵同样大的摘要树。
+fn visit_tree(
+    source: &Path,
+    progress: &str,
+    job: &Job,
+    mut visit: impl FnMut(String, &Path, bool) -> Result<()>,
+) -> Result<()> {
+    let _guard = identify_directory(source)?;
     let mut keys = std::collections::HashSet::new();
+    let mut budget = MAX_INDEX;
     for row in WalkDir::new(source).follow_root_links(false).min_depth(1) {
         job.check()?;
         let row = row?;
@@ -253,36 +312,66 @@ fn scan_with(
             .to_str()
             .context("实例包含无法跨平台表示的文件名。")?;
         let key = relative.replace(std::path::MAIN_SEPARATOR, "/");
+        // 预览、复制和最终复核共用清单上限。按每项最小 JSON 编码长度提前停止，写入时再核实实际体积。
+        let minimum = key.len() as u64 + if meta.is_dir() { 6 } else { 70 };
+        budget = budget.checked_sub(minimum).context("实例文件清单过大。")?;
         ensure!(
             packs::safe_relative(&key) && keys.insert(packs::local_file_key(&key)),
             "文件名不安全或有大小写冲突，{}。",
             key
         );
         let path = game::checked_path(source, &key, meta.is_dir())?;
-        let target = dest.map(|d| d.join(&key));
-        let value = if meta.is_dir() {
-            if let Some(d) = target {
-                fs::create_dir(d)?;
-            }
-            String::new()
-        } else {
-            read(&key, &path, target.as_deref())
-                .with_context(|| format!("读取或复制 {key} 失败。"))?
-        };
-        tree.insert(key, value);
-        if tree.len() % 64 == 0 {
-            job.progress(
-                if dest.is_some() {
-                    "复制实例文件"
-                } else {
-                    "核对文件摘要"
-                },
-                tree.len(),
-                0,
-            );
+        visit(key, &path, meta.is_dir())?;
+        if keys.len() % 64 == 0 {
+            job.progress(progress, keys.len(), 0);
         }
     }
-    Ok(tree)
+    Ok(())
+}
+
+/// 两棵已扫描的真实文件树共同构造新实例。来源选择只返回根目录，不接受外部清单指定目标路径。
+fn materialize<'root>(
+    stage: &Path,
+    expected: &Tree,
+    source: impl Fn(&str) -> &'root Path,
+    job: &Job,
+) -> Result<()> {
+    // 两边单独合法的名字合并后仍可能互为大小写别名、父目录或同名文件，写入之前先整体检查。
+    let mut names = BTreeSet::new();
+    let mut bytes = 0u64;
+    for (key, digest) in expected {
+        job.check()?;
+        ensure!(
+            packs::safe_relative(key) && names.insert(packs::local_file_key(key))
+                && key.rsplit_once('/').is_none_or(|(parent, _)| {
+                    expected.get(parent).is_some_and(String::is_empty)
+                }),
+            "合并后存在文件名或目录冲突：{key}。"
+        );
+        if !digest.is_empty() {
+            let path = game::checked_path(source(key), key, false)?;
+            bytes = bytes.checked_add(fs::metadata(path)?.len()).context("目标实例过大。")?;
+        }
+    }
+    io::space::require(stage, bytes)?;
+    // 有序树保证父目录先于子项创建。每个普通文件独占新建，同时校验复制时读取到的字节。
+    for (index, (key, digest)) in expected.iter().enumerate() {
+        job.check()?;
+        if index % 64 == 0 {
+            job.progress(phase("准备实例文件", "Preparing instance files"), index, expected.len());
+        }
+        let target = game::checked_path(stage, key, digest.is_empty())?;
+        if digest.is_empty() {
+            fs::create_dir(target)?;
+        } else {
+            let file = game::checked_path(source(key), key, false)?;
+            // 两种合并都只从当前实例复制存档。Unix 读会话文件前也要排除同进程已持有的记录锁。
+            #[cfg(unix)]
+            let _reservation = replacement::reserve_read(key, &file)?;
+            ensure!(stream(&file, Some(&target), job)? == *digest, "文件已变化，{key}。");
+        }
+    }
+    Ok(())
 }
 
 /// 实例跨卷时，将需原地替换的旧目录保存在其同卷快照区，恢复日志同样通过该函数定位。
@@ -301,7 +390,7 @@ fn snapshots(root: &Path) -> Result<PathBuf> {
     Ok(home)
 }
 
-fn describe(folder: &Path, item: &Instance, reason: &str, tree: Tree) -> Result<PathBuf> {
+fn describe(folder: &Path, item: &Instance, reason: &str, tree: &Tree) -> Result<PathBuf> {
     let now = jiff::Timestamp::now();
     let version = if tree.contains_key("modpack.json") {
         let doc = io::read_json(&item.path.join("modpack.json")).ok();
@@ -431,20 +520,43 @@ fn save_to(
     } else {
         snapshots(root)?
     };
+    let home_guard = identify_directory(&home)?;
     io::space::require_tree(&home, &item.path, job)?;
     let temp = Builder::new().prefix(".ko-save-").tempdir_in(&home)?;
+    let pending = identify_directory(temp.path())?;
     let payload = temp.path().join("instance");
     fs::create_dir(&payload)?;
-    let tree = scan(&item.path, Some(&payload), job)?;
+    let copy = identify_directory(&payload)?;
+    // 同步前备份、手动备份和保护性快照走同一条路径。复制时同时记录物理凭据并锁住已进入的世界。
+    let (original, locks) = Original::copy(item, &payload, job).context(phase(
+        "无法安全复制原实例，请确认世界没有被占用。",
+        "Cannot safely copy the instance. Check that its worlds are not in use.",
+    ))?;
     verify(root, item)?;
-    ensure!(scan(&payload, None, job)? == tree, "备份写入后校验失败。");
-    let destination = home.join(describe(temp.path(), item, reason, tree)?);
+    ensure!(scan(&payload, None, job)? == original.tree, "备份写入后校验失败。");
+    let destination = home.join(describe(temp.path(), item, reason, &original.tree)?);
+    // 副本自洽不代表源树没有迟到的保存。发布前再枚举原目录，只复读无法证明未变化的文件。
+    original.verify_source(&item.path, &locks, job).context(phase(
+        "无法核实备份源，未发布快照。",
+        "Could not verify the backup source. No snapshot was published.",
+    ))?;
     if standalone {
         job.commit()?;
     } else {
         job.check()?;
     }
+    // Windows 只释放要改名的暂存目录句柄；锁位于源实例，不影响备份目录改名，必须保持到发布完成。
+    locks.check(&item.path, job)?;
+    verify(root, item)?;
+    ensure!(identify_directory(&home)?.1 == home_guard.1
+        && identify_directory(temp.path())?.1 == pending.1
+        && identify_directory(&payload)?.1 == copy.1
+        && identity::read(&payload)?.as_ref() == Some(&item.uuid), "备份目录或身份在发布前发生变化。");
+    drop(copy);
+    drop(pending);
     io::move_directory(temp.path(), &destination)?;
+    drop(locks);
+    drop(original);
     // 只在本地快照成功发布后执行保留策略，用户指定的外部备份永远不参与。
     if external.is_none() {
         space::after_publish(root, item, &destination, job);
@@ -521,40 +633,95 @@ fn replace(
     root: &Path,
     item: &Instance,
     stage: &Path,
-    before: Tree,
+    before: Original,
     reason: &str,
     job: &Job,
 ) -> Result<()> {
     let parent = folders::parent(root, &item.path)?;
-    let _parent = identify_directory(parent)?;
+    let parent_guard = identify_directory(parent)?;
+    let staged = Instance::load(stage.to_owned())?;
     ensure!(
-        Instance::load(stage.to_owned())?.uuid == item.uuid,
+        staged.directory_id.is_some() && staged.uuid == item.uuid,
         "待替换目录的实例身份不符。"
     );
     verify(root, item)?;
     let home = replacement_home(root, parent)?;
     fs::create_dir_all(&home)?;
-    let _snapshots = identify_directory(&home)?;
+    let snapshots_guard = identify_directory(&home)?;
     let record = Builder::new().prefix(".ko-previous-").tempdir_in(&home)?;
-    let destination = home.join(describe(record.path(), item, reason, before)?);
+    let destination = home.join(describe(record.path(), item, reason, &before.tree)?);
+    // 完整扫描和暂存都已完成。只在最终交接期间占用 Java 会话，等待提交前仍可取消。
+    let locks = before.lock_worlds(&item.path, job).context(phase(
+        "无法锁定原世界，请关闭游戏后重试。",
+        "Cannot lock the original worlds. Close the game and try again.",
+    ))?;
     verify(root, item)?;
     job.commit()?;
     // 先发布清单。即使此后断电，旧数据只可能位于原目录或这个可见的历史目录内。
     io::move_directory(record.path(), &destination)?;
+    let destination_guard = identify_directory(&destination)?;
     let old = destination.join("instance");
+    // Windows 由目录句柄防改名；Unix 再核对实际路径，避免改名或回退时落入同名替代目录。
+    let locations = || -> Result<()> {
+        ensure!(identify_directory(parent)?.1 == parent_guard.1
+            && identify_directory(&home)?.1 == snapshots_guard.1
+            && identify_directory(&destination)?.1 == destination_guard.1, "实例库或快照目录身份已改变。");
+        Ok(())
+    };
     // 在两次不可分割的改名之间发生断电时，下次启动可据此找到原实例。
     let transaction = recovery::begin(root, item, &destination)?;
     // 等待其他提交或写日志期间目录也可能改变。第一步失败时原件从未移动，可以直接撤销意图。
-    if let Err(error) = verify(root, item).and_then(|_| io::move_directory(&item.path, &old)) {
+    let preserve = || -> Result<()> {
+        locks.check(&item.path, job)?;
+        locations()?;
+        verify(root, item)?;
+        // Windows 不允许带着禁止删除的子文件句柄移动父目录。移动后必须在新位置重新取得全部锁。
+        #[cfg(windows)]
+        drop(locks);
+        io::move_directory(&item.path, &old)
+    };
+    if let Err(error) = preserve() {
         transaction.finish()?;
         return Err(error).context("无法保留原实例，请刷新实例并关闭占用文件的程序。");
     }
-    if let Err(error) = io::move_directory(stage, &item.path) {
-        io::move_directory(&old, &item.path)
-            .with_context(|| format!("发布失败，原实例保存在 {}，请从此处恢复。", old.display()))?;
+
+    // 从这里到第二次改名之间的所有失败必须走同一个回退分支，不能用 ? 提前离开整个事务。
+    let original = || -> Result<File> {
+        // Unix 改名会刷新被移动目录的 ctime。目录只用卷、目录编号和可用的创建时间，不能套用文件戳。
+        locations()?;
+        let (handle, id) = identify_directory(&old)?;
+        ensure!(Some(id) == item.directory_id && identity::read(&old)?.as_ref() == Some(&item.uuid),
+            "原实例目录身份已改变。");
+        Ok(handle)
+    };
+    let publish = (|| -> Result<()> {
+        let _original = original()?;
+        #[cfg(windows)]
+        let locks = before.lock_worlds(&old, job)?;
+        // 不信任改名前的一次整树扫描：扫描完某个区块后，外部程序仍可能保存、关闭并释放它。
+        before.verify_source(&old, &locks, job)?;
+        ensure!(Instance::load(stage.to_owned())? == staged, "待发布实例或组件已变化。");
+        // Unix 上目录句柄不能阻止外部改名，实际发布和失败回退均须重认原件，不能接管同名替代品。
+        locks.check(&old, job)?;
+        drop(original()?);
+        io::move_directory(stage, &item.path)
+    })();
+    if let Err(error) = publish {
+        // 只允许把同一物理目录无覆盖地移回去。原路径被占用或回退失败时，持久快照和中断日志都保留。
+        original().and_then(|handle| {
+            drop(handle);
+            io::move_directory(&old, &item.path)
+        }).with_context(|| format!("发布和回退均未完成，原实例保存在 {}，请从此处核对。", old.display()))?;
         transaction.finish()?;
-        return Err(error).context("发布失败，已还原原实例。");
+        return Err(error).context(phase(
+            "发布前复核或目录替换失败，已还原原实例。",
+            "Verification or publication failed. The original instance was restored.",
+        ));
     }
+    // Unix 可带锁完成反向改名；正常发布后在保留策略读取快照之前释放锁，避免误解锁或自阻塞。
+    #[cfg(unix)]
+    drop(locks);
+    drop(before);
     // 必须先结束中断恢复日志，随后才能让保留策略检查旧快照。
     transaction.finish()?;
     space::after_publish(root, item, &destination, job);
@@ -571,7 +738,7 @@ pub(crate) fn restore(root: &Path, item: &Instance, selected: &Entry, job: &Job)
     );
     let temp = restore_payload(folders::parent(root, &item.path)?, selected, job)?;
     let payload = temp.path().join("instance");
-    let before = scan(&item.path, None, job)?;
+    let before = Original::read(item, job)?;
     replace(root, item, &payload, before, "恢复前", job)
 }
 

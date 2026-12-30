@@ -198,9 +198,10 @@ impl Panel {
                         if matches!(action, Action::Start) {
                             self.start(lib, &server)?;
                         } else {
-                            self.start_backup(ctx, &server)?;
+                            self.start_backup(ctx, lib, &server)?;
                         }
                     }
+                    Action::Restore(record) => self.start_restore(ctx, lib, &server, *record)?,
                     Action::Relink => {
                         let folder = server_root(&server.entry).ok().filter(|p| p.is_dir());
                         self.pick_file(ctx, Some(id.clone()), folder)?;

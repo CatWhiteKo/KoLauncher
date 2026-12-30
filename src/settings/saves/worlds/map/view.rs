@@ -10,31 +10,30 @@ pub(super) fn controls(
     ui: &mut Ui,
     bar: Rect,
     area: Rect,
-    marks: &Landmarks,
+    marks: Option<&Landmarks>,
     camera: &mut Camera,
 ) -> (Rect, bool) {
-    let step = (bar.width() / 6.).min(38.);
+    let step = (bar.width() / 5.).min(38.);
     let target = |i: usize| {
         centered(
             bar.right_center() - vec2(step * (i as f32 + 0.5), 0.),
             (step - 2.).min(34.),
         )
     };
-    camera.scale = camera.scale.max(Camera::min_scale(area));
     for (i, icon, name, point, unavailable) in [
         (
             4,
             "pushpin",
-            tr("主世界出生点"),
-            marks.spawn,
-            marks.spawn_note.as_str(),
+            tr("出生点"),
+            marks.and_then(|points| points.spawn),
+            marks.map_or(tr("出生点"), |points| points.spawn_note.as_str()),
         ),
         (
             3,
             "user",
             tr("玩家位置"),
-            marks.player,
-            marks.player_note.as_str(),
+            marks.and_then(|points| points.player),
+            marks.map_or(tr("玩家位置"), |points| points.player_note.as_str()),
         ),
     ] {
         let tip = point.map_or_else(|| unavailable.to_owned(), |p| label(name, p));
@@ -44,9 +43,17 @@ pub(super) fn controls(
             camera.center = point;
         }
     }
+    zoom(ui, area, camera, target(2), target(1));
+    let reset = widgets::tool(ui, target(0), "refresh", tr("重新读取地图"), Tone::Tab, true);
+    (bar.with_max_x(bar.right() - step * 5. - 4.), reset)
+}
+
+/// 历史对照和当前地图的倍率范围一致，按钮只围绕实际地图的中心缩放。
+pub(super) fn zoom(ui: &mut Ui, area: Rect, camera: &mut Camera, out: Rect, inside: Rect) {
+    camera.scale = camera.scale.max(Camera::min_scale(area));
     if widgets::tool(
         ui,
-        target(2),
+        out,
         "partial",
         tr("缩小"),
         Tone::Tab,
@@ -54,14 +61,12 @@ pub(super) fn controls(
     ) {
         camera.zoom(area, area.center(), 0.5);
     }
-    if widgets::tool(ui, target(1), "add", tr("放大"), Tone::Tab, camera.scale < 32.) {
+    if widgets::tool(ui, inside, "add", tr("放大"), Tone::Tab, camera.scale < 32.) {
         camera.zoom(area, area.center(), 2.);
     }
-    let reset = widgets::tool(ui, target(0), "refresh", tr("重新读取地图"), Tone::Tab, true);
-    (bar.with_max_x(bar.right() - step * 5. - 4.), reset)
 }
 
-pub(super) fn navigate(ui: &mut Ui, area: Rect, camera: &mut Camera) -> Option<Pos2> {
+pub(super) fn navigate(ui: &mut Ui, area: Rect, camera: &mut Camera) -> Response {
     let response = ui.interact(
         area,
         ui.id().with("terrain-camera"),
@@ -86,7 +91,7 @@ pub(super) fn navigate(ui: &mut Ui, area: Rect, camera: &mut Camera) -> Option<P
             camera.zoom(area, pointer, factor);
         }
     }
-    hover
+    response
 }
 
 /// 无鼠标时显示视口中心。过窄时保留完整悬浮提示，异步进度与损坏区块提示各占独立位置。
@@ -98,7 +103,7 @@ pub(super) fn status(
     busy: bool,
     warning: Option<&str>,
 ) {
-    if let Some(reason) = warning {
+    if let Some(reason) = warning && bar.width() >= 22. {
         let spot = centered(bar.left_center() + vec2(11., 0.), 20.);
         glyph(ui, "notice", spot, AMBER);
         ui.interact(spot, ui.id().with("map-warning"), Sense::hover())

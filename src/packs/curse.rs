@@ -30,7 +30,7 @@ pub(super) fn pack_icon(id: u64) -> Option<String> {
         .map(|(_, url)| url.clone())
 }
 
-fn class(kind: Kind) -> u64 {
+pub(super) fn class(kind: Kind) -> u64 {
     match kind {
         Kind::Pack => 4471,
         Kind::Mod => 6,
@@ -584,6 +584,16 @@ pub(super) struct File {
 }
 
 impl File {
+    /// 仅已核实项目归属的文件才能写入来源记录。分类和长度用于区分同名、同摘要的资源包与光影包。
+    pub(super) fn installed_record(&self, name: &str) -> Result<Value> {
+        let kind = self.kind.context("无法确认 CurseForge 项目分类。")?;
+        ensure!(kind != Kind::Pack && safe_name(name, kind), "安装记录与资源类别不符。");
+        Ok(json!({
+            "file": name, "gameId": 432, "classId": class(kind),
+            "fileId": self.id, "size": self.size, "sha1": self.sha1
+        }))
+    }
+
     /// 确认页与实际下载共享文件验证规则，两次都核对来源、项目、分类和版本编号。
     pub(super) fn from_release(project: &Project, release: &Release) -> Result<Self> {
         let mut file = Self::parse(&release.data)?;

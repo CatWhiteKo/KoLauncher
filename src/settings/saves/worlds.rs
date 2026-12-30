@@ -764,8 +764,10 @@ impl Worlds {
         let mut pane = widgets::pane(ui, body, "worlds");
         let mut open_folder = None;
         // 窄窗口把工具移到独立一行，保留标题和副标题的完整可用宽度。
-        let stacked = body.width() < 610.;
-        let height = if stacked { 102. } else { 64. };
+        let stacked = body.width() < 650.;
+        // 十个操作各留 40 宽；再窄时分成两排，直接进入和使用此世界开服始终相邻。
+        let compact = body.width() < 416.;
+        let height = if compact { 140. } else if stacked { 102. } else { 64. };
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .show_rows(&mut pane, height, visible.len(), |ui, range| {
@@ -775,7 +777,7 @@ impl Worlds {
                     let mut child = widgets::pane(ui, row, ("world", index));
                     let ui = &mut child;
                     let target = rect(row.left(), row.top(),
-                        (row.width() - if stacked { 0. } else { 362. }).max(0.), 64.);
+                        (row.width() - if stacked { 0. } else { 402. }).max(0.), 64.);
                     let tooltip = world
                         .error
                         .clone()
@@ -836,14 +838,16 @@ impl Worlds {
                     let row = if stacked {
                         rect(row.left(), row.bottom() - 38., row.width(), 38.)
                     } else { row };
-                    // 点击铅笔直接框选；特别窄的行从世界标题进入同一窗口，避免覆盖其他操作。
-                    if row.width() >= 356. && tool(ui, row, 8, "world-edit",
+                    // 极窄布局的两排均右对齐，避免第二排按钮占用世界预览的命中区。
+                    let upper = if compact { row.translate(vec2(0., -38.)) } else { row };
+                    let first = if compact { 0 } else { 5 };
+                    if tool(ui, upper, first + 4, "world-edit",
                         if crate::locale::english() { "World editor" } else { "世界编辑器" },
                         world.error.is_none()) {
                         self.inspector = Some(Inspector::edit(item, world));
                     }
                     // 数据包入口使用独立的正方形区域，模态窗口的状态由数据包模块管理。
-                    let area = centered(row.right_center() - vec2(297., 0.), 34.);
+                    let area = centered(upper.right_center() - vec2(137. + first as f32 * 40., 0.), 34.);
                     let mut packs = widgets::pane(ui, area, "world-datapacks");
                     super::datapacks::entry(
                         &mut packs,
@@ -852,10 +856,22 @@ impl Worlds {
                         world.identity,
                         !idle,
                     );
-                    if tool(ui, row, 6, "history", tr("世界备份时间线"), idle) {
+                    if tool(ui, upper, first + 2, "history", tr("世界备份时间线"), idle) {
                         self.timeline = Some(timeline::Panel::open(ui.ctx(), item, Some(world)));
                     }
-                    if tool(ui,row,5,"play",tr("直接进入世界"),idle && world.error.is_none()) {
+                    // 只发起开服审核，不把世界当作启动参数；草稿、归档和游戏占用时禁止转交。
+                    let host = if crate::locale::english() { "Host this world" } else { "使用此世界开服" };
+                    if tool(ui, upper, first + 1, "server", host,
+                        idle && world.error.is_none() && self.timeline.is_none()
+                            && !self.inspector.as_ref().is_some_and(Inspector::pending_blocks)) {
+                        ServerWorld {
+                            dir: world.dir.clone(),
+                            identity: world.identity,
+                            fingerprint: world.info.fingerprint,
+                            title: world.title.clone(),
+                        }.request(ui.ctx(), item);
+                    }
+                    if tool(ui,upper,first,"play",tr("直接进入世界"),idle && world.error.is_none()) {
                         self.quick = Some(Quick::World(world.dir.clone(), world.identity, world.info.fingerprint));
                     }
                     if let Some(seed) = world.info.seed

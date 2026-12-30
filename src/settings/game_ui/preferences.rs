@@ -1,9 +1,13 @@
 //! 游戏内偏好保存字段快照，来源实例改名、被移走或继续游玩都不会改变已经提取的值。
 //! 启动前再读目标文件并逐行合并，设置窗口永远不会直接写入正在游玩的实例。
+mod bindings;
 mod fields;
 mod launch;
 mod panel;
+pub(in crate::settings) mod write;
 pub(crate) use launch::GamePreferences;
+pub(in crate::settings) use launch::{OptionsVersion, Snapshot as OptionsFile};
+use write::PendingWrite;
 pub(super) use panel::View;
 
 use crate::{game, io, library::Instance};
@@ -115,6 +119,16 @@ impl Store {
     }
 
     fn save(&mut self, root: &Path, target: Option<&Instance>, profile: Profile) -> Result<()> {
+        self.save_checked(root, target, profile, || Ok(()))
+    }
+
+    fn save_checked(
+        &mut self,
+        root: &Path,
+        target: Option<&Instance>,
+        profile: Profile,
+        commit: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         // 只在实际操作时复核磁盘快照。发生并发改动时放弃本次写入，让用户刷新后再选。
         let mut next = Self::load(root)?;
         ensure!(&next == self, "游戏内偏好已变化，请刷新后重试。");
@@ -134,7 +148,10 @@ impl Store {
             bytes.len() as u64 <= io::MAX_CONFIG,
             "游戏内偏好超过配置大小上限。"
         );
-        io::write_atomic(&Self::path(root)?, &bytes).context("无法保存游戏内偏好。")?;
+        // 改绑在完成解析和序列化后再确认原动作版本并取得提交权；一般偏好沿用即时保存。
+        let path = Self::path(root)?;
+        commit()?;
+        io::write_atomic(&path, &bytes).context("无法保存游戏内偏好。")?;
         *self = next;
         REVISION.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -144,13 +161,15 @@ impl Store {
 #[derive(Default)]
 struct Options {
     values: BTreeMap<String, String>,
+    // Forge 的无修饰键可以没有冒号；不能仅根据上一行的字符串判断能否新建组合键。
+    chords: bool,
     // 有歧义或当前不支持的值不参与提取，也不能被当成缺失字段追加第二行。
     blocked: BTreeSet<String>,
 }
 
 impl Options {
-    fn parse(text: &str) -> Self {
-        let mut options = Self::default();
+    fn parse(text: &str, chords: bool) -> Self {
+        let mut options = Self { chords, ..Self::default() };
         for line in text.trim_start_matches('\u{feff}').lines() {
             // 仅切开第一个冒号，避免截断附加修饰键。未知行、注释、空行无需解析。
             let Some((key, value)) = line.split_once(':') else {
@@ -172,14 +191,19 @@ impl Options {
         let text = read(&path)?.unwrap_or_default();
         Ok(Self::parse(
             std::str::from_utf8(&text).context("options.txt 不是有效的 UTF-8 文本。")?,
+            supports_chords(item),
         ))
     }
 
     fn applicable(&self, key: &str, value: &str) -> bool {
         !self.blocked.contains(key)
             && field(key)
-                .is_some_and(|f| f.applicable(self.values.get(key).map(String::as_str), value))
+                .is_some_and(|f| f.applicable(self.values.get(key).map(String::as_str), value, self.chords))
     }
+}
+
+fn supports_chords(item: &Instance) -> bool {
+    matches!(item.loader.as_str(), "forge" | "neoforge")
 }
 
 fn options_path(root: &Path, item: &Instance) -> Result<PathBuf> {
@@ -189,8 +213,8 @@ fn options_path(root: &Path, item: &Instance) -> Result<PathBuf> {
 }
 
 /// 从原文复制未触及的每一行。保持 BOM、混合换行、空白和最后一行是否带换行的原始状态。
-fn merge(original: &str, profile: &Profile) -> Option<String> {
-    let current = Options::parse(original);
+fn merge(original: &str, profile: &Profile, chords: bool) -> Option<String> {
+    let current = Options::parse(original, chords);
     let mut edits: BTreeMap<&str, &str> = profile
         .fields
         .iter()
@@ -255,8 +279,8 @@ fn merge_selected_game_fields() {
     }
     let before = "\u{feff}renderDistance:12\r\nresourcePacks:[\"vanilla\"]\r\ncustom:a:b";
     let expected = before.replacen(":12", ":8", 1);
-    assert_eq!(merge(before, &profile), Some(expected.clone()));
-    assert_eq!(merge(&expected, &profile), None);
+    assert_eq!(merge(before, &profile, false), Some(expected.clone()));
+    assert_eq!(merge(&expected, &profile, false), None);
 }
 
 #[test]

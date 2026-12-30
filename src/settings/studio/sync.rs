@@ -1,6 +1,8 @@
 //! 选择单个世界同步。两端都以内容摘要预览，冲突只能另存副本，绝不覆盖已有世界。
+pub(crate) mod automatic;
+mod endpoint;
 use super::*;
-use reqwest::{StatusCode, blocking::RequestBuilder, header::IF_NONE_MATCH};
+use reqwest::{StatusCode, header::IF_NONE_MATCH};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -25,6 +27,8 @@ pub(super) struct Panel {
     preview: Option<Plan>,
     notice: String,
     visible: bool,
+    // 订阅列表只读本机登记，系统凭据不回填界面，也不写入 JSON。
+    rules: Option<(usize, automatic::Rules)>,
 }
 enum State {
     Compared(Plan),
@@ -33,13 +37,17 @@ enum State {
 struct Plan {
     item: Instance,
     name: String,
+    // 世界名可以被另一个存档复用。跨帧只保留物理目录身份，不锁住预览中的世界。
+    directory: Option<library::DirectoryId>,
     source: Endpoint,
     local: Index,
     remote: Index,
     diff: Vec<(String, u64)>,
     staged: Option<TempDir>,
+    tag: Option<String>,
+    subscription: Option<automatic::Rule>,
 }
-// 凭据只随本次预览移动。没有 Debug、序列化或日志输出，提交后即释放。
+// 凭据随本次预览移动。仅明确启用自动同步时才交给系统密钥环，绝不写入日志或界面设置。
 enum Endpoint {
     Disk(PathBuf),
     Dav {
@@ -47,179 +55,6 @@ enum Endpoint {
         user: String,
         password: String,
     },
-}
-impl Endpoint {
-    fn request(&self, put: bool, suffix: &str) -> Result<RequestBuilder> {
-        let Self::Dav {
-            url,
-            user,
-            password,
-        } = self
-        else {
-            anyhow::bail!("未指定 WebDAV 文件。")
-        };
-        let mut url = url.clone();
-        if !suffix.is_empty() {
-            let file = url
-                .path()
-                .strip_suffix(".zip")
-                .context("需要 .zip 地址。")?;
-            url.set_path(&format!("{file}{suffix}.zip"));
-        }
-        // 沿用无重定向策略，凭据只发给明确选择的 HTTPS 主机。
-        let client = io::client()?;
-        let req = if put {
-            client.put(url)
-        } else {
-            client.get(url)
-        }
-        .timeout(crate::library::network::bounded(Duration::from_secs(900)));
-        Ok(if user.is_empty() {
-            req
-        } else {
-            req.basic_auth(user, Some(password))
-        })
-    }
-    fn fetch(&self, item: &Instance, job: &Job) -> Result<Option<TempDir>> {
-        let stage = tempfile::tempdir_in(&item.path)?;
-        match self {
-            Self::Disk(path) => {
-                let _guard = identify_directory(path.parent().context("无效目录。")?)?;
-                if !saves::exists(path, false)? {
-                    return Ok(None);
-                }
-                ensure!(path.metadata()?.len() <= MAX, "压缩文件过大。");
-                saves::archive::unzip(path, stage.path(), job)?;
-            }
-            Self::Dav { .. } => {
-                let Some(zip) = crate::io::run(job, async {
-                    let Self::Dav {
-                        url,
-                        user,
-                        password,
-                    } = self
-                    else {
-                        anyhow::bail!("未指定 WebDAV 文件。")
-                    };
-                    let client = io::async_client()?;
-                    let request = client
-                        .get(url.clone())
-                        .timeout(crate::library::network::bounded(Duration::from_secs(900)));
-                    let request = if user.is_empty() {
-                        request
-                    } else {
-                        request.basic_auth(user, Some(password))
-                    };
-                    let _slot = crate::packs::game_slot(job).await?;
-                    let mut response = request
-                        .send()
-                        .await
-                        .map_err(|_| anyhow::anyhow!("WebDAV 连接失败。"))?;
-                    if response.status() == StatusCode::NOT_FOUND {
-                        return Ok(None);
-                    }
-                    ensure!(
-                        response.status() == StatusCode::OK
-                            && !response
-                                .headers()
-                                .contains_key(reqwest::header::CONTENT_RANGE),
-                        "WebDAV HTTP {}",
-                        response.status().as_u16()
-                    );
-                    let size = response.content_length().filter(|size| *size <= MAX);
-                    let mut zip = NamedTempFile::new_in(&item.path)?;
-                    let mut received = 0u64;
-                    if let Some(size) = size
-                        && let Some(parts) = crate::packs::segments::prepare(
-                            &client,
-                            &response,
-                            size,
-                            zip.path(),
-                            job,
-                        )
-                        .await?
-                    {
-                        parts
-                            .write(response, &mut zip, size, job, |count| {
-                                received += count as u64;
-                                job.download_progress("WebDAV", received, size);
-                            })
-                            .await?;
-                        ensure!(
-                            received == size && zip.as_file().metadata()?.len() == size,
-                            "WebDAV 文件长度不完整。"
-                        );
-                        return Ok(Some(zip));
-                    }
-                    ensure!(
-                        response.content_length().is_none_or(|length| length <= MAX),
-                        "WebDAV 文件过大。"
-                    );
-                    let total = response.content_length().unwrap_or(0);
-                    while let Some(chunk) = response.chunk().await? {
-                        job.check()?;
-                        received += chunk.len() as u64;
-                        ensure!(
-                            received <= MAX && (total == 0 || received <= total),
-                            "WebDAV 文件过大。"
-                        );
-                        job.received(chunk.len() as u64)?;
-                        zip.write_all(&chunk)?;
-                        job.download_progress("WebDAV", received, total);
-                    }
-                    ensure!(total == 0 || received == total, "WebDAV 下载不完整。");
-                    Ok(Some(zip))
-                })?
-                else {
-                    return Ok(None);
-                };
-                saves::archive::unzip(zip.path(), stage.path(), job)?;
-            }
-        }
-        saves::validate_world(stage.path())?;
-        Ok(Some(stage))
-    }
-    fn send(&self, mut file: NamedTempFile, duplicate: bool, job: &Job) -> Result<String> {
-        let suffix = if duplicate {
-            format!("-{}", uuid::Uuid::new_v4().simple())
-        } else {
-            String::new()
-        };
-        file.as_file_mut().sync_all()?;
-        match self {
-            Self::Disk(path) => {
-                let stem = path
-                    .file_stem()
-                    .context("目标文件名无效。")?
-                    .to_string_lossy();
-                let dest = path.with_file_name(format!("{stem}{suffix}.zip"));
-                job.commit()?;
-                file.persist_noclobber(&dest)
-                    .context("目标已存在，请重新预览。")?;
-                Ok(dest.display().to_string())
-            }
-            Self::Dav { .. } => {
-                let mut data = file.reopen()?;
-                std::io::Seek::rewind(&mut data)?;
-                let request = self
-                    .request(true, &suffix)?
-                    .header(IF_NONE_MATCH, "*")
-                    .header("Content-Type", "application/zip")
-                    .body(data);
-                job.commit()?;
-                let status = request
-                    .send()
-                    .map_err(|_| anyhow::anyhow!("WebDAV 上传失败，请重新预览。"))?
-                    .status();
-                ensure!(
-                    status.is_success(),
-                    "WebDAV HTTP {}，请重新预览。",
-                    status.as_u16()
-                );
-                Ok(format!("WebDAV {} {suffix}.zip", t("已上传", "uploaded")))
-            }
-        }
-    }
 }
 /// 一个读取循环同时用于预览和实际压缩，确保上传文件内容与确认时完全相同。
 fn index(path: &Path, mut zip: Option<&mut ZipWriter<&mut File>>, job: &Job) -> Result<Index> {
@@ -229,6 +64,9 @@ fn index(path: &Path, mut zip: Option<&mut ZipWriter<&mut File>>, job: &Job) -> 
         bytes = bytes.saturating_add(len);
         ensure!(bytes <= MAX, "存档超过 64 GiB。");
         if let Some(out) = zip.as_deref_mut() {
+            // 接收端要求归档中只有一个世界入口，发布端必须遵守同一约束。
+            ensure!(saves::archive::level_prefix(name).is_none_or(str::is_empty),
+                "存档中包含其他世界的 level.dat，不能生成可恢复的同步包。");
             out.start_file(
                 name,
                 SimpleFileOptions::default().large_file(len >= u32::MAX as u64),
@@ -264,10 +102,19 @@ fn local(item: &Instance, name: &str, job: &Job) -> Result<Index> {
     saves::validate_world(&path)?;
     index(&path, None, job)
 }
+fn world_directory(item: &Instance, name: &str) -> Result<Option<library::DirectoryId>> {
+    let path = game::checked_path(&item.game_dir(), &format!("saves/{name}"), true)?;
+    if !saves::exists(&path, true)? {
+        return Ok(None);
+    }
+    Ok(Some(identify_directory(&path)?.1))
+}
+
 fn compare(item: Instance, name: String, source: Endpoint, job: &Job) -> Result<State> {
     let _guard = saves::guard(&item)?;
+    let directory = world_directory(&item, &name)?;
     let here = local(&item, &name, job)?;
-    let staged = source.fetch(&item, job)?;
+    let (staged, tag) = source.fetch(&item, job)?;
     let remote = if let Some(stage) = &staged {
         index(stage.path(), None, job)?
     } else {
@@ -293,18 +140,24 @@ fn compare(item: Instance, name: String, source: Endpoint, job: &Job) -> Result<
             diff.push((format!("{}  {path}", t("对端", "Remote")), *len));
         }
     }
+    // 下载对端世界可能耗时较长。目录换代即丢弃预览，不把新世界绑定到上一个世界的授权。
+    ensure!(world_directory(&item, &name)? == directory, "比较期间世界已被替换。");
     Ok(State::Compared(Plan {
         item,
         name,
+        directory,
         source,
         local: here,
         remote,
         diff,
         staged,
+        tag,
+        subscription: None,
     }))
 }
 fn execute(plan: Plan, push: bool, job: &Job) -> Result<State> {
     let _guard = saves::guard(&plan.item)?;
+    ensure!(world_directory(&plan.item, &plan.name)? == plan.directory, "世界目录已变化，请重新对比。");
     let outcome = if push {
         let parent = match &plan.source {
             Endpoint::Disk(path) => path.parent().context("同步目录无效。")?,
@@ -313,6 +166,9 @@ fn execute(plan: Plan, push: bool, job: &Job) -> Result<State> {
         let _parent = identify_directory(parent)?;
         let world =
             game::checked_path(&plan.item.game_dir(), &format!("saves/{}", plan.name), true)?;
+        let (_world, identity) = identify_directory(&world)?;
+        ensure!(Some(identity) == plan.directory, "世界目录已变化，请重新对比。");
+        let session = saves::ServerSession::open(&world)?;
         ensure!(
             !parent.canonicalize()?.starts_with(world.canonicalize()?),
             "同步目录不能位于世界内部。"
@@ -325,6 +181,9 @@ fn execute(plan: Plan, push: bool, job: &Job) -> Result<State> {
             "本机存档已变化，请重新预览。"
         );
         zip.finish()?;
+        // 仅当压缩期间世界未被打开或置换，才将已核对的副本交给本地目录或 WebDAV。
+        session.check(&world)?;
+        ensure!(identify_directory(&world)?.1 == identity, "打包期间世界已被替换。");
         plan.source.send(file, !plan.remote.is_empty(), job)?
     } else {
         let stage = plan.staged.context("缺少可下载的世界。")?;
@@ -360,6 +219,7 @@ impl Panel {
     }
     pub(super) fn poll(&mut self) -> Result<()> {
         if let Some(result) = Task::take(&mut self.task) {
+            self.rules = None;
             match result? {
                 State::Compared(plan) => self.preview = Some(plan),
                 State::Complete(msg) => self.notice = msg,
@@ -373,21 +233,7 @@ impl Panel {
             return Ok(Endpoint::Disk(folder.join(format!("{}.zip", self.world))));
         }
         // 用户名和密码必须走单独字段，拒绝 URL 查询、片段或内嵌凭据，错误不附带请求详情。
-        let url = Url::parse(self.url.trim())
-            .map_err(|_| anyhow::anyhow!("请填写有效的 HTTPS WebDAV 地址。"))?;
-        ensure!(
-            url.scheme() == "https"
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.fragment().is_none()
-                && url.query().is_none()
-                && url.path().ends_with(".zip"),
-            "请填写无账号或查询参数的 HTTPS .zip 地址。"
-        );
-        ensure!(
-            !self.user.contains(':') && (!self.user.is_empty() || self.password.is_empty()),
-            "请检查 WebDAV 用户名。"
-        );
+        let url = automatic::checked_url(&self.url, &self.user, &self.password)?;
         Ok(Endpoint::Dav {
             url,
             user: std::mem::take(&mut self.user),
@@ -411,6 +257,7 @@ impl Panel {
         }
         if let Some(plan) = &self.preview {
             let mut direction = None;
+            let mut enable = false;
             let label = format!("{}   /   {}", plan.item.label(), plan.name);
             let mut cancel = false;
             ui.horizontal(|ui| {
@@ -438,7 +285,27 @@ impl Panel {
             });
             if plan.diff.is_empty() {
                 ui.colored_label(MINT, t("内容一致", "Already in sync"));
-            } else {
+            }
+            if matches!(plan.source, Endpoint::Dav { .. }) && !plan.local.is_empty()
+                && (plan.remote.is_empty() || plan.local == plan.remote) {
+                let eligible = plan.remote.is_empty() || plan.tag.is_some();
+                let action = if plan.subscription.is_some() {
+                    t("以本次对比重新授权", "Use this sync baseline")
+                } else {
+                    t("开启自动同步", "Enable auto sync")
+                };
+                ui.add_enabled_ui(!busy && eligible && lib.instance(&plan.item.id) == Some(&plan.item), |ui| {
+                    enable = button(ui, "update", action, false).clicked();
+                });
+                hint(ui, if eligible {
+                    t("仅此世界。启动前检查，正常退出后上传；地址与登录信息保存到系统密钥环。",
+                        "Check before play and upload after a normal exit. Store this world's URL and login in the system keyring.")
+                } else {
+                    t("对端缺少强 ETag 或 ZIP 包含额外文件，仅可手动另存。",
+                        "Missing strong ETag or extra files in ZIP. Only manual copies are safe.")
+                });
+            }
+            if !plan.diff.is_empty() {
                 let conflict = !plan.local.is_empty() && !plan.remote.is_empty();
                 if conflict {
                     ui.colored_label(
@@ -488,6 +355,12 @@ impl Panel {
                 );
                 files(ui, &plan.diff);
             }
+            if enable && let Some(plan) = self.preview.take() {
+                let root = lib.root.clone();
+                self.task = Some(Task::start(ui.ctx(), t("登记自动同步", "Setting up auto sync"),
+                    move |job| automatic::enable(&root, plan, job)));
+                return Ok(());
+            }
             if cancel {
                 if let Some(plan) = self.preview.take() {
                     std::thread::spawn(move || drop(plan));
@@ -504,6 +377,7 @@ impl Panel {
             }
             return Ok(());
         }
+        if self.subscriptions(ui, lib, busy)? { return Ok(()); }
         ui.horizontal_wrapped(|ui| {
             crate::design::combo("sync-instance")
                 .width(192.)
@@ -590,7 +464,7 @@ impl Panel {
                 ui.add(
                     TextEdit::singleline(&mut self.password)
                         .password(true)
-                        .hint_text(t("应用密码（仅限本次）", "App password (one use)")),
+                        .hint_text(t("应用密码", "App password")),
                 );
             });
             hint(
@@ -670,6 +544,15 @@ fn studio_sync_keeps_both_worlds() -> Result<()> {
         Ok(plan)
     };
     let old = diff()?;
+    // 内容完全相同的另一个世界也不能继承旧预览的上传权。
+    let stale = diff()?;
+    let original = instance.join(".minecraft/saves/Original");
+    fs::rename(&world, &original)?;
+    fs::create_dir(&world)?;
+    fs::write(world.join("level.dat"), level)?;
+    assert!(execute(stale, true, &job()).is_err());
+    fs::rename(&world, instance.join(".minecraft/saves/Other"))?;
+    fs::rename(&original, &world)?;
     execute(diff()?, true, &job())?;
     assert!(execute(old, true, &job()).is_err());
     assert!(diff()?.diff.is_empty());
@@ -681,5 +564,21 @@ fn studio_sync_keeps_both_worlds() -> Result<()> {
     let copy = instance.join(".minecraft/saves/One (2)");
     assert_eq!(fs::read(copy.join("level.dat"))?, level);
     assert!(!copy.join("session.lock").exists());
+    // 同一个 ZIP 即使能手动提取世界，含有世界目录外的附加文件时也不能授权覆盖。
+    let mut extras = NamedTempFile::new_in(root)?;
+    let mut zip = ZipWriter::new(extras.as_file_mut());
+    zip.start_file("One/level.dat", SimpleFileOptions::default())?;
+    zip.write_all(level)?;
+    zip.start_file("notes.txt", SimpleFileOptions::default())?;
+    zip.write_all(b"private notes")?;
+    zip.finish()?;
+    let stage = tempfile::tempdir_in(root)?;
+    assert!(!saves::archive::extract(extras.path(), stage.path(), &job())?);
+    // 禁止发布一个下载端无法辨认的多世界压缩包。
+    fs::create_dir(world.join("backup"))?;
+    fs::write(world.join("backup/level.dat"), level)?;
+    let mut dest = NamedTempFile::new_in(root)?;
+    let mut zip = ZipWriter::new(dest.as_file_mut());
+    assert!(index(&world, Some(&mut zip), &job()).is_err());
     Ok(())
 }

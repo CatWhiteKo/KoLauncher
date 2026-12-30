@@ -89,7 +89,13 @@ fn member(path: &Path, key: &str, limit: u64) -> Result<Vec<u8>> {
         return io::read_limited(&path.join(key), limit);
     }
     ensure!(stamp.size <= 1024 * 1024 * 1024, "压缩包超过 1 GiB。");
-    let mut zip = zip::ZipArchive::new(fs::File::open(path)?)?;
+    // 包列表会先读清单和图标；在这里也要先限制资源包中央目录，不能等打开覆盖预览后才检查。
+    let file = crate::packs::open_local(path)?;
+    let mut zip = if key == "shaders" {
+        zip::ZipArchive::new(std::io::BufReader::new(file))?
+    } else {
+        super::overrides::archive(file)?
+    };
     ensure!(zip.len() <= 100_000, "压缩包内的文件数量过多。");
     if key == "shaders" {
         ensure!(

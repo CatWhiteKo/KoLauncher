@@ -161,6 +161,20 @@ impl Editor {
         self.three_d() && !self.space.area_mode
     }
 
+    /// 打开蓝图沿用已有框选入口，保留之前选好的单格作为可扩展的 A 点。
+    pub(super) fn select_box_tool(&mut self) {
+        self.activate(Instrument::Select, true);
+    }
+
+    /// 手输远处落点后镜头会先平移、再异步换窗。旧场景还在屏幕上时不能直接应用新蓝图。
+    pub(super) fn blueprint_view_ready(&self) -> bool {
+        !self.blueprint_preview()
+            || !self.three_d()
+            || (self.space.request.is_none()
+                && self.space.load_error.is_none()
+                && self.space.scene.as_ref().is_some_and(|scene| !scene.stale))
+    }
+
     pub(in crate::settings) fn pending_blocks(&self) -> bool {
         !self.space.draft.empty()
     }
@@ -184,6 +198,8 @@ impl Editor {
         if self.preview.is_some() || self.calculating.is_some() {
             self.invalidate();
         }
+        // 目录重新认领前取消旧目标的蓝图取样，已加入的方块仍留在原窗口草稿中。
+        self.blueprints = None;
         self.space.release();
         self.space.chosen = None;
         self.space.draft.before = false;
@@ -199,6 +215,10 @@ impl Editor {
     /// 「地图预览」独立浏览时记住旧中心。用户找到了另一处建筑就从那里继续，原来的草稿仍按世界坐标保存。
     pub(in crate::settings) fn change_page(&mut self, map: &Panel, editing: bool) {
         self.leave_3d();
+        if self.blueprints.is_some() {
+            self.invalidate();
+            self.blueprints = None;
+        }
         self.dismiss_tool();
         if !self.three_d() {
             return;
@@ -233,7 +253,8 @@ impl Editor {
             self.space.draft.before = false;
             self.leave_3d();
             self.sample = None;
-            self.tool = Tool::Select;
+            // 跨投影复核时只移动视角，不能让一次普通点击误退出已经算好的蓝图计划。
+            self.tool = if self.fixed_preview() { Tool::Pan } else { Tool::Select };
             self.dragging = false;
             self.space.flat = index == 1;
             if self.space.flat {
@@ -248,6 +269,7 @@ impl Editor {
             } else {
                 // 从俯视图带回选区和对应的模式，来源吸管不能落进单格工具。
                 if self.corners.is_some()
+                    || self.blueprints.is_some()
                     || self.preview.is_some()
                     || self.calculating.is_some()
                     || self.field == Field::Source

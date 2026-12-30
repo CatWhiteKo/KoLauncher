@@ -95,6 +95,7 @@ fn inspect(path: PathBuf, selected: Option<&Selected>, job: &Job) -> Result<Opti
         automatic: false,
         pinned: false,
         pinnable: false,
+        comparable: false,
         icon: None,
         picture: Picture::default(),
         source: Source::Zip(External {

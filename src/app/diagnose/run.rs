@@ -1,7 +1,10 @@
 //! 每次启动在后台单独截取文件边界，进程结束后只把命中的脱敏证据交给界面。
 use super::{
     Cause, Inventory, classify,
+    documents::{Document, Sources},
     inventory::{Comparison, Session},
+    ledger::{self, Environment, Event, Incident},
+    signature,
     text,
 };
 use crate::{
@@ -66,6 +69,10 @@ impl Boundary {
 }
 
 pub(in crate::app) struct Run {
+    // 游戏运行期间独占本轮诊断资格。控制台仅持弱引用，不会延长已经结束的进程寿命。
+    #[cfg(windows)]
+    java_handle: Option<std::sync::Arc<std::os::windows::io::OwnedHandle>>,
+    environment: Environment,
     game_id: Option<DirectoryId>,
     // 版本跟随本次进程，不在退出时重新读取可能已被玩家修改的设置或版本清单。
     selected_java: u32,
@@ -77,6 +84,8 @@ pub(in crate::app) struct Run {
 }
 
 pub(in crate::app) struct Findings {
+    pub(super) incident: Incident,
+    pub(super) sources: Sources,
     pub(super) cause: Cause,
     pub(super) evidence: Option<(String, String)>,
     pub(super) comparison: Comparison,
@@ -88,6 +97,13 @@ impl Findings {
     fn consider(&mut self, source: &str, log: &Console) {
         let lines = log.lines();
         let (cause, number) = classify(lines.iter().cloned());
+        // 复用本轮已验证并脱敏的证据，不根据退出码生成假指纹。仅分析末尾有限行数。
+        let trace = || signature::detect(
+            lines.iter().skip(lines.len().saturating_sub(3000)).map(|row| row.2.as_ref()), cause
+        );
+        if self.incident.event.signature.is_none() && (cause == self.cause || self.cause == Cause::Unknown) {
+            self.incident.event.signature = trace();
+        }
         if cause == Cause::Unknown
             || (self.cause != Cause::Unknown
                 && (!matches!(self.cause, Cause::Mixin | Cause::Native)
@@ -96,6 +112,10 @@ impl Findings {
             return;
         }
         if let Some((_, _, line)) = lines.iter().find(|row| Some(row.0) == number) {
+            // 更具体的故障替换早先的通用判断时，不沿用无关异常的栈。
+            if self.cause != cause && self.cause != Cause::Unknown {
+                self.incident.event.signature = trace();
+            }
             self.cause = cause;
             self.evidence = Some((source.to_owned(), line.chars().take(600).collect()));
         }
@@ -122,7 +142,12 @@ impl Run {
                 dir.as_ref().and_then(|_| Boundary::capture(&game, name))
             }
         });
+        // 仅保留实际生效的数值上限；不能把可能含凭据的自由参数存入历史或导出包。
+        let heap = super::inventory::heap_limit(jvm);
         Self {
+            #[cfg(windows)]
+            java_handle: None,
+            environment: Environment::new(item, &java.version, heap),
             game_id: dir.map(|(_, id)| id),
             selected_java: java.major,
             recommended_java,
@@ -138,6 +163,12 @@ impl Run {
         _child: &GameProcess<'_>,
         console: &Console,
     ) {
+        // 复制系统句柄失败只禁用手动采集，不影响 Java 启动和现有进程管理。
+        #[cfg(windows)]
+        match _child.bind_diagnostic_java() {
+            Ok(handle) => self.java_handle = handle,
+            Err(error) => eprintln!("无法登记受管 Java 诊断句柄，{error}"),
+        }
         // Java 启动已创建工作目录，首次运行此时固定目录身份，退出时仍要复核。
         if self.first_run
             && let Ok(_guard) = item.cover_guard()
@@ -201,7 +232,23 @@ impl Run {
         console: &Console,
         status: ExitStatus,
     ) -> Findings {
+        let mut environment = self.environment.clone();
+        environment.mods = self.session.as_ref().map(Session::mod_summary);
         let mut result = Findings {
+            // 只登记已经核验过的证据位置及文件身份；只有玩家预览诊断包时才重新读取。
+            sources: Sources { game: self.game_id, ..Default::default() },
+            incident: Incident {
+                event: Event {
+                    at: jiff::Timestamp::now().as_millisecond(),
+                    code: status.code(),
+                    signature: None,
+                    environment,
+                },
+                count: 1,
+                first: None,
+                changes: Vec::new(),
+                saved: false,
+            },
             cause: Cause::Unknown,
             evidence: None,
             comparison: Comparison::default(),
@@ -220,6 +267,8 @@ impl Run {
         if let Some(session) = self.session {
             result.comparison = session.compare(item, child);
         }
+        // 只在确认为非主动异常退出后记一条；重复打开弹窗、查看归档和正常结束均不累计。
+        ledger::record(item, self.game_id, &mut result.incident);
         result
     }
 
@@ -234,7 +283,14 @@ impl Run {
             |result: &mut Findings, path: &Path, source: &str, previous: &Boundary, head: bool| {
                 if let Err(error) = self
                     .read(path, previous, head, child, until)
-                    .map(|log| result.consider(source, &log))
+                    .map(|(log, document)| {
+                        result.consider(source, &log);
+                        // 最新崩溃报告与 latest.log 优先，不跨轮次借用同名旧文件。
+                        if let Some(document) = document {
+                            let slot = if head { &mut result.sources.crash } else { &mut result.sources.log };
+                            if slot.is_none() { *slot = Some(document); }
+                        }
+                    })
                 {
                     eprintln!("跳过不可读的 {source}，{error:#}");
                 }
@@ -291,17 +347,17 @@ impl Run {
         head: bool,
         child: &GameProcess<'_>,
         until: SystemTime,
-    ) -> Result<Console> {
+    ) -> Result<(Console, Option<Document>)> {
         let log = Console::default();
         let meta = match fs::symlink_metadata(path) {
             Ok(meta) => meta,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(log),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok((log, None)),
             Err(e) => return Err(e.into()),
         };
         let modified = meta.modified()?;
         if modified < child.spawned_at || modified > until || !meta.is_file() || !io::regular(&meta)
         {
-            return Ok(log);
+            return Ok((log, None));
         }
         let mut file = packs::open_local(path)?;
         let size = file.metadata()?.len();
@@ -345,11 +401,13 @@ impl Run {
                 child.diagnostic_line(&log, line);
             }
         }
-        Ok(log)
+        // 没有追加输出时不生成空证据；目录或卷不支持稳定文件编号时保留原诊断但禁止稍后重读。
+        let document = (size > offset).then(|| Document::capture(path, &file, offset).ok()).flatten();
+        Ok((log, document))
     }
 }
 
-fn complete_lines(mut bytes: &[u8], cut_start: bool, cut_end: bool) -> &[u8] {
+pub(super) fn complete_lines(mut bytes: &[u8], cut_start: bool, cut_end: bool) -> &[u8] {
     if cut_start {
         bytes = bytes
             .iter()

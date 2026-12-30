@@ -174,6 +174,19 @@ impl<'a> Blocks<'a> {
         &self.palette[self.cells[cell]].name
     }
 
+    /// 蓝图只能携带能无损重建的普通方块。逐状态检查一次，不能因同名而放过其他朝向或私有字段。
+    pub(super) fn blueprint_states(&self) -> Result<Vec<bool>> {
+        self.palette
+            .iter()
+            .map(|state| {
+                // 三种空气都只作为空位，不进入蓝图调色板。未知注册名绝不按路径猜测原版材料。
+                let known = materials::allowed(&state.name)
+                    || matches!(state.name.as_str(), "minecraft:cave_air" | "minecraft:void_air");
+                Ok(known && state.reusable()?)
+            })
+            .collect()
+    }
+
     /// 按名称选择全部源状态，同名目标连同它的现有属性原样跳过。
     /// 只有目标属性与默认状态完全一致才复用原编号，否则先使用调色板末尾的临时编号。
     pub(super) fn plan(&self, brush: &Brush) -> Result<(Vec<bool>, usize)> {

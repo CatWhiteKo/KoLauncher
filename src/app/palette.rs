@@ -9,6 +9,7 @@ fn t(zh: &'static str, en: &'static str) -> &'static str {
 enum Command {
     Select(String),
     Start,
+    Trial,
     Hibernate,
     Folder,
     Add,
@@ -135,6 +136,9 @@ impl Palette {
                     item.label(),
                     Command::Start,
                 );
+                if !item.sleeping() {
+                    panel.add_indexed("java", super::trial::title(), "", item.label(), Command::Trial);
+                }
             }
             if app.can_hibernate(item) {
                 let (icon, label) = if item.sleeping() {
@@ -609,6 +613,7 @@ impl Launcher {
             Command::Start => {
                 self.start_play(item()?.clone())?;
             }
+            Command::Trial => self.open_trial(item()?.clone(), false),
             Command::Settings(local, page) => {
                 let id = if local {
                     item()?.id.clone()
@@ -726,7 +731,7 @@ fn palette_respects_filters_and_distinguishes_names() -> Result<()> {
     let mut panel = Palette::new(&app);
     assert!(panel.target.is_none());
     assert!(!panel.rows.iter().any(|row| matches!(row.action,
-        Command::Start | Command::Hibernate | Command::Folder | Command::Profiles | Command::Settings(true, _)
+        Command::Start | Command::Trial | Command::Hibernate | Command::Folder | Command::Profiles | Command::Settings(true, _)
     )));
     let other = app.lib.instance("存档乙").unwrap();
     panel.query = other.path.display().to_string();

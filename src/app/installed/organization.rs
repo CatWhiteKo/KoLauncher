@@ -1,6 +1,6 @@
 //! 已安装列表只保存本轮的显示索引，所有筛选结果仍指向真实的 Item。
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub(super) struct Organization {
@@ -9,6 +9,11 @@ pub(super) struct Organization {
     pub unused: HashSet<String>,
     counts: BTreeMap<String, usize>,
     preset_name: String,
+    // 分层索引与这一轮真实模组快照共同失效，不写入玩家标签或安装记录。
+    layers: Option<BTreeSet<String>>,
+    loading_layers: Option<Task<Option<BTreeSet<String>>>>,
+    checked_layers: bool,
+    layer_error: bool,
 }
 impl Organization {
     pub fn load(items: &[Item], notes: Option<labels::Book>) -> Self {
@@ -98,30 +103,114 @@ impl Organization {
             }
         }
     }
-    /// 直接改写唯一的搜索框，清空搜索后取消标签筛选。
-    pub fn filters(&self, ui: &Ui, area: Rect, filter: &mut String, reset: &mut bool, scope: &mut environment::Filter, items: &[Item]) {
+    /// 切页或刷新立即取消后台读。检查期间不把未知文件算作扩展，避免全选时混入另一层。
+    pub fn cancel_layers(&mut self) {
+        self.loading_layers = None;
+    }
+
+    pub fn in_layer(&self, item: &Item, author: Option<bool>) -> bool {
+        author.is_none_or(|selected| {
+            self.layers.as_ref().is_some_and(|rows| rows.contains(&item.file) == selected)
+        })
+    }
+
+    /// 只在首次展开菜单或刷新已选层时读取作者清单，不改变启动和普通列表的扫描成本。
+    fn request_layers(&mut self, ui: &Ui, root: &Path, instance: &Instance, items: &[Item]) {
+        if self.checked_layers || self.loading_layers.is_some() {
+            return;
+        }
+        let root = root.to_owned();
+        let instance = instance.clone();
+        let items = items.to_vec();
+        self.loading_layers = Some(Task::start(ui.ctx(), tr("读取模组"), move |job| {
+            library::history::upgrade::mod_layers(&root, &instance, &items, job)
+        }));
+    }
+
+    /// 图标与计数共用单选开关，再次点击同一层即查看全部。各层沿用原列表的启停、分享和多选保护。
+    fn layer_menu(&self, ui: &mut Ui, scope: &mut environment::Filter, total: usize) -> bool {
+        let en = crate::locale::english();
+        if let Some(authors) = &self.layers {
+            let before = scope.author;
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - ui.spacing().item_spacing.x) * 0.5;
+                for (author, icon, count, label, tip) in [
+                    (true, "package", authors.len(), if en { "Pack" } else { "作者" },
+                        if en { "Unchanged files from this pack" } else { "整合包作者提供的原件，含已禁用项" }),
+                    (false, "user", total.saturating_sub(authors.len()), if en { "Extra" } else { "扩展" },
+                        if en { "Added or replaced locally" } else { "个人新增、改名或自行替换的模组" }),
+                ] {
+                    let (area, _) = ui.allocate_exact_size(vec2(width, 30.), Sense::hover());
+                    let selected = scope.author == Some(author);
+                    let tone = if selected { Tone::Active } else { Tone::Tab };
+                    let text = format!("{label}  {count}");
+                    let full = format!("{text}\n{tip}");
+                    let fits = ui.painter().layout_no_wrap(text.clone(), face(14., false), TEXT).size().x <= width - 34.;
+                    if btn(ui, area, icon, if fits { &text } else { label }, &full, tone).clicked() {
+                        scope.author = (!selected).then_some(author);
+                    }
+                }
+            });
+            ui.separator();
+            return scope.author != before;
+        }
+        if self.loading_layers.is_some() {
+            ui.spinner();
+        } else if self.layer_error {
+            ui.colored_label(AMBER, if en { "Pack index unavailable" } else { "无法核验作者清单" });
+        }
+        false
+    }
+
+    /// 标签仍直接改写唯一的搜索框。分层选择独立于搜索、运行侧、标签及状态分类。
+    pub fn filters(&mut self, ui: &Ui, area: Rect, filter: &mut String, reset: &mut bool,
+        scope: &mut environment::Filter, items: &[Item], target: Option<(&Path, &Instance)>) {
+        if let Some(result) = Task::take(&mut self.loading_layers) {
+            self.checked_layers = true;
+            match result {
+                Ok(index) => self.layers = index,
+                Err(error) => {
+                    self.layer_error = true;
+                    eprintln!("无法读取整合包分层，{error:#}");
+                }
+            }
+            if self.layers.is_none() {
+                scope.author = None;
+            }
+            *reset = true;
+        }
+        if scope.author.is_some() && let Some((root, instance)) = target {
+            self.request_layers(ui, root, instance, items);
+        }
         let response = btn(
             ui,
             area,
             scope.icon(),
             "",
-            tr("按运行环境、内嵌组件或标签筛选"),
+            if crate::locale::english() { "Filter by pack layer, side, nested mods or tags" }
+            else { "按作者或个人扩展、运行环境、内嵌组件或标签筛选" },
             if scope.active() || filter.starts_with('@') {
                 Tone::Active
             } else {
                 Tone::Tab
             },
         );
-        Popup::menu(&response).show(|ui| {
+        let popup = Popup::menu(&response).show(|ui| {
             ui.set_width(218.);
-            *reset |= scope.menu(ui, items);
-            ui.separator();
-            if ui.selectable_label(filter.is_empty(), tr("全部标签")).clicked() {
-                filter.clear();
-                *reset = true;
-                ui.close();
+            if let Some((root, instance)) = target {
+                self.request_layers(ui, root, instance, items);
             }
-            ScrollArea::vertical().max_height((ui.ctx().content_rect().height() - 400.).clamp(65., 220.)).show(ui, |ui| {
+            // 矮窗口对整个菜单统一滚动，新增分层不挤掉底部标签。
+            ScrollArea::vertical().id_salt("installed-filter-menu")
+                .max_height((ui.ctx().content_rect().height() - 100.).clamp(126., 476.)).show(ui, |ui| {
+                *reset |= self.layer_menu(ui, scope, items.len());
+                *reset |= scope.menu(ui, items);
+                ui.separator();
+                if ui.selectable_label(filter.is_empty(), tr("全部标签")).clicked() {
+                    filter.clear();
+                    *reset = true;
+                    ui.close();
+                }
                 for (tag, n) in &self.counts {
                     let q = format!("@{tag}");
                     if ui
@@ -135,6 +224,10 @@ impl Organization {
                 }
             });
         });
+        // 用户关闭菜单且没有正在使用的层时，停止可能仍在核对旧清单的只读任务。
+        if popup.is_none() && scope.author.is_none() {
+            self.cancel_layers();
+        }
     }
     /// 预设入口仅在多选时出现。与取消和回收按钮共用动态布局。
     pub fn preset(

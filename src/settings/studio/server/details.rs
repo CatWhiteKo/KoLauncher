@@ -11,6 +11,7 @@ pub(super) enum Status {
     Failed,
     Missing,
     BackingUp,
+    Restoring,
 }
 
 impl Status {
@@ -23,6 +24,7 @@ impl Status {
             Self::Failed => t("异常退出", "Exited with error"),
             Self::Missing => t("入口不可用", "Entry unavailable"),
             Self::BackingUp => t("备份中", "Backing up"),
+            Self::Restoring => t("回档中", "Restoring"),
         }
     }
 
@@ -32,7 +34,7 @@ impl Status {
         match self {
             Self::Idle | Self::Stopped => COVER_MUTED,
             Self::Running => Color32::from_rgb(113, 245, 193),
-            Self::BackingUp => Color32::from_rgb(160, 215, 255),
+            Self::BackingUp | Self::Restoring => Color32::from_rgb(160, 215, 255),
             Self::Stopping | Self::Missing => Color32::from_rgb(255, 210, 136),
             Self::Failed => Color32::from_rgb(255, 156, 148),
         }
@@ -45,7 +47,7 @@ impl Status {
                 glyph(ui, "choice", centered(at, 11.), color);
             }
             Self::Missing | Self::Failed => glyph(ui, "notice", centered(at, 15.), color),
-            Self::Stopping | Self::BackingUp => glyph(ui, "clock", centered(at, 15.), color),
+            Self::Stopping | Self::BackingUp | Self::Restoring => glyph(ui, "clock", centered(at, 15.), color),
             Self::Running => {
                 ui.painter().circle_filled(at, 5., color);
             }
@@ -76,7 +78,9 @@ impl Session {
             } else {
                 Status::Running
             }
-        } else if self.backup.is_some() {
+        } else if self.restoring {
+            Status::Restoring
+        } else if self.backup.is_some() || self.pending.is_some() {
             Status::BackingUp
         } else if self.checked.as_ref().is_some_and(Result::is_err) {
             Status::Missing
@@ -576,6 +580,8 @@ impl Session {
                 );
                 if button(ui, "stop", t("强制结束", "Force stop"), false).clicked() {
                     process.child.kill()?;
+                    // 用户确认且系统已接受强制终止，本轮即使恰好返回零也不能自动备份。
+                    process.forced = true;
                     self.force = false;
                 }
                 if icon(ui, "close", t("取消", "Cancel")).clicked() {
@@ -617,9 +623,17 @@ impl Session {
             ui.interact(path_rect, ui.id().with("missing-path"), Sense::hover())
                 .on_hover_text(path);
         }
+        // 原目录丢失时也能查阅回执并恢复副本，不要求先伪造一个可启动入口。
+        let tools = mid + vec2(0., if roomy { 49. } else { 28. });
+        if btn(ui, centered(tools + vec2(21., 0.), 34.), "history", "",
+            t("备份与回档", "Backups"), Tone::Plain).clicked()
+        {
+            self.tab = deck::BACKUPS;
+            ui.ctx().request_repaint();
+        }
         if btn(
             ui,
-            centered(mid + vec2(0., if roomy { 49. } else { 28. }), 34.),
+            centered(tools - vec2(21., 0.), 34.),
             "refresh",
             "",
             t("重新检查入口", "Check entry again"),
@@ -682,8 +696,15 @@ impl Session {
                 .with_max_x(row.right() - 40.);
             let path = copy.display().to_string();
             middle_line(ui, label, &path, 14., false, TEXT);
-            ui.interact(label, ui.id().with("backup-result"), Sense::hover())
-                .on_hover_text(path);
+            // 点击结果直接定位 ZIP 所在目录或新恢复的目录，不会执行归档中的入口。
+            if hit(ui, label, "backup-result", &path).clicked() {
+                let folder = if copy.is_dir() { copy.as_path() } else {
+                    copy.parent().context("找不到服务端备份目录。")?
+                };
+                packs::check_local(folder)?;
+                let _folder = identify_directory(folder)?;
+                open::that_detached(folder)?;
+            }
             if btn(
                 ui,
                 centered(row.right_center() - vec2(16., 0.), 32.),
@@ -697,7 +718,7 @@ impl Session {
                 self.copy = None;
             }
         }
-        let expanded = valid && self.backup.is_none() && self.overview_visible();
+        let expanded = valid && self.backup.is_none() && self.pending.is_none() && self.overview_visible();
         let editable = !locked && !running && !self.forgetting;
         let space = ui.available_rect_before_wrap();
         let (area, deck) = if expanded {
@@ -722,6 +743,26 @@ impl Session {
             busy,
         };
         action = self.header(ui, lib, server, header)?.or(action);
+        // 任务先于失效入口页展示，原服丢失的情况下回档仍然可以查看进度和取消。
+        if let Some(task) = &self.backup {
+            working(ui, task);
+            return Ok(action);
+        }
+        if let Some(pending) = &self.pending {
+            ui.horizontal(|ui| {
+                if pending.job.can_cancel() && icon(ui, "close", t("取消备份", "Cancel backup")).clicked() {
+                    pending.job.cancel();
+                }
+                clipped(ui, &pending.job.snapshot().phase);
+            });
+            return Ok(action);
+        }
+        if !valid && self.tab == deck::BACKUPS {
+            if icon(ui, "back", t("返回工作区", "Back to workspace")).clicked() {
+                self.tab = 0;
+            }
+            return Ok(self.history.show(ui, lib, server, false, editable && !busy, false)?.or(action));
+        }
         if !valid {
             // 失效入口保留实际路径与重试，允许重新选择完整目录或单独更换启动文件。
             let available = self.environment(ui, lib, server, editable, &mut action);
@@ -729,10 +770,6 @@ impl Session {
                 &mut widgets::pane(ui, available, "missing-entry"),
                 &server.entry,
             );
-            return Ok(action);
-        }
-        if let Some(task) = &self.backup {
-            working(ui, task);
             return Ok(action);
         }
         if expanded {
@@ -754,12 +791,19 @@ impl Session {
                 self.process.as_mut(),
                 &self.console,
             )?;
+        } else if tab == deck::BACKUPS {
+            // 可以在运行中配置下一次正常停服，但文件读写入口必须等 Java 完全退出。
+            action = self.history.show(ui, lib, server, true, editable && !busy, !locked)?.or(action);
         } else {
             ScrollArea::vertical()
                 .id_salt(("server-editor", tab))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.set_width((ui.available_width() - 8.).max(1.));
+                    // 两个登记入口可能共用同一目录，备份期间不能通过另一个入口改写配置。
+                    if locked && !running {
+                        ui.disable();
+                    }
                     self.editor.show(
                         ui,
                         &server.entry,

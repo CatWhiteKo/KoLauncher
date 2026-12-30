@@ -593,7 +593,7 @@ fn studio_migration_isolated_and_activity_pause() -> Result<()> {
     // 暂停统计同时保护时长和性能历史，无窗口样本只算到创建进程。
     let sample = library::activity::LaunchSample {
         version: item.version.clone(), java: 21, stages: [1, 2, 3, 4, 5],
-        window: None, peak: None, crashed: true,
+        window: None, game: Default::default(), peak: None, crashed: true,
     };
     lib.record_session(&item, 24, true, Some(sample.clone()))?;
     lib.change_activity(|a| a.paused = true)?;

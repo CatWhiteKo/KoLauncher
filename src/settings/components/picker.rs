@@ -1,5 +1,6 @@
 //! 组件切换向导。两个步骤使用同一个目标 Minecraft 版本，禁止沿用旧版本的加载器构建号。
 use super::*;
+use crate::packs::migration::wording;
 
 const CHANNELS: [(&str, &str); 4] = [
     ("release", "正式版"),
@@ -97,9 +98,9 @@ impl Picker {
             .map(|build| Build {
                 id: build.version,
                 tag: if build.recommended {
-                    "推荐"
+                    tr("推荐")
                 } else if build.preview {
-                    "预览版"
+                    tr("预览版")
                 } else {
                     ""
                 }
@@ -190,7 +191,10 @@ impl Picker {
                 Ok(rows) => self.rows = rows,
                 Err(err) => {
                     eprintln!("查询组件版本失败，{err:#}");
-                    self.error = "无法更新版本，请检查网络后重试。".into();
+                    self.error = wording(
+                        "无法更新版本，请检查网络后重试。",
+                        "Could not refresh versions. Check your connection and try again.",
+                    ).into();
                 }
             }
         }
@@ -200,7 +204,7 @@ impl Picker {
         let head = widgets::slot(ui, 51.);
         let back = centered(head.left_center() + vec2(17., 0.), 33.);
         // Esc 逐级退出选择流程，避免确认前误关整个实例窗口。
-        if btn(ui, back, "back", "", "返回上一层  Esc", Tone::Tab).clicked()
+        if btn(ui, back, "back", "", wording("返回上一层  Esc", "Back  Esc"), Tone::Tab).clicked()
             || (design::accepts_shortcuts(ui)
                 && !ui.ctx().wants_keyboard_input()
                 && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)))
@@ -209,19 +213,19 @@ impl Picker {
             return Ok(None);
         }
         let title = if self.review.is_some() {
-            "模组迁移计划"
+            wording("模组迁移计划", "Migration plan")
         } else if self.migrating && self.select_game {
-            "迁移到 Minecraft 版本"
+            wording("迁移到 Minecraft 版本", "Target Minecraft version")
         } else if self.migrating && self.confirm.is_some() {
-            "确认迁移组件"
+            wording("确认迁移组件", "Review components")
         } else if self.migrating {
-            "选择目标加载器"
+            wording("选择目标加载器", "Target mod loader")
         } else if self.confirm.is_some() {
-            "确认切换组件"
+            wording("确认切换组件", "Review changes")
         } else if self.select_game {
-            "选择 Minecraft 版本"
+            wording("选择 Minecraft 版本", "Minecraft version")
         } else {
-            "选择模组加载器"
+            tr("选择模组加载器")
         };
         line(
             ui,
@@ -254,7 +258,7 @@ impl Picker {
             centered(head.right_center() - vec2(17., 0.), 33.),
             "refresh",
             "",
-            "重新获取版本",
+            wording("重新获取版本", "Refresh versions"),
             Tone::Tab,
         )
         .clicked()
@@ -266,7 +270,7 @@ impl Picker {
         let place = |i: usize| rect(tabs.left() + i as f32 * width, tabs.top(), width - 3., 35.);
         for (i, kind) in LOADERS.iter().enumerate() {
             let (title, icon, active) = if self.select_game {
-                (CHANNELS[i].1, "", i == self.channel)
+                (tr(CHANNELS[i].1), "", i == self.channel)
             } else {
                 let (title, icon) = loader_label(kind.id());
                 (title, icon, i == self.loader)
@@ -302,8 +306,8 @@ impl Picker {
                 &plain,
                 place(4),
                 "release",
-                "纯原版",
-                "不加载模组",
+                tr("纯原版"),
+                wording("不加载模组", "Run without mods"),
                 Tone::Tab,
             )
             .clicked()
@@ -315,9 +319,9 @@ impl Picker {
         ui.add_space(7.);
         let field = widgets::slot(ui, 35.);
         let hint = if self.select_game {
-            "搜索游戏版本"
+            tr("搜索游戏版本")
         } else {
-            "搜索加载器版本"
+            wording("搜索加载器版本", "Search loader versions")
         };
         if design::search(ui, field, "component-version-search", &mut self.query, hint).changed() {
             self.reset = true;
@@ -345,11 +349,11 @@ impl Picker {
             let text = if !self.error.is_empty() {
                 &self.error
             } else if !query.is_empty() || self.select_game {
-                "没有匹配的版本"
+                tr("没有匹配的版本")
             } else if self.migrating {
-                "此版本没有可用构建，请选择其他加载器"
+                wording("此版本没有可用构建，请选择其他加载器", "No builds available. Choose a different loader.")
             } else {
-                "此版本没有可用构建，可选择其他加载器或纯原版"
+                wording("此版本没有可用构建，可选择其他加载器或纯原版", "No builds available. Choose another loader or Vanilla.")
             };
             let area = ui.available_rect_before_wrap();
             line(
@@ -397,7 +401,7 @@ impl Picker {
                     line(
                         ui,
                         rect(row.right() - 174., row.top(), 128., 41.),
-                        if active { "当前版本" } else { &build.tag },
+                        if active { wording("当前版本", "Current") } else { &build.tag },
                         14.,
                         false,
                         if active { MINT } else { MUTED },
@@ -453,8 +457,12 @@ impl Picker {
         let dest = format_loader(kind, version);
         let labels = widgets::slot(ui, 31.);
         let width = (labels.width() - 168.) / 2.;
-        let destination = if self.migrating { "新实例" } else { "切换后" };
-        for (i, title) in ["当前", destination].into_iter().enumerate() {
+        let destination = if self.migrating {
+            wording("新实例", "New instance")
+        } else {
+            wording("切换后", "After")
+        };
+        for (i, title) in [wording("当前", "Current"), destination].into_iter().enumerate() {
             let x = labels.left() + 124. + i as f32 * (width + 36.);
             line(
                 ui,
@@ -468,7 +476,7 @@ impl Picker {
         }
         for (title, a, b) in [
             ("Minecraft", item.version.as_str(), self.mc.as_str()),
-            ("加载器", source.as_str(), dest.as_str()),
+            (wording("加载器", "Loader"), source.as_str(), dest.as_str()),
         ] {
             let row = widgets::slot(ui, 54.);
             ui.painter()
@@ -533,7 +541,7 @@ impl Picker {
                 controls.disable();
             }
             let label = if preview.width() >= 150. {
-                "检查模组迁移"
+                wording("检查模组迁移", "Check mods")
             } else {
                 ""
             };
@@ -542,10 +550,13 @@ impl Picker {
                 preview,
                 "copy",
                 label,
-                "检查适配并迁移到新实例 · 未登记模组仅向 Modrinth 提交 SHA-1",
+                wording(
+                    "检查适配并迁移到新实例 · 未登记模组仅向 Modrinth 提交 SHA-1",
+                    "Check compatibility in a new instance · Only SHA-1 hashes of untracked mods go to Modrinth",
+                ),
                 tone,
             )
-            .on_disabled_hover_text("请选择可用的 OptiFine 版本或取消勾选。")
+            .on_disabled_hover_text(wording("请选择可用的 OptiFine 版本或取消勾选。", "Choose an available OptiFine build or uncheck it."))
             .clicked()
             {
                 self.review = Some(migration::Review::start(
@@ -600,11 +611,11 @@ impl Picker {
         if busy || !self.optifine.ready() {
             actions.disable();
         }
-        if btn(&actions, area, "download", "切换版本", "", Tone::Primary)
+        if btn(&actions, area, "download", wording("切换版本", "Switch version"), "", Tone::Primary)
             .on_disabled_hover_text(if !self.optifine.ready() {
-                "请选择可用的 OptiFine 版本或取消勾选。"
+                wording("请选择可用的 OptiFine 版本或取消勾选。", "Choose an available OptiFine build or uncheck it.")
             } else {
-                "请等待游戏或其他安装任务结束"
+                wording("请等待游戏或其他安装任务结束", "Wait for the game or installation to finish.")
             })
             .clicked()
         {

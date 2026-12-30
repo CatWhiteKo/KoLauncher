@@ -25,6 +25,27 @@ pub(super) fn lock_key(path: &str) -> String {
     packs::local_file_key(jar(path).map_or(path, |(active, _)| active))
 }
 
+/// 改名配对只分析差异项，不能证明所有手动选择拼出的组合有效。发布前再按目标加载器核对实际启用层。
+pub(super) fn validate(stage: &Path, expected: &Tree, job: &Job) -> Result<()> {
+    let target = Instance::load(stage.to_owned())?;
+    let mut owners = BTreeMap::new();
+    for (path, digest) in expected {
+        job.check()?;
+        if digest.is_empty() || !matches!(jar(path), Some((_, false))) {
+            continue;
+        }
+        // 只认加载器读到的真实主 ID；停用副本、别名和嵌套库不占据独立启用名额。
+        let file = game::checked_path(stage, path, false)?;
+        for id in packs::managed::mod_ids(&file, &target.loader) {
+            if let Some(other) = owners.insert(id.clone(), path.as_str()) {
+                ensure!(other == path.as_str(),
+                    "模组 {id} 将同时启用两份：{other}、{path}。请先核对扩展或禁用其中一份。");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 只在独立候选目录内改名，同时修正待复查的扫描树，原实例与作者清单均不动。
 fn disable(next: &Instance, incoming: &mut Tree, active: &str, disabled: &str) -> Result<()> {
     ensure!(

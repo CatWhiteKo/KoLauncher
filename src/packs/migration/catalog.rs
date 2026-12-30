@@ -169,6 +169,23 @@ fn project(key: &Key, original: Option<(&Item, &Registry)>, job: &Job) -> Result
     Ok(owner)
 }
 
+/// 收藏、替代品和自动前置都可能只剩项目号。先向原平台确认分类及归属，不能把资源包当模组。
+pub(super) fn confirmed(key: &Key, job: &Job) -> Result<Project> {
+    job.check()?;
+    let mut owner = project(key, None, job)?;
+    if key.0 == Source::Modrinth {
+        let detail = modrinth::details(&owner, job)?;
+        ensure!(
+            detail["environment"] != "dedicated_server_only",
+            "此项目仅适用于独立服务端。"
+        );
+        // 兼顾项目级客户端/服务端字段；不让详情正文和展示附件随计划常驻。
+        let side = crate::packs::jarinfo::Environment::modrinth(&detail).record();
+        owner.data = Arc::new(json!({"environment":side}));
+    }
+    Ok(owner)
+}
+
 /// 仅在已校验的目标发布中挑选最新正式版。查询成功但没有这种发布时返回空值，保留独立状态。
 pub(super) fn latest(
     profile: &Profile,
@@ -177,7 +194,11 @@ pub(super) fn latest(
     job: &Job,
 ) -> Result<Option<Candidate>> {
     job.check()?;
-    let project = project(key, original, job)?;
+    let project = if original.is_some() {
+        project(key, original, job)?
+    } else {
+        confirmed(key, job)?
+    };
     let mut query = Query {
         source: key.0,
         kind: Kind::Mod,
@@ -213,6 +234,7 @@ pub(super) fn latest(
             }
             Source::CurseForge => {
                 let page = curse::versions(&query, &project, job)?;
+                ensure!(page.total <= 4096, "CurseForge 目标版本发布过多。");
                 (page.items, Some(page.total))
             }
             Source::Ftb => anyhow::bail!("不支持该模组来源。"),
@@ -236,7 +258,9 @@ pub(super) fn latest(
                     continue;
                 }
             };
-            if best.as_ref().is_none_or(|(prior, _)| date > *prior) {
+            if best.as_ref().is_none_or(|(prior, other)| {
+                date > *prior || (date == *prior && release.id > other.id)
+            }) {
                 if let Err(error) = release.validate_file(&project) {
                     invalid = Some(error);
                     continue;
@@ -258,12 +282,18 @@ pub(super) fn latest(
     if key.0 == Source::Modrinth {
         return mod_candidate(&release.data, profile).map(Some);
     }
-    let file = curse::File::from_release(&project, &release)?;
+    curse_candidate(&project, &release).map(Some)
+}
+
+/// 目录求交与精确迁移必须使用完全相同的附件、许可、依赖与冲突校验。
+pub(super) fn curse_candidate(project: &Project, release: &Release) -> Result<Candidate> {
+    let file = curse::File::from_release(project, release)?;
     let mut needs = Vec::new();
     let mut excludes = Vec::new();
     // CurseForge 关系 3 是必需项，5 为硬冲突。平台的推荐项或已内嵌项目不能自动加入。
     ensure!(
-        release.data.get("dependencies").is_none_or(Value::is_array),
+        release.data.get("dependencies")
+            .is_none_or(|value| value.as_array().is_some_and(|list| list.len() <= 2048)),
         "CurseForge 依赖格式无效。"
     );
     for edge in rows(&release.data["dependencies"]) {
@@ -277,10 +307,11 @@ pub(super) fn latest(
             version: String::new(),
         });
     }
-    Ok(Some(Candidate {
-        key: key.clone(),
-        version: release.id,
+    Ok(Candidate {
+        key: (Source::CurseForge, project.id.clone()),
+        version: release.id.clone(),
         sha1: Some(file.sha1.clone()),
+        environment: None,
         needs,
         excludes,
         file: Artifact {
@@ -289,7 +320,7 @@ pub(super) fn latest(
             hash: file.sha1.clone(),
             origin: Origin::Curse(file),
         },
-    }))
+    })
 }
 
 /// 必需依赖可以只指明精确版本号。先向平台核实所属项目，不能将另一个项目的版本套进当前计划。
@@ -308,31 +339,29 @@ pub(super) fn exact(profile: &Profile, edge: &Edge, job: &Job) -> Result<Candida
         row["version_type"] == "release" && row["status"] == "listed",
         "前置要求未公开的版本或非正式版，不能自动安装。"
     );
-    mod_candidate(&row, profile)
+    let mut candidate = mod_candidate(&row, profile)?;
+    let owner = confirmed(&candidate.key, job)?;
+    candidate.environment = candidate.environment.or_else(|| {
+        crate::packs::jarinfo::Environment::modrinth(&owner.data).record()
+    });
+    Ok(candidate)
 }
 
-fn mod_candidate(row: &Value, profile: &Profile) -> Result<Candidate> {
+pub(super) fn mod_candidate(row: &Value, profile: &Profile) -> Result<Candidate> {
     // 复用单模组安装器的主附件选择、CDN 域名、项目路径、摘要与依赖合法性检查。
     let item = modrinth_mod::Mod::parse(row, &profile.mc, &profile.loader)?;
-    let mut needs = Vec::new();
-    let mut excludes = Vec::new();
-    for relation in rows(&row["dependencies"]) {
-        let out = match text(&relation["dependency_type"]) {
-            "required" => &mut needs,
-            "incompatible" => &mut excludes,
-            _ => continue,
-        };
-        out.push(Edge {
-            project: text(&relation["project_id"]).into(),
-            version: text(&relation["version_id"]).into(),
-        });
-    }
+    // 复用解析器已核对并按指定版本优先排序的必需关系，不能再次从原始数组打乱顺序。
+    let edge = |relation: &Value| Edge {
+        project: text(&relation["project_id"]).into(),
+        version: text(&relation["version_id"]).into(),
+    };
     Ok(Candidate {
         key: (Source::Modrinth, item.project),
         version: item.version,
         file: item.file,
         sha1: item.sha1,
-        needs,
-        excludes,
+        environment: item.environment,
+        needs: item.required.iter().map(edge).collect(),
+        excludes: item.incompatible.iter().map(edge).collect(),
     })
 }

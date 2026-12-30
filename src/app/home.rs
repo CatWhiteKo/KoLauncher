@@ -167,6 +167,7 @@ enum Action {
     Check,
     Select,
     Launch,
+    Trial,
     // 仅切换休眠状态。需要唤醒后进入游戏时仍走 Launch。
     Hibernate,
     // 只由双击编辑触发，不放开休眠期间的普通设置入口。
@@ -412,6 +413,7 @@ impl Launcher {
         accepts_shortcuts(ui)
             && ui.is_enabled()
             && self.rename.is_none()
+            && self.trial.is_none()
             && self.export.is_none()
             && self.history.is_none()
             && self.upgrade.is_none()
@@ -448,6 +450,7 @@ impl Launcher {
             Action::Hibernate => self.can_hibernate(item),
             Action::WakeAndEdit => item.sleeping() && self.can_hibernate(item),
             Action::Launch => self.can_launch(item) || self.runs.contains_key(&item.id),
+            Action::Trial => self.can_launch(item) && self.login.is_none(),
             Action::Stop => self.runs.get(&item.id).and_then(Play::stop_label).is_some(),
             Action::Mods => self.target_access(&item.id).can_add() && !self.history_busy(&item.id),
             Action::Settings | Action::Folder => !self.history_busy(&item.id),
@@ -474,7 +477,7 @@ impl Launcher {
         let change = self.current != item.id;
         if matches!(
             action,
-            Action::Select | Action::Launch | Action::Mods | Action::Rename | Action::Remove
+            Action::Select | Action::Launch | Action::Trial | Action::Mods | Action::Rename | Action::Remove
         ) && change
         {
             if action == Action::Select && self.page == Page::Library {
@@ -504,6 +507,7 @@ impl Launcher {
                 self.report(result);
                 self.sidebar.reveal = true;
             }
+            Action::Trial => self.open_trial(item.clone(), false),
             Action::Desktop => {
                 let result = crate::shortcut::create(item);
                 if self.report(result).is_some() {
@@ -622,6 +626,7 @@ impl Launcher {
         let mut result = None;
         for (op, key, name) in [
             (Action::Launch, "play", launch),
+            (Action::Trial, "java", super::trial::title()),
             hibernate,
             (Action::Mods, "mods", tr("模组管理")),
             (Action::Settings, "settings", tr("实例设置")),
@@ -659,7 +664,7 @@ impl Launcher {
             );
             let maintain = matches!(
                 op,
-                Action::Check | Action::Repair | Action::History | Action::Export
+                Action::Trial | Action::Check | Action::Repair | Action::History | Action::Export
             );
             let visible = match menu {
                 // 休眠后把剩余操作平铺到首层，避免空子菜单。“更多”旁已有启动按钮。
@@ -681,6 +686,7 @@ impl Launcher {
                         || matches!(
                             op,
                             Action::Launch
+                                | Action::Trial
                                 | Action::Hibernate
                                 | Action::Settings
                                 | Action::Rename
@@ -1657,7 +1663,7 @@ impl Launcher {
             // 这里的对象一定来自可见结果。点击、键盘确认等动作同帧就让详情显示新目标。
             if matches!(
                 op,
-                Action::Select | Action::Launch | Action::Mods | Action::Rename | Action::Remove
+                Action::Select | Action::Launch | Action::Trial | Action::Mods | Action::Rename | Action::Remove
             ) && self.allowed(&item, op)
             {
                 // 窄栏始终展示全库。主动点选时仅撤销会遮住目标的条件，保留仍适用的筛选。
@@ -2083,12 +2089,12 @@ impl Launcher {
         // 显示实际选用的 Java 版本，悬停时可核对供应商和完整路径。
         let (runtime, java_tip) = self.java_summary(item);
         // 未指定内存时明确显示自动分配。读取失败保留进入修正页面的入口。
-        let heap = match self
-            .lib
-            .jvm(&item.id)
-            .and_then(|j| self.lib.jvm("").map(|global| j.effective(&global)))
-        {
-            Ok(options) => match options.memory.unwrap_or_default().mib {
+        // 临时启动时与 Java 一样显示本轮实际堆上限，不把常规偏好误标为正在使用。
+        let heap = match self.runs.get(&item.id).and_then(Play::trial_memory).map_or_else(
+            || self.lib.jvm(&item.id).and_then(|j| self.lib.jvm("").map(|global| j.effective(&global).memory.unwrap_or_default())),
+            Ok,
+        ) {
+            Ok(memory) => match memory.mib {
                 0 => tr("自动分配").to_owned(),
                 n if n % 1024 == 0 => format!("{} GiB", n / 1024),
                 n => format!("{n} MiB"),

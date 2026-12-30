@@ -71,15 +71,21 @@ impl Local {
         })
     }
 
-    fn source(&self, job: &Job) -> Result<Option<(Source, String, String)>> {
+    fn source(&self, kind: Kind, job: &Job) -> Result<Option<(Source, String, String)>> {
         let mut found = None;
         let name = self
             .path
             .file_name()
             .and_then(|v| v.to_str())
             .context("文件名无效。")?;
-        // CurseForge 与模组共享记录，须同时核对本地文件名、摘要和数字编号。
+        // CurseForge 的资源包和光影包可以同名同内容；已声明类别的记录不能跨目录认领。
         for (id, row) in self.cf.data.as_object().context("安装记录无效。")? {
+            if row.get("classId").is_some_and(|value| *value != curse::class(kind))
+                || row.get("gameId").is_some_and(|value| *value != 432)
+                || row.get("size").is_some_and(|value| *value != self.size)
+            {
+                continue;
+            }
             if row["file"] == name && row["sha1"] == self.sha1 {
                 ensure!(found.is_none(), "同一文件关联了多个项目，请检查安装记录。");
                 let version = row["fileId"].as_u64().context("缺少已安装的版本编号。")?;
@@ -186,10 +192,10 @@ fn prepare(
             // 受限文件使用与安装相同的手动补齐窗口，完成后仍需核对完整压缩包。
             transfer::obtain(root, std::slice::from_ref(&file), options, prompt, job)?;
             let cached = files::cached(root, &file.sha1)?;
-            let row = &mut local.cf.data[&project.id];
-            row["fileId"] = json!(file.id);
-            row["sha1"] = json!(file.sha1);
             // 资源包和光影包都在原位更新，file 继续保留游戏正在引用的本地名。
+            let name = local.path.file_name().and_then(|value| value.to_str()).context("本地文件名无效。")?;
+            let row = &mut local.cf.data[&project.id];
+            *row = file.installed_record(name)?;
             // 已核验的官方名与发布编号、摘要同事务提交，官方改回原名时也不能沿用上次映射。
             row["platformFile"] = json!(file.name);
             Ok((
@@ -229,7 +235,7 @@ pub(crate) fn update_media(
     let mut local = Local::read(target, folder, path, job)
         .context("无法读取压缩包或安装记录，请检查文件后重试。")?;
     let source = local
-        .source(job)
+        .source(kind, job)
         .context("无法核对安装来源，请检查安装记录。")?;
     let origin = source
         .as_ref()

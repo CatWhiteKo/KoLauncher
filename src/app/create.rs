@@ -1,7 +1,21 @@
 //! 添加实例工作区。筛选、键盘定位和实际安装目标各自独立，只有明确点击安装才提交任务。
 use super::*;
 use crate::locale::tr;
+use crate::packs::migration::{Choice, Finder, wording};
 use std::rc::Rc;
+
+mod finder;
+mod projects;
+pub(super) use projects::Draft;
+
+/// 创建向导与替代项目检索共用裁剪和零行距，固定头尾之外的列表才接收滚动事件。
+fn pane(ui: &mut Ui, area: Rect, salt: impl std::hash::Hash) -> Ui {
+    let mut child = ui.new_child(UiBuilder::new().id_salt(salt).max_rect(area)
+        .layout(Layout::top_down(Align::Min)));
+    child.shrink_clip_rect(area);
+    child.spacing_mut().item_spacing.y = 0.;
+    child
+}
 
 /// 主导航与来源栏下方的可用区域。宽屏只限制目录行长，详情页保留双栏阅读空间。
 pub(super) fn workspace(area: Rect, detail: bool) -> Rect {
@@ -159,18 +173,29 @@ impl Launcher {
     }
 
     /// 标题、搜索框和四个分组始终可见，列表滚动不会把筛选项带出窗口。
-    fn version_filters(&mut self, ui: &mut Ui, area: Rect) -> Response {
+    fn version_filters(&mut self, ui: &mut Ui, area: Rect) -> Option<Response> {
         heading(ui, area, tr("游戏版本"));
         self.catalog_tools(ui, rect(area.left(), area.top(), area.width(), 38.));
+        // 独立入口不要求已有实例或已选游戏版本；窄窗同样从版本列表直接进入。
+        let tools = rect(area.left(), area.top() + SEARCH_Y, area.width(), 36.);
+        let mods = tools.with_min_x(tools.right() - if crate::locale::english() { 116. } else { 108. });
+        if btn(ui, mods, "mods", wording("先选模组", "Mods first"),
+            wording("按想玩的模组匹配游戏版本与加载器", "Find Minecraft and loader versions for your mods"),
+            Tone::Plain).clicked()
+        {
+            self.open_projects();
+            return None;
+        }
         // 编辑加载器构建时 Ctrl+F 优先交给右边的构建筛选，两个输入框仍可直接点选。
         let shortcut = !self
             .loader_picker
             .as_ref()
-            .is_some_and(loaders::Picker::browsing)
+            .and_then(loaders::Picker::game)
+            .is_some_and(loaders::Version::browsing)
             || !self.catalog.editing;
         let edit = search_field(
             ui,
-            rect(area.left(), area.top() + SEARCH_Y, area.width(), 36.),
+            tools.with_max_x(mods.left() - 8.),
             "version-search",
             &mut self.catalog.filter,
             tr("搜索游戏版本"),
@@ -215,12 +240,12 @@ impl Launcher {
                 ui.ctx().request_repaint();
             }
         }
-        edit
+        Some(edit)
     }
 
     /// 新建实例始终以右边明确展示的游戏版本为准。切换只替换加载器查询，不提交安装。
     fn target_version(&mut self, id: &str) {
-        if let Some(picker) = &mut self.loader_picker {
+        if let Some(loaders::Picker::Version(picker)) = &mut self.loader_picker {
             picker.retarget(&self.ctx, id);
         } else {
             self.loader_picker = Some(loaders::Picker::new(&self.ctx, id));
@@ -232,7 +257,7 @@ impl Launcher {
     /// 版本清单沿用虚拟滚动。键盘在搜索框确认只进入配置，不会直接安装。
     fn version_list(&mut self, ui: &mut Ui, panel: Rect, narrow: bool) -> bool {
         let area = panel.shrink2(INSET);
-        let edit = self.version_filters(ui, area);
+        let Some(edit) = self.version_filters(ui, area) else { return false };
         let rows = self.version_rows();
         let bounds = Rect::from_min_max(area.min + vec2(0., LIST_Y), area.max + vec2(6., 0.));
         if rows.is_empty() {
@@ -267,6 +292,7 @@ impl Launcher {
         let previous = self
             .loader_picker
             .as_ref()
+            .and_then(loaders::Picker::game)
             .and_then(|picker| rows.iter().position(|row| row.id == picker.version()));
         let mut index = rows
             .iter()
@@ -342,6 +368,11 @@ impl Launcher {
 
     /// 正常窗口直接并排选版本和配置。单栏模式保留原索引、关键词、列表位置和创建草稿。
     pub(super) fn versions(&mut self, ui: &mut Ui, area: Rect) {
+        // 两种创建方式共用同一个工作区和离页取消边界，互不消费搜索、方向键及安装事件。
+        if matches!(self.loader_picker, Some(loaders::Picker::Projects(_))) {
+            self.project_workspace(ui, workspace(area, false));
+            return;
+        }
         // 版本列表和配置栏必须同时有足够宽度；缩放换档本身不切换步骤或改变选择。
         let narrow = !theme::room_for_columns(ui.ctx(), "create-version", area.width(), 800.);
         // 单栏布局才需要在版本列表和配置页之间切换，双栏布局由各栏单独处理。
@@ -361,7 +392,7 @@ impl Launcher {
                 body.with_max_x(body.left() + width)
             };
             ready = self.version_list(ui, list, narrow);
-            if narrow {
+            if narrow || matches!(self.loader_picker, Some(loaders::Picker::Projects(_))) {
                 return;
             }
         } else {
@@ -369,7 +400,7 @@ impl Launcher {
             let back = rect(body.left() + 10., body.top() + 5., 36., 34.);
             let clicked = btn(ui, back, "back", "", tr("返回游戏版本列表"), Tone::Tab).clicked();
             // 单栏只展示已确认的草稿；搜索光标可能停在另一行，不能拿来推断安装目标。
-            let Some(picker) = &self.loader_picker else {
+            let Some(loaders::Picker::Version(picker)) = &self.loader_picker else {
                 self.catalog.editing = false;
                 ui.ctx().request_repaint();
                 return;
@@ -416,7 +447,7 @@ impl Launcher {
             );
             return;
         }
-        if let Some(picker) = &mut self.loader_picker {
+        if let Some(loaders::Picker::Version(picker)) = &mut self.loader_picker {
             let mut pane =
                 ui.new_child(UiBuilder::new().max_rect(editor).id_salt("instance-editor"));
             pane.shrink_clip_rect(editor);

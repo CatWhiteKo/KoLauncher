@@ -5,6 +5,7 @@ use anyhow::bail;
 use nbt::Tag;
 use std::sync::{Arc, OnceLock, Weak};
 
+mod blueprint;
 mod canvas;
 #[cfg(test)]
 mod checks;
@@ -193,6 +194,8 @@ enum HistoryStep {
 #[derive(Default)]
 pub(in crate::settings) struct Editor {
     space: space::Space,
+    // 蓝图库只在明确进入工具时加载。不同世界的编辑窗口绝不共享落点、草稿或在途预览。
+    blueprints: Option<blueprint::Shelf>,
     corners: Option<Corners>,
     tool: Tool,
     dragging: bool,
@@ -229,9 +232,14 @@ impl Editor {
             .is_some_and(|preview| preview.plan.action != Action::Change)
     }
 
+    // 历史和逐格蓝图计划都不是普通填充框。复核时只允许导航和切片，不能拖动角点换掉目标。
+    fn fixed_preview(&self) -> bool {
+        self.history_preview() || self.blueprint_preview()
+    }
+
     /// 侧栏、三维工具条和快捷键共用选择规则。只让同方向的草稿优先，绝不跨过待写入的方块。
     fn history_step(&self, redo: bool) -> Option<HistoryStep> {
-        if self.preview.is_some() || self.writing() {
+        if self.preview.is_some() || self.writing() || self.blueprint_job().is_some() {
             return None;
         }
         let draft = &self.space.draft;
@@ -253,9 +261,12 @@ impl Editor {
 
     fn bounds(&self) -> Option<Selection> {
         if let Some(preview) = &self.preview
-            && preview.plan.action != Action::Change
+            && self.fixed_preview()
         {
             return Some(preview.plan.brush.bounds);
+        }
+        if self.placing() {
+            return self.placement_bounds(None);
         }
         self.corners.map(|[a, b]| Selection::between(a, b))
     }
@@ -278,6 +289,9 @@ impl Editor {
         if self.three_d() && self.cancel_3d_tool() {
             return true;
         }
+        if self.dismiss_blueprints() {
+            return true;
+        }
         if matches!(self.tool, Tool::Sample(_)) {
             self.tool = Tool::Select;
             return true;
@@ -291,9 +305,10 @@ impl Editor {
 
     // 输入一旦变化，撤销旧的只读预览和结果。正在写入的计划由任务管理器独占，绝不重用。
     pub(in crate::settings) fn invalidate(&mut self) {
-        if self.history_preview() {
+        if self.fixed_preview() {
             self.tool = Tool::Select;
         }
+        self.invalidate_blueprint();
         self.preview = None;
         self.calculating = None;
         self.error = None;
@@ -333,6 +348,10 @@ impl Editor {
 
     /// 框选配置描述工具输入，包围盒描述全部结果。混合编辑两者可能不同，预览与提交均核对同一份草稿。
     fn matches_input(&self, plan: &region::Plan) -> bool {
+        // 蓝图与纯草稿的目标逐格不同，不允许用碰巧相同的填充框或材料替代已看的计划。
+        if plan.direct.is_some() && plan.request.is_none() {
+            return self.matches_blueprint(plan);
+        }
         let brush = plan.request.as_ref().unwrap_or(&plan.brush);
         self.brush().as_ref() == Some(brush)
             && match plan.direct.as_deref() {
@@ -343,6 +362,7 @@ impl Editor {
 
     // 关闭任务接收器会自动取消过期读取。返回值只能写入发起任务的这一个编辑器。
     pub(in crate::settings) fn poll(&mut self, ctx: &Context, map: &mut Panel) {
+        self.poll_blueprints(ctx, map);
         if let Some(result) = Task::take(&mut self.sample) {
             match result {
                 Ok((field, id)) => self.choose(field, id),
@@ -378,6 +398,7 @@ impl Editor {
             match answer {
                 Ok(Applied { reverse, rotation_warning }) => {
                     self.space.written();
+                    self.blueprint_written();
                     let count = reverse.changed;
                     self.history = Some(reverse);
                     // 复用地图上的可关闭提示，明确告知方块已写入，不能让玩家误以为还需重试。
@@ -421,6 +442,15 @@ impl Editor {
 
     fn commit(&mut self, ctx: &Context, map: &mut Panel, edits: &mut Edits) -> Result<()> {
         let preview = self.preview.as_ref().context("请先预览改动。")?;
+        // 提交前再确认当前编辑器仍指向该物理主世界；文件指纹与独占锁仍由原事务复核。
+        ensure!(
+            blueprint::bound_to(map, &preview.plan),
+            t("世界已变化，请重新预览。", "The world changed. Preview again.")
+        );
+        ensure!(
+            self.blueprint_view_ready(),
+            t("请等待三维地形加载或切到俯视图核对。", "Wait for the terrain or review in Map view.")
+        );
         ensure!(
             preview.plan.changed > 0
                 && if self.history_preview() {

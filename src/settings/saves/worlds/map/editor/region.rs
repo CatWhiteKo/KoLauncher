@@ -21,6 +21,26 @@ pub(super) struct Change {
 /// 同一世界坐标只能保留一个最终目标。计划和撤销记录共享这份只读快照。
 pub(super) type Changes = BTreeMap<[i32; 3], Change>;
 
+/// 单格草稿和蓝图没有统一目标色。按绝对 X、Y、Z 升序遍历，地表自然留下每列最高的真实目标。
+pub(super) fn changes_image(changes: &Changes, bounds: Selection, layer: Option<i32>) -> ColorImage {
+    let [width, _, depth] = bounds.size();
+    let mut image = ColorImage::filled([width as usize, depth as usize], Color32::TRANSPARENT);
+    for (&[column, height, row], change) in changes {
+        if layer.is_some_and(|level| level != height) {
+            continue;
+        }
+        // 主动拆除仍保留原来的浅蓝色标记。蓝图的透明空格没有草稿项，不会被当成拆除。
+        let color = if change.target == "minecraft:air" {
+            Color32::from_rgb(128, 211, 253)
+        } else {
+            materials::color(&change.target)
+        };
+        let pixel = ((column - bounds.min[0]) as usize, (row - bounds.min[2]) as usize);
+        image[pixel] = Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 225);
+    }
+    image
+}
+
 // 外层已按 X、Z 区块号拆分。这里再按有符号区段 Y 分组，只借用清单中的名称和指纹。
 pub(super) type ChunkChanges<'a> = BTreeMap<i32, Vec<([i32; 3], &'a Change)>>;
 
@@ -66,7 +86,7 @@ pub(super) struct Plan {
 }
 
 /// 坐标、相对路径及区块槽位只通过整数计算，文件名不接受界面输入。
-fn location((x, z): Key) -> (Key, usize) {
+pub(super) fn location((x, z): Key) -> (Key, usize) {
     (
         (x.div_euclid(32), z.div_euclid(32)),
         (z.rem_euclid(32) * 32 + x.rem_euclid(32)) as usize * 4,
@@ -566,7 +586,7 @@ fn prepare(
                     });
                 }
                 done += 1;
-                job.progress("计算方块改动", done, total);
+                job.progress(t("计算方块改动", "Preparing block changes"), done, total);
             }
             result.regions.push(section);
         }
@@ -603,6 +623,9 @@ impl Plan {
         // 撤销可能恢复多种材质，用蓝色表示恢复范围，避免把原来的目标色误认为恢复后的材料。
         if self.action == Action::Undo {
             self.mask.paint(layer, "")
+        } else if self.request.is_none() && let Some(changes) = &self.direct {
+            // 混合框选可能覆盖部分原草稿，只有纯逐格计划和它的重做能直接使用这张清单。
+            changes_image(changes, self.brush.bounds, layer)
         } else {
             self.mask.paint(layer, &self.brush.target)
         }

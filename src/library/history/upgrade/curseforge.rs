@@ -100,8 +100,21 @@ pub(super) fn merge(
         let Some(candidates) = records.get(name) else {
             continue;
         };
+        // 光影包和资源包可能是同名、同摘要的两份 ZIP；已核验的项目分类必须和最终目录一致。
+        let class = if jar.is_some() {
+            6
+        } else if folder.ends_with("/shaderpacks") {
+            6552
+        } else {
+            12
+        };
         let hash = fingerprint(&game::checked_path(stage, path, false)?, job)?;
         for (project, row) in candidates {
+            if row.get("gameId").is_some_and(|value| *value != 432)
+                || row.get("classId").is_some_and(|value| *value != class)
+            {
+                continue;
+            }
             // 不让同名但内容不同的文件继承旧项目，也不从文件名推断未跟踪项目的发布号。
             if !row["sha1"]
                 .as_str()

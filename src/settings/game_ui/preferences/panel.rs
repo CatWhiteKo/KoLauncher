@@ -1,7 +1,7 @@
 //! 提取是一次明确的批量操作，选来源只进入预览。普通开关、单项独立和恢复继承即时生效。
 use super::{
     super::{Field, divider, note, source_icon, switch, widgets},
-    Entry, Options, Profile, REVISION, Store, field,
+    Entry, Options, PendingWrite, Profile, REVISION, Store, bindings, field,
     fields::Group,
     t,
 };
@@ -33,12 +33,75 @@ pub(crate) struct View {
     ready: bool,
     target: Option<String>,
     current: Option<Options>,
+    // 仅实例页能确定已注册动作和加载器格式；全局页继续从明确选定的来源提取。
+    bindings: Option<bindings::Editor>,
+    // 已提交的写入与可丢弃的键盘、搜索和提取预览分开持有，切换子页不撤销用户的选择。
+    writing: Option<PendingWrite<Store>>,
     source: Option<Source>,
     search: String,
     expanded: BTreeSet<Group>,
 }
 
 impl View {
+    pub(in crate::settings::game_ui) fn leave_bindings(&mut self) {
+        self.bindings = None;
+        self.current = None;
+    }
+
+    pub(in crate::settings::game_ui) fn leave_preferences(&mut self) {
+        // 清除原页面的全部可见数据，保留已固定实例身份的单笔写入和错误接收端。
+        *self = Self { writing: self.writing.take(), ..Self::default() };
+    }
+
+    pub(in crate::settings::game_ui) fn finish_binding(&mut self, wait: bool) -> Result<()> {
+        // 普通帧非阻塞收取，离开工作区和启动前则确保写入实际结束，不以是否还绘制键位页为条件。
+        match PendingWrite::take(&mut self.writing, wait) {
+            Ok(Some(store)) => {
+                self.store = store;
+                self.revision = REVISION.load(Ordering::Relaxed);
+                self.ready = true;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                // 写入失败时不能继续复用发生冲突的文件快照；保留错误给设置页与启动入口。
+                self.ready = false;
+                if let Some(editor) = &mut self.bindings {
+                    *editor = bindings::Editor::default();
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn submit_binding(
+        &mut self,
+        ctx: &Context,
+        root: &std::path::Path,
+        item: &Instance,
+        edit: bindings::Edit,
+        mut draft: Profile,
+    ) -> Result<()> {
+        // 只改目标实例的一个字段；重复选择和撤销不存在的覆盖不触发磁盘写入。
+        ensure!(self.writing.is_none(), "{}", t("键位仍在处理中。", "Binding change in progress."));
+        let next = edit.value.map(|value| Entry { enabled: true, value });
+        if draft.fields.get(&edit.key) == next.as_ref() {
+            return Ok(());
+        }
+        if let Some(value) = next {
+            draft.fields.insert(edit.key, value);
+        } else {
+            draft.fields.remove(&edit.key);
+        }
+        // 原始偏好直接移入工作线程，避免在交互帧复制整个实例库的键位表。
+        self.ready = false;
+        self.writing = Some(bindings::submit(
+            ctx, root, item, edit.version, std::mem::take(&mut self.store), draft,
+        )?);
+        ctx.request_repaint();
+        Ok(())
+    }
+
     /// 每个设置窗口持有自己的预览。全局开关发生变化时重新解算，不丢失正在挑选的来源字段。
     pub(crate) fn show(
         &mut self,
@@ -57,13 +120,45 @@ impl View {
         };
         let uuid = target.map(|item| item.uuid.as_str());
         if self.target.as_deref() != uuid {
-            *self = Self {
-                target: uuid.map(str::to_owned),
-                ..Self::default()
-            };
+            self.leave_preferences();
+            self.target = uuid.map(str::to_owned);
         }
+        ui.add_space(5.);
+        let mut row = widgets::slot(ui, 38.);
+        if target.is_some() {
+            // 键位入口常驻在总开关旁，不要求事先提取字段。窄窗只保留图标和悬浮说明。
+            let editing = self.bindings.is_some();
+            let narrow = row.width() < 468.;
+            let action = row.with_min_x(row.right() - if narrow { 34. } else { 122. }).shrink2(vec2(0., 2.));
+            let label = if editing { t("返回偏好", "Preferences") } else { t("键位", "Bindings") };
+            let icon = if editing { "back" } else { "voxel-shortcuts" };
+            if btn(ui, action, icon, if narrow { "" } else { label }, label, Tone::Plain).clicked() {
+                self.leave_bindings();
+                if !editing {
+                    self.bindings = Some(bindings::Editor::default());
+                }
+                ui.ctx().request_repaint();
+                return Ok(());
+            }
+            row.max.x = action.left() - 6.;
+        }
+        // 返回入口保持可用；只有显式停止才取消尚未提交的复核，不让同时编辑的开关覆盖在途偏好。
+        if let Some(pending) = &self.writing {
+            ui.put(centered(row.center(), 21.), Spinner::new().color(MINT));
+            if widgets::tool(
+                ui, centered(row.right_center() - vec2(16., 0.), 30.), "stop",
+                t("取消本次改绑", "Cancel binding change"), Tone::Tab, pending.job.can_cancel(),
+            ) {
+                pending.job.cancel();
+            }
+            return Ok(());
+        }
+
         let revision = REVISION.load(Ordering::Relaxed);
-        if !self.ready || self.revision != revision {
+        // 键位刷新也要重读外部编辑过的偏好文件，不能只刷新 options.txt 而保留过期的覆盖值。
+        if !self.ready || self.revision != revision
+            || self.bindings.as_ref().is_some_and(bindings::Editor::reloading)
+        {
             self.store = Store::load(&lib.root)?;
             self.revision = revision;
             self.ready = true;
@@ -79,8 +174,6 @@ impl View {
         if target.is_some() && reset_menu(bar, mode, original != Profile::default()) {
             draft = Profile::default();
         }
-        ui.add_space(5.);
-        let row = widgets::slot(ui, 38.);
         let title = t("每次启动时应用", "Apply before every launch");
         let mut enabled = effective.enabled == Some(true);
         let tip = t(
@@ -99,6 +192,12 @@ impl View {
         }
         if draft != original {
             return self.save(ui, lib, target, draft);
+        }
+        if let (Some(editor), Some(item)) = (&mut self.bindings, target) {
+            if let Some(edit) = editor.show(ui, lib, item, self.revision, &effective, &original)? {
+                return self.submit_binding(ui.ctx(), &lib.root, item, edit, draft);
+            }
+            return Ok(());
         }
         // 只有用户主动点选实例才开始提取。重新选择同一实例也会从磁盘读取最新值。
         let row = widgets::slot(ui, 40.);
@@ -354,6 +453,55 @@ impl View {
         ui.ctx().request_repaint();
         Ok(())
     }
+}
+
+#[test]
+fn binding_survives_navigation_and_immediate_launch() -> Result<()> {
+    use crate::settings::{Dialog, Page, Settings, game_ui::Editor as GameEditor};
+    use std::fs;
+
+    // 只在临时库生成一份已经有真实动作行的实例，使用全局开关和独立的实例改绑。
+    let sandbox = tempfile::tempdir()?;
+    let root = sandbox.path().canonicalize()?;
+    let folder = root.join("instances/binding");
+    fs::create_dir_all(folder.join(".minecraft"))?;
+    let index = crate::library::component_index("1.21.1", "", "")?;
+    let item = crate::library::stage_mmc(&folder, "键位", &index)?;
+    let path = item.game_dir().join("options.txt");
+    let before = "key_key.jump:key.keyboard.space\ncustom:keep";
+    fs::write(&path, before)?;
+    let mut lib = Library::open(root.clone())?;
+    let mut game = GameEditor::new(&lib, &item.id);
+    let view = &mut game.preferences;
+    view.store.save(&root, None, Profile { enabled: Some(true), ..Profile::default() })?;
+    view.bindings = Some(bindings::Editor::default());
+    let version = Some((
+        crate::library::identify_directory(&item.game_dir())?.1,
+        super::OptionsFile::read(&path)?.context("缺少测试键位")?.version(),
+    ));
+    let edit = |value| bindings::Edit { key: "key_key.jump".into(), value, version };
+    let ctx = Context::default();
+    view.submit_binding(&ctx, &root, &item, edit(Some("key.keyboard.g".into())), Profile::default())?;
+    // 不再绘制一帧：连续返回、切分区、立即从外部入口启动，模拟真实的启动前刷新和进程交付。
+    view.leave_bindings();
+    view.leave_preferences();
+    let mut settings = Settings::default();
+    settings.dialogs.push(Dialog {
+        scope: item.id.clone(), page: Page::Game, game: Some(game), ..Dialog::default()
+    });
+    settings.flush_for_launch(&mut lib, &item.id)?;
+    let selected = Profile::capture(&root, &item)?;
+    assert_eq!(fs::read_to_string(&path)?, before);
+    super::GamePreferences::prepare(&root, &item, &selected)?.with_spawn(|| Ok(()))?;
+    assert_eq!(fs::read_to_string(&path)?, "key_key.jump:key.keyboard.g\ncustom:keep");
+
+    // 旧文件身份不能用来恢复继承，冲突必须传到启动入口，不能静默启动或清除已保存的绑定。
+    let view = &mut settings.dialogs[0].game.as_mut().unwrap().preferences;
+    let local = view.store.instances[&item.uuid].clone();
+    view.submit_binding(&ctx, &root, &item, edit(None), local)?;
+    assert!(settings.flush_for_launch(&mut lib, &item.id).is_err());
+    assert!(Profile::capture(&root, &item)? == selected);
+    Ok(())
 }
 
 /// 弹出列表只在打开时绘制；标题相同的实例附带目录标识，避免选错来源。

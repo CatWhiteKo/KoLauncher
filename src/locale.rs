@@ -1270,7 +1270,7 @@ pub(crate) fn english_text(source: &'static str) -> &'static str {
         "首次启动时确认" => "On first launch",
         "更换 Minecraft 版本" => "Change Minecraft version",
         "选择加载器与构建版本" => "Choose loader and build",
-        "推荐运行环境" => "Recommended runtime",
+        "推荐运行环境" => "Suggested Java",
         "管理此实例的 Java" => "Manage Java for this instance",
         "首次启动时自动下载游戏文件并准备加载器" => {
             "Game files and loader will be prepared on first launch"

@@ -4,6 +4,7 @@ use crate::global::Global;
 use crate::library::{backups::Trigger, history::save_reason};
 use crate::locale::tr;
 use crate::notification::Notice;
+use crate::settings::studio::automatic;
 use std::{process::ExitStatus, sync::Arc};
 
 // 手动补选同时携带原选择范围，不能在收到异步结果时根据当前页面重新猜测目标。
@@ -25,6 +26,8 @@ pub(super) enum Prompt {
     Prepared(String),
     // 仅将已核验的房间快速加入能力带回页面，不传递本地转发地址或邀请码。
     RoomUnsupported(String, String),
+    // 自动同步的连接提示与配置错误都不阻塞游戏，也不显示确认弹窗。
+    SyncNotice(String),
     // 以启动任务而不是当前界面选择为准，确保并行启动时首页显示各自实际采用的 JVM。
     Runtime(Job, java::Runtime),
     Playing(Job, Instant, Sender<game::Stop>, Option<PathBuf>),
@@ -67,6 +70,7 @@ impl ServerJava {
             scope: library::JavaScope::default(),
             preferred,
             hooks: self.0,
+            trial: None,
         };
         let requirement = java::Requirement::Exact(game::required_java(version)?);
         selection.resolve(requirement, job).map(|selected| selected.runtime)
@@ -79,6 +83,8 @@ struct Selection {
     scope: library::JavaScope,
     preferred: Vec<PathBuf>,
     hooks: Hooks,
+    // 只在明确的试跑请求中携带。补选和首启准备均不得把本轮临时值写回实例。
+    trial: Option<trial::Override>,
 }
 
 impl Selection {
@@ -87,6 +93,7 @@ impl Selection {
             scope: library::JavaScope::capture(&app.lib, id),
             preferred: app.lib.java_preferences(id).map(Path::to_owned).collect(),
             hooks: app.hooks.clone(),
+            trial: None,
         }
     }
 
@@ -176,6 +183,13 @@ impl Selection {
         job: &Job,
     ) -> Result<java::Resolved> {
         job.progress("查找 Java 运行环境", 0, 0);
+        if let Some(runtime) = self.trial.as_ref().and_then(|setup| setup.runtime.as_ref()) {
+            // 试跑用于对比具体版本。已选文件失效时必须反馈，不能悄悄退回原 JVM 干扰判断。
+            let current = java::probe(&runtime.path, job)?;
+            ensure!(current == *runtime && requirement.accepts(&current),
+                "临时选择的 Java 已变化或不可用，请重新选择。");
+            return Ok(java::Resolved { runtime: current, explicit: false });
+        }
         let paths = self.preferred.iter().map(PathBuf::as_path);
         if let Some(runtime) = java::select(requirement, paths, job)? {
             return Ok(java::Resolved { runtime, explicit: false });
@@ -292,11 +306,26 @@ pub(super) struct LaunchSetup {
 }
 
 impl LaunchSetup {
-    fn capture(app: &mut Launcher, item: &Instance) -> Result<Self> {
+    fn capture(
+        app: &mut Launcher,
+        item: &Instance,
+        trial: Option<(trial::Override, Vec<String>)>,
+    ) -> Result<Self> {
         let account = app.lib.launch_account(item)?.clone();
+        if trial.is_some() {
+            ensure!(!item.sleeping() && app.lib.instance(&item.id) == Some(item),
+                "实例已变化，请重新选择临时启动目标。");
+        }
         // 只写回全局和本实例的启动草稿。无效参数必须在解压或登录前暴露。
         app.settings.flush_for_launch(&mut app.lib, &item.id)?;
-        let jvm = app.lib.jvm(&item.id)?.effective(&app.lib.jvm("")?).build()?;
+        // 试跑只替换内存中的这一份启动快照。不能在正式设置中先临时写入再复原。
+        let mut selection = Selection::new(app, &item.id);
+        let jvm = if let Some((once, arguments)) = trial {
+            selection.trial = Some(once);
+            arguments
+        } else {
+            app.lib.jvm(&item.id)?.effective(&app.lib.jvm("")?).build()?
+        };
         let options = Arc::new(app.lib.game_options(&item.id));
         options.validate_env()?;
         Ok(Self {
@@ -305,7 +334,7 @@ impl LaunchSetup {
             options,
             profile: crate::settings::GameProfile::capture(&app.lib.root, item)?,
             jvm,
-            selection: Selection::new(app, &item.id),
+            selection,
             behavior: app.lib.behavior(),
         })
     }
@@ -316,6 +345,7 @@ impl LaunchSetup {
 enum Finish {
     None,
     Protecting,
+    Syncing,
     Command,
 }
 
@@ -335,6 +365,8 @@ pub(super) struct Play {
     behavior: library::preferences::Behavior,
     // 退出后命令可独立取消，不能把它的耗时计入游戏，或把命令失败当作游戏崩溃。
     finish: Finish,
+    // 取消云端传输也不能吞掉用户原有的退出命令，命令独立持有到同步任务收尾。
+    after_sync: Option<Box<game::Commands>>,
     jvm: Vec<String>,
     selection: Selection,
     task: Option<Task<PlayResult>>,
@@ -349,19 +381,30 @@ enum PlayResult {
         Box<game::Commands>,
         Option<diagnose::Findings>,
         Option<library::activity::LaunchSample>,
+        automatic::Checked,
     ),
     // 两种备份的失败分别反馈；即使其一失败也必须处理另一种保护和已配置的脚本。
     Protected {
         commands: Option<Box<game::Commands>>,
+        sync: automatic::Checked,
         failures: Vec<String>,
         warnings: Vec<String>,
     },
+    Synced(Vec<String>),
     Cleaned,
 }
 
 impl Play {
+    pub(super) fn trial_memory(&self) -> Option<java::Memory> {
+        self.selection.trial.as_ref().map(|setup| setup.memory)
+    }
+
     pub(super) fn finishing(&self) -> bool {
         self.finish != Finish::None
+    }
+
+    pub(super) fn syncing(&self) -> bool {
+        self.finish == Finish::Syncing
     }
 
     /// 进程已交给启动器管理，或者已进入不可撤销的进程创建阶段，关窗只能最小化。
@@ -446,6 +489,7 @@ impl Play {
     pub(super) fn label(&self) -> &'static str {
         match self.finish {
             Finish::Protecting => return tr("游戏退出后备份"),
+            Finish::Syncing => return if crate::locale::english() { "Syncing worlds" } else { "正在同步存档" },
             Finish::Command => return tr("退出后命令"),
             Finish::None => {}
         }
@@ -667,6 +711,8 @@ impl Launcher {
 
     pub(super) fn can_repair(&self, item: &Instance) -> bool {
         !item.sleeping()
+            // 首页、诊断和组件页共用同一占用判断，不能在对比发布或回退期间另起修复。
+            && !self.instance_busy(item)
             && self.transfer.is_none()
             && !self.downloads.parallel()
             && self.downloads.resolver().is_none()
@@ -688,10 +734,20 @@ impl Launcher {
         item: Instance,
         quick: Option<crate::settings::saves::Quick>,
     ) -> Result<()> {
+        self.start_with_options(item, quick, None)
+    }
+
+    /// 试跑复用原有身份、占用和存档保护流程。临时选项只消费一次，取消和登录失败也不会残留。
+    pub(super) fn start_with_options(
+        &mut self,
+        item: Instance,
+        quick: Option<crate::settings::saves::Quick>,
+        trial: Option<(trial::Override, Vec<String>)>,
+    ) -> Result<()> {
         ensure!(self.can_launch(&item), "当前实例正在使用或更新。");
         ensure!(self.login.is_none(), "请先完成账号登录。");
         ensure!(!item.sleeping() || quick.is_none(), "请唤醒实例后重新选择快速进入的目标。");
-        let setup = LaunchSetup::capture(self, &item)?;
+        let setup = LaunchSetup::capture(self, &item, trial)?;
         // 普通启动、命令面板和桌面快捷方式都先恢复文件。旧的存档快捷目标不能跨恢复复用。
         if item.sleeping() {
             return self.start_hibernation(item, AfterWake::Launch(Box::new(setup)));
@@ -741,6 +797,7 @@ impl Launcher {
             options,
             profile,
             finish: Finish::None,
+            after_sync: None,
             jvm,
             selection,
             task: None,
@@ -799,6 +856,14 @@ impl Launcher {
         play.task = Some(self.download_task("加载实例", move |job| {
             // 身份验证完成后执行本机加载前命令，然后才读取 version.json 和锁定的加载器组件。
             let mut commands = game::Commands::new(&options, &item, &root, &jvm)?;
+            // 只有用户明确授权的世界才发起请求。普通实例不遍历 saves，检查异常也不影响启动。
+            let notify_sync = |message: String| {
+                console.push(&message, true);
+                selection.hooks.send(Prompt::SyncNotice(message));
+            };
+            let direct = options.wrapper.trim().is_empty();
+            let mut sync = automatic::before(&root, &item, direct, job, notify_sync);
+            job.check()?;
             commands.before_load(job)?;
             // 整合包和直接放入的 MMC 目录只提供组件清单。第一次启动时从可信版本目录补齐到本机，
             // 不借用其他启动器的命令、Java 路径、下载地址或账号。已经准备的实例仍可离线启动。
@@ -864,13 +929,15 @@ impl Launcher {
                 },
             )?;
             let started = Instant::now();
+            // 进程创建成功才登记未确认退出。启动准备失败或被取消不能无故暂停后续同步。
+            sync.mark(&root, true, notify_sync);
             console.push("已启动游戏进程", false);
             // Java 启动成功才交付本轮停止通道，准备阶段继续使用原有的任务取消机制。
             let (stop, requests) = mpsc::channel();
             // 成功创建进程后才记录本窗口手动补选的 Java。统计仍使用本次真正启动的版本。
             let java_major = java.major;
             selection.hooks.send(Prompt::Playing(
-                job.clone(), started, stop, selected.preference(),
+                job.clone(), started, stop, selected.preference().filter(|_| selection.trial.is_none()),
             ));
             // 仅成功创建进程才推进模组清单。诊断附属文件不可用时不打断游戏。
             run.started(&item, &child, &console);
@@ -899,6 +966,10 @@ impl Launcher {
             // 用工作线程的单调时钟结算。即使主窗口暂时没有绘制，也不会把等待重绘的时间算进去。
             let ended = Instant::now();
             let elapsed = ended.saturating_duration_since(started);
+            // 包装器可能早于 Java 结束；崩溃、主动停止和等待失败一律保留待核对标记。
+            if direct && !stopped && status.success() {
+                sync.mark(&root, false, notify_sync);
+            }
             // 磁盘读取、脱敏和分析留在本次启动线程内，且不计入游戏时长。
             // 首次准备和自动创建保护快照的耗时分别归入对应阶段。
             let sample = requested.map(|start| {
@@ -909,7 +980,7 @@ impl Launcher {
                         millis(start,authorized), millis(authorized,prepared_at), millis(prepared_at,java_ready),
                         millis(java_ready,checked), millis(checked,started),
                     ],
-                    window, peak: console.peak(), crashed: !stopped && !status.success(),
+                    window, game: console.game_marks(), peak: console.peak(), crashed: !stopped && !status.success(),
                 }
             });
             let findings = run.finish(&item, &child, &console, status, stopped);
@@ -921,6 +992,7 @@ impl Launcher {
                 Box::new(commands),
                 findings,
                 sample,
+                sync,
             ))
         }));
         self.runs.insert(id, play);
@@ -1076,6 +1148,48 @@ impl Launcher {
         self.transfer = Some(transfer);
     }
 
+    /// 从模组组合新建实例。整张发布计划只在内存中交接，不能降格成只含 MC 与加载器的普通队列项。
+    pub(super) fn create_with_mods(&mut self, request: Box<packs::migration::Request>) -> Result<()> {
+        use packs::migration::wording;
+        ensure!(!self.closing && !self.downloads_busy(), "{}",
+            wording("请等待当前安装任务完成。", "Wait for the current installation."));
+        let (mc, loader, title) = request.target();
+        Instance::validate_name(title)?;
+        let title = title.to_owned();
+        let prepare = self.lib.behavior().prepare_games;
+        let uses_java = prepare && game::installer_needs_java(mc, loader.kind.id());
+        ensure!(!uses_java || !self.settings.removing(), "{}",
+            wording("正在移除 Java，请稍后再试。", "Java is being removed. Try again later."));
+        // 复用普通新建的全局 Java 候选、实时限速与手动补齐窗口，绝不借用当前选中的实例身份。
+        let entry = json!({"id":mc});
+        let selection = Selection::new(self, "");
+        let root = self.lib.root.clone();
+        let options = self.lib.options();
+        let task = self.download_task(wording("按模组创建实例", "Creating modded instance"), move |job| {
+            job.record_install();
+            let version = prepare.then(|| game::install(&root, &entry, job)).transpose()?;
+            let selected = match version.as_ref() {
+                Some(game) if uses_java => Some(selection.installer(game, job)?),
+                _ => None,
+            };
+            let java = selected.as_ref().map(|choice| &choice.runtime);
+            let id = request.create(
+                &root, &options, &|manual| selection.hooks.send(Prompt::Manual(manual)),
+                version.as_ref().map(|game| (game, java)), job,
+            )?;
+            // 只有目标目录成功发布后，才允许把本次补选的 Java 绑定到它的新身份。
+            Ok(Completed::Published {
+                java: selection.published_preference(&root, &id, selected),
+                id,
+            })
+        });
+        let mut transfer = Transfer::new(title, task);
+        transfer.notify_install = true;
+        transfer.uses_java = uses_java;
+        self.transfer = Some(transfer);
+        Ok(())
+    }
+
     /// 迁移只占用来源实例的读锁，目标始终在独立的暂存目录完成校验后一次发布。
     pub(super) fn migrate_mods(&mut self, item: Instance, plan: Box<packs::migration::Request>) -> Result<()> {
         ensure!(self.transfer.is_none() && self.preview.is_none() && !self.instance_busy(&item),
@@ -1169,6 +1283,8 @@ impl Launcher {
             Operation::Save(None) => "创建快照",
             Operation::Save(Some(_)) => "备份到…",
             Operation::Restore(_) => "恢复",
+            Operation::Environment(_) if crate::locale::english() => "Roll back environment",
+            Operation::Environment(_) => "回退游戏环境",
             Operation::Upgrade(_) => "更新整合包",
         });
         let upgrading = matches!(&op, Operation::Upgrade(_));
@@ -1182,6 +1298,11 @@ impl Launcher {
                 Operation::StableTest(plan) => archive::duplicate_stable(&root, &item, &plan, job)?,
                 Operation::Restore(entry) => {
                     archive::restore(&root, &item, &entry, job)?;
+                    item.id
+                }
+                Operation::Environment(entry) => {
+                    // 复用历史任务的实例互斥和取消通道，只有目录事务完整提交后才刷新选中的实例。
+                    archive::restore_environment(&root, &item, &entry, job)?;
                     item.id
                 }
                 Operation::Upgrade(plan) => {
@@ -2279,6 +2400,9 @@ impl Launcher {
                 Prompt::RoomUnsupported(uuid, version) => {
                     self.lobby.unsupported_version(uuid, version);
                 }
+                Prompt::SyncNotice(message) => {
+                    self.alert(Alert::Warning, message, Duration::from_secs(10));
+                }
                 Prompt::Runtime(job, runtime) => {
                     // 已取消或被替换的任务不能把探测结果写入新一轮启动。
                     if let Some(play) = self.runs.values_mut().find(|play| {
@@ -2417,8 +2541,13 @@ impl Launcher {
         }
         let options = &play.options;
         let name = play.item.label();
+        // 同步失败不等于游戏启动失败，取消传输也不能跳过本局已约定的退出后命令。
+        let result = match result {
+            Err(error) if play.syncing() => Ok(PlayResult::Synced(vec![format!("{error:#}")])),
+            other => other,
+        };
         match result {
-            Ok(PlayResult::Exited(status, stopped, ended, elapsed, commands, findings, sample)) => {
+            Ok(PlayResult::Exited(status, stopped, ended, elapsed, commands, findings, sample, sync)) => {
                 // 强制结束或 JVM 响应退出信号时可能返回非零。仅在实际发出请求后按主动停止处理。
                 let crashed = !stopped && !status.success();
                 if crashed {
@@ -2470,11 +2599,11 @@ impl Launcher {
                 // 主动停止不是正常结束。崩溃时保留窗口，即使另一实例的收尾任务稍后才完成。
                 self.auto_exit.failed |= crashed;
                 self.auto_exit.observe(ended, !stopped && !crashed && options.quit_launcher);
-                // 正常退出时继续持有运行锁，避免新进程写入备份中的存档。
-                let backup = !stopped && !crashed && self.lib.backup_enabled(Trigger::Exit);
+                // 本机备份沿用原来的正常退出策略，并由存档锁复核占用。包装器不产生远端上传许可。
+                let worlds = !stopped && !crashed;
+                let backup = worlds && self.lib.backup_enabled(Trigger::Exit);
                 let run_command = !options.post_exit.trim().is_empty();
                 // 单世界保护与整实例快照互相独立，读取策略和复制内容都在持锁的后台任务执行。
-                let worlds = !stopped && !crashed;
                 if run_command || worlds {
                     let item = play.item.clone();
                     let root = self.lib.root.clone();
@@ -2490,7 +2619,7 @@ impl Launcher {
                             if backup && let Err(error) = save_reason(&root, &item, "游戏退出后", job) {
                                 failures.push(format!("实例备份失败：{error:#}"));
                             }
-                            let warnings = match crate::settings::saves::auto_backup(&item.game_dir(), job) {
+                            let warnings = match crate::settings::saves::auto_backup(&root, &item, job) {
                                 Ok(warnings) => warnings,
                                 Err(error) => {
                                     failures.push(format!("世界备份失败：{error:#}"));
@@ -2499,6 +2628,7 @@ impl Launcher {
                             };
                             Ok(PlayResult::Protected {
                                 commands: run_command.then_some(commands),
+                                sync,
                                 failures,
                                 warnings,
                             })
@@ -2510,7 +2640,7 @@ impl Launcher {
                     return;
                 }
             }
-            Ok(PlayResult::Protected { commands, failures, warnings }) => {
+            Ok(PlayResult::Protected { commands, sync, failures, warnings }) => {
                 // 已发布的世界备份无需重试。保留详细日志，普通轮换警告不弹窗、不阻断退出。
                 if !warnings.is_empty() {
                     if let Some(console) = self.consoles.get(id) {
@@ -2538,7 +2668,32 @@ impl Launcher {
                     }
                     self.warn(format!("{name}\n{details}"));
                 }
-                if let Some(commands) = commands {
+                // 本地快照不完整时不继续发布远端进度。正常退出后的同步沿用相同实例占用权。
+                if failures.is_empty() && !sync.is_empty() && !self.closing {
+                    let root = self.lib.root.clone();
+                    let item = play.item.clone();
+                    play.finish = Finish::Syncing;
+                    play.after_sync = commands;
+                    play.task = Some(self.download_task("同步存档", move |job| {
+                        Ok(PlayResult::Synced(automatic::after(&root, &item, sync, job)))
+                    }));
+                    self.runs.insert(id.to_owned(), play);
+                } else if let Some(commands) = commands {
+                    play.start_exit_command(&self.ctx, commands);
+                    self.runs.insert(id.to_owned(), play);
+                }
+            }
+            Ok(PlayResult::Synced(messages)) => {
+                if !messages.is_empty() {
+                    self.auto_exit.failed = true;
+                    for message in messages {
+                        if let Some(console) = self.consoles.get(id) {
+                            console.push(&message, true);
+                        }
+                        self.alert(Alert::Warning, message, Duration::from_secs(10));
+                    }
+                }
+                if let Some(commands) = play.after_sync.take() {
                     play.start_exit_command(&self.ctx, commands);
                     self.runs.insert(id.to_owned(), play);
                 }
@@ -2627,6 +2782,7 @@ impl Launcher {
             }
             self.authorizing = None;
             if self.downloads.parallel() || self.downloads.resolver().is_some() || self.studio.cancel_work()
+                || self.lobby.publish_job().is_some() || self.diagnostics_busy()
                 || !self.stop_doctor()
                 || !self.runs.is_empty()
                 || self.transfer.is_some()
@@ -2653,6 +2809,7 @@ impl Launcher {
         if self.closing
             && !self.downloads.parallel()
             && self.downloads.resolver().is_none()
+            && self.lobby.publish_job().is_none() && !self.diagnostics_busy()
             && !self.studio.cancel_work()
             && self.stop_doctor()
             && self.runs.is_empty()
@@ -2685,7 +2842,23 @@ fn wake_account_and_last_process_do_not_follow_late_results() -> Result<()> {
     // 只记录路径，不探测或执行运行时。唤醒过程中变更 Java 和时长开关不改变已提交的启动请求。
     let first = root.join("chosen-java");
     app.lib.set_java("", Some(&first))?;
-    let setup = LaunchSetup::capture(&mut app, &item)?;
+    let setup = LaunchSetup::capture(&mut app, &item, None)?;
+    // 试跑可以替换一局参数；临时 Java 失效即报错，不会弹出补选或转而运行默认 Java。
+    let runtime = java::Runtime {
+        path: root.join("missing-java"), major: 21, version: "21".into(),
+        vendor: String::new(), arch: String::new(), portable: false,
+    };
+    let memory = java::Memory { mib: 5120 };
+    let once = trial::Override { runtime: Some(runtime), memory };
+    let args = java::Jvm { memory: Some(memory), arguments: Some("-Dtrial=true".into()) }.build()?;
+    let temporary = LaunchSetup::capture(&mut app, &item, Some((once, args.clone())))?;
+    assert_eq!(temporary.jvm, args);
+    let job = Job::new(&app.ctx, "检查临时启动");
+    assert!(temporary.selection.resolve(java::Requirement::Game(17), &job).is_err());
+    let ordinary = LaunchSetup::capture(&mut app, &item, None)?;
+    assert!(ordinary.selection.trial.is_none());
+    assert_eq!(ordinary.jvm, setup.jvm);
+    assert_eq!(ordinary.selection.preferred, setup.selection.preferred);
     app.lib.set_java("", Some(&root.join("next-java")))?;
     let mut changed = app.lib.global().clone();
     changed.record_time = !changed.record_time;
@@ -2752,6 +2925,7 @@ fn java_selection_local_1201() -> Result<()> {
         scope: library::JavaScope::default(),
         preferred: vec![preferred.clone()],
         hooks: Hooks { send, ctx: context },
+        trial: None,
     };
     // 从首次准备入口走完整的客户端选择流程；该入口曾在找到 Java 21 后再次弹出确认。
     let selected = selection.installer(&metadata, &job)?;
@@ -2808,6 +2982,7 @@ fn add_content_during_launch_and_play() -> Result<()> {
             options: Arc::new(Global::default()),
             profile: crate::settings::GameProfile::default(),
             finish: Finish::None,
+            after_sync: None,
             jvm: Vec::new(),
             selection: Selection::new(&app, &item.id),
             task: None,

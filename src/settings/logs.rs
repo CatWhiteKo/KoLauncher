@@ -26,6 +26,8 @@ use std::{
 const TAIL: u64 = 2 * 1024 * 1024;
 const EXPANDED: u64 = 64 * 1024 * 1024;
 type Lines = Vec<(u64, bool, Arc<str>)>;
+// 文件号来自实际提供预览字节的句柄；同名、同大小甚至同修改时间的替换文件也不得混入诊断包。
+type Loaded = (Lines, Option<(u64, u128)>);
 struct Entry {
     path: PathBuf,
     label: String,
@@ -38,7 +40,8 @@ pub(super) struct Archive {
     chosen: usize,
     loaded: bool,
     folder: Option<Task<Vec<Entry>>>,
-    read: Option<Task<Lines>>,
+    read: Option<Task<Loaded>>,
+    identity: Option<(u64, u128)>,
     lines: Lines,
     filter: String,
     problems: bool,
@@ -100,7 +103,7 @@ fn scan(item: &Instance, job: &Job) -> Result<Vec<Entry>> {
 }
 
 /// 普通日志只读尾部，压缩日志流式解压并限制总展开量。两者均避免在内存里保留整份未脱敏文本。
-fn load(item: &Instance, path: PathBuf, job: &Job) -> Result<Lines> {
+fn load(item: &Instance, path: PathBuf, job: &Job) -> Result<Loaded> {
     let _guard = item.cover_guard()?;
     let _game = identify_directory(&item.game_dir())?;
     let _dir = identify_directory(path.parent().context("日志路径无效。")?)?;
@@ -110,6 +113,7 @@ fn load(item: &Instance, path: PathBuf, job: &Job) -> Result<Lines> {
         "日志文件不是普通文件。"
     );
     let mut file = fs::File::open(&path)?;
+    let identity = io::physical::file_id(&file).ok();
     let mut buffer = Vec::new();
     let cut = if path
         .extension()
@@ -162,7 +166,7 @@ fn load(item: &Instance, path: PathBuf, job: &Job) -> Result<Lines> {
         job.check()?;
         console.push(text, false);
     }
-    Ok(console.lines())
+    Ok((console.lines(), identity))
 }
 
 impl Archive {
@@ -174,6 +178,7 @@ impl Archive {
         let item = item.clone();
         self.loaded = true;
         self.read = None;
+        self.identity = None;
         self.lines.clear();
         self.folder = Some(Task::start(ctx, "读取日志目录", move |job| {
             scan(&item, job)
@@ -181,6 +186,7 @@ impl Archive {
     }
 
     fn select(&mut self, ctx: &Context, item: &Instance) {
+        self.identity = None;
         self.lines.clear();
         self.follow = true;
         if let Some(file) = self.files.get(self.chosen) {
@@ -207,13 +213,15 @@ impl Archive {
             self.select(ui.ctx(), item);
         }
         if let Some(result) = Task::take(&mut self.read) {
-            self.lines = result?;
+            (self.lines, self.identity) = result?;
         }
         let x = area.left();
         let y = area.top();
         let right = area.right();
         // 文件选择器占据第一行，文件名中间省略。菜单仅按可见行绘制，不把数年日志逐项排版。
-        let pick = rect(x, y, area.width() - 88., 36.);
+        // 窄栏把诊断入口移到筛选行，保留完整的文件选择热区和右端目录、刷新操作。
+        let compact = area.width() < 338.;
+        let pick = rect(x, y, area.width() - if compact { 88. } else { 172. }, 36.);
         let mut menu = ui.new_child(UiBuilder::new().max_rect(pick));
         // 刷新期间旧清单只用于按路径恢复选择，不能再打开其中的文件或目录。
         let selected = self.files.get(self.chosen);
@@ -291,11 +299,30 @@ impl Archive {
         ) {
             self.refresh(ui.ctx(), item);
         }
+        let english = crate::locale::english();
+        let tools = if compact { right - 125. } else { right - 162. };
+        let row = if compact { y + 46. } else { y };
+        if widgets::tool(ui, rect(tools, row, 35., 34.), "history",
+            if english { "Crash history" } else { "崩溃历史" }, Tone::Plain, true)
+        {
+            crate::app::Launcher::request_crash_history(ui.ctx(), item);
+        }
+        // 只传选中行的快照。扫描或切换文件时禁止将旧列表路径交给导出任务。
+        let chosen = self.files.get(self.chosen);
+        let ready = self.folder.is_none() && self.read.is_none()
+            && chosen.is_none_or(|file| file.date.is_some() && self.identity.is_some());
+        if widgets::tool(ui, rect(tools + 42., row, 35., 34.), "package",
+            if english { "Preview redacted diagnostics with this file" } else { "使用所选文件生成脱敏诊断包预览" },
+            Tone::Plain, ready)
+        {
+            let selected = chosen.and_then(|file| Some((file.path.clone(), file.bytes, file.date?, self.identity?)));
+            crate::app::Launcher::request_archive_bundle(ui.ctx(), item, selected);
+        }
         let y = y + 46.;
         // 筛选依据未过滤的归档行，复制则只依据当前可见结果。切换到空文件也能清掉旧条件。
         self.follow |= LogView::filters(
             ui,
-            rect(x, y, area.width() - 42., 34.),
+            rect(x, y, area.width() - if compact { 132. } else { 42. }, 34.),
             &mut self.filter,
             &mut self.problems,
             !self.lines.is_empty(),

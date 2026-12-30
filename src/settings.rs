@@ -28,6 +28,7 @@ pub(crate) use navigation::pages;
 mod notes;
 mod source_table;
 mod portable;
+mod publication;
 mod rows;
 pub(crate) mod saves;
 mod widgets;
@@ -78,6 +79,8 @@ pub(crate) enum Page {
 /// 安装和打开在线目录由主窗口统一调度，避免绘制期间重入设置或改变所编辑的实例。
 pub(crate) enum Command {
     Quick(saves::Quick),
+    // 开服请求只在实例世界页提交，绝不经过游戏启动或 Java 参数拼接。
+    HostWorld(saves::ServerWorld),
     Media(MediaBatch),
     Version(components::Action),
 }
@@ -1199,6 +1202,13 @@ impl Settings {
                 if dialog.request.is_none() {
                     if let Some((ui, area)) = workspace.take() {
                         self.settings_page(ui, area, app, dialog, busy);
+                        // 同帧取走临时请求。页面已关闭、切换目标或已有其他操作时不把请求留到下一帧。
+                        if let Some((item, world)) = saves::ServerWorld::take(ctx)
+                            && !dialog.closed && dialog.page == Page::Worlds
+                            && dialog.scope == item.id && self.command.is_none()
+                        {
+                            self.command = Some((item, Command::HostWorld(world)));
+                        }
                     }
                 } else {
                     self.java_window(ctx, app, dialog, index, busy);

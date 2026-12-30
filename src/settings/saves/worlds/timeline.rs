@@ -8,9 +8,24 @@ use store::{Key, Limits, Policy, Vault};
 mod store;
 mod zips;
 pub(crate) use store::continuity;
+pub(super) use store::maps::{Pair, Reader, Snapshots, location_file};
 
 pub(in crate::settings::saves) fn auto_backup(game: &Path, job: &Job) -> Result<Vec<String>> {
     store::auto_backup(game, job)
+}
+
+/// 自动上传只授权已核对的那个世界，不按显示名或文件夹名称继承权限。
+pub(in crate::settings) fn sync_identity(game: &Path, world: &Path, directory: &fs::File) -> Result<String> {
+    let mut key = Key {
+        folder: world.file_name().and_then(|name| name.to_str()).context("世界目录名无效。")?.to_owned(),
+        seed: metadata(world)?.seed,
+        generation: Some(Key::generation(world, directory)?),
+    };
+    // 已有受管备份批次可在升级后继续识别。无凭据时保守按实际目录批次处理。
+    if let Some(vault) = Vault::open(game, false)? {
+        vault.bind(&mut key)?;
+    }
+    key.id()
 }
 
 /// 备份完成后把同一组句柄交给写入方，原文复核、区块提交及失败回退期间都不能提前释放。
@@ -142,6 +157,7 @@ struct Row {
     automatic: bool,
     pinned: bool,
     pinnable: bool,
+    comparable: bool,
     picture: Picture,
     icon: Option<PathBuf>,
 }
@@ -307,8 +323,27 @@ fn date(ms: i64) -> String {
 }
 
 impl Row {
+    /// 两行必须来自同一实例内的同一批次。ZIP 和只有目录名的旧清单不能凭名称推测归属。
+    fn local(&self) -> Option<(&Key, &str)> {
+        match &self.source {
+            Source::Local { policy, id, .. } if policy.key.generation.is_some() => {
+                Some((&policy.key, id))
+            }
+            _ => None,
+        }
+    }
+
     // 第一行显示时间与来源，第二行收纳世界名、版本及增量；完整信息在悬浮时可读。
-    fn show(&mut self, ui: &mut Ui, area: Rect, idle: bool) -> (bool, bool) {
+    fn show(
+        &mut self,
+        ui: &mut Ui,
+        area: Rect,
+        idle: bool,
+        first: Option<&Key>,
+        selected: bool,
+    ) -> (bool, bool, bool) {
+        let eligible = first.is_none_or(|key| self.local().is_some_and(|(other, _)| key == other));
+        let writable = idle && first.is_none();
         let local = matches!(&self.source, Source::Local { .. });
         // 编辑前的快照与普通清单共用恢复和固定操作，仅在原有来源位置区分。
         let label = match &self.source {
@@ -351,16 +386,20 @@ impl Row {
             tip.push(zip.path.display().to_string());
             tip.push(tr("时间为 ZIP 修改时间，体积为压缩包大小").into());
         }
+        // 只为真实可比较的本机时间线预留第三列，其他来源的标题仍可使用原有宽度。
         let text = rect(
             area.left(),
             area.top(),
-            (area.width() - 84.).max(1.),
+            (area.width() - if self.comparable { 124. } else { 84. }).max(1.),
             area.height(),
         );
-        let r = ui
-            .interact(text, ui.id().with("metadata"), Sense::hover())
-            .on_hover_text(tip.join("\n"));
-        row_highlight(ui, r.id, area, r.hovered(), HOVER);
+        let r = if idle && eligible && self.comparable {
+            hit(ui, text, "compare-maps", &tip.join("\n"))
+        } else {
+            ui.interact(text, ui.id().with("metadata"), Sense::hover())
+                .on_hover_text(tip.join("\n"))
+        };
+        row_highlight(ui, r.id, area, selected || r.hovered(), if selected { crate::design::SELECTED } else { HOVER });
         // 缩略图只在可见行首次绘制时读取，并逐级检查父目录，避免时间线被改成链接。
         let icon = self.icon.as_deref();
         self.picture.show(
@@ -411,6 +450,20 @@ impl Row {
             MUTED,
             Align::Min,
         );
+        let compare = self.comparable && (widgets::tool(
+            ui,
+            centered(area.right_center() - vec2(97., 0.), 34.),
+            "both-sides",
+            if selected {
+                map_tip("取消地图对比", "Cancel map comparison")
+            } else if !eligible {
+                map_tip("请选择同一世界的另一个时间点", "Select another snapshot of the same world")
+            } else {
+                map_tip("对比两个时间点的地图", "Compare snapshot maps")
+            },
+            if selected { Tone::Active } else { Tone::Tab },
+            idle && eligible,
+        ) || (idle && eligible && r.clicked()));
         let pin = self.pinnable
             && widgets::tool(
                 ui,
@@ -422,20 +475,28 @@ impl Row {
                     tr("固定，始终保留此备份")
                 },
                 if self.pinned { Tone::Active } else { Tone::Tab },
-                idle,
+                writable,
             );
-        let recover = tool(ui, area, 0, "restore", tr("恢复为新世界，保留当前存档"), idle);
-        (pin, recover)
+        let recover = tool(ui, area, 0, "restore", tr("恢复为新世界，保留当前存档"), writable);
+        (pin, recover, compare)
     }
 }
 
+fn map_tip(zh: &'static str, en: &'static str) -> &'static str {
+    if crate::locale::english() { en } else { zh }
+}
+
 pub(super) struct Panel {
+    item: Instance,
     selected: Option<Selected>,
     view: View,
     task: Option<Task<View>>,
     reuse_external: bool,
     error: Option<String>,
     limits: Option<Limits>,
+    // 索引只在一次列表查询内有效。所有刷新、固定或轮换操作都会先清空选择。
+    first: Option<usize>,
+    comparison: Option<Box<map::Comparison>>,
 }
 
 impl Panel {
@@ -457,18 +518,22 @@ impl Panel {
             valid: w.error.is_none(),
         });
         let mut panel = Self {
+            item: item.clone(),
             selected,
             view: View::default(),
             task: None,
             reuse_external: false,
             error: None,
             limits: None,
+            first: None,
+            comparison: None,
         };
         panel.start(ctx, item, Action::Load, None);
         panel
     }
 
     fn start(&mut self, ctx: &Context, item: &Instance, action: Action, policy: Option<Policy>) {
+        self.first = None;
         self.error = None;
         self.limits = None;
         self.reuse_external = !matches!(action, Action::Load);
@@ -486,6 +551,17 @@ impl Panel {
         available: bool,
         transfer: &mut Option<Task<Option<archive::Transfer>>>,
     ) -> bool {
+        // 不能让原实例的列表向后来切换到的实例发出读取或恢复请求。
+        if !self.item.same_directory(item) || self.item.game_dir() != item.game_dir() {
+            return true;
+        }
+        if let Some(comparison) = &mut self.comparison {
+            if comparison.show(ui.ctx()) {
+                self.comparison = None;
+                ui.ctx().request_repaint();
+            }
+            return false;
+        }
         if let Some(result) = Task::take(&mut self.task) {
             match result {
                 Ok(mut view) => {
@@ -508,23 +584,35 @@ impl Panel {
         }
         let mut request = None;
         let mut recovery = None;
+        let mut compare = None;
+        let first_key = self.first.and_then(|index| self.view.rows.get(index)?.local().map(|(key, _)| key.clone()));
         let idle = available && self.task.is_none();
         let modal = Modal::new(ui.id().with("world-timeline")).show(ui.ctx(), |ui| {
             let screen = ui.ctx().content_rect();
             ui.set_width((screen.width() - 64.).clamp(260., 620.));
             let header = widgets::slot(ui, 38.);
-            let title = self.selected.as_ref().map(|world| format!("{}   ·   {}", tr("世界备份"), world.title))
-                .unwrap_or_else(|| tr("全部世界备份").into());
-            let can_capture = self.view.policy.is_some();
+            let title = if first_key.is_some() {
+                map_tip("选择同一世界的另一个时间点", "Choose a second snapshot of this world").to_owned()
+            } else {
+                self.selected.as_ref().map(|world| format!("{}   ·   {}", tr("世界备份"), world.title))
+                    .unwrap_or_else(|| tr("全部世界备份").into())
+            };
+            let can_capture = self.view.policy.is_some() && first_key.is_none();
             line(ui, rect(header.left(), header.top(), (header.width() - if can_capture { 122. } else { 82. }).max(1.), 38.),
                 &title, 17., true, TEXT, Align::Min);
             if tool(ui, header, 0, "close", tr("关闭"), true) { ui.close(); }
-            if tool(ui, header, 1, "refresh", tr("刷新备份"), idle) { request = Some((Action::Load, None)); }
+            // 比较模式只接收选择和返回，避免快照列表滚动后误点恢复、固定或修改备份策略。
+            if first_key.is_some() {
+                if tool(ui, header, 1, "back", map_tip("取消地图对比", "Cancel map comparison"), true) {
+                    self.first = None;
+                    ui.ctx().request_repaint();
+                }
+            } else if tool(ui, header, 1, "refresh", tr("刷新备份"), idle) { request = Some((Action::Load, None)); }
             if let Some(policy) = &self.view.policy {
-                if tool(ui, header, 2, "add", tr("立即备份当前世界"), idle) {
+                if can_capture && tool(ui, header, 2, "add", tr("立即备份当前世界"), idle) {
                     request = Some((Action::Capture, Some(policy.clone())));
                 }
-                ui.add_enabled_ui(idle, |ui| {
+                ui.add_enabled_ui(idle && can_capture, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         let mut auto = policy.auto;
                         if ui.add(crate::design::pixel_check(&mut auto, tr("正常退出时自动备份"))).changed() {
@@ -592,7 +680,8 @@ impl Panel {
                             let entry = &mut self.view.rows[i];
                             let row = widgets::slot(ui, 56.);
                             let mut pane = widgets::pane(ui, row, ("backup", i));
-                            let (pin, restore) = entry.show(&mut pane, row, idle);
+                            let (pin, restore, pick) = entry.show(&mut pane, row, idle, first_key.as_ref(), self.first == Some(i));
+                            if pick { compare = Some(i); }
                             if pin && let Source::Local { policy, id, .. } = &entry.source {
                                 request = Some((Action::Pin(id.clone()), Some((**policy).clone())));
                             }
@@ -601,6 +690,29 @@ impl Panel {
                     });
             }
         });
+        if let Some(index) = compare {
+            if let Some(first) = self.first.take() {
+                // 先点哪一行都按实际创建时间从左到右对照，再次点击原行则退出选择。
+                let mut rows = [&self.view.rows[first], &self.view.rows[index]];
+                rows.sort_by_key(|row| row.created);
+                if let [Some((key, left)), Some((other, right))] = rows.map(Row::local)
+                    && key == other && left != right
+                {
+                    let pair = Pair::new(item, key, [left.to_owned(), right.to_owned()]);
+                    let mut dates = rows.map(|row| date(row.created));
+                    // 一秒内的连续备份不能显示成两个完全相同的标签。
+                    if dates[0] == dates[1] {
+                        for (label, row) in dates.iter_mut().zip(rows) {
+                            *label = format!("{}.{:03} UTC", label.trim_end_matches(" UTC"), row.created.rem_euclid(1000));
+                        }
+                    }
+                    self.comparison = Some(Box::new(map::Comparison::new(ui.ctx(), pair, dates)));
+                }
+            } else {
+                self.first = Some(index);
+            }
+            ui.ctx().request_repaint();
+        }
         if let Some(source) = recovery {
             let item = item.clone();
             *transfer = Some(Task::start(ui.ctx(), tr("恢复为新世界"), move |job| {

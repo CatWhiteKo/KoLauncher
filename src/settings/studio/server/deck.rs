@@ -1,6 +1,8 @@
 //! 工作区使用同一套工具物件。待机时展示完整图案，进入控制台或编辑器后缩为横向导航。
 use super::*;
 
+pub(super) const BACKUPS: usize = 5;
+
 /// 工具次序与编辑器页签一一对应。英文窄屏先缩短文字，悬停与辅助功能始终提供完整名称。
 fn tool_name(tab: usize, short: bool) -> &'static str {
     match tab {
@@ -11,6 +13,8 @@ fn tool_name(tab: usize, short: bool) -> &'static str {
         3 => t("管理员", "Operators"),
         4 if short => t("规则", "Rules"),
         4 => t("游戏规则", "Game rules"),
+        BACKUPS if short => t("备份", "Backups"),
+        BACKUPS => t("备份与回档", "Backups"),
         _ => unreachable!("未知的服务端工具"),
     }
 }
@@ -35,12 +39,12 @@ fn light(ui: &Ui, area: Rect, tint: Color32) {
 /// 从整块区域计算物件基线，给外侧两个工具保留与中间相同的点击宽度。
 pub(super) fn tools(ui: &Ui, area: Rect) -> Option<usize> {
     let mut next = None;
-    let width = area.width() * 0.25;
+    let width = area.width() / BACKUPS as f32;
     let label_h = if area.height() > 93. { 28. } else { 23. };
     let size = (area.height() - label_h - 11.)
         .min(width * 0.61)
         .clamp(24., 80.);
-    let colors = [0x60baff_u32, 0x50dda1, 0xffb640, 0xbb82ff];
+    let colors = [0x60baff_u32, 0x50dda1, 0xffb640, 0xbb82ff, 0x69dace];
     for (i, rgb) in colors.into_iter().enumerate() {
         let tab = i + 1;
         let cell = rect(
@@ -67,7 +71,13 @@ pub(super) fn tools(ui: &Ui, area: Rect) -> Option<usize> {
             Rect::from_center_size(base, vec2(size * 1.14, size * 0.21)),
             Color32::from_black_alpha(if ui.visuals().dark_mode { 118 } else { 53 }),
         );
-        items::draw(ui, centered(center - vec2(0., 4. * lift), size), tab);
+        let art = centered(center - vec2(0., 4. * lift), size);
+        if tab == BACKUPS {
+            // 展开状态沿用工作区的像素物件，收拢后的导航使用同义的现成 SVG。
+            items::symbol(ui, "history", art, Color32::WHITE);
+        } else {
+            items::draw(ui, art, tab);
+        }
         let label = rect(
             cell.left() + 2.,
             center.y + size * 0.5 + 3.,
@@ -104,11 +114,11 @@ pub(super) fn navigation(ui: &mut Ui, current: usize, running: bool) -> Option<u
     let bar = ui
         .allocate_exact_size(vec2(ui.available_width(), 40.), Sense::hover())
         .0;
-    let width = bar.width() / 5.;
+    let width = bar.width() / (BACKUPS + 1) as f32;
     let short = width < if english() { 118. } else { 99. };
     let with_label = width >= if english() { 95. } else { 74. };
     let mut next = None;
-    for tab in 0..=4 {
+    for tab in 0..=BACKUPS {
         let name = if tab == 0 {
             if running {
                 t("控制台", "Console")
@@ -164,6 +174,8 @@ pub(super) fn navigation(ui: &mut Ui, current: usize, running: bool) -> Option<u
                 centered(at, 18.),
                 tint,
             );
+        } else if tab == BACKUPS {
+            glyph(ui, "history", centered(at, 19.), tint);
         } else {
             items::draw(ui, centered(at, 23.), tab);
         }

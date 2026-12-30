@@ -2,11 +2,13 @@
 use super::*;
 use sha1::{Digest, Sha1};
 
-pub(super) fn title(item: &Instance) -> String {
-    format!("{} Server", item.label())
+pub(super) fn title(item: &Instance, world: Option<&world::Selection>) -> String {
+    // 预览和发布使用同一名称来源；实际目录仍交由 ServerDestination 清洗和避让。
+    let name = world.map_or_else(|| item.label(), |selection| selection.source.title.as_str());
+    format!("{name} Server")
 }
 
-pub(super) fn destination(lib: &Library, parent: PathBuf) -> library::servers::ServerDestination {
+pub(in crate::settings::studio::server) fn destination(lib: &Library, parent: PathBuf) -> library::servers::ServerDestination {
     // Forge 的参数文件在 libraries 深处。只解析入口结构，不用 validate 探测可能已搬走的旧目录。
     let folders = lib
         .servers()
@@ -107,6 +109,7 @@ pub(super) fn create(
     core: &Core,
     destination: &library::servers::ServerDestination,
     selection: review::Selection,
+    world: Option<&world::Selection>,
     resolve: impl FnOnce(&serde_json::Value, &Job) -> Result<crate::java::Runtime>,
     job: &Job,
 ) -> Result<Created> {
@@ -115,9 +118,14 @@ pub(super) fn create(
     item.check_repair_target(root)?;
     // 页面停留期间也可能有外部修改。先核对所有启用项，避免下载或运行安装器后才发现过期。
     selection.verify(root, item, job)?;
+    // 安装器可能需要联网和等待 Java 补选，先排除已经移走、打开或被替换的世界。
+    if let Some(world) = world {
+        world.preflight(item, job)?;
+    }
     let target = &destination.parent;
     packs::check_local(target)?;
-    let (_parent, identity) = identify_directory(target)?;
+    let _parents = library::history::guard_backup_destination(target)?;
+    let identity = identify_directory(target)?.1;
     // 不在任意受管实例中创建服务端，也不向已选模板树内递归写入。
     let canonical = target.canonicalize()?;
     for folder in library::folders::roots(root) {
@@ -135,9 +143,7 @@ pub(super) fn create(
             "服务端位置不能在模板目录内。"
         );
     }
-    let stage = tempfile::Builder::new()
-        .prefix(".kolauncher-server-")
-        .tempdir_in(target)?;
+    let stage = tree::stage(target, ".kolauncher-server-")?;
     let stage_id = identify_directory(stage.path())?.1;
     // 在空白暂存目录完成官方安装，再复制实例文件。安装器看不到待发布的模组和私人配置。
     let mut runtime = None;
@@ -184,17 +190,29 @@ pub(super) fn create(
         let path = game::checked_path(&game, &file.relative, false)?;
         copy(&path, stage.path(), &file.relative, Some(file), job)?;
     }
+    // 安装器退出后才把世界放进暂存树，不把玩家数据暴露给安装器，也不允许模板覆盖世界。
+    let mounted = world.map(|world| world.stage(item, stage.path(), job)).transpose()?;
     // 发布前重新核实实例、父目录和暂存目录的身份。项目共用发布函数内部调用 job.commit。
     job.check()?;
     item.check_repair_target(root)?;
     // 核心安装可能耗时很长，复制校验只覆盖已选文件，发布前还须防止漏掉新启用的模组。
     selection.verify(root, item, job)?;
+    if let Some(mounted) = &mounted {
+        mounted.verify(job)?;
+        ensure!(item.read_target(root)? == *item, "开服源实例已变化。");
+        // 核心或模板不得抢先代用户处理 EULA，也不能在复制期间把世界改指别处。
+        ensure!(
+            !saves::exists(&stage.path().join("eula.txt"), false)?
+                && editor::world_name(stage.path())?.as_deref() == Some("world"),
+            "新服的世界配置或 EULA 已在外部变更，未发布。"
+        );
+    }
     ensure!(
         identify_directory(target)?.1 == identity
             && identify_directory(stage.path())?.1 == stage_id,
         "服务端暂存位置已改变。"
     );
-    let folder = destination.publish(stage.path(), &title(item), job)?;
+    let folder = destination.publish(stage.path(), &title(item, world), job)?;
     // 目录已经改名，不让临时目录析构继续操作原路径。
     let _ = stage.keep();
     Ok(Created {

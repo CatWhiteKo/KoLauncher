@@ -2,6 +2,7 @@
 use crate::locale::tr;
 mod config;
 mod files;
+mod overrides;
 mod selection;
 use self::{
     config::{Config, Format},
@@ -129,6 +130,26 @@ pub(super) struct Media {
 }
 
 impl Media {
+    /// 启动和退出都会经过设置刷新。只拦截当前工作区明确发起且尚未结束的调序，普通预览不占用实例。
+    pub(super) fn guard_order(&mut self) -> Result<()> {
+        let Some(page) = &mut self.packs.overrides else { return Ok(()) };
+        // 完成通知可能先于页面重绘到达。此时无需再拦一次启动，下次进入列表时重读最终配置。
+        if page.finish_order()? {
+            self.packs.overrides = None;
+            self.packs.loaded = false;
+            return Ok(());
+        }
+        ensure!(
+            !page.applying(),
+            "{}",
+            overrides::t(
+                "正在应用资源包顺序，请等待完成或取消操作。",
+                "Wait for the pack order to finish applying or cancel it first."
+            )
+        );
+        Ok(())
+    }
+
     /// 只释放刚离开的页面所占像素。保留筛选、文件清单和进行中的导入、导出任务。
     pub(super) fn leave(&mut self, page: super::Page) {
         let panel = match page {
@@ -139,6 +160,11 @@ impl Media {
         };
         panel.decode = None;
         panel.preview = None;
+        // 切页恰逢事务完成时，旧清单尚未收到刷新回执。下次打开必须从最终配置重建顺序。
+        if panel.overrides.as_ref().is_some_and(overrides::Page::applying) {
+            panel.loaded = false;
+        }
+        panel.overrides = None;
         panel.selection = Default::default();
         panel.thumbnails.clear();
     }
@@ -146,7 +172,10 @@ impl Media {
     /// 从在线目录返回本地页时再扫描，避免在浏览项目介绍期间同时解码整页本地缩略图。
     pub(super) fn invalidate(&mut self, kind: crate::packs::Kind) {
         match kind {
-            crate::packs::Kind::Resource => self.packs.loaded = false,
+            crate::packs::Kind::Resource => {
+                self.packs.overrides = None;
+                self.packs.loaded = false;
+            }
             crate::packs::Kind::Shader => self.shaders.loaded = false,
             _ => {}
         }
@@ -155,6 +184,7 @@ impl Media {
     /// 切换版本后重新判断使用材质包还是资源包。保留原有导出任务，旧格式的待导入副本不再发布。
     pub(super) fn version_changed(&mut self) {
         self.formats = None;
+        self.packs.overrides = None;
         self.packs.picker = None;
         self.packs.loaded = false;
         self.shaders.loaded = false;
@@ -215,6 +245,8 @@ struct Panel {
     thumbnails: HashMap<usize, Option<TextureHandle>>,
     decode: Option<Task<(usize, Option<ColorImage>)>>,
     preview: Option<Preview>,
+    // 预览拥有独立的分析任务和顺序草稿；从不复用搜索过滤后的列表位置。
+    overrides: Option<overrides::Page>,
     confirm: Option<Entry>,
     // 选择索引仅对应当前扫描快照，更新列表时连同待确认的删除清单一起失效。
     selection: selection::Selection,
@@ -229,6 +261,7 @@ impl Panel {
         self.error = None;
         self.decode = None;
         self.preview = None;
+        self.overrides = None;
         self.confirm = None;
         self.selection = Default::default();
         self.thumbnails.clear();
@@ -329,6 +362,23 @@ impl Panel {
         data: Option<&Inventory>,
     ) -> Result<Option<MediaBatch>> {
         let busy = access.busy();
+        if let Some(page) = &mut self.overrides {
+            // 后台处理分析、发布和深层回退检查；界面每帧复核目标和占用，未交付前可取消。
+            let action = if let Some(config) = data.and_then(|inventory| inventory.config.get(self.engine)) {
+                page.show(ui, area, item, kind, config, busy || self.picker.is_some())
+            } else {
+                overrides::Action::Reload
+            };
+            match action {
+                overrides::Action::Keep => {}
+                overrides::Action::Close => {
+                    self.overrides = None;
+                    ui.ctx().request_repaint();
+                }
+                overrides::Action::Reload => self.reload(ui, item, kind),
+            }
+            return Ok(None);
+        }
         let top = rect(area.left(), area.top() + 7., area.width(), 35.);
         let mut body =
             Rect::from_min_max(pos2(area.left(), top.bottom() + 9.), area.right_bottom());
@@ -361,6 +411,9 @@ impl Panel {
             // 先接收本帧搜索输入，批量操作不能误用刚被筛选隐藏的行。
             if self.preview.is_none() {
                 self.toolbar(ui, top, item, access, kind, Some(data))?;
+                if self.overrides.is_some() {
+                    return Ok(None);
+                }
             }
             let needle = self.query.trim().to_lowercase();
             let mut indices: Vec<usize> = data
@@ -465,6 +518,26 @@ impl Panel {
                 }));
             }
         }
+        if matches!(kind, Kind::Pack(_))
+            && let Some(inventory) = data
+            && let Some(config) = inventory.config.get(self.engine).filter(|config| config.multiple())
+        {
+            // 入口只在支持叠加的资源包页出现，窄窗优先给搜索框留宽度。
+            let narrow = top.width() < 535.;
+            let width = if narrow { 34. } else { 138. };
+            let area = rect(x - width - 22., top.top(), width, 34.);
+            let title = overrides::t("覆盖预览", "Overrides");
+            let mut control = widgets::pane(ui, area, "pack-overrides");
+            if self.picker.is_some() || self.scan.is_some() {
+                control.disable();
+            }
+            if btn(&control, area, "relations", if narrow { "" } else { title }, title, Tone::Plain).clicked() {
+                self.decode = None;
+                self.overrides = Some(overrides::Page::open(ui, item, kind, config, &inventory.rows));
+                ui.ctx().request_repaint();
+            }
+            x -= width + 6.;
+        }
         if kind == Kind::Shaders
             && let Some(data) = data
             && data.problem.is_none()
@@ -529,7 +602,8 @@ impl Panel {
             });
             x -= width + 6.;
         }
-        if let Some(data) = data {
+        let show_count = x - top.left() >= 205.;
+        if let Some(data) = data.filter(|_| show_count) {
             let count = rect(x - 81., top.top(), 59., top.height());
             line(
                 ui,
@@ -545,7 +619,7 @@ impl Panel {
         let field = rect(
             top.left(),
             top.top(),
-            (x - 90. - top.left()).min(344.),
+            (x - if show_count { 90. } else { 25. } - top.left()).min(344.),
             top.height(),
         );
         design::search(
@@ -754,6 +828,10 @@ impl Panel {
             if other == Some(index) {
                 open::that_detached(path)?;
             } else if let Some(config) = config {
+                // 直接调序同样校验另一侧文件，不能把旧行号套到已被移走或替换的邻包上。
+                if let Some(neighbor) = other {
+                    data.rows[neighbor].check(item, kind)?;
+                }
                 config.change(item, &file.name, other.map(|i| data.rows[i].name.as_str()))?;
                 self.reload(ui, item, kind);
             }

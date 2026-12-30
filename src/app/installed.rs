@@ -324,6 +324,7 @@ impl List {
     pub(super) fn leave(&mut self) {
         // 离页取消只读操作，已开始的写入由 Launcher 持有直至提交或回退。
         self.selection = Selection::default();
+        self.organization.cancel_layers();
         self.scan = None;
         self.batch = None;
         self.results = None;
@@ -626,7 +627,10 @@ impl List {
         let compact = right - search_left < 510.;
         let gap = if compact { 70. } else { 0. };
         let filter_button = rect(right - 374. + gap, y, 32., 36.);
-        self.organization.filters(ui, filter_button, &mut self.filter, &mut self.reset, &mut self.scope, &self.items);
+        // 尚在重扫时旧行仅供浏览，不用新实例的作者清单去判定上一轮的文件归属。
+        let layer_target = self.scan.is_none().then_some((app.lib.root.as_path(), instance));
+        self.organization.filters(ui, filter_button, &mut self.filter, &mut self.reset,
+            &mut self.scope, &self.items, layer_target);
         self.reset |= search(
             ui,
             rect(search_left, y, (right - search_left - 380. + gap).max(36.), 36.),
@@ -756,7 +760,7 @@ impl List {
                     5 => !item.locked && matches!(self.checks.get(&item.sha1), Some(Ok(true))),
                     _ => true,
                 };
-                visible && self.scope.matches(item)
+                visible && self.scope.matches(item) && self.organization.in_layer(item, self.scope.author)
                     && (query.is_empty()
                         || self.organization.index.get(&item.file).is_some_and(|i| {
                             if let Some(tag) = query.strip_prefix('@') {

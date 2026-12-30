@@ -1,6 +1,13 @@
-//! 只分析当前实例本次运行的脱敏日志，不上传或额外保存崩溃信息。
+//! 自动诊断只分析本轮脱敏证据。本地历史仅存受限摘要，导出必须经用户预览和选址。
+mod bundle;
+#[cfg(any(windows, test))]
+mod hang;
+mod documents;
 mod inventory;
+mod ledger;
+mod panel;
 mod run;
+mod signature;
 use super::*;
 use crate::{
     locale::{english, tr},
@@ -8,6 +15,8 @@ use crate::{
 };
 pub(super) use inventory::Inventory;
 pub(super) use run::{Findings, Run};
+pub(super) use signature::Signature;
+pub(super) use panel::Panel;
 
 // 只保留规则类型、实例身份、退出状态和一条脱敏证据，原始日志始终留在游戏目录。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +41,9 @@ enum Cause {
 
 pub(super) struct Report {
     pub(super) item: Instance,
+    // 指纹与本轮实例一起保留，不能从之后启动的控制台重新推导旧报告。
+    incident: ledger::Incident,
+    sources: documents::Sources,
     status: String,
     cause: Cause,
     evidence: Option<(String, String)>,
@@ -39,6 +51,23 @@ pub(super) struct Report {
     java_hint: Option<String>,
     // 只在确实使用了外部库时记住当时的选项，应用修复前与当前值再次核对。
     custom_glfw: Option<crate::global::NativeLib>,
+}
+
+impl Report {
+    pub(super) fn signature(&self) -> Option<Signature> {
+        self.incident.event.signature.clone()
+    }
+}
+
+/// 仅在创建隔离副本的后台任务中按需查询。最新一次没有指纹时不能偷用更早的另一种崩溃。
+pub(super) fn last_signature(item: &Instance) -> Option<Signature> {
+    match ledger::read(item) {
+        Ok(mut events) => events.pop().and_then(|event| event.signature),
+        Err(error) => {
+            eprintln!("跳过无法核对的原实例崩溃索引，{error:#}");
+            None
+        }
+    }
 }
 
 /// 版本差异本身不能证明崩溃原因。只说明本轮所选版本和游戏推荐版，不自动切换或下载。
@@ -298,11 +327,15 @@ impl Launcher {
         findings: Findings,
     ) {
         let Findings {
+            incident,
+            sources,
             cause,
             evidence,
             comparison,
             java_hint,
         } = findings;
+        // 二分排错仅取本轮副本确实产生的指纹作为旁证，绝不代替用户提交复现结论。
+        self.doctor_crash(item, incident.event.signature.clone());
         let status = match status.code() {
             #[cfg(windows)]
             Some(code) if code < -1 => format!(
@@ -315,6 +348,8 @@ impl Launcher {
         };
         self.diagnoses.push_back(Report {
             item: item.clone(),
+            incident,
+            sources,
             status,
             cause,
             evidence,
@@ -344,6 +379,11 @@ impl Launcher {
         let mut fix = false;
         let mut recover = false;
         let mut test = false;
+        // 临时重试和恢复副本是两条独立路径；运行中的实例或已被替换的同名目录都不能重试。
+        let can_retry = current && self.can_launch(item);
+        let mut retry = false;
+        let mut show_history = false;
+        let mut bundle = false;
         let comparison = &report.comparison;
         // 与实例历史入口保持相同的互斥规则，避免覆盖尚未处理的另一个弹窗。
         let can_recover = current
@@ -377,90 +417,151 @@ impl Launcher {
             _ => None,
         };
         let dialog = dialogs::modal("game-diagnosis").show(ctx, |ui| {
-            ui.set_width(510f32.min((ctx.content_rect().width() - 52.).max(250.)));
+            let width = 635f32.min((ctx.content_rect().width() - 60.).max(250.));
+            ui.set_width(width);
             dialogs::heading(ui, "notice", title, AMBER);
             let info = format!("{}   ·   {}", item.label(), report.status);
-            ui.add(Label::new(RichText::new(&info).color(MUTED)).truncate())
-                .on_hover_text(info);
+            // 低频导出与历史留在信息行左侧，实例长名称在剩余空间截断，不挤占修复和试跑按钮。
+            ui.horizontal(|ui| {
+                if current {
+                    show_history = icon(ui, "show-versions", text("崩溃历史", "Crash history")).clicked();
+                    bundle = icon(ui, "package", text("生成脱敏诊断包预览", "Preview redacted diagnostics")).clicked();
+                }
+                ui.add(Label::new(RichText::new(&info).color(MUTED)).truncate()).on_hover_text(info);
+            });
             ui.add_space(6.);
-            // 字节码错误的通用建议已经要求核对版本，有本次具体版本时只显示一次。
-            if report.cause != Cause::Java || report.java_hint.is_none() {
-                ui.add(Label::new(advice).wrap());
-            }
-            if let Some(hint) = &report.java_hint {
-                ui.add(Label::new(hint).wrap());
-            }
-            // 只展示本次命中的脱敏输出，不按行号查询之后可能已替换的控制台。
-            if report.evidence.is_some()
-                || !comparison.changes.is_empty()
-                || comparison.stable.is_some()
-            {
-                ui.add_space(4.);
-                ScrollArea::vertical()
-                    .id_salt(("evidence", &item.uuid))
-                    .max_height((ctx.content_rect().height() * 0.32).min(192.))
-                    .show(ui, |ui| {
-                        if let Some((source, line)) = &report.evidence {
-                            ui.label(RichText::new(source).strong());
+            // 建议、取证及副本说明共享可滚动正文；矮窗仍保留底部操作区和两行换行空间。
+            let reserve = if width < 420. { 271. } else { 233. };
+            ScrollArea::vertical()
+                .id_salt(("diagnosis-body", &item.uuid, report.incident.event.at))
+                .max_height((ctx.content_rect().height() - reserve).clamp(64., 382.))
+                .show(ui, |ui| {
+                    if let Some(signature) = &report.incident.event.signature {
+                        ui.horizontal_wrapped(|ui| {
                             ui.add(
-                                Label::new(RichText::new(line).color(MUTED))
-                                    .wrap()
-                                    .selectable(true),
-                            );
-                        }
-                        if !comparison.changes.is_empty() || comparison.stable.is_some() {
-                            ui.add_space(4.);
-                            let heading = if comparison.stable.is_some() {
-                                text("与上次正常退出时相比", "Since last successful exit")
-                            } else {
-                                text(
-                                    "与上次启动相比 · 仅供排查",
-                                    "Changes since last launch · possible leads",
+                                Label::new(
+                                    RichText::new(format!("{}  ·  {}", signature.label, signature.short()))
+                                        .strong(),
                                 )
-                            };
-                            ui.label(RichText::new(heading).strong());
-                            if comparison.changes.is_empty() {
-                                ui.colored_label(
-                                    MUTED,
-                                    text(
-                                        "未检测到运行版本、堆上限或启用模组变化。",
-                                        "No version, heap limit or active mod changes detected.",
-                                    ),
+                                .selectable(true),
+                            );
+                            if report.incident.count > 1 {
+                                let count = report.incident.count;
+                                let badge = if english() {
+                                    format!("{count} matching crashes")
+                                } else {
+                                    format!("同类故障 {count} 次")
+                                };
+                                let response = ui.colored_label(AMBER, badge);
+                                if let Some(first) = report
+                                    .incident
+                                    .first
+                                    .and_then(|at| jiff::Timestamp::from_millisecond(at).ok())
+                                {
+                                    response.on_hover_text(format!(
+                                        "{}  {}",
+                                        text("记录内首次出现", "First recorded"),
+                                        first.strftime("%Y-%m-%d %H:%M UTC")
+                                    ));
+                                }
+                            }
+                        });
+                    }
+                    if !report.incident.saved {
+                        ui.colored_label(
+                            AMBER,
+                            text(
+                                "未能保存本次崩溃摘要。",
+                                "Could not save this crash summary.",
+                            ),
+                        );
+                    }
+                    if !report.incident.changes.is_empty() {
+                        ui.strong(text(
+                            "与上次同类故障相比",
+                            "Since the previous matching crash",
+                        ));
+                        for change in &report.incident.changes {
+                            ui.add(Label::new(RichText::new(change).color(AMBER)).wrap());
+                        }
+                    }
+                    // 字节码错误的通用建议已经要求核对版本，有本次具体版本时只显示一次。
+                    if report.cause != Cause::Java || report.java_hint.is_none() {
+                        ui.add(Label::new(advice).wrap());
+                    }
+                    if let Some(hint) = &report.java_hint {
+                        ui.add(Label::new(hint).wrap());
+                    }
+                    // 只展示本次命中的脱敏输出，不按行号查询之后可能已替换的控制台。
+                    if report.evidence.is_some()
+                        || !comparison.changes.is_empty()
+                        || comparison.stable.is_some()
+                    {
+                        ui.add_space(4.);
+                        ui.scope(|ui| {
+                            if let Some((source, line)) = &report.evidence {
+                                ui.label(RichText::new(source).strong());
+                                ui.add(
+                                    Label::new(RichText::new(line).color(MUTED))
+                                        .wrap()
+                                        .selectable(true),
                                 );
                             }
-                            for change in &comparison.changes {
-                                ui.add(Label::new(RichText::new(change).color(MUTED)).truncate())
-                                    .on_hover_text(change);
+                            if !comparison.changes.is_empty() || comparison.stable.is_some() {
+                                ui.add_space(4.);
+                                let heading = if comparison.stable.is_some() {
+                                    text("与上次正常退出时相比", "Since last successful exit")
+                                } else {
+                                    text(
+                                        "与上次启动相比 · 仅供排查",
+                                        "Changes since last launch · possible leads",
+                                    )
+                                };
+                                ui.label(RichText::new(heading).strong());
+                                if comparison.changes.is_empty() {
+                                    ui.colored_label(
+                                        MUTED,
+                                        text(
+                                            "未检测到运行版本、堆上限或启用模组变化。",
+                                            "No version, heap limit or active mod changes detected.",
+                                        ),
+                                    );
+                                }
+                                for change in &comparison.changes {
+                                    ui.add(Label::new(RichText::new(change).color(MUTED)).truncate())
+                                        .on_hover_text(change);
+                                }
                             }
-                        }
-                    });
-            }
-            ui.add_space(10.);
-            // 单独说明副本范围。这里只发布精简副本，玩家仍需自己选择账号并启动。
-            if let Some(plan) = &comparison.test
-                && current
-            {
-                let n = plan.excluded();
-                let summary = if english() {
-                    format!("A test copy skips {n} added mods and omits worlds and settings.")
-                } else {
-                    format!("测试副本将排除新增的 {n} 个模组，不复制存档和设置。")
-                };
-                ui.horizontal_wrapped(|ui| {
-                    test = ui
-                        .add_enabled_ui(can_recover, |ui| {
-                            button(ui, "copy", text("创建测试副本", "Create test copy"), false)
-                        })
-                        .inner
-                        .on_disabled_hover_text(text(
-                            "请等待相关任务结束，可从实时日志重新打开本次诊断。",
-                            "Wait for pending tasks. Reopen this report from the live log.",
-                        ))
-                        .clicked();
-                    ui.add(Label::new(RichText::new(summary).color(MUTED)).wrap());
+                        });
+                    }
+                    ui.add_space(10.);
+                    // 单独说明副本范围。这里只发布精简副本，玩家仍需自己选择账号并启动。
+                    if let Some(plan) = &comparison.test
+                        && current
+                    {
+                        let n = plan.excluded();
+                        let summary = if english() {
+                            format!("A test copy skips {n} added mods and omits worlds and settings.")
+                        } else {
+                            format!("测试副本将排除新增的 {n} 个模组，不复制存档和设置。")
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            test = ui
+                                .add_enabled_ui(can_recover, |ui| {
+                                    button(ui, "copy", text("创建测试副本", "Create test copy"), false)
+                                })
+                                .inner
+                                .on_disabled_hover_text(text(
+                                    "请等待相关任务结束，可从实时日志重新打开本次诊断。",
+                                    "Wait for pending tasks. Reopen this report from the live log.",
+                                ))
+                                .clicked();
+                            ui.add(Label::new(RichText::new(summary).color(MUTED)).wrap());
+                        });
+                        ui.add_space(6.);
+                    }
                 });
-                ui.add_space(6.);
-            }
+            ui.add_space(5.);
             ui.with_layout(
                 Layout::right_to_left(Align::Center).with_main_wrap(true),
                 |ui| {
@@ -472,6 +573,10 @@ impl Launcher {
                         ui.add_enabled_ui(enabled, |ui| {
                             fix = button(ui, icon, label, true).clicked()
                         });
+                    }
+                    // 沿用可换行的操作区，低分辨率下也不让重试按钮挤占日志和关闭入口。
+                    if can_retry {
+                        retry = button(ui, "play", text("临时重试…", "Retry once…"), false).clicked();
                     }
                     if current {
                         ui.add_enabled_ui(can_recover, |ui| {
@@ -500,11 +605,22 @@ impl Launcher {
                 },
             );
         });
-        if close || dialog.should_close() || log || fix || recover || test {
+        if close || dialog.should_close() || log || fix || recover || test || retry || show_history || bundle {
             let Some(report) = self.diagnoses.pop_front() else {
                 return;
             };
             let item = report.item.clone();
+            // 仅向下一帧交接发起请求的实例。原报告先保留，查看历史或取消导出后仍能重新打开。
+            if current && show_history {
+                Self::request_crash_history(ctx, &item);
+            }
+            if current && bundle {
+                Self::request_live_bundle(ctx, &item);
+            }
+            // 先移出诊断队列再交给单次启动窗口；关闭试跑仍能从本轮日志找回原报告。
+            if retry && can_retry {
+                self.open_trial(item.clone(), true);
+            }
             if can_recover && (recover || test) {
                 // 只退出目标实例的普通设置，走与用户返回相同的草稿校验；失败时回到编辑器，
                 // 报告和测试计划仍能从本轮日志找回。独立 Java 补选不会被强制关闭。

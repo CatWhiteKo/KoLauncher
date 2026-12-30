@@ -174,7 +174,7 @@ pub(super) fn show(ui: &mut Ui, lib: &Library, uuid: &str) {
         t("账号验证", "Account"),
         t("准备组件与文件", "Game preparation"),
         t("Java 选择与检查", "Java selection"),
-        t("预检与确认", "Preflight"),
+        t("启动准备", "Preflight"),
         t("创建进程", "Start process"),
         t("等待游戏窗口", "Wait for window"),
     ];
@@ -216,11 +216,41 @@ pub(super) fn show(ui: &mut Ui, lib: &Library, uuid: &str) {
             );
         }
     }
-    hint(
-        ui,
-        t(
-            "点击柱形查看各次启动。耗时包含下载和等待确认，窗口出现后游戏可能仍在加载。",
-            "Select a bar for details. Times include downloads and prompts. Loading can continue after the window appears.",
-        ),
-    );
+    // 窗口和日志标记可能交错，不能把两者相加。手动选档所花的时间也不是世界加载时间。
+    let marks = sample.game;
+    ui.add_space(8.);
+    ui.strong(t("游戏阶段 · 从进程创建起", "Game events · Since process start"));
+    let rows = [
+        (t("开始加载资源", "Resource loading"), marks.resources),
+        (t("显示主菜单", "Main menu"), marks.menu),
+        (if marks.remote.is_some() {
+            t("开始连接服务器", "Server connection")
+        } else {
+            t("开始进入世界", "World loading")
+        }, marks.local.or(marks.remote)),
+        (t("首次进入世界", "First world entry"), marks.joined),
+    ];
+    let scale = rows.iter().filter_map(|(_, value)| *value).max().unwrap_or(1).max(1);
+    for (label, value) in rows {
+        let row = widgets::slot(ui, 22.);
+        let left = row.left() + (row.width() * 0.50).min(170.);
+        let right = row.right() - 90.;
+        line(ui, row.with_max_x(left - 5.), label, 13., false, TEXT, Align::Min);
+        line(ui, row.with_min_x(right), &value.map(seconds).unwrap_or_else(||
+            t("未检测到", "N/A").into()), 13., false, MUTED, Align::Max);
+        if let Some(time) = value && right > left {
+            let rail = rect(left, row.center().y - 1., right - left, 2.);
+            ui.painter().rect_filled(rail, 1, OUTLINE);
+            let center = pos2(left + rail.width() * time as f32 / scale as f32, row.center().y);
+            ui.painter().circle_filled(center, 4., MINT);
+        }
+    }
+    if let Some(wait) = marks.local.or(marks.remote).zip(marks.joined)
+        .and_then(|(start, end)| end.checked_sub(start)) {
+        ui.label(format!("{}  {}", t("进入世界耗时", "Time to join"), seconds(wait)));
+    }
+    hint(ui, t(
+        "仅列出本次游戏日志确认的时间点，含主菜单停留时间。未报告的阶段不作推算。",
+        "Only events reported by this game are timed. Waiting in menus is included. Missing events are not estimated.",
+    ));
 }

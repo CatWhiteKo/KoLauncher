@@ -1,8 +1,11 @@
 //! 公网房间只在用户主动创建或加入后初始化。每次重新生成端点身份，不发布到 DNS，
 //! 不监听外网 TCP，也不把本机游戏地址、账号或邀请码保存到配置和日志。
 mod invite;
+mod access;
 mod minecraft;
+pub(crate) use access::{Command, Guests, MAX_INVITES, Ticket};
 
+use crate::packs::room::Manifest;
 use anyhow::{Context as _, Result, ensure};
 use iroh::{
     Endpoint, EndpointAddr, RelayMode, Watcher,
@@ -15,14 +18,15 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncWriteExt, copy_bidirectional, join},
+    io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional, join},
     net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot, watch},
     task::JoinSet,
     time::{interval, timeout},
 };
 
-const ALPN: &[u8] = b"kolauncher/minecraft/1";
+// 第二版在独立准入流上等待审批并推送可撤回的环境快照，不将控制消息混进游戏握手。
+const ALPN: &[u8] = b"kolauncher/minecraft/2";
 const WAIT: Duration = Duration::from_secs(25);
 const AUTH: Duration = Duration::from_secs(10);
 // 限制握手和并发转发数量，防止一个失效的客户端无限积压任务。
@@ -75,15 +79,16 @@ pub(crate) enum Request {
 #[derive(Clone)]
 pub(crate) enum State {
     Connecting,
+    Waiting(String),
     Hosting {
-        code: Option<String>,
         version: String,
-        peers: Vec<Option<Route>>,
+        guests: Arc<Guests>,
     },
     Joined {
         local: Local,
         version: String,
         route: Option<Route>,
+        manifest: Option<Arc<Manifest>>,
     },
     Failed(String),
 }
@@ -91,10 +96,19 @@ pub(crate) enum State {
 /// UI 只读最新快照，不在每一帧堆积网络事件。句柄丢弃会立即通知后台关闭房间。
 pub(crate) struct Session {
     updates: watch::Receiver<State>,
+    commands: mpsc::Sender<Command>,
     _cancel: oneshot::Sender<()>,
 }
 
 impl Session {
+    /// 操作只发往创建本房间的线程；队列背压时告知界面，不能把尚未执行的操作画成成功。
+    pub(crate) fn send(&self, command: Command) -> Result<()> {
+        self.commands.try_send(command).map_err(|_| anyhow::anyhow!(t(
+            "房间已结束或操作过于频繁，请重试。",
+            "Room closed or busy. Please retry."
+        )))
+    }
+
     pub(crate) fn state(&self) -> State {
         // 后台意外退出时也要释放页面，不能一直显示上次的在线状态和失效邀请码。
         let state = self.updates.borrow().clone();
@@ -112,6 +126,7 @@ impl Session {
 
     pub(crate) fn start(ctx: &egui::Context, request: Request) -> Result<Self> {
         let (updates, rx) = watch::channel(State::Connecting);
+        let (commands, control) = mpsc::channel(MAX_PEERS);
         let (cancel, mut stop) = oneshot::channel();
         let ctx = ctx.clone();
         std::thread::Builder::new()
@@ -135,7 +150,7 @@ impl Session {
                             let result = tokio::select! {
                                 biased;
                                 _ = &mut stop => Ok(()),
-                                result = run(&endpoint, target, &updates) => result,
+                                result = run(&endpoint, target, &updates, control) => result,
                             };
                             // 主循环退出即停止接受新连接，给 QUIC 留出发送关闭通知的机会。
                             let _ = timeout(Duration::from_secs(2), endpoint.close()).await;
@@ -150,6 +165,7 @@ impl Session {
             })?;
         Ok(Self {
             updates: rx,
+            commands,
             _cancel: cancel,
         })
     }
@@ -192,63 +208,108 @@ async fn bind(host: bool, mode: RelayMode) -> Result<Endpoint> {
         .context(t("无法初始化 iroh 联机端点。", "Could not start iroh."))?)
 }
 
-async fn run(endpoint: &Endpoint, target: Target, updates: &watch::Sender<State>) -> Result<()> {
+async fn run(
+    endpoint: &Endpoint,
+    target: Target,
+    updates: &watch::Sender<State>,
+    control: mpsc::Receiver<Command>,
+) -> Result<()> {
     match target {
         Target::Host(port, version) => {
             timeout(WAIT, endpoint.online()).await.context(t(
                 "连接 iroh 公共中继超时，请检查网络后重试。",
                 "Timed out connecting to the public iroh relays.",
             ))?;
-            host(endpoint, port, &version, updates).await
+            host(endpoint, port, &version, updates, control).await
         }
         Target::Join(invite) => {
-            let (conn, version) = timeout(WAIT, connect(endpoint, invite))
-                .await
-                .context(t(
-                    "加入超时，请确认房主在线并重新复制邀请码。",
-                    "Timed out. Check the host and copy a fresh invite.",
-                ))?
-                .context(t(
-                    "无法加入，请确认房间仍开放且邀请码有效。",
-                    "Check that the room is open and the invitation is valid.",
-                ))?;
+            let (conn, version, channel) = connect(endpoint, invite, updates).await?;
             // 只有成功验证房间才在访客电脑上分配本机入口。
-            guest(conn, version, updates).await
+            guest(conn, version, channel, updates).await
         }
     }
 }
 
 /// 首个双向流仅用于准入。证明绑定本次访客的临时公钥，其他端点不能复用这段证明。
-async fn connect(endpoint: &Endpoint, invite: invite::Invite) -> Result<(Connection, String)> {
-    let conn = endpoint.connect(invite.addr, ALPN).await?;
-    let (mut tx, mut rx) = conn.open_bi().await?;
-    let proof = hmac::sign(&invite.key, endpoint.id().as_bytes());
-    tx.write_all(proof.as_ref()).await?;
-    tx.finish()?;
-    let reply = rx.read_to_end(256).await?;
-    ensure!(reply.first() == Some(&1), "房主未接受本次邀请。");
-    let version = std::str::from_utf8(&reply[1..])?;
+async fn connect(
+    endpoint: &Endpoint,
+    invite: invite::Invite,
+    updates: &watch::Sender<State>,
+) -> Result<(Connection, String, RecvStream)> {
+    // 只给正常建连和第一次响应使用短超时。只有已经验证了凭证的请求才能进入审批等待。
+    let (conn, mut rx, mut status) = timeout(WAIT, async {
+        let conn = endpoint.connect(invite.addr, ALPN).await?;
+        let (mut tx, mut rx) = conn.open_bi().await?;
+        let proof = hmac::sign(&invite.key, endpoint.id().as_bytes());
+        tx.write_all(proof.as_ref()).await?;
+        tx.finish()?;
+        let status = rx.read_u8().await?;
+        Ok::<_, anyhow::Error>((conn, rx, status))
+    })
+    .await
+    .context(t("连接房主超时。", "Host connection timed out."))?
+    .context(t("无法加入，请检查房主和邀请码。", "Check the host and invite code."))?;
+    if status == access::PENDING {
+        updates.send_replace(State::Waiting(access::label(endpoint.id().as_bytes())));
+        status = timeout(access::REVIEW + AUTH, rx.read_u8())
+            .await
+            .context(t("房主审批超时。", "Approval timed out."))?
+            .context(t("房主未批准此次连接。", "The host did not approve this connection."))?;
+    }
     ensure!(
-        version.chars().all(|c| !c.is_control()),
-        "房间版本信息格式异常。"
+        status == access::ACCEPTED,
+        t("邀请已失效或房主拒绝了请求。", "Invite expired or request declined.")
     );
-    Ok((conn, version.to_owned()))
+    // 版本标签和后续环境只供展示、比较。先限制字节长度，再验证文本，不从中解析命令或 URL。
+    let version = timeout(AUTH, async {
+        let count = rx.read_u8().await?;
+        let mut bytes = vec![0; count as usize];
+        rx.read_exact(&mut bytes).await?;
+        let version = String::from_utf8(bytes)?;
+        ensure!(!version.trim().is_empty() && !version.contains(char::is_control), "房间版本无效。");
+        Ok::<_, anyhow::Error>(version)
+    })
+    .await??;
+    Ok((conn, version, rx))
 }
 
-async fn admit(conn: &Connection, key: &hmac::Key, version: &str) -> Result<()> {
-    let (mut tx, mut rx) = conn.accept_bi().await?;
-    let proof = rx.read_to_end(32).await?;
-    hmac::verify(key, conn.remote_id().as_bytes(), &proof)
-        .map_err(|_| anyhow::anyhow!("无效的房间凭证。"))?;
-    let version: String = version
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(60)
-        .collect();
-    tx.write_all(&[1]).await?;
-    tx.write_all(version.as_bytes()).await?;
-    tx.finish()?;
-    Ok(())
+/// 准入流在游戏转发期间保持打开。撤回分享时发送空帧，后续新访客也不再获得旧清单。
+async fn serve_peer(
+    conn: Connection,
+    port: u16,
+    version: String,
+    requests: mpsc::Sender<access::Attempt>,
+    environment: watch::Receiver<Option<Arc<Vec<u8>>>>,
+) -> Result<()> {
+    let mut tx = access::admit(&conn, requests).await?;
+    let label: String = version.chars().filter(|ch| !ch.is_control()).take(60).collect();
+    timeout(AUTH, async {
+        tx.write_all(&[access::ACCEPTED, label.len() as u8]).await?;
+        tx.write_all(label.as_bytes()).await?;
+        Ok::<_, anyhow::Error>(())
+    }).await??;
+    tokio::select! {
+        result = forward_peer(conn, port) => result,
+        result = send_environment(tx, environment) => result,
+    }
+}
+
+async fn send_environment(
+    mut tx: SendStream,
+    mut environment: watch::Receiver<Option<Arc<Vec<u8>>>>,
+) -> Result<()> {
+    loop {
+        // 只在内容改变时写流，慢读者不会阻塞审批、其它访客或游戏转发。
+        let bytes = environment.borrow_and_update().clone();
+        let body = bytes.as_deref().map_or(&[][..], Vec::as_slice);
+        timeout(AUTH, async {
+            tx.write_all(&(body.len() as u32).to_be_bytes()).await?;
+            tx.write_all(body).await?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        environment.changed().await?;
+    }
 }
 
 async fn host(
@@ -256,11 +317,11 @@ async fn host(
     port: u16,
     version: &str,
     updates: &watch::Sender<State>,
+    mut control: mpsc::Receiver<Command>,
 ) -> Result<()> {
-    let secret: [u8; 16] = rand::random();
-    let key = invite::key(&secret);
-    let (accepted, mut ready) = mpsc::channel::<Connection>(MAX_PEERS);
-    let mut peers: Vec<Connection> = Vec::new();
+    // 凭证、待审批请求和活动连接均由这个循环串行修改，不让并发验证重复消费一次性邀请。
+    let mut gate = access::Gate::new();
+    let (requests, mut attempts) = mpsc::channel(MAX_PEERS);
     let mut tasks = JoinSet::new();
     let mut tick = interval(Duration::from_secs(1));
     let mut check = interval(Duration::from_secs(15));
@@ -269,34 +330,30 @@ async fn host(
     let mut missed = 0;
     let mut relay = endpoint.home_relay_status();
     loop {
+        gate.expire();
+        // 只按最新中继地址编码邀请，重连不重置已消费的邀请，也不丢弃已批准的会话。
+        let guests = relay.get().into_iter().find(|status| status.is_connected())
+            .map_or_else(|| gate.snapshot(endpoint, None), |status| gate.snapshot(endpoint, Some(status.url())));
+        updates.send_replace(State::Hosting { version: version.to_owned(), guests: Arc::new(guests) });
         tokio::select! {
-            _ = tick.tick() => {
-                // 中继切换时重新生成定位信息，不将失联的地址显示为可复制的邀请。
-                let code = relay.get().into_iter().find(|status| status.is_connected())
-                    .map(|status| invite::encode(endpoint.id(), &secret, status.url()));
-                peers.retain(|conn| conn.close_reason().is_none());
-                updates.send_replace(State::Hosting {
-                    code, version: version.to_owned(), peers: peers.iter().map(route).collect(),
-                });
-            }
-            Some(conn) = ready.recv() => peers.push(conn),
+            _ = tick.tick() => (),
+            Some(command) = control.recv() => gate.apply(command),
+            Some(attempt) = attempts.recv() => gate.request(attempt),
             incoming = endpoint.accept() => {
                 let incoming = incoming.context("联机端点已关闭。")?;
                 if tasks.len() >= MAX_PEERS {
                     incoming.refuse();
                     continue;
                 }
-                let key = key.clone();
+                let requests = requests.clone();
                 let version = version.to_owned();
-                let accepted = accepted.clone();
+                let environment = gate.subscribe();
                 tasks.spawn(async move {
-                    let conn = timeout(AUTH, async {
-                        let conn = incoming.await?;
-                        admit(&conn, &key, &version).await?;
-                        Ok::<_, anyhow::Error>(conn)
-                    }).await??;
-                    accepted.send(conn.clone()).await?;
-                    forward_peer(conn, port).await
+                    let conn = timeout(AUTH, async { incoming.await }).await??;
+                    let result = serve_peer(conn.clone(), port, version, requests, environment).await;
+                    // 任意失败都显式关闭，不能因为管理列表还持有句柄就留下无效访客。
+                    conn.close(0u32.into(), b"ended");
+                    result
                 });
             }
             Some(result) = tasks.join_next() => report(result),
@@ -344,7 +401,40 @@ fn report(result: std::result::Result<Result<()>, tokio::task::JoinError>) {
     }
 }
 
-async fn guest(conn: Connection, version: String, updates: &watch::Sender<State>) -> Result<()> {
+/// 每一帧都有独立的长度上限。没有提供清单时使用零长度，绝不把未知当作纯原版。
+async fn read_environment(rx: &mut RecvStream) -> Result<Option<Arc<Manifest>>> {
+    let size = rx.read_u32().await? as usize;
+    if size == 0 {
+        return Ok(None);
+    }
+    ensure!(size <= Manifest::LIMIT, "房间清单过大。");
+    let mut bytes = vec![0; size];
+    timeout(AUTH, rx.read_exact(&mut bytes)).await??;
+    // 可选清单无法解析时只撤下比较和补齐能力；已越界或截断的帧仍必须终止连接。
+    match Manifest::decode(&bytes) {
+        Ok(value) => Ok(Some(Arc::new(value))),
+        Err(error) => {
+            eprintln!("忽略无法核验的联机环境，{error:#}");
+            Ok(None)
+        }
+    }
+}
+
+async fn next_environment(mut channel: RecvStream, first: bool) -> (Result<Option<Arc<Manifest>>>, RecvStream) {
+    // 限制远端主动刷新频率，避免连续推送大帧占满当前线程。
+    if !first {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let result = read_environment(&mut channel).await;
+    (result, channel)
+}
+
+async fn guest(
+    conn: Connection,
+    version: String,
+    channel: RecvStream,
+    updates: &watch::Sender<State>,
+) -> Result<()> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let alive = Arc::new(());
     let local = Local {
@@ -353,11 +443,22 @@ async fn guest(conn: Connection, version: String, updates: &watch::Sender<State>
     };
     let mut streams = JoinSet::new();
     let mut tick = interval(Duration::from_secs(1));
+    let mut manifest = None;
+    // 读取独立于 TCP 接入与选路刷新。固定同一个 future，避免 select 取消半帧造成错位。
+    let mut reading = Box::pin(next_environment(channel, true));
     loop {
         tokio::select! {
             _ = conn.closed() => anyhow::bail!(t("与房主的连接已断开。", "Disconnected from the host.")),
+            (result, channel) = &mut reading => {
+                manifest = result?;
+                tick.reset_immediately();
+                reading = Box::pin(next_environment(channel, false));
+            }
             _ = tick.tick() => {
-                updates.send_replace(State::Joined { local: local.clone(), version: version.clone(), route: route(&conn) });
+                updates.send_replace(State::Joined {
+                    local: local.clone(), version: version.clone(),
+                    route: route(&conn), manifest: manifest.clone(),
+                });
             }
             result = listener.accept(), if streams.len() < STREAMS => {
                 let (mut socket, _) = result?;
@@ -404,7 +505,10 @@ mod tests {
         let server = bind(true, RelayMode::Disabled).await?;
         let client = bind(false, RelayMode::Disabled).await?;
         let relay = RelayMode::Default.relay_map().urls::<Vec<_>>().remove(0);
-        let code = invite::encode(server.id(), &[7; 16], &relay);
+        let mut gate = access::Gate::new();
+        let code = gate.snapshot(&server, Some(&relay)).invites[0].code.clone().unwrap();
+        let (events, states) = watch::channel(State::Connecting);
+        let (requests, mut incoming) = mpsc::channel(MAX_PEERS);
         assert!(invite::parse(&code[..code.len() - 1]).is_err());
         let mut invitation = invite::parse(&code)?;
         ensure!(invitation.addr.id == server.id(), "邀请码目标错误。");
@@ -420,11 +524,13 @@ mod tests {
             let (denied, result) = tokio::join!(
                 async {
                     let conn = server.accept().await.context("未收到验证请求。")?.await?;
-                    let denied = admit(&conn, &invite::key(&[7; 16]), "Test").await.is_err();
+                    let (result, ()) = tokio::join!(access::admit(&conn, requests.clone()), async {
+                        gate.request(incoming.recv().await.unwrap());
+                    });
                     conn.close(0u32.into(), b"denied");
-                    Ok::<_, anyhow::Error>(denied)
+                    Ok::<_, anyhow::Error>(result.is_err())
                 },
-                connect(&rejected, bad)
+                connect(&rejected, bad, &events)
             );
             ensure!(denied? && result.is_err(), "错误凭证没有被拒绝。");
             Ok::<_, anyhow::Error>(())
@@ -433,23 +539,53 @@ mod tests {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
         let port = listener.local_addr()?.port();
         let service = tokio::spawn(game(listener));
+        // 真正的访客必须收到待审状态；核对码一致后才放行，验证审批与转发使用同一条连接。
+        gate.apply(Command::Approval(true));
+        let mut pending = states.clone();
+        let (remove, removed) = oneshot::channel::<()>();
         let worker = tokio::spawn(async move {
             let conn = server.accept().await.context("未收到连接。")?.await?;
-            admit(&conn, &invite::key(&[7; 16]), "Test").await?;
-            forward_peer(conn, port).await
+            let mut forward = Box::pin(serve_peer(conn, port, "Test".into(), requests, gate.subscribe()));
+            tokio::select! {
+                result = &mut forward => return result,
+                attempt = incoming.recv() => gate.request(attempt.unwrap()),
+            }
+            tokio::select! {
+                result = &mut forward => return result,
+                changed = pending.changed() => changed?,
+            }
+            let guests = gate.snapshot(&server, None);
+            let peer = &guests.peers[0];
+            assert!(matches!(&*pending.borrow(), State::Waiting(code) if *code == peer.label));
+            gate.apply(Command::Decide(peer.id, true));
+            // 放行后才发送共享快照。访客接收它时，原有控制流和游戏流仍然独立。
+            gate.apply(Command::Share(Some(Arc::new(Manifest {
+                mc: "1.20.1".into(), loader: String::new(), build: String::new(), mods: Vec::new(),
+            }))));
+            tokio::select! {
+                result = &mut forward => return result,
+                signal = removed => signal?,
+            }
+            gate.apply(Command::Disconnect(peer.id));
+            let result = forward.await;
+            server.close().await;
+            result
         });
-        let (conn, version) = timeout(AUTH, connect(&client, invitation)).await??;
+        let (conn, version, channel) = timeout(AUTH, connect(&client, invitation, &events)).await??;
         ensure!(version == "Test", "房间握手失败。");
         let (updates, mut states) = watch::channel(State::Connecting);
-        let bridge = tokio::spawn(async move { guest(conn, version, &updates).await });
-        timeout(AUTH, states.changed()).await??;
+        let bridge = tokio::spawn(async move { guest(conn, version, channel, &updates).await });
+        let _ = timeout(AUTH, states.wait_for(|state| {
+            matches!(state, State::Joined { manifest: Some(value), .. } if value.mc == "1.20.1")
+        })).await??;
         let State::Joined { local, .. } = states.borrow().clone() else {
             anyhow::bail!("未监听本机端口。")
         };
         assert_eq!(minecraft::probe(local.port).await?, "Test");
         service.await??;
-        bridge.abort();
-        let _ = bridge.await;
+        // 由房主实际移除受试访客，不能用中止访客任务代替验证网络断开。
+        assert!(remove.send(()).is_ok());
+        assert!(timeout(AUTH, bridge).await??.is_err());
         ensure!(local.address().is_err(), "关闭后入口未失效。");
         client.close().await;
         worker.abort();
@@ -465,26 +601,26 @@ mod tests {
         let server = bind(true, RelayMode::Default).await?;
         let client = bind(false, RelayMode::Default).await?;
         let (events, mut rx) = watch::channel(State::Connecting);
+        let (_commands, control) = mpsc::channel(MAX_PEERS);
         let worker =
             tokio::spawn(
-                async move { run(&server, Target::Host(port, "Test".into()), &events).await },
+                async move { run(&server, Target::Host(port, "Test".into()), &events, control).await },
             );
         let code = timeout(WAIT + AUTH, async {
             loop {
                 rx.changed().await?;
-                if let State::Hosting {
-                    code: Some(code), ..
-                } = rx.borrow().clone()
+                if let State::Hosting { guests, .. } = rx.borrow().clone()
+                    && let Some(code) = &guests.invites[0].code
                 {
-                    return Ok::<_, anyhow::Error>(code);
+                    return Ok::<_, anyhow::Error>(code.clone());
                 }
             }
         })
         .await??;
         let service = tokio::spawn(game(listener));
-        let (conn, version) = timeout(WAIT, connect(&client, invite::parse(&code)?)).await??;
         let (events, mut rx) = watch::channel(State::Connecting);
-        let proxy = tokio::spawn(async move { guest(conn, version, &events).await });
+        let (conn, version, channel) = timeout(WAIT, connect(&client, invite::parse(&code)?, &events)).await??;
+        let proxy = tokio::spawn(async move { guest(conn, version, channel, &events).await });
         timeout(AUTH, rx.changed()).await??;
         let State::Joined { local, .. } = rx.borrow().clone() else {
             anyhow::bail!("未连接。")

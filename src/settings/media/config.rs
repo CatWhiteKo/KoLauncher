@@ -1,6 +1,10 @@
 //! 游戏选项仅更新当前字段，保留原换行、注释、模组注册的资源包及其相对顺序。
 use super::*;
-use std::collections::HashMap;
+use crate::{
+    library::{DirectoryId, identify_directory},
+    settings::game_ui::{OptionsFile, OptionsVersion},
+};
+use std::{collections::{HashMap, HashSet}, sync::Arc};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Format {
@@ -89,12 +93,50 @@ fn escaped(name: &str) -> String {
 }
 
 /// 缓存配置原文并在每次提交前复核，防止覆盖玩家在外部修改的设置。
+#[derive(Clone)]
 pub(super) struct Config {
     pub format: Format,
     path: PathBuf,
-    original: Option<String>,
+    // 覆盖排序提交给后台时共享不可变原文，不在点击帧复制整份游戏配置。
+    original: Option<Arc<str>>,
     active: Vec<String>,
     incompatible: Vec<String>,
+    // 光影配置另有独立文件。资源包记录扫描时的游戏目录和 options.txt 物理身份。
+    basis: Option<OptionsBase>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct OptionsBase {
+    directory: DirectoryId,
+    version: Option<OptionsVersion>,
+}
+
+impl OptionsBase {
+    /// 新文件已经发布，复核时只更新文件基线；实例、加载器和游戏目录仍必须是预览时的目标。
+    pub(super) fn verify_published(self, item: &Instance, version: OptionsVersion) -> Result<()> {
+        Self { version: Some(version), ..self }.verify(item)?;
+        Ok(())
+    }
+
+    /// 预览和提交都从同一个实例快照出发；等内容的新文件也不能接管旧操作。
+    pub(super) fn verify(self, item: &Instance) -> Result<Option<OptionsFile>> {
+        let _guard = item.cover_guard()?;
+        // 附加库的逻辑 id 不一定等于文件夹名，不以名称猜测身份；重新核实组件和游戏目录。
+        let current = Instance::load(item.path.clone())?;
+        ensure!(!current.sleeping() && current.same_directory(item)
+            && current.game_dir() == item.game_dir() && current.version == item.version
+            && current.loader == item.loader && current.loader_version == item.loader_version
+            && current.extra_lite == item.extra_lite,
+            "{}", super::overrides::t("实例组件已变化，请刷新。", "Instance components changed. Reload the instance."));
+        let game = item.game_dir();
+        let (_game, directory) = identify_directory(&game)?;
+        let before = OptionsFile::read(&game.join("options.txt"))?;
+        ensure!(
+            self.directory == directory && self.version == before.as_ref().map(OptionsFile::version),
+            "{}", super::overrides::t("游戏配置已变化，请重新扫描。", "Game options changed. Rescan the packs.")
+        );
+        Ok(before)
+    }
 }
 
 fn read(path: &Path) -> Result<Option<String>> {
@@ -169,11 +211,21 @@ impl MediaBatch {
 impl Config {
     fn load(game: &Path, mut format: Format) -> Result<Self> {
         let path = game.join(format.path());
-        let original = read(&path)?;
+        let (original, basis) = if format.properties() {
+            (read(&path)?, None)
+        } else {
+            let (_guard, directory) = identify_directory(game)?;
+            let snapshot = OptionsFile::read(&path)?;
+            let version = snapshot.as_ref().map(OptionsFile::version);
+            let original = snapshot.map(|file| String::from_utf8(file.bytes)).transpose()?;
+            (original, Some(OptionsBase { directory, version }))
+        };
         let mut properties = HashMap::new();
         for row in original.as_deref().unwrap_or_default().lines() {
             if let Some((k, v)) = field(row, format.properties()) {
-                properties.insert(k, v);
+                let previous = properties.insert(k, v);
+                ensure!(format.properties() || k != "resourcePacks" || previous.is_none(),
+                    "{}", super::overrides::t("资源包字段重复，请检查游戏选项。", "Duplicate resource pack list. Check game options."));
             }
         }
         let get = |name: &str| properties.get(name).copied();
@@ -195,9 +247,13 @@ impl Config {
                 .map(|n| vec![n.to_owned()])
                 .unwrap_or_default()
         } else {
-            let packs: Vec<String> = serde_json::from_str(get("resourcePacks").unwrap_or("[]"))
+            let active = get("resourcePacks").unwrap_or("[]");
+            let excluded = get("incompatibleResourcePacks").unwrap_or("[]");
+            ensure!(active.len() + excluded.len() <= 512 * 1024, "资源包列表过大。");
+            let packs: Vec<String> = serde_json::from_str(active)
                 .context("无法解析 options.txt 的资源包列表，请在游戏中检查。")?;
-            incompatible = serde_json::from_str(get("incompatibleResourcePacks").unwrap_or("[]"))?;
+            incompatible = serde_json::from_str(excluded)?;
+            ensure!(packs.len() <= 4096 && incompatible.len() <= 4096, "资源包条目过多。");
             if packs.iter().any(|s| s.starts_with("file/")) {
                 format = Format::Prefix;
             } else if matches!(format, Format::Texture | Format::Single) {
@@ -210,9 +266,10 @@ impl Config {
         Ok(Self {
             format,
             path,
-            original,
+            original: original.map(Arc::from),
             active,
             incompatible,
+            basis,
         })
     }
 
@@ -231,6 +288,66 @@ impl Config {
 
     pub fn multiple(&self) -> bool {
         matches!(self.format, Format::Plain | Format::Prefix)
+    }
+
+    pub(super) fn basis(&self) -> Result<OptionsBase> {
+        self.basis.context("未找到游戏配置快照。")
+    }
+
+    /// 只按已扫描到的真实文件选包，不把 options.txt 中的标识拼接为路径；保留全部非本地槽位。
+    pub(super) fn layers(&self, rows: &[Entry]) -> Result<(Vec<Entry>, usize)> {
+        ensure!(self.multiple(), "当前配置不能叠加资源包。");
+        let known: HashMap<_, _> = rows.iter().map(|entry| (entry.name.as_str(), entry)).collect();
+        let mut seen = HashSet::new();
+        let mut layers = Vec::new();
+        let mut missing = 0;
+        for id in &self.active {
+            let name = if self.format == Format::Prefix {
+                let Some(name) = id.strip_prefix("file/") else { continue };
+                name
+            } else {
+                id.as_str()
+            };
+            ensure!(seen.insert(name), "{}", super::overrides::t("配置中存在重复的资源包。", "Duplicate pack in game options."));
+            if let Some(&entry) = known.get(name) {
+                ensure!(layers.len() < 128, "{}", super::overrides::t("启用的资源包超过 128 个。", "More than 128 enabled packs."));
+                layers.push(entry.clone());
+            } else {
+                missing += 1;
+            }
+        }
+        Ok((layers, missing))
+    }
+
+    /// 一次性发布任意多步调序。只接受原配置中各出现一次的既有名称，不允许隐式启停包。
+    pub(super) fn reorder(
+        &self,
+        item: &Instance,
+        names: &[&str],
+        verify: impl FnOnce() -> Result<()>,
+        finish: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        ensure!(self.multiple() && (2..=128).contains(&names.len()), "资源包顺序无效。");
+        let mut positions = Vec::with_capacity(names.len());
+        let mut requested = Vec::with_capacity(names.len());
+        for name in names {
+            let mut matches = self.active.iter().enumerate().filter(|(_, id)| self.matches(id, name));
+            let (slot, id) = matches.next().context("资源包已不在启用列表。")?;
+            ensure!(matches.next().is_none(), "配置中存在重复的资源包。");
+            positions.push(slot);
+            requested.push(id.clone());
+        }
+        positions.sort_unstable();
+        positions.dedup();
+        ensure!(positions.len() == names.len(), "不能重复排列同一资源包。");
+        let mut order = self.active.clone();
+        for (slot, id) in positions.into_iter().zip(requested) {
+            order[slot] = id;
+        }
+        if order != self.active {
+            self.write_order(item, order, Vec::new(), verify, finish)?;
+        }
+        Ok(())
     }
 
     pub fn change(&self, item: &Instance, name: &str, neighbor: Option<&str>) -> Result<()> {
@@ -274,6 +391,17 @@ impl Config {
             };
             order.insert(0, id);
         }
+        self.write_order(item, order, edits, || Ok(()), || Ok(()))
+    }
+
+    fn write_order(
+        &self,
+        item: &Instance,
+        mut order: Vec<String>,
+        mut edits: Vec<(&'static str, String)>,
+        verify: impl FnOnce() -> Result<()>,
+        finish: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let single = order.first().map(String::as_str);
         if self.format.properties() {
             let off = if self.format == Format::Optifine {
@@ -301,10 +429,19 @@ impl Config {
                 && let Some((_, value)) = edits.iter().find(|(k, _)| *k == key)
             {
                 ensure!(seen.insert(key), "配置包含重复字段 {key}，请先检查文件。");
-                if line.starts_with('\u{feff}') {
-                    output.push('\u{feff}');
+                if !self.format.properties() {
+                    // 只替换冒号后的 JSON，保留 BOM、缩进、混合行尾和最后一行没有换行的状态。
+                    let body = line.trim_end_matches(['\r', '\n']);
+                    let offset = body.find(':').context("游戏配置缺少分隔符。")? + 1;
+                    output.push_str(&body[..offset]);
+                    output.push_str(value);
+                    output.push_str(&line[body.len()..]);
+                } else {
+                    if line.starts_with('\u{feff}') {
+                        output.push('\u{feff}');
+                    }
+                    output.push_str(&format!("{key}{sep}{value}{newline}"));
                 }
-                output.push_str(&format!("{key}{sep}{value}{newline}"));
             } else {
                 output.push_str(line);
             }
@@ -317,8 +454,23 @@ impl Config {
                 output.push_str(&format!("{key}{sep}{value}{newline}"));
             }
         }
+        if let Some(basis) = self.basis {
+            let _instance = item.cover_guard()?;
+            let game = item.game_dir();
+            let (_game, directory) = identify_directory(&game)?;
+            ensure!(basis.directory == directory && self.path == game.join("options.txt"), "游戏目录已变化。");
+            let before = basis.verify(item)?;
+            // 发布前检查仍在启用的包。发布后原件仍由选项事务保管，深层复核失败就走同一条恢复路径。
+            verify()?;
+            return OptionsFile::publish(&self.path, before.as_ref(), output, || {
+                // 回退时只校验实例和目录，不能因为资源内容变动而拦住旧配置的恢复。
+                let _guard = item.cover_guard()?;
+                ensure!(identify_directory(&game)?.1 == directory, "游戏目录已变化。");
+                Ok(())
+            }, finish);
+        }
         ensure!(
-            read(&self.path)? == self.original,
+            read(&self.path)?.as_deref() == self.original.as_deref(),
             "游戏配置已被外部修改，请刷新列表后重试。"
         );
         io::write_atomic(&self.path, output.as_bytes())

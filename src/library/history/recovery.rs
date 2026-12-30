@@ -155,7 +155,7 @@ fn interrupted_publish_recovers_original() -> Result<()> {
     let job = Job::new(&egui::Context::default(), "模拟断电");
     let folder = snapshots(root)?.join("ko-interrupted");
     fs::create_dir(&folder)?;
-    describe(&folder, &item, "恢复前", scan(&path, None, &job)?)?;
+    describe(&folder, &item, "恢复前", &scan(&path, None, &job)?)?;
     let transaction = begin(root, &item, &folder)?;
     io::move_directory(&path, &folder.join("instance"))?;
     drop(transaction);

@@ -150,11 +150,15 @@ impl Editor {
     }
 
     pub(super) fn activate(&mut self, tool: Instrument, area: bool) {
-        if self.writing() || self.history_preview() {
+        if self.writing() || self.fixed_preview() || self.blueprint_job().is_some() {
             return;
         }
         self.leave_3d();
         self.invalidate();
+        // 切回单格、吸管或重新框选时解除蓝图落点，避免同一个点击同时放建筑和操作单格。
+        if !area || tool != Instrument::Select || self.placing() {
+            self.blueprints = None;
+        }
         self.tool = Tool::Select;
         self.space.draft.before = false;
         self.space.area_mode = area;
@@ -164,6 +168,7 @@ impl Editor {
             self.focus_field(Field::Target);
         }
         if area
+            && self.three_d()
             && self.corners.is_none()
             && let Some(hit) = self.space.chosen
         {
@@ -173,6 +178,11 @@ impl Editor {
 
     fn begin3d(&mut self, scene: &Scene, hit: Hit, shift: bool, drag: bool) -> Result<()> {
         if self.preview.is_some() || self.space.draft.before || self.writing() {
+            return Ok(());
+        }
+        if self.placing() {
+            // 普通单击贴着命中面放置，Shift 单击对齐命中格本身。这里只设置锚点，不修改草稿。
+            self.set_anchor(if shift { hit.pos } else { hit.adjacent() });
             return Ok(());
         }
         if self.space.tool == Instrument::Sample {
@@ -188,6 +198,7 @@ impl Editor {
         }
         if self.space.area_mode {
             self.invalidate();
+            self.select_blueprint_area();
             if shift && let Some(corners) = self.corners.as_mut() {
                 corners[1] = hit.pos;
             } else {
@@ -394,7 +405,7 @@ impl Editor {
             ui.set_min_width(147.);
             ui.label(RichText::new(materials::name(id)).color(MUTED));
             ui.separator();
-            let edit = self.preview.is_none() && !self.space.draft.before;
+            let edit = self.preview.is_none() && !self.space.draft.before && !self.placing();
             let direct = self.direct_mode() && edit;
             let brush = materials::allowed(&self.target) && !vacant(&self.target);
             let options = [
@@ -432,6 +443,7 @@ impl Editor {
                     self.space.chosen = Some(hit);
                 }
                 2 | 8 => {
+                    self.blueprints = None;
                     if i == 8 {
                         self.replace = true;
                         self.activate(Instrument::Select, true);
@@ -452,6 +464,7 @@ impl Editor {
                 )?,
                 _ => {
                     self.activate(Instrument::Select, true);
+                    self.select_blueprint_area();
                     self.corners.get_or_insert([hit.pos; 2])[i - 6] = hit.pos;
                 }
             }

@@ -150,6 +150,25 @@ impl Draft {
         }
     }
 
+    /// 只接收已经过 region::direct 核对的联合预览。先复核旧草稿，全部通过后再一次性落为一笔。
+    pub fn add_blueprint(&mut self, combined: &Changes) -> Result<()> {
+        ensure!(
+            !self.dirty()
+                && combined.len() > self.changes.len()
+                && self.changes.iter().all(|(point, old)| combined.get(point) == Some(old)),
+            t("原草稿已改变，请重新预览。", "The draft changed. Preview again.")
+        );
+        // 预览已禁止覆盖草稿。同一坐标只会增加一次，撤销时仅移除蓝图的新增格，前面的笔划不动。
+        for (&point, change) in combined {
+            if !self.changes.contains_key(&point) {
+                self.set(point, Some(change.clone()));
+                self.pending.insert(point, None);
+            }
+        }
+        self.finish();
+        Ok(())
+    }
+
     fn exchange(&mut self, step: Step) -> Step {
         step.into_iter()
             .map(|(p, next)| (p, self.set(p, next)))

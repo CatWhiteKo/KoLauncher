@@ -1,9 +1,11 @@
 //! 全局工具台。文件任务和服务端由 Launcher 持有；关窗后照常收尾，界面只展示快照。
 mod appearance;
+mod compare;
 mod launches;
 mod migration;
 mod server;
 mod sync;
+pub(crate) use sync::automatic;
 use super::{saves, widgets};
 use crate::{
     design::*,
@@ -118,6 +120,10 @@ pub(crate) enum ActivityTarget {
 pub(crate) struct Studio {
     tab: usize,
     appearance: appearance::Panel,
+    // 对比任务持有两端的独立选择，不能随首页当前实例切换而改变方向。
+    compare: compare::Panel,
+    // 交回主窗口刷新已打开的文件列表。接收时再次排除同名替换。
+    pub(crate) compared: Option<(Instance, Vec<packs::Kind>)>,
     migration: migration::Panel,
     sync: sync::Panel,
     server: server::Panel,
@@ -148,6 +154,29 @@ impl Studio {
         self.server.reveal();
     }
 
+    /// 世界页只进入实例开服审核。先核对并发任务和草稿，避免失败后收走用户正在编辑的世界。
+    pub(crate) fn host_world(
+        &mut self,
+        ctx: &Context,
+        lib: &mut Library,
+        settings: &mut super::Settings,
+        item: Instance,
+        world: saves::ServerWorld,
+    ) -> Result<()> {
+        lib.ensure_server_java_idle()?;
+        ensure!(
+            !settings.active() && self.server.job().is_none() && self.migration.job().is_none()
+                && self.compare.job().is_none()
+                && self.sync.job().is_none() && self.catalog.job().is_none() && self.edits.job().is_none(),
+            "{}", t("请等待当前文件任务完成。", "Wait for the current file operation to finish.")
+        );
+        ensure!(!item.sleeping() && lib.instance(&item.id) == Some(&item), "开服源实例已变化。");
+        // 离页沿用原设置页的方块编辑草稿保护；成功后才交出读取任务的实例占用权。
+        settings.leave_page(lib)?;
+        self.server.host_world(ctx, lib, item, world);
+        Ok(())
+    }
+
     /// 联机页按登记 ID 选择房源，切换工作台页签或改名不会改变选择对应的服务端。
     pub(crate) fn room_servers(&self, lib: &Library) -> Vec<(String, String, u16, std::time::Instant)> {
         self.server.room_servers(lib)
@@ -167,7 +196,7 @@ impl Studio {
         busy: bool,
         java: crate::app::ServerJava,
     ) -> Result<()> {
-        let busy = busy || self.migration.job().is_some()
+        let busy = busy || self.migration.job().is_some() || self.compare.job().is_some()
             || self.sync.job().is_some() || self.catalog.job().is_some() || self.edits.job().is_some();
         self.server.show(ui, area, lib, busy, java)
     }
@@ -183,7 +212,9 @@ impl Studio {
         self.catalog.finish_frame();
     }
     pub(crate) fn uses(&self, id: &str) -> bool {
-        self.sync.active(id) || self.catalog.uses(id) || self.edits.uses(id) || self.server.uses(id)
+        // 开始备份即占用两端，直到发布或回退完毕，离开工具页也不解除启动互斥。
+        self.compare.uses(id) || self.sync.active(id) || self.catalog.uses(id)
+            || self.edits.uses(id) || self.server.uses(id)
     }
     pub(crate) fn running(&self) -> bool {
         self.server.running()
@@ -196,15 +227,16 @@ impl Studio {
     pub(crate) fn busy(&self) -> bool {
         self.running()
             || self.server.job().is_some()
+            || self.compare.job().is_some()
             || self.migration.job().is_some()
             || self.sync.job().is_some()
             || self.catalog.job().is_some() || self.edits.job().is_some()
     }
     pub(crate) fn cancel_work(&self) -> bool {
         // 请求退出时同时通知所有后台写入，等待暂存清理或已提交操作完成。
-        let mut waiting = false;
+        let mut waiting = self.server.cancel_work();
         for job in [
-            self.server.job(),
+            self.compare.job(),
             self.migration.job(),
             self.sync.job(),
             self.catalog.job(),
@@ -219,7 +251,13 @@ impl Studio {
         waiting
     }
     pub(crate) fn poll(&mut self, ctx: &Context, lib: &mut Library) -> Result<bool> {
-        self.server.poll(ctx, lib)?;
+        // 进程照常回收；其他工具仍在读写文件时，自动备份保持可取消的排队状态。
+        let server_busy = self.compare.job().is_some() || self.migration.job().is_some() || self.sync.job().is_some()
+            || self.catalog.job().is_some() || self.edits.job().is_some();
+        self.server.poll(ctx, lib, server_busy)?;
+        if let Some(receipt) = self.compare.poll()? {
+            self.compared = Some(receipt);
+        }
         self.appearance.poll(ctx, lib)?;
         self.sync.poll()?;
         self.edits.poll()?;
@@ -241,7 +279,7 @@ impl Studio {
         area: Rect,
         lib: &mut Library,
         busy: bool,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let mut pane = widgets::pane(ui, area, "studio");
         // 二级导航固定在内容滚动区外，窄屏只保留图标和悬停提示。
         let tabs = [
@@ -249,16 +287,20 @@ impl Studio {
             ("package", t("迁移实例", "Migration")),
             ("update", t("存档同步", "World sync")),
             ("world-map", t("全部世界", "All worlds")),
+            ("both-sides", t("实例对比", "Compare")),
         ];
         widgets::tabs(&mut pane, &tabs, &mut self.tab);
         // 实例读写操作与其他工具的提交互斥，已运行的独立服务端不占用来源实例。
         let file_busy = busy
+            || self.compare.job().is_some()
             || self.migration.job().is_some()
             || self.sync.job().is_some()
             || self.server.job().is_some()
             || self.catalog.job().is_some() || self.edits.job().is_some();
         // 标签栏保持原位，只有选中的工具变化时才播放内容动画，后台任务进度不参与判断。
         liquid::page(&mut pane, "studio-section", self.tab);
+        // 对比页只请求打开已有备份中心，实际打开弹窗留到设置页释放实例库借用之后。
+        let mut backups = false;
         ScrollArea::vertical()
             .auto_shrink([false, false])
             .id_salt(("studio-page", self.tab))
@@ -271,11 +313,17 @@ impl Studio {
                     2 => self.sync.show(
                         ui,
                         lib,
-                        busy || self.catalog.job().is_some() || self.edits.job().is_some() || self.server.job().is_some(),
+                        busy || self.compare.job().is_some() || self.catalog.job().is_some()
+                            || self.edits.job().is_some() || self.server.job().is_some(),
                     ),
+                    4 => {
+                        backups = self.compare.show(ui, lib, file_busy);
+                        Ok(())
+                    }
                     _ => self.catalog.show(ui, lib, file_busy, &mut self.edits),
                 }
             })
-            .inner
+            .inner?;
+        Ok(backups)
     }
 }

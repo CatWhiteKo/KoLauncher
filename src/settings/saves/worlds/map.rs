@@ -1,17 +1,29 @@
-//! 主世界地图与编辑器共享相机。切换高度时只淘汰地形缓存和在途读取，写入独立管理。
+//! 浏览器只与编辑器共享主世界相机。其他维度、仓库和时间线绝不把区域身份交给编辑器。
 use super::*;
+use dimension::{Dimension, Position};
 use storage::{Landmarks, WorldRef};
 
 mod atlas;
+mod dimension;
 mod editor;
 pub(in crate::settings) use editor::{Editor, Edits};
+mod explorer;
+mod history;
+pub(super) use history::Comparison;
+mod items;
 mod lz4;
+mod places;
 mod storage;
 mod terrain;
 mod view;
 
 type Key = (i32, i32);
 type Batch = Vec<(Key, Tile)>;
+
+// 地图专属文案跟随当前界面语言，注册名、用户命名和坐标始终保留原文。
+fn caption(zh: &'static str, en: &'static str) -> &'static str {
+    if crate::locale::english() { en } else { zh }
+}
 
 enum Tile {
     Loaded(Box<terrain::Surface>),
@@ -28,6 +40,7 @@ pub(in crate::settings) struct Panel {
     atlas: atlas::Atlas,
     camera: Camera,
     layer: Option<i32>,
+    preview: explorer::Explorer,
 }
 
 #[derive(Default)]
@@ -82,6 +95,17 @@ impl Camera {
         }
         keys
     }
+
+    /// 实时预览和两个历史图层都按相同中心排序。一次最多发出一批，快速平移不堆积请求。
+    fn nearest(&self, keys: &mut Vec<Key>) {
+        let [cx, cz] = self.center;
+        keys.sort_unstable_by_key(|&(x, z)| {
+            let dx = f64::from(x * 16 + 8) - cx;
+            let dz = f64::from(z * 16 + 8) - cz;
+            (dx * dx + dz * dz) as i64
+        });
+        keys.truncate(96);
+    }
 }
 
 impl Panel {
@@ -89,6 +113,7 @@ impl Panel {
     fn clear_tiles(&mut self) {
         self.loading = None;
         self.atlas = atlas::Atlas::default();
+        self.preview.discard_terrain();
     }
 
     pub(in crate::settings) fn show(
@@ -97,7 +122,7 @@ impl Panel {
         item: &Instance,
         dir: &Path,
         identity: crate::library::DirectoryId,
-        mut editor: Option<&mut Editor>,
+        editor: Option<&mut Editor>,
     ) -> Result<()> {
         // 在真正显示时才读取出生点。所有检查和磁盘操作进入后台，UI 只保留已绑定的目标。
         if let Some(world) = &self.world {
@@ -111,13 +136,26 @@ impl Panel {
                 dir: dir.to_owned(),
                 identity,
             };
-            self.world = Some(world.clone());
-            self.locating = Some(Task::start(ui.ctx(), "定位主世界", move |job| {
-                job.check()?;
-                storage::locate(&world)
-            }));
+            self.world = Some(world);
         }
         let (body, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+        let world = self.world.as_ref().context("地图尚未绑定。")?;
+        let Some(editor) = editor else {
+            // 浏览期间不调度编辑器的后台读取，定位到下界或末地也不改动主世界相机。
+            self.loading = None;
+            self.locating = None;
+            self.preview.show(ui, body, world, &mut self.camera);
+            return Ok(());
+        };
+        // 进入编辑器时取消只读扫描，重新从主世界入口核验地形。没有主世界绝不降级到其他维度。
+        self.preview.pause();
+        if self.marks.is_none() && self.locating.is_none() {
+            let world = world.clone();
+            self.locating = Some(Task::start(ui.ctx(), "定位主世界", move |job| {
+                job.check()?;
+                storage::locate(&world, Dimension::Overworld)
+            }));
+        }
         if let Some(outcome) = Task::take(&mut self.locating) {
             let marks = outcome?;
             // 原点仅作为无任何标记时的浏览中心，不生成虚构的出生点或玩家图标。
@@ -133,9 +171,7 @@ impl Panel {
             return Ok(());
         }
         // 三维编辑器直接取三维区块数据，同一时刻只保留一个活跃的地图读取任务。
-        if let Some(editor) = editor.as_deref_mut()
-            && editor.three_d()
-        {
+        if editor.three_d() {
             self.loading = None;
             if body.height() >= 86. && body.width() >= 115. {
                 editor.viewport3d(ui, body, self);
@@ -143,7 +179,7 @@ impl Panel {
             return Ok(());
         }
         // 地表纹理与水平切片不能互用。切换时撤销原批次，旧高度的数据无法写回新图层。
-        let layer = editor.as_ref().and_then(|editor| editor.layer());
+        let layer = editor.layer();
         if self.layer != layer {
             self.layer = layer;
             self.clear_tiles();
@@ -159,36 +195,24 @@ impl Panel {
         let toolbar = body.with_max_y(body.top() + 34.);
         let area = body.with_min_y(toolbar.bottom() + 5.);
         let marks = self.marks.as_ref().context("缺少地形坐标。")?;
-        let (status, refresh) = if let Some(editor) = editor.as_deref_mut() {
-            (
-                toolbar,
-                editor.toolbar(ui, toolbar, area, &mut self.camera, &self.atlas),
-            )
-        } else {
-            view::controls(ui, toolbar, area, marks, &mut self.camera)
-        };
-        if refresh {
+        if editor.toolbar(ui, toolbar, area, &mut self.camera, &self.atlas) {
             *self = Self::default();
             ui.ctx().request_repaint();
             return Ok(());
         }
         // 工具栏改动高度的这一帧不接收地图点击，防止使用旧地表样本。
-        let hover = if let Some(editor) = editor.as_deref_mut() {
-            if editor.layer() != layer {
-                ui.ctx().request_repaint();
-                None
-            } else {
-                editor.navigate(
-                    ui,
-                    area,
-                    &mut self.camera,
-                    &self.atlas,
-                    self.world.as_ref().context("地图尚未绑定。")?,
-                    marks.region,
-                )
-            }
+        let hover = if editor.layer() != layer {
+            ui.ctx().request_repaint();
+            None
         } else {
-            view::navigate(ui, area, &mut self.camera)
+            editor.navigate(
+                ui,
+                area,
+                &mut self.camera,
+                &self.atlas,
+                self.world.as_ref().context("地图尚未绑定。")?,
+                marks.region,
+            )
         };
         let visible = self.camera.visible(area);
         let mut pending = Vec::new();
@@ -204,47 +228,27 @@ impl Panel {
         }
 
         // 上一批完成之后才按最新视口派发任务，快速平移不会积累已经过时的读取请求。
-        let frozen = editor.as_ref().is_some_and(|e| e.writing());
+        let frozen = editor.writing();
         if self.loading.is_none() && !pending.is_empty() && !frozen {
-            let [cx, cz] = self.camera.center;
-            pending.sort_unstable_by_key(|&(x, z)| {
-                let dx = f64::from(x * 16 + 8) - cx;
-                let dz = f64::from(z * 16 + 8) - cz;
-                (dx * dx + dz * dz) as i64
-            });
-            pending.truncate(96);
+            self.camera.nearest(&mut pending);
             let world = self.world.clone().context("地图尚未绑定。")?;
             let region = marks.region;
             self.loading = Some(Task::start(ui.ctx(), "读取地形", move |job| {
-                storage::batch(&world, region, pending, layer, job)
+                storage::batch(&world, Dimension::Overworld, region, pending, layer, job)
             }));
         }
         let painter = ui.painter_at(area);
         painter.rect_filled(area, CORNER_RADIUS, Color32::from_rgb(33, 45, 57));
         self.atlas.draw(&painter, &self.camera, area, &visible);
         let busy = self.loading.is_some();
-        let point = self.camera.world(area, hover.unwrap_or(area.center()));
-        if let Some(editor) = editor {
-            editor.overlay(
-                ui,
-                area,
-                &self.camera,
-                &self.atlas,
-                hover,
-                busy,
-                !loaded,
-                warning,
-            );
-            return Ok(());
-        }
-        view::status(ui, status, point, &self.atlas, busy, warning);
-        view::overlay(
+        editor.overlay(
             ui,
             area,
             &self.camera,
-            marks,
+            &self.atlas,
             hover,
-            !loaded && !busy,
+            busy,
+            !loaded,
             warning,
         );
         Ok(())

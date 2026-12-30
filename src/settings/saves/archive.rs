@@ -17,7 +17,7 @@ fn session_lock(name: &str) -> bool {
 }
 
 /// ZIP 可以跨平台传递。只匹配完整的最后一段，保留原始前缀用于定位同一世界的其他文件。
-pub(super) fn level_prefix(name: &str) -> Option<&str> {
+pub(in crate::settings) fn level_prefix(name: &str) -> Option<&str> {
     let leaf = name.rsplit('/').next()?;
     leaf.eq_ignore_ascii_case("level.dat")
         .then(|| &name[..name.len() - leaf.len()])
@@ -216,6 +216,11 @@ pub(in crate::settings) fn visit(
 
 /// 整个 ZIP 只导入一个世界，允许 level.dat 位于根目录或独立子目录。拒绝嵌套路径穿越和特殊文件。
 pub(in crate::settings) fn unzip(path: &Path, root: &Path, job: &Job) -> Result<()> {
+    extract(path, root, job).map(|_| ())
+}
+
+/// 手动导入可以只提取世界子目录；同步需要额外知道当前预览能否代表 ZIP 中的所有文件。
+pub(in crate::settings) fn extract(path: &Path, root: &Path, job: &Job) -> Result<bool> {
     ensure!(exists(path, false)?, "找不到世界压缩包。");
     let mut archive = ZipArchive::new(fs::File::open(path)?).context("无效的 ZIP 压缩包。")?;
     let count = archive.len();
@@ -244,17 +249,21 @@ pub(in crate::settings) fn unzip(path: &Path, root: &Path, job: &Job) -> Result<
     }
     let prefix = folder.context(tr("压缩包内没有找到 level.dat。"))?;
     let mut remaining = MAX_BYTES;
+    let mut complete = true;
     for i in 0..count {
         job.check()?;
         let mut entry = archive.by_index(i)?;
         if entry.is_dir() {
+            complete &= entry.size() == 0;
             continue;
         }
         let name = std::str::from_utf8(entry.name_raw())?;
         let Some(relative) = name.strip_prefix(&prefix) else {
+            complete = false;
             continue;
         };
         if session_lock(relative) {
+            complete = false;
             continue;
         }
         // 按包内原名读取，只把已验证的唯一世界入口写成游戏使用的标准名称。
@@ -268,7 +277,7 @@ pub(in crate::settings) fn unzip(path: &Path, root: &Path, job: &Job) -> Result<
         copy(&mut entry, &mut out, size, &mut remaining, None, job)?;
         job.progress(tr("解压世界文件"), i + 1, count);
     }
-    Ok(())
+    Ok(complete)
 }
 
 pub(in crate::settings) enum Transfer {

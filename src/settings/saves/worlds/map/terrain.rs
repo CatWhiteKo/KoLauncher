@@ -66,6 +66,11 @@ pub(super) fn paint(id: &str) -> Color32 {
         "red_sand" | "red_sandstone" | "terracotta" => [192, 107, 64],
         "bedrock" | "obsidian" | "crying_obsidian" => [57, 53, 68],
         "netherrack" | "nether_wart_block" => [128, 55, 54],
+        "crimson_nylium" | "crimson_stem" => [149, 40, 61],
+        "warped_nylium" | "warped_wart_block" | "warped_stem" => [36, 135, 129],
+        "nether_bricks" | "nether_brick_fence" => [62, 34, 41],
+        "glowstone" | "shroomlight" => [247, 182, 91],
+        "purpur_block" | "purpur_pillar" | "chorus_plant" | "chorus_flower" => [159, 113, 161],
         "granite" => [159, 112, 93],
         "diorite" | "calcite" | "quartz_block" => [202, 202, 194],
         "wheat" | "hay_block" | "gold_block" => [221, 184, 67],
@@ -141,11 +146,18 @@ fn numeric(id: u16) -> Color32 {
     })
 }
 
+// 基岩与黑曜石共用地图颜色。单独保留方块身份，不能根据像素颜色判断是否应穿过下界顶层。
+#[derive(Clone, Copy)]
+struct SurfaceBlock {
+    color: Color32,
+    bedrock: bool,
+}
+
 enum Blocks<'a> {
     Numeric(&'a [u8], Option<&'a [u8]>),
-    Uniform(Color32),
+    Uniform(SurfaceBlock),
     Indexed {
-        palette: Vec<Color32>,
+        palette: Vec<SurfaceBlock>,
         words: Vec<u64>,
         bits: usize,
         padded: bool,
@@ -179,7 +191,11 @@ impl<'a> Blocks<'a> {
         let mut palette = Vec::new();
         for record in names.map_records(4096)? {
             let id = record.get("Name")?.context("调色板缺少名称。")?.text()?;
-            palette.push(paint(&id));
+            // 显示可以复用同名材质的配色，但其他命名空间的同名方块不代表原版基岩。
+            palette.push(SurfaceBlock {
+                color: paint(&id),
+                bedrock: matches!(id.as_str(), "minecraft:bedrock" | "bedrock"),
+            });
         }
         ensure!(!palette.is_empty(), "区段调色板为空。");
         if palette.len() == 1 {
@@ -207,12 +223,17 @@ impl<'a> Blocks<'a> {
         }))
     }
 
-    fn at(&self, i: usize) -> Result<Color32> {
+    fn at(&self, i: usize) -> Result<SurfaceBlock> {
         match self {
-            Self::Uniform(color) => Ok(*color),
+            Self::Uniform(block) => Ok(*block),
             Self::Numeric(low, high) => {
                 let extra = high.map_or(0, |a| (a[i / 2] >> (4 * (i % 2))) & 15);
-                Ok(numeric(u16::from(low[i]) | (u16::from(extra) << 8)))
+                // 先合并高位再判断，扩展编号的低八位也可能恰好是 7。
+                let id = u16::from(low[i]) | (u16::from(extra) << 8);
+                Ok(SurfaceBlock {
+                    color: numeric(id),
+                    bedrock: id == 7,
+                })
             }
             Self::Indexed {
                 words,
@@ -243,6 +264,19 @@ impl<'a> Blocks<'a> {
 
 /// 逐列从高往低找首个有颜色的方块。水面记录真实高度，最多再向下看十二格。
 pub(super) fn decode(bytes: &[u8], key: Key) -> Result<Box<Surface>> {
+    columns(bytes, key, false)
+}
+
+/// 下界地表是顶层基岩之下第一个开放空间的地面。主世界与末地仍取露天地表。
+pub(super) fn surface(bytes: &[u8], key: Key, dimension: Dimension) -> Result<Box<Surface>> {
+    if dimension == Dimension::Nether {
+        columns(bytes, key, true)
+    } else {
+        decode(bytes, key)
+    }
+}
+
+fn columns(bytes: &[u8], key: Key, nether: bool) -> Result<Box<Surface>> {
     let root = Tag::root(bytes)?;
     let level = root.get("Level")?.unwrap_or(root);
     let [x, z, recent, early] = level.map_fields(["xPos", "zPos", "sections", "Sections"])?;
@@ -270,11 +304,24 @@ pub(super) fn decode(bytes: &[u8], key: Key) -> Result<Box<Surface>> {
     let mut depth = [0_u8; 256];
     let mut done = [false; 256];
     let mut remaining = 256;
+    // 只在确实读到顶层基岩时才穿过天花板；没有封顶的自定义下界仍能看到正常地面。
+    let mut covered = [false; 256];
+    let mut previous = None;
     for (y, section) in sections {
+        if nether && y > 7 {
+            continue;
+        }
+        if nether && previous.is_some_and(|above: i16| above.checked_sub(1) != Some(y)) {
+            // 省略的整段空气也会结束顶层连续的实心岩层。
+            covered.fill(false);
+        }
+        previous = Some(y);
         let Some(blocks) = Blocks::read(section)? else {
+            covered.fill(false);
             continue;
         };
-        if matches!(&blocks, Blocks::Uniform(c) if *c == AIR) {
+        if matches!(&blocks, Blocks::Uniform(block) if block.color == AIR) {
+            covered.fill(false);
             continue;
         }
         for column in 0..256 {
@@ -283,7 +330,16 @@ pub(super) fn decode(bytes: &[u8], key: Key) -> Result<Box<Surface>> {
             }
             // Java 区段的线性下标为 YZX，横向 X 变化最快。
             for local in (0..16).rev() {
-                let color = blocks.at(local * 256 + column)?;
+                let SurfaceBlock { color, bedrock } = blocks.at(local * 256 + column)?;
+                if nether {
+                    if y == 7 && local == 15 && bedrock {
+                        covered[column] = true;
+                    }
+                    if covered[column] {
+                        covered[column] = color != AIR;
+                        continue;
+                    }
+                }
                 if color == AIR && depth[column] == 0 {
                     continue;
                 }
@@ -331,5 +387,25 @@ fn world_preview_negative_y() -> Result<()> {
     );
     // 截断的区块不能被当成已成功读取的地形。
     assert!(decode(&chunk[..chunk.len() - 2], (0, 0)).is_err());
+    Ok(())
+}
+
+#[test]
+fn nether_preview_looks_below_the_roof() -> Result<()> {
+    // 同一份区块在主世界仍应显示顶层，在下界则穿过连续屋顶和空气，落到真正的洞穴地面。
+    let mut chunk = b"\x0a\0\0\x09\0\x08Sections\x0a\0\0\0\x01".to_vec();
+    chunk.extend_from_slice(b"\x01\0\x01Y\x07\x07\0\x06Blocks\0\0\x10\0");
+    let mut blocks = [0; 4096];
+    blocks[15 * 256..].fill(7);
+    // 第一列人为放置与基岩同色的黑曜石；它仍是可见建筑，不能被当成屋顶过滤。
+    blocks[15 * 256] = 49;
+    blocks[14 * 256..15 * 256].fill(87);
+    blocks[4 * 256..5 * 256].fill(87);
+    chunk.extend_from_slice(&blocks);
+    chunk.extend_from_slice(&[0, 0]);
+    assert_eq!(surface(&chunk, (0, 0), Dimension::Overworld)?[0].height, 127);
+    let lower = surface(&chunk, (0, 0), Dimension::Nether)?;
+    assert_eq!(lower[0].height, 127);
+    assert!(lower[1..].iter().all(|sample| sample.height == 116 && sample.color == paint("netherrack")));
     Ok(())
 }

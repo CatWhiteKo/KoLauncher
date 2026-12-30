@@ -19,6 +19,18 @@ pub(crate) struct Totals {
     pub starts: u64,
     pub crashes: u64,
 }
+
+/// 只存相对进程创建的毫秒值。不要持久化房间地址、用户名、存档名、聊天或原始日志。
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Debug)]
+#[serde(default)]
+pub(crate) struct GameMarks {
+    pub resources: Option<u64>,
+    pub menu: Option<u64>,
+    pub local: Option<u64>,
+    pub remote: Option<u64>,
+    pub joined: Option<u64>,
+}
+
 /// 本地性能记录。五个阶段对应身份、组件准备、Java、启动前检查以及进程创建。
 /// 窗口与内存采样可能不可用，空值不能当作零参与统计。
 #[derive(Clone, Serialize, Deserialize)]
@@ -27,6 +39,8 @@ pub(crate) struct LaunchSample {
     pub java: u32,
     pub stages: [u64; 5],
     pub window: Option<u64>,
+    #[serde(default)]
+    pub game: GameMarks,
     pub peak: Option<u64>,
     pub crashed: bool,
 }

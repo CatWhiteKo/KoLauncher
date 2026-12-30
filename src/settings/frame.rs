@@ -146,8 +146,12 @@ impl Settings {
             Page::Launcher => launcher_page(ui, body, app, dialog, self),
             Page::Studio => {
                 // 全局工具可以选择任一实例，检查所有实例的写入任务，避免复制到正在更新的目录。
-                let occupied = busy || app.lib.instances.iter().any(|item| app.instance_busy(item));
-                app.studio.show(ui, body, &mut app.lib, occupied)
+                let occupied = busy || self.active() || app.lib.instances.iter().any(|item| app.instance_busy(item));
+                // 实例对比完成后，可直接进入同一份受管快照列表恢复副本。
+                if app.studio.show(ui, body, &mut app.lib, occupied)? {
+                    app.open_backup_center();
+                }
+                Ok(())
             }
             Page::About => dialog.about.show(ui, body, app, self.active()),
             _ => super::instance::show(ui, body, app, dialog, &mut self.command),

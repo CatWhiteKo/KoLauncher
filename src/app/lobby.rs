@@ -1,7 +1,13 @@
 //! 主页面的公网联机工作区。页面只保留本次选择和临时邀请码，网络会话独立于页面生命周期。
+mod environment;
+mod host;
+mod pane;
+
 use super::*;
-use crate::rooms::{Local, Request, Route, Session, State, t};
+use crate::packs::room::{self, Manifest};
+use crate::rooms::{Command as RoomCommand, Guests, Local, Request, Route, Session, State, Ticket, t};
 use crate::settings::saves::Quick;
+use std::sync::Arc;
 
 /// 实例和服务端分别使用自己的稳定身份。仅显示端口不够，同一端口可能被下一次启动复用。
 #[derive(Clone, PartialEq, Eq)]
@@ -32,6 +38,11 @@ pub(super) struct Lobby {
     unsupported: HashMap<String, String>,
     copied: Option<Instant>,
     failure: String,
+    // 授权、手选文件、访客备注及核对结果都属于这一轮房间，绝不写入启动器配置。
+    host: host::Panel,
+    environment: environment::Panel,
+    // 发布可能已经进入不可取消阶段，离房仍须接收结果并刷新库，但不再自动选中它。
+    publication: Option<Task<room::Completion>>,
 }
 
 impl Lobby {
@@ -48,6 +59,16 @@ impl Lobby {
         self.joinable = None;
         self.invite.clear();
         self.failure.clear();
+        self.host = host::Panel::default();
+        self.environment = environment::Panel::default();
+        if let Some(job) = self.publish_job() {
+            job.cancel();
+        }
+    }
+
+    /// 与主窗口的缓存清理和关闭等待共用真正的发布任务，扫描与分享不会占用下载缓存。
+    pub(super) fn publish_job(&self) -> Option<&Job> {
+        self.publication.as_ref().map(|task| &task.job)
     }
 
     pub(super) fn unsupported_version(&mut self, uuid: String, version: String) {
@@ -59,6 +80,7 @@ impl Lobby {
     pub(super) fn invalidate_joinable(&mut self) {
         // 普通启动也可能刚刚写入运行记录。下次展示时重读真实模板，未准备实例仍沿用确证结果。
         self.joinable = None;
+        self.environment.invalidate();
     }
 
     fn can_join(&mut self, item: &Instance, refresh: bool) -> bool {
@@ -131,6 +153,13 @@ impl Launcher {
     }
 
     pub(super) fn poll_room(&mut self, ctx: &Context) {
+        // 无论当前工作区是否可见，都接收已提交的独立实例；关闭期间只允许结束原任务。
+        if self.closing {
+            if let Some(job) = self.lobby.publish_job() { job.cancel(); }
+            self.lobby.host.scan = None;
+            self.lobby.environment.scan = None;
+        }
+        self.finish_room_publication();
         let Some(session) = &self.lobby.session else {
             return;
         };
@@ -176,8 +205,15 @@ impl Launcher {
             self.lobby.failure = message;
             ctx.request_repaint();
         } else {
+            if !self.closing {
+                match &state {
+                    State::Hosting { .. } => self.lobby.finish_sharing(),
+                    State::Joined { manifest, .. } => self.poll_environment(ctx, manifest.as_ref()),
+                    _ => (),
+                }
+            }
             ctx.request_repaint_after(Duration::from_millis(
-                if matches!(state, State::Connecting) {
+                if matches!(state, State::Connecting | State::Waiting(_) | State::Hosting { .. }) {
                     200
                 } else {
                     1000
@@ -196,19 +232,26 @@ impl Launcher {
                 let sources = self.room_sources();
                 self.lobby.entry(ui, area, sources);
             }
-            Some(State::Connecting) => {
+            Some(State::Connecting | State::Waiting(_)) => {
                 let hosting = self.lobby.sharing.is_some();
-                let title = if hosting {
+                let waiting = match &state {
+                    Some(State::Waiting(code)) => Some(code.as_str()),
+                    _ => None,
+                };
+                let title = if waiting.is_some() {
+                    t("等待房主审批", "Waiting for approval")
+                } else if hosting {
                     t("正在创建房间", "Creating room")
                 } else {
                     t("正在连接房主", "Connecting to host")
                 };
+                let detail = waiting.map(|code| format!("{}  ·  {code}", t("核对码", "Match code")));
                 banner(
                     ui,
                     area,
                     if hosting { "relay" } else { "starlight" },
                     title,
-                    "iroh",
+                    detail.as_deref().unwrap_or("iroh"),
                     156.,
                 );
                 ui.put(
@@ -221,18 +264,16 @@ impl Launcher {
                     self.lobby.leave();
                 }
             }
-            Some(State::Hosting {
-                code,
-                version,
-                peers,
-            }) => {
-                self.lobby
-                    .hosting(ui, area, code.as_deref(), &version, &peers);
+            Some(State::Hosting { version, guests }) => {
+                if self.lobby.hosting(ui, area, &version, &guests) {
+                    self.begin_sharing(ui.ctx());
+                }
             }
             Some(State::Joined {
                 local,
                 version,
                 route,
+                ..
             }) => self.joined(ui, area, local, &version, route),
             Some(State::Failed(_)) => ui.ctx().request_repaint(),
         }
@@ -664,86 +705,6 @@ impl Lobby {
         }
     }
 
-    fn hosting(
-        &mut self,
-        ui: &mut Ui,
-        area: Rect,
-        code: Option<&str>,
-        version: &str,
-        peers: &[Option<Route>],
-    ) {
-        let Some(row) = &self.sharing else { return };
-        let bar = area.with_min_y(area.bottom() - 48.);
-        let cover = area.with_max_y(bar.top() - 14.);
-        // 显示启动器连接数。游戏中的实际玩家可能更少，绝不把服务器探测连接当作玩家。
-        let count = peers.len();
-        let title = if crate::locale::english() {
-            format!("{count} connected")
-        } else {
-            format!("{count} 位好友已连接")
-        };
-        let info = format!("{}  ·  {}  ·  {}", row.title, row.port, version);
-        banner(ui, cover, "relay", &title, &info, 0.);
-        let direct = peers.iter().flatten().filter(|path| path.direct).count();
-        let relay = peers.iter().flatten().count() - direct;
-        let status = if count == 0 {
-            t("等待好友加入", "Waiting for friends").to_owned()
-        } else {
-            format!(
-                "{} {direct}    {} {relay}",
-                t("直连", "Direct"),
-                t("中继", "Relay")
-            )
-        };
-        let details = peers
-            .iter()
-            .enumerate()
-            .map(|(index, path)| format!("{}   {}", index + 1, route_text(*path)))
-            .collect::<Vec<_>>()
-            .join("\n");
-        badge(ui, cover, &status, &details);
-        // 中继暂时不可达时不提供旧邀请码，已直连的访客可继续使用当前会话。
-        let end = bar.with_min_x(bar.right() - 154.);
-        let invite = bar.with_max_x(end.left() - 12.);
-        if let Some(code) = code {
-            self.copy(
-                ui,
-                invite,
-                code,
-                t("复制邀请码", "Copy invite code"),
-                t(
-                    "仅与可信好友分享，关闭房间后失效",
-                    "Share only with trusted friends. Expires when the room closes.",
-                ),
-                Tone::Primary,
-            );
-        } else {
-            line(
-                ui,
-                invite,
-                t("正在重连中继…", "Reconnecting to relay…"),
-                16.,
-                true,
-                MUTED,
-                Align::Center,
-            );
-        }
-        if btn(
-            ui,
-            end,
-            "stop",
-            t("关闭房间", "Close room"),
-            t(
-                "断开所有好友，保留游戏运行",
-                "Disconnect friends and keep the game running",
-            ),
-            Tone::Stop,
-        )
-        .clicked()
-        {
-            self.leave();
-        }
-    }
 }
 
 /// 路径切换时等待 iroh 给出实际选路，不把未知状态当作中继。
@@ -813,16 +774,7 @@ impl Launcher {
             return;
         };
         let bar = area.with_min_y(area.bottom() - 46.);
-        let cover = area.with_max_y(bar.top() - 14.);
-        banner(
-            ui,
-            cover,
-            "starlight",
-            t("已连接房主", "Connected to host"),
-            version,
-            250.,
-        );
-        badge(ui, cover, &route_text(route), "");
+        let cover = area.with_max_y(bar.top() - 10.);
         // 优先上次明确选中的实例，其次是与房主版本相同的当前实例。启动前始终由用户确认。
         let items: Vec<_> = self
             .lib
@@ -833,29 +785,42 @@ impl Launcher {
         let options: Vec<_> = items
             .iter()
             .map(|item| {
+                let profile = if item.loader.is_empty() {
+                    item.version.clone()
+                } else {
+                    format!("{}  ·  {} {}", item.version, item.loader, item.loader_version)
+                };
+                let name = if self.lobby.environment.recommended(item) {
+                    format!("{}  ·  {}", t("推荐", "Recommended"), item.label())
+                } else { item.label().to_owned() };
                 (
                     item.uuid.clone(),
-                    format!("{}  ·  {}", item.label(), item.version),
+                    format!("{name}  ·  {profile}"),
                 )
             })
             .collect();
+        let preferred_version = self.lobby.environment.manifest.as_ref()
+            .map_or(version, |manifest| manifest.mc.as_str());
         let mut selected = items
             .iter()
             .find(|item| item.uuid == self.lobby.instance)
             .or_else(|| {
                 items
                     .iter()
-                    .find(|item| item.id == self.current && item.version == version)
+                    .find(|item| item.id == self.current && item.version == preferred_version)
             })
-            .or_else(|| items.iter().find(|item| item.version == version))
+            .or_else(|| items.iter().find(|item| item.version == preferred_version))
             .or_else(|| items.iter().find(|item| item.id == self.current))
             .or_else(|| items.first())
             .map(|item| item.uuid.clone());
-        let end = bar.with_min_x(bar.right() - 124.);
+        // 即使在最窄的工作区也为实例名称、直连地址和离开按钮分别保留独立点击区。
+        let compact = bar.width() < 540.;
+        let end = bar.with_min_x(bar.right() - if compact { 46. } else { 114. });
         let play = bar
-            .with_min_x(end.left() - 180.)
-            .with_max_x(end.left() - 12.);
-        let pick = bar.with_max_x(play.left() - 12.);
+            .with_min_x(end.left() - if bar.width() < 380. { 54. } else { 156. })
+            .with_max_x(end.left() - 8.);
+        let direct = bar.with_min_x(play.left() - 54.).with_max_x(play.left() - 8.);
+        let pick = bar.with_max_x(direct.left() - 8.);
         let target = if options.is_empty() {
             line(
                 ui,
@@ -868,6 +833,7 @@ impl Launcher {
             );
             None
         } else {
+            let previous = selected.clone();
             picker(
                 ui,
                 pick,
@@ -876,47 +842,56 @@ impl Launcher {
                 &options,
                 &mut selected,
             );
+            if previous != selected {
+                self.lobby.environment.pinned = true;
+            }
             self.lobby.instance = selected.unwrap_or_default();
             items
                 .into_iter()
                 .find(|item| item.uuid == self.lobby.instance)
+                .cloned()
         };
+        if self.lobby.environment.manifest.is_some() {
+            self.room_environment(ui, cover, route, target.as_ref());
+        } else {
+            // 手动端口、未授权分享和无法识别的房源仍保留原来的快速进入与复制地址。
+            let detail = format!("{}   ·   {}", version, t("环境未知", "Environment unknown"));
+            banner(ui, cover, "starlight", t("已连接房主", "Connected to host"), &detail, 0.);
+            if cover.height() >= 148. {
+                badge(ui, cover, &route_text(route), "");
+            }
+        }
         // 先检查普通启动互斥。占用期间不读取可能尚在更新的清单，解除占用后重新判断。
-        let idle = target.filter(|item| self.can_launch(item));
+        let idle = target.as_ref().filter(|item| self.can_launch(item));
         if idle.is_none() {
             self.lobby.joinable = None;
         }
         let ready = idle.is_some_and(|item| self.lobby.can_join(item, false));
-        let direct = rect(cover.right() - 248., cover.bottom() - 70., 226., 44.);
         let guide = t(
             "复制地址，在游戏内选择「直接连接」",
             "Copy the address for Direct Connection in game",
         );
-        let tip = if ready {
-            guide.to_owned()
-        } else {
-            format!("{guide}\n{address}")
-        };
+        let tip = format!("{guide}\n{address}");
         // 无法快速加入时，把唯一的复制入口移到主操作位，地址仍由当前会话实时提供。
         self.lobby.copy(
             ui,
             if ready { direct } else { play },
             &address,
-            if ready {
-                &address
+            if ready || play.width() < 60. {
+                ""
             } else {
                 t("复制地址", "Copy address")
             },
             &tip,
-            if ready { Tone::Glass } else { Tone::Primary },
+            if ready { Tone::Plain } else { Tone::Primary },
         );
         if ready
             && btn(
                 ui,
                 play,
                 "play",
+                if play.width() < 60. { "" } else { t("启动并加入", "Play together") },
                 t("启动并加入", "Play together"),
-                "",
                 Tone::Primary,
             )
             .clicked()
@@ -933,7 +908,7 @@ impl Launcher {
             ui,
             end,
             "signout",
-            t("离开房间", "Leave"),
+            if compact { "" } else { t("离开房间", "Leave") },
             t(
                 "断开连接，保留游戏运行",
                 "Disconnect and keep the game running",

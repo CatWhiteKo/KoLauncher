@@ -3,7 +3,7 @@ use super::*;
 use crate::design::{PANEL, SELECTED, SURFACE, face};
 
 // 只有极矮的窗口才需要外层滚动。预留空间由这里统一处理，内层不重复扣除滚动条宽度。
-fn row(ui: &mut Ui, height: f32) -> Rect {
+pub(super) fn row(ui: &mut Ui, height: f32) -> Rect {
     ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover())
         .0
 }
@@ -57,7 +57,12 @@ impl Editor {
             .min((body.width() - 178.).max(110.));
         let side = body.with_min_x(body.right() - width);
         let terrain = body.with_max_x(side.left() - gap);
+        self.frame_blueprint(map, terrain);
         let mut viewport = widgets::pane(ui, terrain, "world-viewport");
+        // 读盘期间固定选区和落点，只在底部进度栏保留取消入口。
+        if self.blueprint_job().is_some() {
+            viewport.disable();
+        }
         map.show(&mut viewport, item, dir, identity, Some(self))?;
 
         // 写入期间只允许操作进度栏。即使主导航因窗口尺寸变化而重排，也不会有第二个提交入口。
@@ -72,15 +77,15 @@ impl Editor {
         let footer = side.with_min_y(side.bottom() - reserved);
         let tools = side.with_max_y(footer.top() - 4.);
         let mut pane = widgets::pane(&mut panel, tools, "edit-side");
-        if self.writing() {
+        if self.writing() || self.blueprint_job().is_some() {
             pane.disable();
         }
         ScrollArea::vertical()
-            .id_salt("world-controls-scroll")
+            .id_salt(("world-controls-scroll", self.blueprint_scroll()))
             .auto_shrink([false, false])
             .show(&mut pane, |ui| {
                 let compact = tools.height() < 369.;
-                let width = tools.width() - if tools.height() < 245. { 10. } else { 0. };
+                let width = tools.width() - if tools.height() < 245. || self.blueprints.is_some() { 10. } else { 0. };
                 ui.set_width(width.max(1.));
                 ui.spacing_mut().item_spacing.y = 0.;
                 if self.history_preview()
@@ -89,7 +94,32 @@ impl Editor {
                     preview.history(ui, tools, &mut self.layer);
                     return;
                 }
-                let tabs = row(ui, 34.);
+                if self.blueprints.is_some() {
+                    if let Err(error) = self.blueprint_controls(ui, tools, map, terrain) {
+                        self.fail(error);
+                    }
+                    return;
+                }
+                // 两种投影都在同一位置提供蓝图入口，窄窗只占一个 SVG 图标的宽度。
+                let mut tabs = row(ui, 34.);
+                if self.preview.is_none() {
+                    let wide = tabs.width() >= if self.direct_mode() { 302. } else { 226. };
+                    let label = if wide { t("蓝图", "Blueprints") } else { "" };
+                    let width = if !wide { 32. } else if crate::locale::english() { 102. } else { 72. };
+                    let entry = tabs.with_max_x(tabs.left() + width);
+                    if btn(
+                        ui,
+                        entry,
+                        "copy",
+                        label,
+                        t("建筑蓝图 · 收录选区或从蓝图库放置", "Blueprints · Capture or place a build"),
+                        Tone::Tool,
+                    ).clicked() {
+                        self.open_blueprints(ui.ctx());
+                        return;
+                    }
+                    tabs = tabs.with_min_x(entry.right() + 5.);
+                }
                 // 三维视口左侧工具决定单格或框选。只有在框选时显示填充和替换，避免同一模式有两个入口。
                 if self.direct_mode() {
                     self.direct_bar(ui, tabs, map, terrain);
@@ -393,7 +423,7 @@ impl Editor {
         }
     }
 
-    fn selection(&mut self, ui: &mut Ui, area: Rect) {
+    pub(super) fn selection(&mut self, ui: &mut Ui, area: Rect) {
         // 尚未框选时给出手势引导，不用假坐标占据输入框，也不预设会写入的范围。
         let painter = ui.painter();
         let compact = area.height() < 114.;
@@ -577,6 +607,7 @@ impl Editor {
                 .as_ref()
                 .map(|task| &task.job)
                 .or_else(|| self.sample.as_ref().map(|task| &task.job))
+                .or_else(|| self.blueprint_job())
         };
         if let Some(job) = active {
             let state = job.snapshot();
@@ -674,7 +705,8 @@ impl Editor {
             }
             let apply = action.with_min_x(return_.right() + 7.);
             let mut button = widgets::pane(ui, apply, "apply-changes");
-            if plan.changed == 0 || busy || edits.job().is_some() {
+            let visible = self.blueprint_view_ready();
+            if plan.changed == 0 || busy || edits.job().is_some() || !visible {
                 button.disable();
             }
             if btn(
@@ -682,6 +714,7 @@ impl Editor {
                 apply,
                 "shield",
                 match plan.action {
+                    Action::Change if !visible => t("等待三维地形", "Waiting for terrain"),
                     Action::Change => t("备份并应用", "Back up & apply"),
                     Action::Undo => t("备份并撤销", "Back up & undo"),
                     Action::Redo => t("备份并重做", "Back up & redo"),
@@ -695,6 +728,12 @@ impl Editor {
             .clicked()
                 && let Err(error) = self.commit(ui.ctx(), map, edits)
             {
+                self.fail(error);
+            }
+            return;
+        }
+        if self.blueprints.is_some() {
+            if let Err(error) = self.blueprint_footer(ui, action, map, busy || edits.job().is_some()) {
                 self.fail(error);
             }
             return;

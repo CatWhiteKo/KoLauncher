@@ -1,4 +1,5 @@
 //! 独立服务端进程。只在用户点击启动后执行选定的 Java 入口，EULA 由用户自行确认。
+mod backups;
 mod console;
 mod create;
 mod deck;
@@ -13,6 +14,7 @@ mod register;
 mod room;
 mod rule_state;
 mod scene;
+mod tree;
 use super::*;
 use crate::library::servers::Server;
 use detect::GameVersion;
@@ -52,7 +54,11 @@ struct Session {
     tab: usize,
     editor: editor::Editor,
     // 备份进度和结果都留在发起任务的服务端，切换列表不会把另一个世界的路径放进当前控制台。
-    backup: Option<Task<PathBuf>>,
+    backup: Option<Task<Option<PathBuf>>>,
+    restoring: bool,
+    // 多个服务端可以同时停服，但文件工作按队列串行，未轮到的目录也保持原身份并可取消。
+    pending: Option<backups::Pending>,
+    history: backups::View,
     copy: Option<PathBuf>,
     force: bool,
     forgetting: bool,
@@ -84,6 +90,7 @@ enum Action {
     InheritJava,
     Start,
     Backup,
+    Restore(Box<backups::Record>),
 }
 
 struct Running {
@@ -98,8 +105,13 @@ struct Running {
     rules: Arc<rule_state::LiveRules>,
     // 端口属于一次 Java 启动。即使旧进程的读线程仍在排空管道，也写不到新进程。
     room: Arc<room::Listener>,
+    lifecycle: Arc<log::Lifecycle>,
+    // 进程退出后只短暂等待管道排空，不在界面线程阻塞 join，也不被继承管道的子进程拖住。
+    readers: [std::thread::JoinHandle<()>; 2],
+    exited_at: Option<Instant>,
     started: Instant,
     stopping: bool,
+    forced: bool,
 }
 
 /// 规则面板、手动命令和停服按钮都只投递一行，保留队列繁忙与管道关闭的区别。
@@ -130,13 +142,14 @@ fn capture(
     version: Arc<OnceLock<Option<GameVersion>>>,
     rules: Arc<rule_state::LiveRules>,
     room: Arc<room::Listener>,
-) {
+    lifecycle: Arc<log::Lifecycle>,
+) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         // 在日志进入有界缓冲区之前识别启动行，防止模组刷屏挤掉版本信息。
         let record = |bytes: &[u8]| {
             let text = String::from_utf8_lossy(bytes);
-            // 三处识别共用一份去色正文。仅自动查询回显被消化，其余日志仍将原文交给控制台。
-            if !log::observe(&text, &version, &rules, &room) {
+            // 生命周期、房间和规则共用一份去色正文。仅自动查询回显被消化，其余日志原样交给控制台。
+            if !log::observe_run(&text, &version, &rules, &room, &lifecycle) {
                 console.push(&text, error);
             }
         };
@@ -165,7 +178,7 @@ fn capture(
                 }
             }
         }
-    });
+    })
 }
 /// 普通 JAR 位于根目录。Forge 系列把系统专用参数放在运行库深处，工作目录仍是服务端根目录。
 fn server_root(entry: &Path) -> Result<&Path> {
@@ -254,21 +267,24 @@ fn launch(
     let rules = Arc::new(rule_state::LiveRules::default());
     // 不同日志配置可能将 INFO 写入不同管道，两边只共同确认这一轮启动。
     let room = Arc::new(room::Listener::default());
-    capture(
+    let lifecycle = Arc::new(log::Lifecycle::default());
+    let stdout = capture(
         child.stdout.take().context("服务端没有输出管道。")?,
         console.clone(),
         false,
         version.clone(),
         rules.clone(),
         room.clone(),
+        lifecycle.clone(),
     );
-    capture(
+    let stderr = capture(
         child.stderr.take().context("服务端没有错误管道。")?,
         console.clone(),
         true,
         version.clone(),
         rules.clone(),
         room.clone(),
+        lifecycle.clone(),
     );
     // 后台写入有界队列，服务端卡住时界面仍允许查看日志和请求结束。
     let (tx, rx) = sync_channel::<String>(32);
@@ -289,8 +305,12 @@ fn launch(
         version,
         rules,
         room,
+        lifecycle,
+        readers: [stdout, stderr],
+        exited_at: None,
         started: Instant::now(),
         stopping: false,
+        forced: false,
     })
 }
 
@@ -301,12 +321,8 @@ fn skip_cache(folder: &Path, world: Option<&str>) -> Result<bool> {
     else {
         return Ok(false);
     };
-    // 只比较名称，不跟随配置里的路径。手工配置子目录时保守保留对应目录，兼顾 Windows 大小写差异。
-    if world.is_some_and(|value| {
-        value
-            .split(['/', '\\'])
-            .any(|part| part.eq_ignore_ascii_case(name))
-    }) {
+    // 此处只接收备份流程已解码、核验过的单个目录名，兼顾 Windows 的大小写差异。
+    if world.is_some_and(|value| value.eq_ignore_ascii_case(name)) {
         return Ok(false);
     }
     // 世界改名、切换地图或只剩上一份元数据时，原目录仍需完整保留。无法确认时中止而非静默遗漏。
@@ -314,96 +330,6 @@ fn skip_cache(folder: &Path, world: Option<&str>) -> Result<bool> {
         && !saves::exists(&folder.join("level.dat_old"), false)?)
 }
 
-fn backup(root: &Path, target: &Path, job: &Job) -> Result<PathBuf> {
-    let _guard = identify_directory(root)?;
-    let _dest = identify_directory(target)?;
-    ensure!(
-        !target.canonicalize()?.starts_with(root.canonicalize()?),
-        "备份位置不能位于服务端目录内。"
-    );
-    let mut entries = vec![];
-    let mut total = 0u64;
-    // 配置损坏时仍允许抢救存档，但不能在不确定世界位置的情况下排除任何候选目录。
-    let world = editor::world_name(root);
-    if let Err(error) = &world {
-        eprintln!("无法确认服务端世界目录，备份将保留日志和缓存目录，{error:#}");
-    }
-    let mut walk = walkdir::WalkDir::new(root)
-        .follow_root_links(false)
-        .min_depth(1)
-        .into_iter();
-    while let Some(entry) = walk.next() {
-        job.check()?;
-        let entry = entry?;
-        let meta = fs::symlink_metadata(entry.path())?;
-        ensure!(
-            io::regular(&meta) && (meta.is_file() || meta.is_dir()),
-            "不备份包含链接的服务端目录。"
-        );
-        if meta.is_dir() {
-            // 先核验普通目录，再探查世界标记；同名文件、嵌套目录均不属于可跳过的根级缓存。
-            if entry.depth() == 1
-                && let Ok(name) = &world
-                && skip_cache(entry.path(), name.as_deref())?
-            {
-                walk.skip_current_dir();
-            }
-            continue;
-        }
-        if entry.file_name() == "session.lock" {
-            continue;
-        }
-        let name = entry
-            .path()
-            .strip_prefix(root)?
-            .to_str()
-            .context("服务端文件名无法编码。")?
-            .replace(std::path::MAIN_SEPARATOR, "/");
-        ensure!(packs::safe_relative(&name), "无法安全备份文件名。");
-        total = total
-            .checked_add(meta.len())
-            .context("服务端目录体积异常。")?;
-        entries.push((name, meta.len(), meta.modified()?));
-    }
-    io::space::require(target, total)?;
-    let mut tmp = tempfile::NamedTempFile::new_in(target)?;
-    let mut writer = ZipWriter::new(tmp.as_file_mut());
-    let mut buf = [0u8; 65536];
-    for (i, (name, len, mtime)) in entries.iter().enumerate() {
-        job.progress(t("备份服务端", "Backing up server"), i, entries.len());
-        let path = game::checked_path(root, name, false)?;
-        let mut input = File::open(path)?;
-        writer.start_file(
-            name,
-            SimpleFileOptions::default().large_file(*len >= u32::MAX as u64),
-        )?;
-        let mut done = 0;
-        loop {
-            job.check()?;
-            let n = input.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            done += n as u64;
-            ensure!(done <= *len, "服务端文件正在变化。");
-            writer.write_all(&buf[..n])?;
-        }
-        ensure!(
-            done == *len && input.metadata()?.modified()? == *mtime,
-            "请在服务端完全停止后备份。"
-        );
-    }
-    writer.finish()?.sync_all()?;
-    let out = target.join(format!(
-        "server-{}-{}.zip",
-        library::activity::today()?,
-        uuid::Uuid::new_v4().simple()
-    ));
-    job.commit()?;
-    tmp.persist_noclobber(&out)
-        .context("无法保存服务端备份。")?;
-    Ok(out)
-}
 /// 按实际目录标识互斥，即使写法不同也不能同时启动或备份同一份世界。
 fn in_use(sessions: &HashMap<String, Session>, identity: library::DirectoryId) -> bool {
     sessions.values().any(|state| {
@@ -415,6 +341,14 @@ fn in_use(sessions: &HashMap<String, Session>, identity: library::DirectoryId) -
 }
 
 impl Panel {
+    /// 已由上层确认没有在途文件任务；只接管审核页面，不在世界行点击时下载、安装或启动。
+    pub(super) fn host_world(&mut self, ctx: &Context, lib: &Library, item: Instance, world: saves::ServerWorld) {
+        self.choices = None;
+        self.creating = true;
+        self.creator = create::Creator::from_world(ctx, lib, item, world);
+        ctx.request_repaint();
+    }
+
     /// 沿用登记列表的顺序和当前显示名。只有本面板成功启动、尚未被 poll 回收的进程才有房源。
     pub(super) fn room_servers(&self, lib: &Library) -> Vec<(String, String, u16, Instant)> {
         lib.servers()
@@ -422,7 +356,7 @@ impl Panel {
             .filter_map(|server| {
                 let process = self.sessions.get(&server.id)?.process.as_ref()?;
                 // stop 成功入队就撤下房源，不等待世界保存或 Java 进程退出。
-                if process.stopping {
+                if process.stopping || process.exited_at.is_some() {
                     return None;
                 }
                 let port = process.room.port()?;
@@ -442,7 +376,7 @@ impl Panel {
         self.running() || self.creator.uses_java()
     }
 
-    pub(super) fn job(&self) -> Option<&Job> {
+    fn active_job(&self) -> Option<&Job> {
         self.sessions
             .values()
             .find_map(|session| session.backup.as_ref().map(|task| &task.job))
@@ -450,34 +384,82 @@ impl Panel {
             .or_else(|| self.creator.job())
     }
 
+    pub(super) fn job(&self) -> Option<&Job> {
+        self.active_job().or_else(|| {
+            self.sessions.values().find_map(|state| state.pending.as_ref().map(|pending| &pending.job))
+        })
+    }
+
+    pub(super) fn cancel_work(&self) -> bool {
+        // 退出时一次通知正在运行的任务和所有排队的停服备份，绝不在取消之后启动下一份。
+        let mut waiting = false;
+        for job in self.active_job().into_iter().chain(
+            self.sessions.values().filter_map(|state| state.pending.as_ref().map(|pending| &pending.job))
+        ) {
+            job.cancel();
+            waiting = true;
+        }
+        waiting
+    }
+
     pub(super) fn uses(&self, id: &str) -> bool {
         self.creator.uses(id)
     }
 
     /// 不可见的服务端也要回收进程。每个退出结果及最终日志归还原有会话，不依赖当前选中项。
-    pub(super) fn poll(&mut self, ctx: &Context, lib: &mut Library) -> Result<()> {
-        for session in self.sessions.values_mut() {
+    pub(super) fn poll(&mut self, ctx: &Context, lib: &mut Library, busy: bool) -> Result<()> {
+        for (id, session) in &mut self.sessions {
+            if session.pending.as_ref().is_some_and(|pending| pending.job.cancelled()) {
+                session.pending = None;
+            }
             if let Some(result) = Task::take(&mut session.backup) {
-                session.copy = Some(result?);
+                // 失效的查询不能盖掉新发布的回执。只在下次打开该服的历史页时重新取列表。
+                session.history = backups::View::default();
+                let restoring = std::mem::take(&mut session.restoring);
+                // 错误归还发起任务的会话，避免切服后把 A 的备份故障误报为 B 的控制台异常。
+                if let Err(error) = &result && error.to_string() != "任务已取消。" {
+                    let operation = if restoring {
+                        t("回档失败", "Restore failed")
+                    } else {
+                        t("备份失败", "Backup failed")
+                    };
+                    // 控制台只留下操作状态，文件位置和诊断细节不进入可能分享给玩家的日志。
+                    session.console.push(operation, true);
+                }
+                session.copy = result?;
             }
             let Some(process) = &mut session.process else {
                 continue;
             };
             if let Some(status) = process.child.try_wait()? {
+                // 停服日志可能还在读管道里，短暂让出界面，不阻塞其他服务器控制台。
+                if process.readers.iter().any(|reader| !reader.is_finished())
+                    && process.exited_at.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(1)
+                {
+                    ctx.request_repaint_after(Duration::from_millis(30));
+                    continue;
+                }
+                let process = session.process.take().expect("已取得退出状态的服务端");
+                let clean = process.lifecycle.clean(status.success(), process.forced, process.stopping);
                 session.console.push(
                     &format!("{}  {status}", t("服务端已退出", "Server exited")),
-                    !status.success(),
+                    !status.success() || process.forced,
                 );
                 // 其他入口可能整轮都没有展示属性页。释放进程句柄前，按实际运行目录通知所有旧快照。
                 editor::invalidate_properties(process.identity);
-                session.process = None;
-                session.exit_ok = Some(status.success());
+                session.exit_ok = Some(status.success() && !process.forced);
                 session.show_output = true;
                 session.terminal.finish();
                 // 即使整个运行期都停留在控制台，下一次编辑也必须读进程退出时最终落盘的配置与名单。
                 session.editor = editor::Editor::default();
                 session.force = false;
                 session.checked = None;
+                // 检查本次实际运行条目而非当前选中项。关闭策略不新建目录，也不扫描服务端。
+                if clean && let Some(server) = lib.servers().iter().find(|server| &server.id == id) {
+                    session.pending = backups::Pending::on_stop(
+                        ctx, backups::Store::new(lib, server), (process._guard, process.identity),
+                    )?;
+                }
             } else {
                 ctx.request_repaint_after(Duration::from_millis(250));
             }
@@ -499,6 +481,19 @@ impl Panel {
             let path = created.entry.display().to_string();
             self.register(lib, created.entry, created.runtime, None, select)
                 .with_context(|| format!("服务端已创建，未能写入列表。启动入口为 {path}。"))?;
+        }
+        // 与导入、创建、同步等任务串行。排队时已占用目录，避免同目录另一核心抢先启动。
+        if self.active_job().is_none()
+            && let Some(session) = self.sessions.values_mut().find(|state| state.pending.is_some())
+        {
+            if busy {
+                // 其他工具在本轮稍后才收取完成事件，安排下一次调度，避免静止窗口一直停在等待中。
+                ctx.request_repaint_after(Duration::from_millis(250));
+            } else {
+                let pending = session.pending.take().expect("已选中排队备份");
+                session.backup = Some(pending.start());
+                ctx.request_repaint();
+            }
         }
         Ok(())
     }
@@ -533,7 +528,7 @@ impl Panel {
     }
 
     /// 备份沿用现有的文件校验和取消流程。选择目标后重新检查源目录，防止将运行中的世界打包。
-    fn start_backup(&mut self, ctx: &Context, server: &Server) -> Result<()> {
+    fn start_backup(&mut self, ctx: &Context, lib: &Library, server: &Server) -> Result<()> {
         let Some(target) = rfd::FileDialog::new()
             .set_title(t("选择备份位置", "Choose a backup folder"))
             .pick_folder()
@@ -546,20 +541,43 @@ impl Panel {
             !in_use(&self.sessions, identity),
             "请先停止该目录中的服务端。"
         );
+        let store = backups::Store::new(lib, server);
+        packs::check_local(&target)?;
+        let target_guard = identify_directory(&target)?;
         let session = self.sessions.entry(server.id.clone()).or_default();
         session.copy = None;
+        session.restoring = false;
         session.backup = Some(Task::start(
             ctx,
             t("备份服务端", "Backing up server"),
             move |job| {
                 let _guard = guard;
-                ensure!(
-                    identify_directory(&root)?.1 == identity,
-                    "服务端目录已变化。"
-                );
-                backup(&root, &target, job)
+                let _target = target_guard.0;
+                ensure!(identify_directory(&target)?.1 == target_guard.1, "备份目标目录已变化。");
+                store.manual(identity, target, job).map(Some)
             },
         ));
+        Ok(())
+    }
+
+    /// 目的地只作为父目录；不要求原入口仍可用，也不把恢复结果直接替换登记或自动执行。
+    fn start_restore(&mut self, ctx: &Context, lib: &Library, server: &Server, record: backups::Record) -> Result<()> {
+        let Some(parent) = rfd::FileDialog::new()
+            .set_title(t("选择回档副本的上级目录", "Choose a parent folder for the restored copy"))
+            .pick_folder()
+        else { return Ok(()) };
+        packs::check_local(&parent)?;
+        let target_guard = identify_directory(&parent)?;
+        let destination = create::destination(lib, parent);
+        let store = backups::Store::new(lib, server);
+        let session = self.sessions.entry(server.id.clone()).or_default();
+        session.copy = None;
+        session.restoring = true;
+        session.backup = Some(Task::start(ctx, t("回档到新目录", "Restoring to a new folder"), move |job| {
+            let _parent = target_guard.0;
+            ensure!(identify_directory(&destination.parent)?.1 == target_guard.1, "回档目标目录已变化。");
+            store.restore(&record, &destination, job).map(Some)
+        }));
         Ok(())
     }
 }
@@ -585,7 +603,13 @@ mod tests {
 
         // 核对最终 ZIP，而不是只验证目录筛选函数，确保实际遍历不会剪掉玩家文件。
         let job = Job::new(&Context::default(), "备份服务端");
-        let archive = backup(root, target.path(), &job)?;
+        let data = tempfile::tempdir()?;
+        let mut lib = Library::open_portable(data.path())?;
+        let entry = root.join("server.jar");
+        fs::write(&entry, b"server")?;
+        lib.add_server(entry, None, "test", true)?;
+        let store = backups::Store::new(&lib, lib.selected_server().unwrap());
+        let archive = store.manual(identify_directory(root)?.1, target.path().to_owned(), &job)?;
         let zip = zip::ZipArchive::new(File::open(archive)?)?;
         assert!(zip.index_for_name("server.properties").is_some());
         assert!(zip.index_for_name("cache/playerdata/alex.dat").is_some());

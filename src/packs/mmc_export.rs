@@ -3,7 +3,7 @@
 
 use super::{
     Artifact, Origin, archive, files,
-    platform_export::{self, ExportFormat, Fingerprints},
+    platform_export::{self, Candidates, ExportFormat, ExportRule, Fingerprints},
 };
 use crate::{
     io,
@@ -357,6 +357,8 @@ pub(crate) struct ExportFile {
     pub path: String,
     pub size: u64,
     pub default_selected: bool,
+    // 编辑的是本次分发方式，不能通过它更换快照对应的源文件。
+    pub rule: ExportRule,
     snapshot: Arc<FileSnapshot>,
 }
 
@@ -367,6 +369,11 @@ struct FileSnapshot {
     identity: EntryIdentity,
     // 文本在隐私检查时顺便记录摘要。大型二进制文件只在用户确认选择后读取内容。
     text_hash: Option<String>,
+    // 只缓存本机可见的候选资格，不把平台记录、摘要或版本锁交给界面。
+    curse_candidate: bool,
+    modrinth_candidate: bool,
+    // 记录可导出的启用模组数量，提交时无需重新枚举目录即可知道玩家是否略过了前置候选。
+    mod_count: usize,
 }
 
 /// 空目录没有内容摘要，用目录自身的编号区分原目录和后来替换的同名目录。
@@ -381,8 +388,21 @@ impl ExportFile {
         matches!(self.snapshot.identity, EntryIdentity::EmptyFolder(_))
     }
 
+    /// 只有一级可查询附件才可能选装。空目录、停用文件、配置和空文件均只能随包附带。
+    pub(crate) fn can_offer_optional(&self, format: ExportFormat) -> bool {
+        self.size > 0 && !self.empty_folder() && match format {
+            ExportFormat::Mmc => false,
+            ExportFormat::CurseForge => self.snapshot.curse_candidate,
+            ExportFormat::Modrinth => self.snapshot.modrinth_candidate,
+        }
+    }
+
+    pub(super) fn mod_count(&self) -> usize {
+        self.snapshot.mod_count
+    }
+
     // 复核时只核对该条目自身，不把后来新增的目录内容纳入归档。
-    fn unchanged(&self, source: &Path) -> Result<bool> {
+    pub(super) fn unchanged(&self, source: &Path) -> Result<bool> {
         let current = if self.empty_folder() {
             EntryIdentity::EmptyFolder(identify_directory(source)?.1)
         } else {
@@ -408,6 +428,7 @@ fn enumerate(game: &Path, scope: Scope, job: &Job) -> Result<Vec<(String, Option
     let mut paths = archive::Paths::default();
     let mut pending = Vec::new();
     let (mut count, mut total) = (0, 0);
+    let mut name_bytes = 0u64;
     while let Some(folder) = folders.pop() {
         files::check_dir(&folder)?;
         let mut children = fs::read_dir(&folder)
@@ -425,9 +446,11 @@ fn enumerate(game: &Path, scope: Scope, job: &Job) -> Result<Vec<(String, Option
         for entry in children {
             job.check()?;
             count += 1;
-            // 仅整份复制的本地迁移需要在枚举时限制数量。导出只核对已选项，避免大型世界阻止分享模组。
+            // 勾选树允许比最终 ZIP 更大的候选范围，但仍需限制极端目录树的节点数和路径内存。
             if scope == Scope::Local {
                 ensure!(count <= archive::MAX_ENTRIES, "实例目录项超过允许数量。");
+            } else {
+                ensure!(count <= 4 * archive::MAX_ENTRIES, "实例目录项过多，无法安全生成导出列表。");
             }
             let source = entry?.path();
             let name = source
@@ -466,6 +489,9 @@ fn enumerate(game: &Path, scope: Scope, job: &Job) -> Result<Vec<(String, Option
             // 仅在实际复制范围内登记路径别名。分享由 snapshot 对勾选结果进行同样的检查。
             if scope == Scope::Local {
                 paths.add(&name, meta.is_dir(), 0, count)?;
+            } else {
+                name_bytes += name.len() as u64;
+                ensure!(name_bytes <= 2 * archive::MAX_INDEX, "导出列表的路径总长度超过限制。");
             }
             if meta.is_dir() {
                 folders.push(source);
@@ -537,6 +563,15 @@ pub(crate) fn export_files(root: &Path, item: &Instance, job: &Job) -> Result<Ve
     // 锁定来源游戏目录，防止切换同名实例后把旧列表用在另一个实例上。
     let (_guard, game_id) = identify_directory(&game)?;
     let pending = enumerate(&game, Scope::Share, job)?;
+    // 只读取本机的候选名称及锁表。未勾选的二进制仍不散列，也不在此阶段访问平台。
+    let candidates = if pending.iter().any(|(path, size)| size.is_some() && platform_export::candidate(path)) {
+        Candidates::read(item, job)?
+    } else {
+        Candidates::default()
+    };
+    let mod_count = pending.iter().filter(|(path, size)| {
+        size.is_some() && path.starts_with("mods/") && platform_export::candidate(path)
+    }).count();
     let amount = pending.len();
     let mut entries = Vec::with_capacity(amount);
     for (index, (path, size)) in pending.into_iter().enumerate() {
@@ -575,11 +610,15 @@ pub(crate) fn export_files(root: &Path, item: &Instance, job: &Job) -> Result<Ve
             size,
             identity,
             text_hash,
+            curse_candidate: candidates.allows(&path, ExportFormat::CurseForge),
+            modrinth_candidate: candidates.allows(&path, ExportFormat::Modrinth),
+            mod_count,
         });
         entries.push(ExportFile {
             path,
             size,
             default_selected,
+            rule: ExportRule::default(),
             snapshot,
         });
     }
@@ -622,6 +661,8 @@ fn snapshot(
                 && include(path, entry.empty_folder(), Scope::Share),
             "导出选择与原实例不符，请重新扫描。"
         );
+        // 不能让切换格式前的草稿或其他调用方绕过运行侧、选装资格的限制。
+        entry.rule.validate(format, entry)?;
         paths.add(path, entry.empty_folder(), 0, index)?;
         ensure!(
             size <= files::MAX_FILE && total <= files::MAX_TOTAL - size,
@@ -644,7 +685,7 @@ fn snapshot(
             hash
         } else {
             let mut digest = Digest::new(256)?;
-            let mut platform = platform_export::digests(format, path)?;
+            let mut platform = if size == 0 { None } else { platform_export::digests(format, path)? };
             files::read(&source, size, job, |block| {
                 digest.update(block);
                 if let Some((sha1, sha512)) = &mut platform {
@@ -758,7 +799,7 @@ pub(crate) fn export_pack(
     )?;
     // 平台已经引用的文件不能再放入覆盖目录。其余内容继续使用同一套路径和摘要复核。
     let manifest =
-        platform_export::manifest(item, format, version, author, &items, &fingerprints, job)?;
+        platform_export::manifest(item, format, version, author, selected, &fingerprints, job)?;
     let (prefix, mut expanded) = if let Some(index) = &manifest {
         if index.has_renames() {
             // 用平台下载后的最终路径复核全部所选项，连同空目录、隐式父目录和大小写别名一起查重。
@@ -784,6 +825,11 @@ pub(crate) fn export_pack(
             (config.len() + pack.len()) as u64,
         )
     };
+    // 引用已从写入列表移除；每个本地文件和空目录都使用同一份经验证的分侧路径。
+    let member_path = |path: &str| {
+        let base = manifest.as_ref().map_or(prefix.as_str(), |index| index.prefix(path));
+        format!("{base}{path}")
+    };
     let empty_folders = selected
         .iter()
         .filter(|entry| entry.empty_folder())
@@ -798,7 +844,7 @@ pub(crate) fn export_pack(
             "整合包解压后超过 4 GiB 或单个文件超过 512 MiB。"
         );
         ensure!(
-            files::relative(&format!("{prefix}{}", item.path)),
+            files::relative(&member_path(&item.path)),
             "整合包内的相对路径过长。"
         );
         expanded += item.size;
@@ -813,18 +859,22 @@ pub(crate) fn export_pack(
         // 两种平台的入口均位于归档根目录，不能再套一层实例目录。
         writer.start_file(index.name, deflated)?;
         writer.write_all(&index.bytes)?;
+        // 公共覆盖根始终保留，只有确实包含独占条目时才写入相应的运行侧根目录。
+        for root in index.directories() {
+            writer.add_directory(root, stored)?;
+        }
     } else {
         writer.add_directory(format!("{folder}/"), stored)?;
         writer.start_file(format!("{folder}/instance.cfg"), deflated)?;
         writer.write_all(config.as_bytes())?;
         writer.start_file(format!("{folder}/mmc-pack.json"), deflated)?;
         writer.write_all(&pack)?;
+        writer.add_directory(&prefix, stored)?;
     }
-    writer.add_directory(&prefix, stored)?;
     // ZIP 目录条目使用尾斜线，在 MMC 游戏目录与两种平台的 overrides 下保持相同的相对结构。
     for entry in empty_folders {
         job.check()?;
-        let name = format!("{prefix}{}", entry.path);
+        let name = member_path(&entry.path);
         ensure!(files::relative(&name), "整合包内的目录路径过长。");
         writer.add_directory(format!("{name}/"), stored)?;
     }
@@ -838,7 +888,7 @@ pub(crate) fn export_pack(
         } else {
             deflated
         };
-        writer.start_file(format!("{prefix}{}", entry.path), options)?;
+        writer.start_file(member_path(&entry.path), options)?;
         // 只有玩家同时勾选了改名的 ZIP 和相关配置，才暂存配置副本。其余文件仍逐块写入。
         let rewrite = manifest
             .as_ref()
@@ -882,6 +932,10 @@ pub(crate) fn export_pack(
     // 用导入器检查真实的压缩长度、目录、路径和压缩比，超限的临时文件不会对用户可见。
     job.progress("校验整合包", 0, 0);
     archive::verify_export(file, job)?;
+    if let Some(index) = &manifest {
+        // 除 ZIP 安全检查外，复核实际写出的两端清单、选装位和本地覆盖层位置。
+        index.verify_archive(file, selected, &fingerprints, job)?;
+    }
     // 被平台清单引用的文件不会再写入 ZIP，也要在发布前检查是否被移动、替换或编辑。
     for entry in selected {
         job.check()?;
@@ -895,6 +949,9 @@ pub(crate) fn export_pack(
     }
     item.check_repair_target(root)?;
     let _current = item.cover_guard()?;
+    if let Some(index) = &manifest {
+        index.verify_records(item, job)?;
+    }
     ensure!(
         components(item)? == pack
             && inspect_game()?.map(|(_, id)| id) == before.as_ref().map(|(_, id)| *id)

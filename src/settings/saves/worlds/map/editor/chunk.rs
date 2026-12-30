@@ -346,6 +346,83 @@ fn clip(bounds: &mut Selection, axis: usize, chunk: i32) -> Result<()> {
     Ok(())
 }
 
+/// 私有状态、未知方块和保护记录只传递类别，防止箱子内容、指令、模组数据等离开区块解码层。
+pub(super) enum BlueprintCell<'a> {
+    Protected,
+    Unsupported,
+    Air(&'a str),
+    Solid(&'a str),
+}
+
+/// 采集和放置复核共用严格的现代区块解析，绝不以地表颜色、图标或三维窗口的缺省编号推测存档。
+pub(super) fn visit_blueprint(
+    bytes: &[u8],
+    key: Key,
+    mut bounds: Selection,
+    job: &Job,
+    mut visit: impl FnMut([i32; 3], BlueprintCell<'_>) -> Result<()>,
+) -> Result<()> {
+    // 先裁剪水平交集；缺失区段、重复字段和未生成区块均中止整次操作，不自动补空气。
+    clip(&mut bounds, 0, key.0)?;
+    clip(&mut bounds, 2, key.1)?;
+    let chunk = Chunk::read(bytes, key, bounds.min[1], bounds.max[1])?;
+    // 通用读取器只在版本存在时校验其类型和下限。蓝图跨世界复建前还必须确认版本确实存在。
+    // 若现代区段混入旧版保护表，不能把未被 protected 解析的实体或计划刻当成可覆盖的普通格。
+    let [version, legacy @ ..] = chunk.root.map_fields([
+        "DataVersion",
+        "TileEntities",
+        "TileTicks",
+        "LiquidTicks",
+        "ToBeTicked",
+        "LiquidsToBeTicked",
+    ])?;
+    ensure!(
+        version.is_some() && legacy.iter().all(Option::is_none),
+        t(
+            "区块缺少版本或混有旧版实体、计划刻，已阻止蓝图操作。",
+            "Missing chunk version or legacy entity/tick data. Blueprint operation blocked.",
+        )
+    );
+    let protected = chunk.protected(key, bounds)?;
+    for section in &chunk.sections {
+        let base = section.y * 16;
+        let first = bounds.min[1].max(base);
+        let last = bounds.max[1].min(base + 15);
+        if first > last {
+            continue;
+        }
+        job.check()?;
+        let blocks = Blocks::read(section.states.context(t(
+            "蓝图范围内缺少方块状态。",
+            "Missing block states in the blueprint area.",
+        ))?)?;
+        let ordinary = blocks.blueprint_states()?;
+        // 保护表优先于名称和状态；即使原文写的是空气或石头，也不能覆盖该位置的实体或计划刻。
+        for height in first..=last {
+            for depth in bounds.min[2]..=bounds.max[2] {
+                for column in bounds.min[0]..=bounds.max[0] {
+                    let point = [column, height, depth];
+                    let slot = index(point);
+                    let cell = if protected.contains(&point) {
+                        BlueprintCell::Protected
+                    } else if !ordinary[blocks.cells[slot]] {
+                        BlueprintCell::Unsupported
+                    } else {
+                        match blocks.name(slot) {
+                            name @ ("minecraft:air" | "minecraft:cave_air" | "minecraft:void_air") => {
+                                BlueprintCell::Air(name)
+                            }
+                            name => BlueprintCell::Solid(name),
+                        }
+                    };
+                    visit(point, cell)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 对选区内的方块执行填充或按名称替换。未命中的属性、受保护的位置和选区之外的状态都不变。
 pub(super) fn apply(
     bytes: &[u8],

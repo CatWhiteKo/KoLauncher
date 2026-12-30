@@ -64,6 +64,13 @@ fn save(path: &Path, value: &impl Serialize) -> Result<()> {
     io::write_atomic(path, &bytes)
 }
 
+/// 正常退出基线和异常退出历史必须读取同一项实际生效的最大堆，不保留其他 JVM 参数。
+pub(super) fn heap_limit(jvm: &[String]) -> Option<u32> {
+    jvm.iter()
+        .rev()
+        .find_map(|arg| arg.strip_prefix("-Xmx")?.strip_suffix('M')?.parse().ok())
+}
+
 impl Inventory {
     /// 启动只需要启用文件的 SHA-1。明确查无模组才记录空表，失败或取消由启动流程单独处理。
     pub(in crate::app) fn for_launch(
@@ -89,10 +96,7 @@ impl Inventory {
             loader.push_str(&format!(" + LiteLoader {extra}"));
         }
         // 只取启动器已生成的最大堆数值，保留最后一个有效值。
-        let heap_mib = jvm
-            .iter()
-            .rev()
-            .find_map(|arg| arg.strip_prefix("-Xmx")?.strip_suffix('M')?.parse().ok());
+        let heap_mib = heap_limit(jvm);
         Some(Session {
             mods: Record {
                 uuid: item.uuid.clone(),
@@ -109,6 +113,17 @@ impl Inventory {
 }
 
 impl Session {
+    /// 崩溃后才对已有摘要做一次顺序聚合；不读第二遍 JAR，不在历史索引里留下模组文件名。
+    pub(super) fn mod_summary(&self) -> (usize, String) {
+        let mut digest = Sha256::new();
+        for (name, hash) in &self.mods.enabled {
+            digest.update((name.len() as u64).to_le_bytes());
+            digest.update(name.as_bytes());
+            digest.update(hash.as_bytes());
+        }
+        (self.mods.enabled.len(), hex::encode(digest.finalize()))
+    }
+
     /// 启动记录仅在还没有正常退出记录时作为对照。相同清单不重复写盘。
     pub(super) fn started(&mut self, item: &Instance) -> Result<()> {
         let _guard = item.cover_guard()?;
