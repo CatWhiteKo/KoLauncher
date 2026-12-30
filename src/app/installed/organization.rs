@@ -39,8 +39,9 @@ impl Organization {
             return;
         };
         let mut note = entry.note.clone();
+        // 别名、标签和文件名即使碰巧与某条界面文案相同，也只按原文拼接。
         let tip = format!(
-            "{}  {}\n{}\n{}{}右键编辑别名和标签",
+            "{}  {}\n{}\n{}{}{}",
             entry.title,
             item.version,
             item.file,
@@ -50,10 +51,11 @@ impl Organization {
                 format!("{}\n", entry.tags.join("  ·  "))
             },
             if self.unused.contains(&item.file) {
-                "自动安装的前置，未发现引用，请核对后处理。\n"
+                format!("{}\n", tr("自动安装的前置，未发现引用，请核对后处理。"))
             } else {
-                ""
-            }
+                String::new()
+            },
+            tr("右键编辑别名和标签")
         );
         response.clone().on_hover_text(tip);
         response.context_menu(|ui| {
@@ -67,13 +69,13 @@ impl Organization {
             ui.add_enabled_ui(self.notes.is_some(), |ui| {
                 ui.add(
                     TextEdit::singleline(&mut note.alias)
-                        .hint_text("个人别名")
+                        .hint_text(tr("个人别名"))
                         .char_limit(64)
                         .desired_width(f32::INFINITY),
                 );
                 ui.add(
                     TextEdit::singleline(&mut note.tags)
-                        .hint_text("标签，用空格或逗号分隔")
+                        .hint_text(tr("标签，用空格或逗号分隔"))
                         .char_limit(160)
                         .desired_width(f32::INFINITY),
                 );
@@ -103,7 +105,7 @@ impl Organization {
             area,
             scope.icon(),
             "",
-            "按运行环境、内嵌组件或标签筛选",
+            tr("按运行环境、内嵌组件或标签筛选"),
             if scope.active() || filter.starts_with('@') {
                 Tone::Active
             } else {
@@ -114,7 +116,7 @@ impl Organization {
             ui.set_width(218.);
             *reset |= scope.menu(ui, items);
             ui.separator();
-            if ui.selectable_label(filter.is_empty(), "全部标签").clicked() {
+            if ui.selectable_label(filter.is_empty(), tr("全部标签")).clicked() {
                 filter.clear();
                 *reset = true;
                 ui.close();
@@ -152,23 +154,23 @@ impl Organization {
             rect(area.right() - 78., area.top() + 2., 34., 32.),
             "favorite",
             "",
-            "加入跨实例预设",
+            tr("加入跨实例预设"),
             Tone::Tab,
         );
         Popup::menu(&action).show(|ui| {
             ui.set_width(246.);
-            ui.strong("加入模组预设");
-            ui.colored_label(MUTED, "在其他实例的收藏夹按分组逐项选择。");
+            ui.strong(tr("加入模组预设"));
+            ui.colored_label(MUTED, tr("在其他实例的收藏夹按分组逐项选择。"));
             let mut choice = None;
             ui.add_enabled_ui(!busy && app.favorites.ready(), |ui| {
                 ui.horizontal(|ui| {
                     let edit = ui.add(
                         TextEdit::singleline(&mut self.preset_name)
-                            .hint_text("新预设名称")
+                            .hint_text(tr("新预设名称"))
                             .char_limit(48)
                             .desired_width(192.),
                     );
-                    if (icon(ui, "add", "加入预设").clicked()
+                    if (icon(ui, "add", tr("加入预设")).clicked()
                         || edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
                         && !self.preset_name.trim().is_empty()
                     {
@@ -190,7 +192,7 @@ impl Organization {
                 .cloned()
                 .collect::<Vec<_>>();
             if chosen.iter().any(|i| i.source.is_none()) {
-                ui.colored_label(AMBER, "无来源的模组将用 SHA-1 向 Modrinth 查询。");
+                ui.colored_label(AMBER, tr("无来源的模组将用 SHA-1 向 Modrinth 查询。"));
             }
             if let Some(group) = choice {
                 app.favorites.preset(&app.ctx, &app.lib.root, chosen, group);
@@ -222,22 +224,25 @@ impl Organization {
             .id_salt("mod-impact")
             .max_height(90.)
             .show(ui, |ui| {
+                // 仅切换列表分隔符和说明，依赖清单仍显示原始模组名。
+                let separator = if crate::locale::english() { ", " } else { "、" };
                 if !affected.is_empty() {
                     ui.colored_label(
                         AMBER,
                         format!(
-                            "依赖所选模组  {}",
-                            affected.into_iter().collect::<Vec<_>>().join("、")
+                            "{}  {}",
+                            tr("依赖所选模组"),
+                            affected.into_iter().collect::<Vec<_>>().join(separator)
                         ),
                     );
                 }
                 if !extra.is_empty() {
                     ui.colored_label(
                         MUTED,
-                        format!("可能不再需要的前置，仍将保留  {}", extra.join("、")),
+                        format!("{}  {}", tr("可能不再需要的前置，仍将保留"), extra.join(separator)),
                     );
                 }
-                ui.label("仅将已选文件移到回收站。");
+                ui.label(tr("仅将已选文件移到回收站。"));
             });
     }
 }

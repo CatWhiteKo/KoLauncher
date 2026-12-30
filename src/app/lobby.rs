@@ -160,8 +160,18 @@ impl Launcher {
         };
         if let Some(message) = message {
             self.lobby.leave();
-            if self.page != Page::Rooms {
-                self.notice = Some((message.clone(), Instant::now() + Duration::from_secs(5)));
+            // 账号、衣柜和设置也会覆盖联机页。只有表单实际可见时才由它独自展示断开原因。
+            if self.page != Page::Rooms
+                || self.login.is_some()
+                || self.wardrobe.open
+                || self.settings.page_scope().is_some()
+            {
+                let kind = if matches!(state, State::Failed(_)) {
+                    Alert::Disconnected
+                } else {
+                    Alert::RoomEnded
+                };
+                self.alert(kind, &message, Duration::from_secs(5));
             }
             self.lobby.failure = message;
             ctx.request_repaint();
@@ -177,6 +187,8 @@ impl Launcher {
     }
 
     pub(super) fn room_page(&mut self, ui: &mut Ui, canvas: Rect) {
+        // 无论从通知还是导航返回，断开原因只保留在联机表单，不重复占用底部提示栏。
+        self.alerts.clear_room();
         let area = canvas.shrink2(vec2((canvas.width() * 0.024).clamp(14., 34.), 16.));
         let state = self.lobby.session.as_ref().map(Session::state);
         match state {
@@ -353,29 +365,135 @@ fn picker<T: PartialEq + Clone>(
     }
 }
 
-/// 错误显示在原操作下方，极窄窗口保留悬停全文；只有输入有误时才占用空间。
-fn feedback(ui: &Ui, area: Rect, failure: &str) -> Rect {
-    if failure.is_empty() {
-        return area;
+/// 创房和加入共用左栏的尺寸，右栏只做平移，切换房源不改变两边的输入基线。
+struct EntryCards {
+    cover: Rect,
+    input: Rect,
+    action: Rect,
+    right: Vec2,
+    note: Option<Rect>,
+}
+
+impl EntryCards {
+    fn measure(area: Rect, failed: bool) -> Self {
+        // 宽屏留白放在整组外侧，既不把两个入口推到屏幕两端，也不把输入框拉得过长。
+        let gap = (area.width() * 0.045).clamp(20., 52.);
+        let width = ((area.width() - gap) * 0.5).min(456.);
+        let height = (area.height() * 0.12).clamp(40., 48.);
+        let notice = if failed { 32. } else { 0. };
+        // 先为输入、确认和错误行留足空间；矮窗只压缩上方风景，不缩小端口返回键。
+        let controls = height * 2. + 10. + 14.;
+        let banner = (width * 0.5)
+            .min(224.)
+            .min((area.height() - controls - notice).max(0.));
+        let group = Rect::from_center_size(
+            area.center(),
+            vec2(width * 2. + gap, banner + controls + notice),
+        );
+        let cover = rect(group.left(), group.top(), width, banner);
+        let input = rect(group.left(), cover.bottom() + 14., width, height);
+        let action = input.translate(vec2(0., height + 10.));
+        Self {
+            cover,
+            input,
+            action,
+            right: vec2(width + gap, 0.),
+            note: failed.then(|| group.with_min_y(action.bottom() + 6.)),
+        }
     }
-    let note = rect(area.left(), area.bottom() - 26., area.width(), 26.);
-    line(ui, note, failure, 14., false, ERROR, Align::Center);
-    ui.interact(note, ui.id().with("room-error"), Sense::hover())
-        .on_hover_text(failure);
-    area.with_max_y(note.top() - 6.)
+}
+
+#[test]
+fn room_entry_cards_center_and_fit() {
+    // 分别模拟全屏和带任务条、校验错误的 704×430 窗口，只测量布局，不建立网络会话。
+    for (area, failed) in [
+        (rect(34., 68., 1852., 936.), false),
+        (rect(17., 68., 670., 290.), true),
+    ] {
+        let cards = EntryCards::measure(area, failed);
+        let join = cards.action.translate(cards.right);
+        let mut group = cards.cover.union(join);
+        assert!(cards.cover.height() <= 224. && cards.input.width() <= 456.);
+        assert!(cards.cover.bottom() < cards.input.top());
+        assert!(cards.input.bottom() < cards.action.top());
+        assert!(cards.action.right() < join.left() && cards.action.height() >= 40.);
+        assert_eq!(cards.note.is_some(), failed);
+        if let Some(note) = cards.note {
+            assert!(note.top() > join.bottom() && note.height() >= 25.);
+            group = group.union(note);
+        }
+        assert!(area.expand(0.01).contains_rect(group));
+        assert!((group.center() - area.center()).length() < 0.01);
+    }
+}
+
+/// 入口不使用会话中的全幅暗底横幅。风景从右上角退到页面底色，文字与表单共用左基线。
+fn entry_cover(ui: &Ui, area: Rect, image: &str, title: &str, subtitle: &str) {
+    // 矮窗同步收窄取景，避免切掉屋顶；左侧和下侧复用首页的主题渐隐。
+    let height = area.height() - 12.;
+    let width = (area.width() * 0.92).min(height * 2.45);
+    if height >= 64. {
+        let view = rect(area.right() - width, area.top(), width, height);
+        home_landscape(ui, image, view, None);
+
+        // 卡片不像首页那样贴住窗口上沿和右沿。两栏共用一份透明度纹理，收柔这两条悬空的边。
+        let edge = texture(ui.ctx(), "room-entry-edge", || {
+            let mut mask = ColorImage::filled([96, 64], Color32::TRANSPARENT);
+            let smooth = |distance: f32| {
+                let unit = distance.min(1.);
+                unit * unit * (3. - 2. * unit)
+            };
+            for row in 0..64 {
+                let top = smooth(row as f32 / 12.);
+                for column in 0..96 {
+                    let side = smooth((95 - column) as f32 / 17.);
+                    let alpha = (255. * (1. - top * side)).round() as u8;
+                    mask[(column, row)] = Color32::from_white_alpha(alpha);
+                }
+            }
+            mask
+        });
+        // 矩形填色由主题色板统一映射，切换初雪时不会留下深色边框。
+        ui.painter().add(
+            epaint::RectShape::filled(view, 0, BG).with_texture(edge.id(), rect(0., 0., 1., 1.)),
+        );
+    }
+    // 提示下沉到封面最淡处；仅在文字被省略时提供完整悬停说明。
+    let size = (area.width() * 0.082).clamp(25., 37.);
+    let detail = area.with_min_y(area.bottom() - 24.);
+    let heading = rect(
+        area.left(),
+        detail.top() - size - 10.,
+        area.width(),
+        size + 8.,
+    );
+    line(ui, heading, title, size, true, TEXT, Align::Min);
+    if middle_line(ui, detail, subtitle, 15., false, MUTED) {
+        ui.interact(
+            detail,
+            ui.id().with(("room-entry-detail", image)),
+            Sense::hover(),
+        )
+        .on_hover_text(subtitle);
+    }
 }
 
 impl Lobby {
     /// 左侧分享本机世界，右侧使用好友的邀请码。两个操作各有独立的回车路径。
     fn entry(&mut self, ui: &mut Ui, area: Rect, sources: Vec<SourceRow>) {
-        let area = feedback(ui, area, &self.failure);
-        let gap = (area.width() * 0.018).clamp(12., 24.);
-        let w = (area.width() - gap) * 0.5;
-        let height = (area.height() * 0.10).clamp(40., 50.);
-        let action = rect(area.left(), area.bottom() - height, w, height);
-        let input = action.translate(vec2(0., -height - 10.));
-        let cover = rect(area.left(), area.top(), w, input.top() - area.top() - 14.);
-        let right = vec2(w + gap, 0.);
+        let EntryCards {
+            cover,
+            input,
+            action,
+            right,
+            note,
+        } = EntryCards::measure(area, !self.failure.is_empty());
+        // 失败说明紧跟本组操作，宽屏也不必到窗口底部寻找错误原因。
+        if let Some(note) = note {
+            line(ui, note, &self.failure, 14., false, ERROR, Align::Center);
+            ui.interact(note, ui.id().with("room-error"), Sense::hover())
+                .on_hover_text(&self.failure);
+        }
         // 只自动定位唯一的活跃房源。手动输入期间即使启动了新服务端也不抢走输入焦点。
         if self.choice.as_ref().is_some_and(|id| {
             *id != SourceId::Manual && !sources.iter().any(|row| &row.source == id)
@@ -390,7 +508,7 @@ impl Lobby {
             }
         }
         let manual = sources.is_empty() || self.choice == Some(SourceId::Manual);
-        banner(
+        entry_cover(
             ui,
             cover,
             "relay",
@@ -403,9 +521,8 @@ impl Lobby {
             } else {
                 t("选择已开放的世界或服务端", "Choose an open world or server")
             },
-            0.,
         );
-        banner(
+        entry_cover(
             ui,
             cover.translate(right),
             "starlight",
@@ -414,7 +531,6 @@ impl Lobby {
                 "使用好友分享的 KO1- 邀请码",
                 "Use a friend's KO1- invitation",
             ),
-            0.,
         );
         let manual_title = t("本机游戏端口", "Local game port");
         let mut submit = false;
@@ -422,7 +538,7 @@ impl Lobby {
             // 没有候选项时仅保留端口输入；有候选项则可以直接切回下拉列表。
             let mut port_area = input;
             if !sources.is_empty() {
-                let back = input.with_max_x(input.left() + height);
+                let back = input.with_max_x(input.left() + input.height());
                 if btn(
                     ui,
                     back,

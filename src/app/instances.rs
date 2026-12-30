@@ -50,6 +50,82 @@ impl LogView {
         }
     }
 
+    // 暂停和清空依据未筛选的快照；只克隆共享文本引用，后续匹配无需持有控制台锁。
+    fn snapshot(&self, console: Option<&game::Console>) -> Vec<LogLine> {
+        match &self.frozen {
+            Some((_, lines)) => lines.clone(),
+            None => console.map(game::Console::lines).unwrap_or_default(),
+        }
+    }
+
+    // 只有仍在写入且已有输出时才可新建冻结。退出、停录或筛选无命中都不能锁住“继续”。
+    fn can_pause_or_resume(&self, lines: &[LogLine], recording: bool, stopped: bool) -> bool {
+        self.frozen.is_some() || (recording && !stopped && !lines.is_empty())
+    }
+
+    // 两种日志只规范化一次查询词。实时输出还可用标准错误流识别没有级别前缀的异常。
+    pub(crate) fn matcher(query: &str, issues: bool) -> impl Fn(&LogLine) -> bool {
+        let term = query.trim().to_lowercase();
+        move |(_, stderr, text)| {
+            (!issues
+                || *stderr
+                || text.contains("ERROR")
+                || text.contains("FATAL")
+                || text.contains("WARN"))
+                && (term.is_empty() || text.to_lowercase().contains(&term))
+        }
+    }
+
+    // 单独禁用每个命中区，避免日志为空时连带禁用切换实例、取消启动和停止游戏。
+    fn tool(ui: &mut Ui, area: Rect, key: &str, tip: &str, tone: Tone, enabled: bool) -> bool {
+        let mut control = ui.new_child(UiBuilder::new().id_salt(("log-tool", key)).max_rect(area));
+        if !enabled {
+            control.disable();
+        }
+        btn(&control, area, key, "", tip, tone)
+            .on_disabled_hover_text(tip)
+            .clicked()
+    }
+
+    // 实时与归档共用筛选栏。即使刷新后暂时没有原始行，已有关键词和级别仍可分别清除。
+    pub(crate) fn filters(
+        ui: &mut Ui,
+        area: Rect,
+        query: &mut String,
+        issues: &mut bool,
+        has_lines: bool,
+    ) -> bool {
+        let warning = area.with_min_x(area.right() - 34.);
+        let field = area.with_max_x(warning.left() - 6.);
+        let enabled = has_lines || !query.is_empty();
+        let mut editor = ui.new_child(UiBuilder::new().id_salt("log-search").max_rect(field));
+        if !enabled {
+            editor.disable();
+        }
+        // 禁用时同时停用 Ctrl+F，不能让空日志抢走其他页面的输入焦点。
+        let changed = search_field(
+            &mut editor,
+            field,
+            "log-query",
+            query,
+            tr("筛选日志"),
+            enabled,
+        )
+        .changed();
+        if Self::tool(
+            ui,
+            warning,
+            "notice",
+            tr("仅显示警告和错误"),
+            if *issues { Tone::Active } else { Tone::Plain },
+            has_lines || *issues,
+        ) {
+            *issues = !*issues;
+            return true;
+        }
+        changed
+    }
+
     pub(crate) fn new(id: &str) -> Self {
         Self {
             id: id.to_owned(),
@@ -59,6 +135,33 @@ impl LogView {
             issues_only: false,
         }
     }
+}
+
+#[test]
+fn log_pause_requires_output_but_resume_survives_filter_and_exit() {
+    // 未启动、等待首行、已结束及达到上限时都没有可暂停的新输出。
+    let mut view = LogView::new("demo");
+    let console = game::Console::default();
+    assert!(!view.can_pause_or_resume(&view.snapshot(None), false, false));
+    assert!(!view.can_pause_or_resume(&view.snapshot(Some(&console)), true, false));
+    console.push("first", false);
+    let raw = view.snapshot(Some(&console));
+    assert!(view.can_pause_or_resume(&raw, true, false));
+    assert!(!view.can_pause_or_resume(&raw, false, false));
+    assert!(!view.can_pause_or_resume(&raw, true, true));
+
+    // 暂停后即使没有匹配行、后台也已退出，仍可解除冻结以查看最后一次输出。
+    view.frozen = Some(console.freeze());
+    view.filter = "last".into();
+    console.push("last", false);
+    let frozen = view.snapshot(Some(&console));
+    assert!(!frozen.iter().any(LogView::matcher(&view.filter, false)));
+    assert!(view.can_pause_or_resume(&frozen, false, true));
+    // 清筛选恢复冻结行，解除冻结才会收到后台追加的尾行。
+    view.filter.clear();
+    assert!(frozen.iter().any(LogView::matcher(&view.filter, false)));
+    view.frozen = None;
+    assert_eq!(view.snapshot(Some(&console)).len(), 2);
 }
 
 #[test]
@@ -459,14 +562,20 @@ impl Launcher {
             return;
         };
         let mut open = true;
+        // 浮窗内容尺寸不含边框和标题栏。先扣掉这些空间，低矮窗口也能同时看到工具栏和正文底部。
+        let screen = ctx.content_rect();
+        let minimum = vec2(570., 220.);
+        let maximum = (screen.size() - vec2(56., 98.)).max(minimum);
+        let size = vec2(728., 402.).min(maximum);
         // 非模态浮窗允许用户一边查看输出，一边选择或启动另一个实例。
         Window::new(tr("实时日志"))
             .id(Id::new("instance-console"))
             .open(&mut open)
             .collapsible(false)
-            .default_size(vec2(728., 402.))
-            .min_size(vec2(570., 220.))
-            .default_pos(ctx.content_rect().center() - vec2(376., 232.))
+            .default_size(size)
+            .min_size(minimum)
+            .max_size(maximum)
+            .default_pos(screen.center() - size * 0.5 - vec2(18., 34.))
             .show(ctx, |ui| {
                 self.console_body(ui, &mut view, false);
             });
@@ -529,23 +638,25 @@ impl Launcher {
         let console = self.consoles.get(&view.id);
         view.sync_console(console);
         let recording = run.as_ref().is_some_and(|play| !play.finishing());
-        let state = run.as_deref().map_or(
-            if console.is_some() {
-                tr("已结束")
-            } else {
-                tr("未启动")
-            },
-            Play::label,
-        );
-        line(
-            ui,
-            rect(choice.right() + 4., y, 82., 34.),
-            state,
-            13.,
-            false,
-            if run.is_some() { MINT } else { MUTED },
-            Align::Center,
-        );
+        // 未启动时只在正文中央提示一次。启动后的阶段信息与日志有无输出分别判断。
+        let started = run.is_some() || console.is_some();
+        let mut field_left = choice.right() + if pinned { 0. } else { 8. };
+        if started {
+            let state = run.as_deref().map_or(tr("已结束"), Play::label);
+            let status = rect(choice.right() + 4., y, 82., 34.);
+            line(
+                ui,
+                status,
+                state,
+                13.,
+                false,
+                if run.is_some() { MINT } else { MUTED },
+                Align::Center,
+            );
+            ui.interact(status, ui.id().with("log-state"), Sense::hover())
+                .on_hover_text(state);
+            field_left = status.right() + 4.;
+        }
         let right = bar.right();
         let mut tools = right - 112.;
         if let Some(play) = run {
@@ -585,100 +696,72 @@ impl Launcher {
                 }
             }
         }
-        let field = search(
-            ui,
-            rect(choice.right() + 90., y, tools - choice.right() - 97., 34.),
-            "log-query",
-            &mut view.filter,
-            tr("筛选日志"),
-        );
-        view.follow |= field.changed();
+        // 先确定本帧可用的原始输出，再处理暂停和清空。筛选结果不能反过来影响这些操作。
+        let mut lines = view.snapshot(console);
+        let mut stopped = console.is_some_and(game::Console::stopped_at_limit);
         let (key, tip) = if view.frozen.is_some() {
             ("play", tr("继续显示"))
         } else {
             ("pause", tr("暂停显示"))
         };
-        if btn(
+        if LogView::tool(
             ui,
             rect(right - 112., y, 34., 34.),
             key,
-            "",
             tip,
-            Tone::Plain,
-        )
-        .clicked()
-        {
+            if view.frozen.is_some() {
+                Tone::Active
+            } else {
+                Tone::Plain
+            },
+            view.can_pause_or_resume(&lines, recording, stopped),
+        ) {
             if view.frozen.take().is_none() {
                 view.frozen = console.map(game::Console::freeze);
             } else {
                 view.follow = true;
             }
+            // 暂停期间后台可继续写入，恢复当帧的复制和显示都必须使用更新后的同一份内容。
+            lines = view.snapshot(console);
         }
-        if btn(
+        if LogView::tool(
             ui,
             rect(right - 34., y, 34., 34.),
             "trash",
-            "",
             tr("清空内存日志"),
             Tone::Plain,
-        )
-        .clicked()
+            !lines.is_empty() || stopped,
+        ) && let Some(console) = console
         {
-            if let Some(console) = console {
-                console.clear();
-            }
+            // 清空释放上限并使所有旧快照失效；本帧立即撤销旧行的复制与筛选结果。
+            console.clear();
+            lines.clear();
+            stopped = false;
             view.frozen = None;
             view.follow = true;
         }
+        let total = lines.len();
+        view.follow |= LogView::filters(
+            ui,
+            rect(field_left, y, tools - field_left - 5., 34.),
+            &mut view.filter,
+            &mut view.issues_only,
+            total > 0,
+        );
         // 切换日志目标时只更新下方内容，持续写入的新行不会重播动画。
         liquid::page(ui, "console-instance", &view.id);
-        // 快照只克隆共享文本引用，搜索、复制和排版都在释放后台锁之后执行。
-        let mut lines = view
-            .frozen
-            .as_ref()
-            .map(|(_, lines)| lines.clone())
-            .unwrap_or_else(|| console.map(game::Console::lines).unwrap_or_default());
         // 关键字与级别筛选可以叠加，复制和显示使用同一结果，暂停期间也能筛查异常。
-        let (_, filters) = ui.allocate_space(vec2(ui.available_width(), 28.));
-        let toggle = btn(
-            ui,
-            rect(filters.left(), filters.top(), 114., 28.),
-            "notice",
-            tr("警告和错误"),
-            tr("仅显示警告和错误"),
-            if view.issues_only {
-                Tone::Active
-            } else {
-                Tone::Tab
-            },
-        );
-        if toggle.clicked() {
-            view.issues_only = !view.issues_only;
-            view.follow = true;
+        if view.issues_only || !view.filter.is_empty() {
+            lines.retain(LogView::matcher(&view.filter, view.issues_only));
         }
-        if view.issues_only {
-            lines.retain(|(_, stderr, value)| {
-                *stderr
-                    || value.contains("ERROR")
-                    || value.contains("FATAL")
-                    || value.contains("WARN")
-            });
-        }
-        let term = view.filter.trim().to_lowercase();
-        if !term.is_empty() {
-            lines.retain(|(_, _, value)| value.to_lowercase().contains(&term));
-        }
-        if btn(
+        if LogView::tool(
             ui,
             rect(right - 73., y, 34., 34.),
             "copy",
-            "",
             tr("复制筛选结果"),
             Tone::Plain,
-        )
-        .clicked()
-            && !lines.is_empty()
-        {
+            !lines.is_empty(),
+        ) {
             ui.ctx().copy_text(
                 lines
                     .iter()
@@ -687,48 +770,75 @@ impl Launcher {
                     .join("\n"),
             );
         }
-        // 同一行左侧提供本轮报告的重新入口，右侧区分暂停显示和实际停录，窄窗口保持边距。
-        let english = crate::locale::english();
-        let mut left = toggle.rect.right() + 6.;
-        if self.saved_reports.get(&view.id).is_some_and(|report| self.lib.instance(&view.id) == Some(&report.item)) {
-            if btn(ui, rect(left, filters.top(), 28., 28.), "inspect", "",
-                if english { "Reopen crash report" } else { "重新打开本次崩溃诊断" }, Tone::Plain).clicked()
-                && let Some(report) = self.saved_reports.remove(&view.id)
-            {
-                self.diagnoses.push_back(report);
-                ui.ctx().request_repaint();
+        // 空缓冲不显示“0 行”或占用统计栏，但清空日志后仍可重新打开本轮崩溃诊断。
+        let report_available = self
+            .saved_reports
+            .get(&view.id)
+            .is_some_and(|report| self.lib.instance(&view.id) == Some(&report.item));
+        if total > 0 || stopped || report_available || view.frozen.is_some() {
+            let english = crate::locale::english();
+            let (_, mut status) = ui.allocate_space(vec2(ui.available_width(), 28.));
+            if report_available {
+                let tip = if english {
+                    "Reopen crash report"
+                } else {
+                    "重新打开本次崩溃诊断"
+                };
+                if btn(
+                    ui,
+                    rect(status.left(), status.top(), 28., 28.),
+                    "inspect",
+                    "",
+                    tip,
+                    Tone::Plain,
+                )
+                .clicked()
+                    && let Some(report) = self.saved_reports.remove(&view.id)
+                {
+                    self.diagnoses.push_back(report);
+                    ui.ctx().request_repaint();
+                }
+                status.min.x += 34.;
             }
-            left += 34.;
+            // 达到记录上限和手动暂停是两个独立状态，清空前始终保留停录标识。
+            if stopped {
+                let badge = rect(status.left(), status.top(), 26., 28.);
+                glyph(ui, "stop", centered(badge.center(), 15.), AMBER);
+                let tip = match (recording, english) {
+                    (true, false) => "日志已达上限，清空后恢复记录",
+                    (false, false) => "日志已达上限，后续输出未记录",
+                    (true, true) => "Log limit reached. Clear to resume recording.",
+                    (false, true) => "Log limit reached. Later output was not recorded.",
+                };
+                ui.interact(badge, ui.id().with("game-log-full"), Sense::hover())
+                    .on_hover_text(tip);
+                status.min.x += 30.;
+            }
+            // 仅筛掉部分行时展示分母，明确“无匹配”并不代表原始日志已被清空。
+            if total > 0 {
+                let shown = lines.len();
+                let count = if shown == total {
+                    shown.to_string()
+                } else {
+                    format!("{shown} / {total}")
+                };
+                let summary = match (view.frozen.is_some(), english) {
+                    (true, false) => format!("已暂停    {count} 行"),
+                    (false, false) => format!("{count} 行"),
+                    (true, true) => format!("Paused    {count} lines"),
+                    (false, true) => format!("{count} lines"),
+                };
+                line(
+                    ui,
+                    status.shrink2(vec2(6., 0.)),
+                    &summary,
+                    13.,
+                    false,
+                    MUTED,
+                    Align::Max,
+                );
+            }
         }
-        if console.is_some_and(game::Console::stopped_at_limit) {
-            let status = rect(left, filters.top(), 26., 28.);
-            glyph(ui, "stop", centered(status.center(), 15.), AMBER);
-            let tip = match (recording, english) {
-                (true, false) => "日志已达上限，清空后恢复记录",
-                (false, false) => "日志已达上限，后续输出未记录",
-                (true, true) => "Log limit reached. Clear to resume recording.",
-                (false, true) => "Log limit reached. Later output was not recorded.",
-            };
-            ui.interact(status, ui.id().with("game-log-full"), Sense::hover()).on_hover_text(tip);
-            left += 30.;
-        }
-        let count = lines.len();
-        let summary = if english {
-            if view.frozen.is_some() { format!("Paused    {count} lines") } else { format!("{count} lines") }
-        } else if view.frozen.is_some() {
-            format!("已暂停    {count} 行")
-        } else {
-            format!("{count} 行")
-        };
-        line(
-            ui,
-            rect(left, filters.top(), (filters.right() - left - 6.).max(0.), 28.),
-            &summary,
-            13.,
-            false,
-            MUTED,
-            Align::Max,
-        );
         Frame::new()
             .fill(BG)
             .corner_radius(CORNER_RADIUS)
@@ -736,14 +846,12 @@ impl Launcher {
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
                 if lines.is_empty() {
-                    let hint = if term.is_empty() && !view.issues_only {
-                        if console.is_some() {
-                            tr("暂无输出")
-                        } else {
-                            tr("启动游戏后，输出会显示在这里")
-                        }
-                    } else {
+                    let hint = if total > 0 {
                         tr("没有匹配的日志")
+                    } else if started {
+                        tr("暂无输出")
+                    } else {
+                        tr("未启动")
                     };
                     ui.centered_and_justified(|ui| ui.colored_label(MUTED, hint));
                     return;
@@ -861,6 +969,13 @@ mod tests {
         let empty = render(&mut app, 0)?;
         assert!(app.current.is_empty());
         assert!(empty.iter().any(|text| text == "创建第一个实例"));
+        // 移走最后一个目录后恢复居中的两个入口，空的实例索引不再占用左侧宽度。
+        assert!(empty.iter().any(|text| text == "导入实例"));
+        assert!(
+            !empty
+                .iter()
+                .any(|text| matches!(text.as_str(), "我的实例" | "搜索实例、版本" | "暂无实例"))
+        );
         Ok(())
     }
 }

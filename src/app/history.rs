@@ -117,7 +117,8 @@ fn history_result_survives_closed_window() -> Result<()> {
         Ok((PathBuf::from("test"), Some(true)))
     }));
     receive(&mut app)?;
-    assert!(app.history.is_none() && app.notice.is_some());
+    assert!(app.history.is_none());
+    assert!(app.alerts.contains(Alert::Success, local("已固定快照", "Snapshot pinned")));
     app.closing = true;
     app.history_change = Some(Task::start(&app.ctx, "回收快照", |_| {
         anyhow::bail!("模拟回收失败")
@@ -308,9 +309,8 @@ impl Launcher {
                         dialog.apply_change(change);
                     }
                 } else {
-                    let duration = Duration::from_secs(4);
-                    self.notice = Some((message.to_owned(), Instant::now() + duration));
-                    self.ctx.request_repaint_after(duration);
+                    // 弹窗已关闭时由底栏接手，等真正显示后再计满四秒。
+                    self.alert(Alert::Success, message, Duration::from_secs(4));
                 }
             }
             Err(error) => {

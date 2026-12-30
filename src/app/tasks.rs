@@ -19,8 +19,8 @@ pub(super) enum Prompt {
     Review(update_review::Review),
     Check(preflight::Question),
     Manual(packs::Manual),
-    // 每项独立通知，取消剩余下载时也能从待安装列表准确移除成功项。
-    Installed(String, Arc<install_cart::Pick>, JavaPreference),
+    // 整批共享原始草稿身份，每项携带自己的勾选引用，避免迟到的回执清掉另一个加载器的选择。
+    Installed(Arc<install_cart::CartKey>, Arc<install_cart::Pick>, JavaPreference),
     // 两份本机运行记录提交成功后刷新已打开的设置，即使随后取消启动也能看到已准备的组件。
     Prepared(String),
     // 仅将已核验的房间快速加入能力带回页面，不传递本地转发地址或邀请码。
@@ -1852,6 +1852,8 @@ impl Launcher {
         let options = self.lib.options();
         let hooks = self.hooks.clone();
         let id = item.id.clone();
+        // 在首次安装可能改变实例加载器之前固定检索范围，不从实际发布或当前页面反推。
+        let cart_key = Arc::new(install_cart::CartKey::new(&self.lib, &item, &loader, kind));
         let title = format!("{} · 安装 {} 个{label}", item.label(), picks.len());
         let task = self.download_task("准备批量安装", move |job| {
             // 整批固定在原物理目录。相同名称的新目录和外部更换的加载器均不可接收剩余项目。
@@ -1969,7 +1971,7 @@ impl Launcher {
                 // 首次成功发布加载器后再保存补选。之后的模组无需重复提交同一路径。
                 let preference = selection.as_ref()
                     .and_then(|choice| choice.preference(java.take()));
-                hooks.send(Prompt::Installed(item.id.clone(), pick, preference));
+                hooks.send(Prompt::Installed(cart_key.clone(), pick, preference));
             }
             Ok(Completed::BatchResult(
                 format!("已安装 {} 个{label}", total - failed.len()),
@@ -2041,6 +2043,8 @@ impl Launcher {
             }
         };
         let awaiting = matches!(&result, Ok(Completed::Preview(_) | Completed::Compared(..)));
+        // end_download 会取走前台身份，必须在结算前确认展开的明细是否属于本项。
+        self.downloads.close_foreground_details(&self.ctx);
         if queued {
             self.count_bytes(received);
             // 暂存和差异比较都没有发布实例。跨阶段保留原请求与累计字节，直到真正应用。
@@ -2051,8 +2055,6 @@ impl Launcher {
                 self.end_download(downloads::Outcome::Cancelled);
             }
         }
-        // 只收起前台任务自己的进度，后台完成不得影响正在查看的其他任务。
-        progress::close(&self.ctx);
         let finished = self.finish_transfer(transfer, result, cancelled);
         // 目标在后台核对期间变化，确认框无法打开。仅结算刚交接失败的这一个阶段。
         if queued && awaiting && !self.closing && finished.is_err() {
@@ -2138,29 +2140,25 @@ impl Launcher {
             Completed::ModChanged => {}
             Completed::Exported => {
                 // 导出不会切换当前实例或重载模组列表。
-                let duration = Duration::from_secs(3);
-                self.notice = Some((
-                    format!("{}   ·   已完成", transfer.title),
-                    Instant::now() + duration,
-                ));
-                self.ctx.request_repaint_after(duration);
+                self.alert(
+                    Alert::Success,
+                    format!("{}   ·   {}", transfer.title, tr("已完成")),
+                    Duration::from_secs(3),
+                );
             }
             Completed::Media(kind) => {
                 // 确认后允许用户继续浏览，不抢回主窗口选择。只标记实际接收文件的实例需要刷新。
                 self.settings.refresh_media(&transfer.target, kind);
-                let duration = Duration::from_secs(3);
-                self.notice = Some((
-                    format!("{}   ·   已安装", transfer.title),
-                    Instant::now() + duration,
-                ));
-                self.ctx.request_repaint_after(duration);
+                self.alert(
+                    Alert::Success,
+                    format!("{}   ·   {}", transfer.title, tr("已安装")),
+                    Duration::from_secs(3),
+                );
             }
             Completed::BatchResult(summary, failed) => {
                 // 成功时仅短暂显示汇总，出现失败时保留可滚动的逐文件错误供核对。
                 if failed.is_empty() {
-                    let duration = Duration::from_secs(4);
-                    self.notice = Some((summary, Instant::now() + duration));
-                    self.ctx.request_repaint_after(duration);
+                    self.alert(Alert::Success, summary, Duration::from_secs(4));
                 } else {
                     self.warn(format!(
                         "{summary}，{} 个失败。\n\n{}",
@@ -2218,11 +2216,11 @@ impl Launcher {
                     if self.lib.instance(&self.current).is_none() {
                         self.select_instance(&id);
                     }
-                    self.notice = Some((
-                        format!("{}   ·   已完成", transfer.title),
-                        Instant::now() + Duration::from_secs(3),
-                    ));
-                    self.ctx.request_repaint_after(Duration::from_secs(3));
+                    self.alert(
+                        Alert::Success,
+                        format!("{}   ·   {}", transfer.title, tr("已完成")),
+                        Duration::from_secs(3),
+                    );
                 }
                 // 沿用安装任务决定的页面与选中项，再更新依赖实例库的控件。
                 self.instances_changed();
@@ -2235,14 +2233,16 @@ impl Launcher {
         // 采用有类型的任务结果。后台 UI 请求经同一事件队列到达，避免不同操作共享 Java 或缺件结果。
         while let Ok(event) = self.events.try_recv() {
             match event {
-                Prompt::Installed(id, pick, preference) => {
+                Prompt::Installed(key, pick, preference) => {
                     if let Some((scope, path)) = preference {
                         let saved = scope.save(&mut self.lib, &path);
                         self.report(saved);
                     }
-                    self.downloaded_pick(&id, &pick);
-                    // 通知可能在切换窗口后到达，始终按原实例与类别移除已成功的选择。
-                    if let Some(cart) = self.carts.get_mut(&(id, pick.project.kind)) {
+                    self.downloaded_pick(&key.id, &pick);
+                    // 先核对提交时的兼容范围与物理目录，再按引用移除原勾选；重新勾选的同项仍保留。
+                    if let Some(cart) = self.carts.get_mut(key.as_ref())
+                        && cart.revalidate(&key, &self.lib)
+                    {
                         cart.installed(&pick);
                     }
                 }
@@ -2524,8 +2524,8 @@ impl Launcher {
                     } else {
                         "世界已备份，部分旧备份未清理，详情见游戏日志。"
                     };
-                    self.notice = Some((message.into(), Instant::now() + duration));
-                    self.ctx.request_repaint_after(duration);
+                    // 备份已经成功，但轮换失败仍需使用警告图标，不能作为全成功回执展示。
+                    self.alert(Alert::Warning, message, duration);
                 }
                 // 手动关窗等待期间也不能吞掉真实保护错误。撤销本次退出并显示具体失败项。
                 if !failures.is_empty() {

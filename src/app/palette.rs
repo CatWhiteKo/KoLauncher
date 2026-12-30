@@ -49,7 +49,19 @@ pub(super) struct Palette {
 
 impl Palette {
     fn add(&mut self, icon: &'static str, label: &str, hint: &str, action: Command) {
-        let mut index = format!("{label} {hint}").to_lowercase();
+        self.add_indexed(icon, label, hint, "", action);
+    }
+
+    // 行尾只显示有助于区分目标的信息。当前实例名、模组别名等隐式关键词仍参与组合搜索。
+    fn add_indexed(
+        &mut self,
+        icon: &'static str,
+        label: &str,
+        hint: &str,
+        keywords: &str,
+        action: Command,
+    ) {
+        let mut index = format!("{label} {hint} {keywords}").to_lowercase();
         // 同名实例既可按分组筛选，也可直接粘贴路径搜索，不改变按标题匹配的优先级。
         if let Command::Select(uuid) = &action
             && let Some(location) = self.locations.get(uuid)
@@ -85,22 +97,26 @@ impl Palette {
         // 休眠时只提供恢复相关操作，保留启动入口供键盘用户直接唤醒并进入游戏。
         let editable = target.as_ref().filter(|item| !item.sleeping() && !app.history_busy(&item.id));
         if let Some(item) = editable {
-            panel.add(
+            // 常用操作共享底部的作用域，不按字符串相等去重，避免误隐藏同名的文件或来源。
+            panel.add_indexed(
                 "camera",
                 t("截图画廊", "Screenshot gallery"),
+                "",
                 item.label(),
                 Command::Settings(true, Tab::Screenshots),
             );
-            panel.add(
+            panel.add_indexed(
                 "folder",
                 t("游戏目录", "Game folder"),
+                "",
                 item.label(),
                 Command::Folder,
             );
             if !app.instance_busy(item) && app.transfer.is_none() {
-                panel.add(
+                panel.add_indexed(
                     "mods",
                     t("模组方案", "Mod profiles"),
+                    "",
                     item.label(),
                     Command::Profiles,
                 );
@@ -108,16 +124,31 @@ impl Palette {
         }
         if let Some(item) = &target {
             if app.can_launch(item) {
-                panel.add(
+                panel.add_indexed(
                     "play",
-                    if item.sleeping() { crate::locale::tr("唤醒并启动") } else { t("启动游戏", "Launch game") },
+                    if item.sleeping() {
+                        crate::locale::tr("唤醒并启动")
+                    } else {
+                        t("启动游戏", "Launch game")
+                    },
+                    "",
                     item.label(),
                     Command::Start,
                 );
             }
             if app.can_hibernate(item) {
-                let (icon, label) = if item.sleeping() { ("sunrise", "仅唤醒") } else { ("moon", "休眠实例") };
-                panel.add(icon, crate::locale::tr(label), item.label(), Command::Hibernate);
+                let (icon, label) = if item.sleeping() {
+                    ("sunrise", "仅唤醒")
+                } else {
+                    ("moon", "休眠实例")
+                };
+                panel.add_indexed(
+                    icon,
+                    crate::locale::tr(label),
+                    "",
+                    item.label(),
+                    Command::Hibernate,
+                );
             }
         }
         panel.add(
@@ -239,6 +270,77 @@ impl Palette {
         position
     }
 
+    fn footer(&self, ui: &mut Ui) {
+        // 从右向左按实际字宽预留整组按键。窄窗先让出方向键说明，Esc 始终独占最右侧。
+        let mut scope = ui.allocate_space(vec2(ui.available_width(), 26.)).1;
+        let limit = scope.right() - (scope.width() * 0.55).min(270.);
+        for (caption, arrows) in [
+            (t("Esc 关闭", "Esc Close"), false),
+            (t("Enter 打开", "Enter Open"), false),
+            (t("选择", "Select"), true),
+        ] {
+            let text = ui
+                .painter()
+                .layout_no_wrap(caption.into(), face(13., false), MUTED);
+            let start = scope.right() - text.size().x - if arrows { 32. } else { 0. };
+            if start < limit {
+                break;
+            }
+            let position = Align2::RIGHT_CENTER.align_size_within_rect(text.size(), scope);
+            ui.painter().galley(position.min, text, MUTED);
+            if arrows {
+                glyph(
+                    ui,
+                    "up",
+                    centered(pos2(start + 6., scope.center().y), 13.),
+                    MUTED,
+                );
+                glyph(
+                    ui,
+                    "down",
+                    centered(pos2(start + 20., scope.center().y), 13.),
+                    MUTED,
+                );
+            }
+            scope.max.x = start - 15.;
+        }
+        // 异步状态也只占左侧一个图标位，加载失败时仍能看清当前作用域并使用键盘。
+        if self.loading.is_some() || self.failed {
+            let status = centered(scope.left_center() + vec2(10., 0.), 18.);
+            if self.failed {
+                glyph(ui, "notice", status, AMBER);
+                ui.interact(status, ui.id().with("palette-mod-error"), Sense::hover())
+                    .on_hover_text(t("无法读取模组", "Mods unavailable"));
+            } else {
+                Spinner::new().color(MINT).paint_at(ui, status);
+            }
+            scope.min.x += 25.;
+        }
+        if let Some(item) = &self.target {
+            // 同名目标保留组名与路径尾段；无论是否省略，都可悬停核对完整作用域。
+            let target = match self.locations.get(&item.uuid) {
+                Some(location) => format!("{} · {location}", item.label()),
+                None => item.label().to_owned(),
+            };
+            glyph(
+                ui,
+                "chest",
+                centered(scope.left_center() + vec2(10., 0.), 18.),
+                MINT,
+            );
+            middle_line(
+                ui,
+                scope.with_min_x(scope.left() + 25.),
+                &target,
+                14.,
+                false,
+                MINT,
+            );
+            ui.interact(scope, ui.id().with("palette-scope"), Sense::hover())
+                .on_hover_text(format!("{} · {target}", t("当前实例", "Current instance")));
+        }
+    }
+
     fn show(&mut self, ctx: &Context, root: &Path) -> (bool, Option<usize>) {
         let mut chosen = None;
         let result = dialogs::modal("command-palette").show(ctx, |ui| {
@@ -283,10 +385,18 @@ impl Palette {
                 slot,
                 "palette-filter",
                 &mut self.query,
-                t(
-                    "搜索实例、当前实例模组、设置和操作",
-                    "Search instances, installed mods, settings and actions",
-                ),
+                // 作用域只在底栏出现；没有可读取的实例时也不提示搜索已安装模组。
+                if self.target.as_ref().is_some_and(|item| !item.sleeping()) {
+                    t(
+                        "搜索实例、已安装模组、设置和操作",
+                        "Search instances, installed mods, settings and actions",
+                    )
+                } else {
+                    t(
+                        "搜索实例、设置和操作",
+                        "Search instances, settings and actions",
+                    )
+                },
             );
             if self.focus {
                 response.request_focus();
@@ -318,9 +428,14 @@ impl Palette {
                 match result {
                     Ok(files) => {
                         for (name, file, search) in files {
-                            self.add("mods", &name, &file, Command::Mod(file.clone()));
                             // 隐藏的作者、拼音、标签只参与匹配，不影响跳转使用的真实文件名。
-                            if let Some(row)=self.rows.last_mut(){row.index.push(' ');row.index.push_str(&search);}
+                            self.add_indexed(
+                                "mods",
+                                &name,
+                                &file,
+                                &search,
+                                Command::Mod(file.clone()),
+                            );
                         }
                     }
                     Err(e) => {
@@ -345,10 +460,7 @@ impl Palette {
                         .max(0.),
                 );
             }
-            if matches.is_empty() {
-                ui.weak(t("没有匹配项", "No matches"));
-            }
-            scroll.show_rows(ui, 40., matches.len(), |ui, range| {
+            let list = scroll.show_rows(ui, 40., matches.len(), |ui, range| {
                 for pos in range {
                     let index = matches[pos];
                     let row = &self.rows[index];
@@ -357,7 +469,11 @@ impl Palette {
                         Command::Select(uuid) => self.locations.get(uuid),
                         _ => None,
                     };
-                    let mut tip = format!("{}  ·  {}", row.label, row.hint);
+                    let mut tip = row.label.clone();
+                    if !row.hint.is_empty() {
+                        tip.push_str("  ·  ");
+                        tip.push_str(&row.hint);
+                    }
                     if let Some(location) = location {
                         tip.push('\n');
                         tip.push_str(location);
@@ -383,7 +499,11 @@ impl Palette {
                         if selected { MINT } else { MUTED },
                     );
                     // 同名时把路径单列在第二行，保留首尾并允许悬停查看全文，不挤占标题和版本的宽度。
-                    let split = area.left() + area.width() * 0.62;
+                    let split = if row.hint.is_empty() {
+                        area.right() - 5.
+                    } else {
+                        area.left() + area.width() * 0.62
+                    };
                     let area = if let Some(location) = location {
                         let path_area = area.with_min_x(area.left() + 40.).with_max_x(area.right() - 10.)
                             .with_min_y(area.top() + 21.);
@@ -401,40 +521,36 @@ impl Palette {
                         TEXT,
                         Align::Min,
                     );
-                    line(
-                        ui,
-                        area.with_min_x(split).with_max_x(area.right() - 10.),
-                        &row.hint,
-                        13.,
-                        false,
-                        MUTED,
-                        Align::Max,
-                    );
+                    if !row.hint.is_empty() {
+                        line(
+                            ui,
+                            area.with_min_x(split).with_max_x(area.right() - 10.),
+                            &row.hint,
+                            13.,
+                            false,
+                            MUTED,
+                            Align::Max,
+                        );
+                    }
                     if r.clicked() {
                         chosen = Some(index);
                     }
                 }
             });
+            // 空结果沿用列表的高度，输入与清空查询时不把底部按键推到下一行。
+            if matches.is_empty() {
+                line(
+                    ui,
+                    list.inner_rect,
+                    t("没有匹配项", "No matches"),
+                    14.,
+                    false,
+                    MUTED,
+                    Align::Center,
+                );
+            }
             ui.separator();
-            ui.horizontal_wrapped(|ui| {
-                if self.loading.is_some() {
-                    ui.spinner();
-                }
-                if self.failed {
-                    ui.colored_label(AMBER, t("无法读取模组", "Mods unavailable"));
-                }
-                if let Some(item) = &self.target {
-                    let target = match self.locations.get(&item.uuid) {
-                        Some(location) => format!("{} · {location}", item.label()),
-                        None => item.label().to_owned(),
-                    };
-                    ui.add(Label::new(RichText::new(target).color(MINT)).truncate());
-                }
-                ui.weak(t(
-                    "↑ ↓ 选择    Enter 打开    Esc 关闭",
-                    "↑ ↓ Select    Enter Open    Esc Close",
-                ));
-            });
+            self.footer(ui);
         });
         (result.should_close(), chosen)
     }
@@ -620,5 +736,19 @@ fn palette_respects_filters_and_distinguishes_names() -> Result<()> {
     // 明确进入另一实例的设置时，该作用域优先于被隐藏的首页选择。
     app.open_settings("存档乙", Some(Tab::Screenshots));
     assert_eq!(Palette::target_for(&app).unwrap().id, "存档乙");
+    // 当前实例只在底部标注，但“实例名 + 操作”仍可命中；同名的其他目标仍显示版本与路径。
+    let mut panel = Palette::new(&app);
+    panel.query = format!("生存 {}", t("游戏目录", "Game folder"));
+    let matches = panel.matching_rows();
+    assert_eq!(matches.len(), 1);
+    let folder = &panel.rows[matches[0]];
+    assert!(matches!(folder.action, Command::Folder) && folder.hint.is_empty());
+    assert!(
+        panel
+            .rows
+            .iter()
+            .any(|row| matches!(&row.action, Command::Select(uuid)
+        if !row.hint.is_empty() && panel.locations[uuid].contains("存档甲")))
+    );
     Ok(())
 }

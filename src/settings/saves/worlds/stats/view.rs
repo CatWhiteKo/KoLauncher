@@ -14,7 +14,7 @@ impl Panel {
         let top = widgets::slot(ui, 36.);
         let players = &self.snapshot.catalog.players;
         let busy = self.task.is_some();
-        let refresh = tool(ui, top, 0, "refresh", "重新读取玩家与统计", !busy);
+        let refresh = tool(ui, top, 0, "refresh", tr("重新读取玩家与统计"), !busy);
         // 单条文件异常不占据正文。图标提示一次列出目录问题和当前玩家的数据缺口。
         let notices = self
             .snapshot
@@ -44,7 +44,11 @@ impl Panel {
         let multiple = players.len() > 1;
         let selected = &mut self.snapshot.selected;
         let tip = if multiple {
-            format!("切换玩家 · 共 {} 人\n{selected}", players.len())
+            if crate::locale::english() {
+                format!("Switch player · {} players\n{selected}", players.len())
+            } else {
+                format!("切换玩家 · 共 {} 人\n{selected}", players.len())
+            }
         } else {
             selected.clone()
         };
@@ -87,7 +91,7 @@ impl Panel {
                         field,
                         "player-filter",
                         &mut self.player_query,
-                        "搜索玩家标识",
+                        tr("搜索玩家标识"),
                         false,
                     )
                     .changed();
@@ -97,7 +101,7 @@ impl Panel {
                         .filter(|key| query.is_empty() || key.to_lowercase().contains(&query))
                         .collect();
                     if shown.is_empty() {
-                        ui.colored_label(MUTED, "没有匹配的玩家");
+                        ui.colored_label(MUTED, tr("没有匹配的玩家"));
                         return;
                     }
                     let mut list = ScrollArea::vertical()
@@ -139,7 +143,7 @@ impl Panel {
 
         // 标准搜索控件自带清空和 Ctrl+F，输入变化时实时刷新同一份快照。
         let field = top.with_min_x(picker.right() + 10.).with_max_x(right);
-        if search(ui, field, "stats-query", &mut self.query, "搜索统计、进度或 ID").changed() {
+        if search(ui, field, "stats-query", &mut self.query, tr("搜索统计、进度或 ID")).changed() {
             self.reset = true;
         }
         ui.add_space(8.);
@@ -166,9 +170,9 @@ impl Panel {
         }
         if self.snapshot.catalog.players.is_empty() {
             let message = if self.snapshot.catalog.warnings.is_empty() {
-                "没有找到玩家统计或进度文件"
+                tr("没有找到玩家统计或进度文件")
             } else {
-                "没有可读取的玩家记录"
+                tr("没有可读取的玩家记录")
             };
             empty(ui, area, "user", message);
             return;
@@ -206,11 +210,11 @@ impl Panel {
             const STEP: f32 = 39.;
             if self.rows.is_empty() {
                 let message = if !self.query.trim().is_empty() {
-                    "没有匹配的记录"
+                    tr("没有匹配的记录")
                 } else if self.section.is_some() {
-                    "该分类没有可用记录"
+                    tr("该分类没有可用记录")
                 } else {
-                    "该玩家没有可用记录"
+                    tr("该玩家没有可用记录")
                 };
                 let free = (viewport.height() - if pinned { 0. } else { height }).max(74.);
                 let row = widgets::slot(ui, free);
@@ -280,13 +284,13 @@ impl Panel {
                 let tile = rect(strip.left() + i as f32 * width, strip.top(), width - 6., 62.);
                 let (icon, label, hint) = section.caption();
                 let active = self.section == Some(section);
-                let value = self.snapshot.report.metrics[section as usize]
-                    .as_deref()
-                    .unwrap_or("未知");
+                // 是否缺失取决于原始统计状态，不把翻译后的文字拿来判断业务状态。
+                let metric = self.snapshot.report.metrics[section as usize].as_deref();
+                let value = metric.unwrap_or(tr("未知"));
                 let action = if active {
-                    "再次点击查看全部"
+                    tr("再次点击查看全部")
                 } else {
-                    "点击筛选明细"
+                    tr("点击筛选明细")
                 };
                 let tip = format!("{hint}\n{label}  {value}\n{action}");
                 let button = hit(ui, tile, ("metric", section as usize), &tip);
@@ -301,10 +305,14 @@ impl Panel {
                 let center = tile.center().x;
                 let top = tile.top();
                 // 图标与标签按整体居中，数值单独占一行。精确原值可在明细悬浮核对。
-                glyph(ui, icon, centered(pos2(center - 33., top + 17.), 15.), MINT);
+                let label_width = ui.painter()
+                    .layout_no_wrap(label.to_owned(), crate::design::face(12., false), MUTED)
+                    .size().x.ceil().min((tile.width() - 32.).max(1.));
+                let start = center - (label_width + 20.) / 2.;
+                glyph(ui, icon, centered(pos2(start + 7.5, top + 17.), 15.), MINT);
                 line(
                     ui,
-                    rect(center - 21., top + 5., 59., 24.),
+                    rect(start + 20., top + 5., label_width, 24.),
                     label,
                     12.,
                     false,
@@ -319,7 +327,7 @@ impl Panel {
                     value,
                     18.,
                     true,
-                    if value == "未知" { MUTED } else { TEXT },
+                    if metric.is_none() { MUTED } else { TEXT },
                     Align::Center,
                 );
                 if active || button.has_focus() {
@@ -400,8 +408,9 @@ fn heading(ui: &Ui, row: Rect, index: usize, group: &Group, count: usize, states
         text.max.x = track.left() - 12.;
         ui.interact(row, ui.id().with(("progress-count", index)), Sense::hover())
             .on_hover_text(format!(
-                "{} · 当前记录\n已完成 {}    未完成 {}    未知 {}",
-                group.title, states[0], states[1], states[2]
+                "{} · {}\n{} {}    {} {}    {} {}",
+                group.title, tr("当前记录"), tr("已完成"), states[0],
+                tr("未完成"), states[1], tr("未知"), states[2]
             ));
         line(ui, text, &label, 15., true, MINT, Align::Min);
         return;
@@ -422,12 +431,13 @@ fn record(ui: &Ui, area: Rect, group: &Group, g: usize, r: usize, open: bool) ->
         ui.interact(area, ui.id().with(key), Sense::hover())
             .on_hover_text(&row.tip)
     } else {
-        let action = if open { "收起条件" } else { "查看条件" };
+        let action = if open { tr("收起条件") } else { tr("查看条件") };
         hit(
             ui,
             area,
             key,
-            &format!("{}\n{action} · {} 项", row.tip, row.criteria.len()),
+            &format!("{}\n{action} · {}{}", row.tip, row.criteria.len(),
+                if crate::locale::english() { "" } else { " 项" }),
         )
     };
     row_highlight(ui, response.id, area, response.hovered(), HOVER);

@@ -253,7 +253,7 @@ fn copy_world(
     let (pending, pending_id) = identify_directory(stage.path())?;
     let mut remaining = 64_u64 << 30;
     let mut buffer = vec![0; 128 * 1024];
-    job.progress("复制世界文件", 0, 0);
+    job.progress(tr("复制世界文件"), 0, 0);
     archive::visit(dir, job, |relative, _, size| {
         // visit 已限制数量、校验相对路径并跳过 session.lock。另用本地安全句柄拒绝硬链接和重定向。
         if relative.eq_ignore_ascii_case("session.lock") {

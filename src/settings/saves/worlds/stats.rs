@@ -45,7 +45,7 @@ impl Panel {
         self.rows.clear();
         self.expanded.clear();
         self.reset = true;
-        self.task = Some(Task::start(ctx, "读取世界统计", move |job| {
+        self.task = Some(Task::start(ctx, tr("读取世界统计"), move |job| {
             read::load(&item, &dir, identity, catalog, selected, job)
         }));
     }

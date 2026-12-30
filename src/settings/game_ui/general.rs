@@ -134,10 +134,11 @@ fn window(ui: &mut Ui, value: &mut Global, mut local: Option<&mut Overrides>, h:
         field!(value, local, width),
         tr("宽度（像素）"),
     );
+    // 两个数值框之间净距为 32，乘号按 16 格原图居中，不复用任何窗口操作图标。
     glyph(
         ui,
-        "exit",
-        centered(pos2(right - 132. - extra, y + 14.), 14.),
+        "multiply",
+        centered(pos2(right - 132. - extra, y + 14.), 16.),
         MUTED,
     );
     dimension(

@@ -342,7 +342,8 @@ impl Launcher {
 
     /// 正常窗口直接并排选版本和配置。单栏模式保留原索引、关键词、列表位置和创建草稿。
     pub(super) fn versions(&mut self, ui: &mut Ui, area: Rect) {
-        let narrow = area.width() < 800.;
+        // 版本列表和配置栏必须同时有足够宽度；缩放换档本身不切换步骤或改变选择。
+        let narrow = !theme::room_for_columns(ui.ctx(), "create-version", area.width(), 800.);
         // 单栏布局才需要在版本列表和配置页之间切换，双栏布局由各栏单独处理。
         liquid::page(ui, "create-step", narrow && self.catalog.editing);
         // 版本清单贴合画布，安装草稿独立占据右侧主面板。窄窗只显示当前步骤。
@@ -367,12 +368,14 @@ impl Launcher {
             ui.painter().rect_filled(body, CORNER_RADIUS, SURFACE);
             let back = rect(body.left() + 10., body.top() + 5., 36., 34.);
             let clicked = btn(ui, back, "back", "", tr("返回游戏版本列表"), Tone::Tab).clicked();
-            let browsing = self
-                .loader_picker
-                .as_ref()
-                .is_some_and(loaders::Picker::browsing);
+            // 单栏只展示已确认的草稿；搜索光标可能停在另一行，不能拿来推断安装目标。
+            let Some(picker) = &self.loader_picker else {
+                self.catalog.editing = false;
+                ui.ctx().request_repaint();
+                return;
+            };
             if clicked
-                || (!browsing
+                || (!picker.browsing()
                     && self.library_keys(ui)
                     && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)))
             {
@@ -380,10 +383,10 @@ impl Launcher {
                 ui.ctx().request_repaint();
                 return;
             }
-            // 低矮窗口直接将返回栏当作版本标题，腾出整行给加载器。
+            // 低矮窗口把封面标题移到返回栏，仍与默认实例名共用同一个已选版本。
             let compact = body.height() - 40. < 468.;
             let title = if compact {
-                format!("Minecraft {}", self.catalog.selected)
+                picker.game_title()
             } else {
                 tr("创建实例").to_owned()
             };

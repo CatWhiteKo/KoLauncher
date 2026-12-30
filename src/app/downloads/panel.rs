@@ -6,6 +6,87 @@ fn t(zh: &'static str, en: &'static str) -> &'static str {
     if crate::locale::english() { en } else { zh }
 }
 
+/// 条目在等待、解析、前台和后台之间移动时沿用同一个 owner。非队列任务则认本次工作线程。
+#[derive(Default)]
+pub(super) struct Selection {
+    owner: Option<Arc<()>>,
+    standalone: Option<Job>,
+    // 仅当原条目已经结束时，才回退到原位置的下一项；末项结束则退到上一项。
+    previous: usize,
+    // 切换对象才更换控件标识，防止同名条目或已回收的地址接到上次按下的松开事件。
+    generation: u64,
+}
+
+impl Selection {
+    fn row_id(&self, waiting: bool) -> Id {
+        // Arc<()> 按内容哈希会让所有条目相同，因此取与 ptr_eq 一致的分配身份。
+        // 额外区分等待与运行按钮，避免用户按住“继续”时调度器恰好把它换成“暂停”。
+        Id::new((
+            "download-row",
+            self.owner.as_ref().map(Arc::as_ptr),
+            self.generation,
+            waiting,
+        ))
+    }
+
+    fn index<'a>(
+        &self,
+        mut entries: impl Iterator<Item = &'a Entry>,
+        offset: usize,
+        total: usize,
+    ) -> usize {
+        self.owner
+            .as_ref()
+            .and_then(|owner| entries.position(|entry| Arc::ptr_eq(owner, &entry.owner)))
+            .map_or(self.previous, |position| position + offset)
+            .min(total.saturating_sub(1))
+    }
+
+    fn bind(&mut self, index: usize, owner: Option<Arc<()>>, standalone: Option<Job>) -> bool {
+        // 排序和解析阶段变化只更新回退位置。独立任务即使标题相同，也必须重新分配交互标识。
+        self.previous = index;
+        let same = match (&self.owner, &owner) {
+            (Some(before), Some(after)) => Arc::ptr_eq(before, after),
+            (None, None) => match (&self.standalone, &standalone) {
+                (Some(before), Some(after)) => before.same_task(after),
+                (None, None) => true,
+                _ => false,
+            },
+            _ => false,
+        };
+        if !same {
+            self.owner = owner;
+            self.standalone = standalone;
+            self.generation += 1;
+        }
+        !same
+    }
+}
+
+impl Queue {
+    fn selected_active(&self) -> bool {
+        self.selected
+            .owner
+            .as_ref()
+            .zip(self.log.active.as_ref())
+            .is_some_and(|(owner, entry)| Arc::ptr_eq(owner, &entry.owner))
+    }
+
+    pub(in crate::app) fn close_foreground_details(&self, ctx: &Context) {
+        // 前台结算前仍能核对条目身份；其他任务结束不能收起玩家正在检查的后台文件明细。
+        if self.selected.owner.is_none() || self.selected_active() {
+            progress::close(ctx);
+        }
+    }
+
+    pub(in crate::app) fn clear_bar_selection(&mut self, ctx: &Context) {
+        // 末项结束且没有收起动画时也要关闭原任务明细；正在等待确认的条目仍保留身份。
+        if !self.active() && self.selected.bind(0, None, None) {
+            progress::close(ctx);
+        }
+    }
+}
+
 /// 等待中与传输中的操作保持相同位置，取消始终在最右侧。
 fn toggle(ui: &Ui, right: Pos2, paused: bool) -> bool {
     let (key, tip) = if paused {
@@ -37,6 +118,25 @@ fn cancel(ui: &Ui, right: Pos2) -> bool {
 }
 
 impl Launcher {
+    // 解析、传输和首启补全只有一个前台位置。选择定位与实际绘制共用这里的归属判断。
+    fn foreground_row(&self) -> Option<(&Job, &str, Option<&Entry>)> {
+        // 解析尚未交接时 active 只属于解析线程，不能把同帧其他文件操作认作它的下一阶段。
+        if let Some(job) = self.downloads.resolver() {
+            let entry = self.downloads.log.active.as_ref()?;
+            return Some((job, &entry.title, Some(entry)));
+        }
+        if let Some(task) = &self.transfer {
+            let entry = self
+                .downloads
+                .log
+                .active
+                .as_ref()
+                .filter(|_| self.preview.is_none() && self.upgrade.is_none());
+            return Some((task.job(), &task.title, entry));
+        }
+        self.preparing_game().map(|(job, title)| (job, title, None))
+    }
+
     // 重启后队列处于暂停状态。只有用户明确点击继续才允许重新核对并派发该项。
     fn waiting_bar(&mut self, ui: &mut Ui, area: Rect, index: usize) {
         let item = &mut self.downloads.log.waiting[index];
@@ -45,12 +145,6 @@ impl Launcher {
         } else {
             t("排队中", "Queued")
         };
-        let mut row = ui.new_child(
-            UiBuilder::new()
-                .id_salt(("waiting", index, &item.title))
-                .max_rect(area),
-        );
-        let ui = &mut row;
         let right = area.right_center() - vec2(20., 0.);
         let label = area.shrink2(vec2(64., 0.)).with_max_x(right.x - 90.);
         glyph(
@@ -85,13 +179,20 @@ impl Launcher {
         let full_area = area;
         let point = area.left_center();
 
-        // 前台包含解析阶段，后台与排队项顺次跟随。没有安装时保留原来的首启补全进度。
-        let has_foreground = self.transfer.is_some()
-            || self.downloads.resolver().is_some()
-            || self.preparing_game().is_some();
-        let live = usize::from(has_foreground) + self.downloads.parallel_count();
-        let total = live + self.downloads.log.waiting.len();
-        let mut index = self.downloads.selected.min(total.saturating_sub(1));
+        // 前台优先展示传输或解析，其次才是首启补全。预览和差异确认仍持有条目，但不占下载行。
+        let log = &self.downloads.log;
+        let foreground = self.foreground_row();
+        let active = foreground.and_then(|(_, _, entry)| entry);
+        // 独立前台没有队列条目；余下顺序与下方绘制和操作完全一致。
+        let offset = usize::from(foreground.is_some() && active.is_none());
+        let mut entries = active.into_iter().chain(&log.parallel).chain(&log.waiting);
+        let live = usize::from(foreground.is_some()) + log.parallel.len();
+        let total = live + log.waiting.len();
+        let mut index = self
+            .downloads
+            .selected
+            .index(entries.clone(), offset, total);
+        let mut switched = false;
         // 多任务时通过序号切换，不打开额外的窗口。单个任务保留完整进度宽度。
         if total > 1 {
             let switch =
@@ -106,44 +207,50 @@ impl Launcher {
             )
             .clicked()
             {
-                progress::close(ui.ctx());
                 index = (index + 1) % total;
+                switched = true;
                 ui.ctx().request_repaint();
             }
             area.max.x = switch.left();
         }
-        self.downloads.selected = index;
-        if index >= live && index < total {
+        // 同一在线请求等待确认时临时没有工作线程，不让其他可见行覆盖原选择。主动切换仍优先。
+        let confirming = !switched && active.is_none() && self.downloads.selected_active();
+        let owner = index
+            .checked_sub(offset)
+            .and_then(|position| entries.nth(position))
+            .map(|entry| entry.owner.clone());
+        let local = foreground
+            .filter(|_| index < offset)
+            .map(|(job, _, _)| job.clone());
+        if confirming || self.downloads.selected.bind(index, owner, local) {
+            progress::close(ui.ctx());
+        }
+        // 控件随条目而不是序号移动，同一条目转入后台时保留焦点和进度动效。
+        let waiting = index >= live && index < total;
+        let mut content = ui.new_child(
+            UiBuilder::new()
+                .id_salt(self.downloads.selected.row_id(waiting))
+                .max_rect(area),
+        );
+        if confirming {
+            // 弹窗背后的占位行只读，不能把原任务的取消或继续动作交给别的条目。
+            content.disable();
+        }
+        let ui = &mut content;
+        if waiting {
             progress::close(ui.ctx());
             self.waiting_bar(ui, area, index - live);
             return;
         }
         let foreground = self
-            .transfer
-            .as_ref()
-            .map(|task| (task.job(), task.title.as_str(), self.downloads.active()))
-            .or_else(|| {
-                let job = self.downloads.resolver()?;
-                let entry = self.downloads.log.active.as_ref()?;
-                Some((job, entry.title.as_str(), true))
-            })
-            .or_else(|| {
-                self.preparing_game()
-                    .map(|(job, title)| (job, title, false))
-            });
+            .foreground_row()
+            .map(|(job, title, entry)| (job, title, entry.is_some()));
         let background = self
             .downloads
             .running()
             .map(|task| (task.job(), task.title.as_str(), true));
         let current = foreground.into_iter().chain(background).nth(index);
         if let Some((job, task_title, pausable)) = current {
-            // 独立的控件标识防止任务结束时把鼠标松开事件发送给下一项。
-            let mut row = ui.new_child(
-                UiBuilder::new()
-                    .id_salt(("running", index, task_title))
-                    .max_rect(area),
-            );
-            let ui = &mut row;
             let progress = job.snapshot();
             // 排队恢复和主动暂停是两个状态：前者会自动继续，点击暂停可撤回恢复请求。
             let resuming = self.downloads.resumes.iter().any(|queued| queued.same_task(job));
@@ -249,19 +356,45 @@ impl Launcher {
                 self.report(result);
                 ui.ctx().request_repaint();
             }
-        } else if let Some((notice, _)) = &self.notice {
-            glyph(ui, "check", centered(point + vec2(40., 0.), 21.), MINT);
-            line(
-                ui,
-                rect(point.x + 64., area.top(), area.width() - 96., area.height()),
-                notice,
-                14.,
-                true,
-                TEXT,
-                Align::Min,
-            );
         }
     }
+}
+
+#[test]
+fn selection_tracks_owner_through_dispatch_and_reorder() {
+    // 同名条目只能用 owner 区分。恢复第二项后它成为前台，随后被另一个任务挤回后台。
+    let task = |mc: &str| {
+        Entry::new(
+            "同名".into(),
+            Request::Game {
+                mc: mc.into(),
+                name: String::new(),
+                loader: None,
+            },
+            true,
+        )
+    };
+    let mut waiting = vec![task("1.21.1"), task("1.21.2")];
+    let mut selection = Selection::default();
+    selection.bind(1, Some(waiting[1].owner.clone()), None);
+    let waiting_id = selection.row_id(true);
+    let active = waiting.remove(1);
+    let rows = std::iter::once(&active).chain(&waiting);
+    assert_eq!(selection.index(rows, 0, 2), 0);
+    assert!(!selection.bind(0, Some(active.owner.clone()), None));
+    let running_id = selection.row_id(false);
+    assert_ne!(running_id, waiting_id);
+    assert_eq!(selection.index(std::iter::once(&active), 1, 2), 1);
+    assert!(!selection.bind(1, Some(active.owner.clone()), None));
+    assert_eq!(selection.row_id(false), running_id);
+
+    // 原目标完成时退到末项；同一位置出现同名替代项，也不能沿用按下时的取消控件。
+    assert_eq!(selection.index(waiting.iter(), 0, 1), 0);
+    selection.bind(0, Some(waiting[0].owner.clone()), None);
+    assert_ne!(selection.row_id(false), running_id);
+    let previous = selection.row_id(true);
+    selection.bind(0, Some(task("1.21.3").owner), None);
+    assert_ne!(selection.row_id(true), previous);
 }
 
 #[test]

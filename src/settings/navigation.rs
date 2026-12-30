@@ -215,7 +215,7 @@ pub(super) fn sidebar(ui: &mut Ui, body: &mut Rect, dialog: &mut Dialog) {
     // 展开时给英文粗体标签、图标和两侧热区留足宽度，宽屏下侧栏不跟着窗口无限增长。
     let width = (body.width() * 0.18).clamp(196., 248.);
     // 与实例库一样优先给右侧留出 730，放不下完整侧栏时直接沿用 60 宽的图标栏。
-    let compact = body.width() - width < 730.;
+    let compact = !design::theme::room_for_columns(ui.ctx(), "settings", body.width(), 196. + 730.);
     // 以目标宽度布局，图标和文字按滑动边界裁剪。不同设置窗口各自保持进度。
     let wide = rect(body.left(), body.top(), width, body.height());
     let visible = liquid::rail(ui, "settings-rail", wide, compact);

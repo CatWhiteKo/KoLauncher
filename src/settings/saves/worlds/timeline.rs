@@ -91,7 +91,7 @@ pub(super) fn before_edit(
         _instance: instance,
     };
     // 只提交备份子项，父任务仍可在主线程复核区块后取消或进入自己的提交阶段。
-    let backup = job.batch_item(1, 1, "编辑前备份");
+    let backup = job.batch_item(1, 1, tr("编辑前备份"));
     guard.rotation_warning = guard
         .vault
         .capture_edit(item, &key, identity, &guard.session, &backup)
@@ -269,7 +269,7 @@ fn restore(item: &Instance, source: Source, job: &Job) -> Result<Option<archive:
         }
     };
     job.check()?;
-    let info = metadata(stage.path()).context("无法识别备份中的世界。")?;
+    let info = metadata(stage.path()).context(tr("无法识别备份中的世界。"))?;
     let title = if info.name.is_empty() {
         folder
     } else {
@@ -289,6 +289,17 @@ fn size(n: u64) -> String {
     format!("{n} B")
 }
 
+/// 摘要和数量输入框共用同一单位，单复数只影响界面，不写入保留策略。
+fn backup_suffix(count: u32) -> &'static str {
+    if !crate::locale::english() {
+        " 份"
+    } else if count == 1 {
+        " backup"
+    } else {
+        " backups"
+    }
+}
+
 fn date(ms: i64) -> String {
     Timestamp::from_millisecond(ms)
         .map(|t| t.strftime("%Y-%m-%d %H:%M:%S UTC").to_string())
@@ -302,9 +313,9 @@ impl Row {
         // 编辑前的快照与普通清单共用恢复和固定操作，仅在原有来源位置区分。
         let label = match &self.source {
             Source::Zip(_) => "ZIP",
-            Source::Local { before_edit: true, .. } => "编辑前",
-            Source::Local { .. } if self.automatic => "自动",
-            Source::Local { .. } => "手动",
+            Source::Local { before_edit: true, .. } => tr("编辑前"),
+            Source::Local { .. } if self.automatic => tr("自动"),
+            Source::Local { .. } => tr("手动"),
         };
         let name = if self.title.is_empty() {
             &self.folder
@@ -316,7 +327,7 @@ impl Row {
             details.push(self.version.clone());
         }
         if let Some(n) = self.added {
-            details.push(format!("新增 {}", size(n)));
+            details.push(format!("{} {}", tr("新增"), size(n)));
         }
         let mut tip = vec![
             date(self.created),
@@ -324,18 +335,21 @@ impl Row {
             self.folder.clone(),
         ];
         if let Some(ms) = self.played {
-            tip.push(format!("最后游玩  {}", date(ms)));
+            tip.push(format!("{}  {}", tr("最后游玩"), date(ms)));
         }
         if let Some(ticks) = self.ticks {
             tip.push(format!(
-                "世界运行时间  {} 小时 {} 分",
+                "{}  {} {} {} {}",
+                tr("世界运行时间"),
                 ticks / 72000,
-                ticks / 1200 % 60
+                tr("小时"),
+                ticks / 1200 % 60,
+                tr("分")
             ));
         }
         if let Source::Zip(zip) = &self.source {
             tip.push(zip.path.display().to_string());
-            tip.push("时间为 ZIP 修改时间，体积为压缩包大小".into());
+            tip.push(tr("时间为 ZIP 修改时间，体积为压缩包大小").into());
         }
         let text = rect(
             area.left(),
@@ -403,14 +417,14 @@ impl Row {
                 centered(area.right_center() - vec2(57., 0.), 34.),
                 "pushpin",
                 if self.pinned {
-                    "取消固定"
+                    tr("取消固定")
                 } else {
-                    "固定，始终保留此备份"
+                    tr("固定，始终保留此备份")
                 },
                 if self.pinned { Tone::Active } else { Tone::Tab },
                 idle,
             );
-        let recover = tool(ui, area, 0, "restore", "恢复为新世界，保留当前存档", idle);
+        let recover = tool(ui, area, 0, "restore", tr("恢复为新世界，保留当前存档"), idle);
         (pin, recover)
     }
 }
@@ -460,7 +474,7 @@ impl Panel {
         self.reuse_external = !matches!(action, Action::Load);
         let item = item.clone();
         let selected = self.selected.clone();
-        self.task = Some(Task::start(ctx, "读取世界备份", move |job| {
+        self.task = Some(Task::start(ctx, tr("读取世界备份"), move |job| {
             work(&item, selected, &action, policy.as_ref(), job)
         }));
     }
@@ -499,46 +513,47 @@ impl Panel {
             let screen = ui.ctx().content_rect();
             ui.set_width((screen.width() - 64.).clamp(260., 620.));
             let header = widgets::slot(ui, 38.);
-            let title = self.selected.as_ref().map(|w| format!("世界备份   ·   {}", w.title))
-                .unwrap_or_else(|| "全部世界备份".into());
+            let title = self.selected.as_ref().map(|world| format!("{}   ·   {}", tr("世界备份"), world.title))
+                .unwrap_or_else(|| tr("全部世界备份").into());
             let can_capture = self.view.policy.is_some();
             line(ui, rect(header.left(), header.top(), (header.width() - if can_capture { 122. } else { 82. }).max(1.), 38.),
                 &title, 17., true, TEXT, Align::Min);
-            if tool(ui, header, 0, "close", "关闭", true) { ui.close(); }
-            if tool(ui, header, 1, "refresh", "刷新备份", idle) { request = Some((Action::Load, None)); }
+            if tool(ui, header, 0, "close", tr("关闭"), true) { ui.close(); }
+            if tool(ui, header, 1, "refresh", tr("刷新备份"), idle) { request = Some((Action::Load, None)); }
             if let Some(policy) = &self.view.policy {
-                if tool(ui, header, 2, "add", "立即备份当前世界", idle) {
+                if tool(ui, header, 2, "add", tr("立即备份当前世界"), idle) {
                     request = Some((Action::Capture, Some(policy.clone())));
                 }
                 ui.add_enabled_ui(idle, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         let mut auto = policy.auto;
-                        if ui.add(crate::design::pixel_check(&mut auto, "正常退出时自动备份")).changed() {
+                        if ui.add(crate::design::pixel_check(&mut auto, tr("正常退出时自动备份"))).changed() {
                             request = Some((Action::Automatic(auto), Some(policy.clone())));
                         }
-                        ui.colored_label(MUTED, format!("去重后 {}", size(self.view.used)))
-                            .on_hover_text("本世界全部时间点引用的数据块总量，不计清单与外部 ZIP");
+                        ui.colored_label(MUTED, format!("{} {}", tr("去重后"), size(self.view.used)))
+                            .on_hover_text(tr("本世界全部时间点引用的数据块总量，不计清单与外部 ZIP"));
                         let l = policy.limits;
                         let mut rule = Vec::new();
-                        if l.count > 0 { rule.push(format!("{} 份", l.count)); }
+                        if l.count > 0 { rule.push(format!("{}{}", l.count, backup_suffix(l.count))); }
                         if l.mib > 0 { rule.push(format!("{} MiB", l.mib)); }
-                        let label = if rule.is_empty() { "全部保留".to_owned() } else { rule.join(" / ") };
-                        if ui.selectable_label(self.limits.is_some(), label).on_hover_text("设置保留策略").clicked() {
+                        let label = if rule.is_empty() { tr("全部保留").to_owned() } else { rule.join(" / ") };
+                        if ui.selectable_label(self.limits.is_some(), label).on_hover_text(tr("设置保留策略")).clicked() {
                             self.limits = if self.limits.is_some() { None } else { Some(l) };
                         }
                     });
                     if let Some(limits) = &mut self.limits {
                         // 只有明确确认才能授权后续轮换。拖动或输入过程中绝不保存临时阈值。
                         ui.horizontal_wrapped(|ui| {
-                            ui.label("最多保留");
-                            ui.add(DragValue::new(&mut limits.count).suffix(" 份"));
+                            ui.label(tr("最多保留"));
+                            let suffix = backup_suffix(limits.count);
+                            ui.add(DragValue::new(&mut limits.count).suffix(suffix));
                             ui.add(DragValue::new(&mut limits.mib).suffix(" MiB"));
-                            ui.label("0 表示不限");
+                            ui.label(tr("0 表示不限"));
                         });
-                        ui.colored_label(AMBER, "下次新增备份时，超限的旧备份从最早开始移到回收站。最新、固定及外部 ZIP 始终保留。");
+                        ui.colored_label(AMBER, tr("下次新增备份时，超限的旧备份从最早开始移到回收站。最新、固定及外部 ZIP 始终保留。"));
                         if ui.add_enabled(*limits != policy.limits, Button::new(if *limits == Limits::default() {
-                            "停止轮换"
-                        } else { "授权按此规则轮换" })).clicked() {
+                            tr("停止轮换")
+                        } else { tr("授权按此规则轮换") })).clicked() {
                             request = Some((Action::Retention(*limits), Some(policy.clone())));
                         }
                     }
@@ -558,13 +573,18 @@ impl Panel {
                 ui.add(Label::new(RichText::new(warning).color(AMBER)).truncate()).on_hover_text(warning);
             }
             if self.view.warnings > 0 {
-                ui.colored_label(AMBER, format!("{} 项备份未能读取", self.view.warnings)).on_hover_text(&self.view.warning);
+                let warning = if crate::locale::english() {
+                    format!("Unreadable backups: {}", self.view.warnings)
+                } else {
+                    format!("{} 项备份未能读取", self.view.warnings)
+                };
+                ui.colored_label(AMBER, warning).on_hover_text(&self.view.warning);
             }
             let height = (screen.height() - 178. - if self.limits.is_some() { 130. } else { 0. })
                 .clamp(82., 420.);
             if self.view.rows.is_empty() {
                 let area = widgets::slot(ui, height.min(150.));
-                if self.task.is_none() { empty(ui, area, "history", "暂无世界备份"); }
+                if self.task.is_none() { empty(ui, area, "history", tr("暂无世界备份")); }
             } else {
                 ScrollArea::vertical().max_height(height).auto_shrink([false, true])
                     .show_rows(ui, 56., self.view.rows.len(), |ui, range| {
@@ -583,7 +603,7 @@ impl Panel {
         });
         if let Some(source) = recovery {
             let item = item.clone();
-            *transfer = Some(Task::start(ui.ctx(), "恢复为新世界", move |job| {
+            *transfer = Some(Task::start(ui.ctx(), tr("恢复为新世界"), move |job| {
                 restore(&item, source, job)
             }));
             return true;

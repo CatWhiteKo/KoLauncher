@@ -37,36 +37,84 @@ impl BatchItem {
     }
 }
 
-#[derive(Default)]
-pub(super) struct Cart {
-    target: Option<Instance>,
+/// 只在会话内使用。来源不参与分组，同名的跨站项目仍由 Pick 分开识别。
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct CartKey {
+    root: PathBuf,
+    pub(super) id: String,
+    uuid: String,
+    mc: String,
     loader: String,
+    kind: Kind,
+}
+
+impl CartKey {
+    /// 原版实例还没有实际加载器，必须记录本轮检索选择的加载器，而不是实例的空值。
+    pub(super) fn new(lib: &Library, target: &Instance, loader: &str, kind: Kind) -> Self {
+        Self {
+            root: lib.root.clone(),
+            id: target.id.clone(),
+            uuid: target.uuid.clone(),
+            mc: target.version.clone(),
+            loader: loader.to_owned(),
+            kind,
+        }
+    }
+}
+
+/// 模组允许在原版实例上试选加载器；资源包和光影包只使用游戏版本，不借用模组的筛选。
+fn compatible(target: &Instance, kind: Kind, loader: &str) -> bool {
+    match kind {
+        Kind::Mod => !loader.is_empty() && (target.loader.is_empty() || target.loader == loader),
+        Kind::Resource | Kind::Shader => loader.is_empty(),
+        Kind::Pack => false,
+    }
+}
+
+pub(super) struct Cart {
+    // 保留原始目录和配置快照，单凭路径、版本甚至 UUID 都无法识别同名还原的副本。
+    target: Instance,
     // 保留点击顺序。用独立引用区分安装中又取消勾选、重新选入的同一个项目。
     pub items: Vec<Arc<Pick>>,
     anchor: Option<(Source, String)>,
 }
 
 impl Cart {
-    /// 只允许在同一实例、游戏版本和加载器间共享，目录被同名替换时丢弃旧选择。
-    pub fn bind(&mut self, target: &Instance, loader: &str) {
-        if self.loader == loader && self.target.as_ref() == Some(target) {
-            return;
+    fn new(target: &Instance) -> Self {
+        Self {
+            target: target.clone(),
+            items: Vec::new(),
+            anchor: None,
         }
-        // 首次安装成功后，主线程的目录扫描可能比子任务通知更早或更晚完成。
-        // 只有同一目录由原版变为已选加载器时才沿用勾选，始终以实例库的当前快照为准。
-        let added_loader = self.loader == loader
-            && self.target.as_ref().is_some_and(|old| {
-                old.loader.is_empty()
-                    && target.loader == loader
-                    && old.same_directory(target)
-                    && old.version == target.version
-                    && old.game_dir() == target.game_dir()
-            });
-        if !added_loader {
-            self.clear();
+    }
+
+    /// 只在已核对兼容范围后更新快照。首次安装加载器时可能先收到目录扫描，也可能先收到成功回调。
+    fn sync_target(&mut self, target: &Instance) -> bool {
+        if &self.target == target {
+            return true;
         }
-        self.target = Some(target.clone());
-        self.loader = loader.to_owned();
+        // 同目录从原版升级到兼容加载器时保留失败项和媒体草稿，其他配置替换一律作废。
+        if self.target.loader.is_empty()
+            && !target.loader.is_empty()
+            && self.target.same_directory(target)
+            && self.target.version == target.version
+            && self.target.game_dir() == target.game_dir()
+        {
+            self.target.clone_from(target);
+            return true;
+        }
+        false
+    }
+
+    /// 刷新实例库、延迟提交和异步回执都核对最初的草稿，不依赖当前正在浏览的页面。
+    pub(super) fn revalidate(&mut self, key: &CartKey, lib: &Library) -> bool {
+        key.root == lib.root
+            && lib.instance(&key.id).is_some_and(|target| {
+                target.uuid == key.uuid
+                    && target.version == key.mc
+                    && compatible(target, key.kind, &key.loader)
+                    && self.sync_target(target)
+            })
     }
 
     pub fn clear(&mut self) {
@@ -209,12 +257,30 @@ impl Cart {
 }
 
 impl Launcher {
+    /// 仅在目录与实际实例一致时开放勾选，切换来源或切回原加载器直接恢复对应草稿。
+    pub(super) fn bind_cart(&mut self, id: &str, query: &packs::Query) -> Option<CartKey> {
+        let target = self.lib.instance(id)?;
+        if target.version != query.mc || !compatible(target, query.kind, &query.loader) {
+            return None;
+        }
+        let key = CartKey::new(&self.lib, target, &query.loader, query.kind);
+        // 目录每帧都会绑定一次。命中时只借用键，不重复复制库路径和版本等字段。
+        if let Some(cart) = self.carts.get_mut(&key)
+            && cart.sync_target(target)
+        {
+            return Some(key);
+        }
+        // 即使目录替换保留了旧 UUID，也不能继承旧的勾选、精确发布或 Shift 起点。
+        self.carts.insert(key.clone(), Cart::new(target));
+        Some(key)
+    }
+
     /// 操作区和分页区分别占据页脚两侧。详情页借用介绍栏底部，避免挤压较窄的版本列表。
-    pub(super) fn install_cart_bar(&mut self, key: &(String, Kind), ui: &mut Ui, bar: Rect) {
-        let Some(target) = self.carts.get(key).and_then(|cart| cart.target.clone()) else {
+    pub(super) fn install_cart_bar(&mut self, key: &CartKey, ui: &mut Ui, bar: Rect) {
+        let Some(cart) = self.carts.get(key) else {
             return;
         };
-        let blocked = self.install_blocker(&target, key.1);
+        let blocked = self.install_blocker(&cart.target, key.kind);
         let cart = self.carts.get_mut(key).expect("已绑定目标实例");
         // 本帧刚移除最后一项时，立即隐藏按钮，下一帧列表恢复原始布局。
         if cart.items.is_empty() {
@@ -253,9 +319,9 @@ impl Launcher {
         }
         let tip = if let Some(reason) = blocked {
             reason
-        } else if key.1 == Kind::Shader {
+        } else if key.kind == Kind::Shader {
             tr("按游戏版本安装所选光影包，需自行启用并配置光影加载器")
-        } else if key.1 == Kind::Resource {
+        } else if key.kind == Kind::Resource {
             tr("按游戏版本安装所选资源包，保留当前启用顺序")
         } else {
             tr("安装已选模组和必需依赖，未指定版本时使用最新兼容正式版")
@@ -268,13 +334,93 @@ impl Launcher {
     /// 同一帧只渲染一个目录。等设置页归还 Java 任务状态后，再提交本次选择。
     pub(super) fn submit_cart(&mut self) {
         if let Some(key) = self.pending_cart.take()
-            && let Some(cart) = self.carts.get(&key)
-            && let Some(target) = cart.target.clone()
+            && let Some(cart) = self.carts.get_mut(&key)
         {
-            let result = self.install_batch(target, cart.loader.clone(), cart.items.clone());
+            // 同帧的其它操作可能更新实例库。丢弃失效选择，不向替换后的目录派发任务。
+            if !cart.revalidate(&key, &self.lib) {
+                self.carts.remove(&key);
+                self.warn(if crate::locale::english() {
+                    "The instance has changed. Select the items again."
+                } else {
+                    "实例已变化，请重新选择。"
+                });
+                return;
+            }
+            let target = cart.target.clone();
+            let picks = cart.items.clone();
+            let result = self.install_batch(target, key.loader, picks);
             self.report(result);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn cart_drafts_follow_loader_and_original_pick() -> Result<()> {
+    // 用临时原版实例模拟切换加载器，项目与发布来自本地测试缓存。
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let path = root.join("instances/drafts");
+    std::fs::create_dir_all(path.join(".minecraft"))?;
+    library::stage_mmc(
+        &path,
+        "drafts",
+        &library::component_index("1.21.1", "", "")?,
+    )?;
+    let mut app = Launcher::new(Context::default(), Library::open(root.clone())?, None);
+    let target = app.lib.instances[0].clone();
+    let (project, release) = packs::cached_test_project(&root, 1, Kind::Mod)?;
+    let mut query = packs::Query {
+        kind: Kind::Mod,
+        source: Source::Modrinth,
+        mc: target.version.clone(),
+        loader: "fabric".into(),
+        ..Default::default()
+    };
+    let fabric = app.bind_cart(&target.id, &query).unwrap();
+    let cart = app.carts.get_mut(&fabric).unwrap();
+    cart.toggle(&project, Some(&release));
+    let submitted = cart.items[0].clone();
+
+    // 同编号跨站共存，切到 Forge 是独立草稿，切回 Fabric 后精确发布仍保留。
+    query.source = Source::CurseForge;
+    let shared = app.bind_cart(&target.id, &query).unwrap();
+    let mut other = project.clone();
+    other.source = Source::CurseForge;
+    app.carts.get_mut(&shared).unwrap().toggle(&other, None);
+    query.loader = "forge".into();
+    let forge = app.bind_cart(&target.id, &query).unwrap();
+    assert!(app.carts[&forge].items.is_empty());
+    app.carts.get_mut(&forge).unwrap().toggle(&project, None);
+    query.loader = "fabric".into();
+    let restored = app.bind_cart(&target.id, &query).unwrap();
+    assert!(app.carts[&restored].is_selected(&project, Some(&release)));
+    assert!(app.carts[&restored].is_selected(&other, None));
+
+    // 成功回执只移除原勾选，不影响另一站、另一加载器或随后重新选入的同一发布。
+    let receipt = || Prompt::Installed(Arc::new(fabric.clone()), submitted.clone(), None);
+    app.hooks.send(receipt());
+    app.poll_tasks();
+    assert!(!app.carts[&fabric].is_selected(&project, None));
+    assert!(app.carts[&fabric].is_selected(&other, None));
+    assert!(app.carts[&forge].is_selected(&project, None));
+    app.carts
+        .get_mut(&fabric)
+        .unwrap()
+        .toggle(&project, Some(&release));
+    app.hooks.send(receipt());
+    app.poll_tasks();
+    assert!(app.carts[&fabric].is_selected(&project, Some(&release)));
+
+    // 真正装入 Fabric 后只保留兼容草稿；原位置换成其他实例时连隐藏的选择也要作废。
+    app.lib.instances[0].loader = "fabric".into();
+    app.instances_changed();
+    assert_eq!(app.carts[&fabric].items.len(), 2);
+    assert!(!app.carts.contains_key(&forge));
+    app.lib.instances[0].uuid = "replacement".into();
+    app.instances_changed();
+    assert!(app.carts.is_empty());
+    Ok(())
 }
 
 #[cfg(test)]
@@ -306,9 +452,14 @@ fn install_selection_keeps_only_failed_items() -> Result<()> {
             .map(|i| packs::cached_test_project(&root, i, kind))
             .collect::<Result<Vec<_>>>()?;
         let projects: Vec<_> = entries.iter().map(|(p, _)| p.clone()).collect();
-        let key = (target.id.clone(), kind);
-        let cart = app.carts.entry(key.clone()).or_default();
-        cart.bind(&target, loader);
+        let query = packs::Query {
+            kind,
+            mc: target.version.clone(),
+            loader: loader.into(),
+            ..Default::default()
+        };
+        let key = app.bind_cart(&target.id, &query).unwrap();
+        let cart = app.carts.get_mut(&key).unwrap();
         cart.select(&projects, 0, false);
         cart.select(&projects, 2, true);
         for index in [0, 1, 2] {

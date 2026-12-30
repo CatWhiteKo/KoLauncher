@@ -1,5 +1,6 @@
 //! 原生桌面上的交互和任务协调。页面只决定本次选择，后台线程不读取可变的界面状态。
 mod article;
+mod alerts;
 mod browser;
 mod cover;
 mod create;
@@ -50,6 +51,7 @@ use std::{
 };
 
 pub(crate) use browser::Browser;
+use alerts::Alert;
 pub(crate) use mods::ModCatalog;
 use login::{Login, Sessions};
 use tasks::{Confirmation, GameRequest, Hooks, Play, Prompt, Transfer};
@@ -155,10 +157,10 @@ pub struct Launcher {
     // 确认差异前只保留临时目录，取消不会碰到已安装实例。
     upgrade: Option<Box<library::history::upgrade::Plan>>,
     mods: Option<mods::Workspace>,
-    // 按实例和内容类型保留选择，不同下载来源共用列表。
-    carts: HashMap<(String, Kind), install_cart::Cart>,
-    // 点击一键安装后，在同帧归还设置管理器再检查 Java 移除和任务占用。
-    pending_cart: Option<(String, Kind)>,
+    // 本次会话按实例、游戏版本、加载器和类别保留草稿，两个下载来源共用同一份选择。
+    carts: HashMap<install_cart::CartKey, install_cart::Cart>,
+    // 记录点击时的完整范围，归还设置管理器后提交，不从届时的页面推断目标。
+    pending_cart: Option<install_cart::CartKey>,
     minimized_for_games: bool,
     // 与玩家手动最小化分开跟踪，只有启动器自己隐藏的窗口才需要在进程结束后重新显示。
     hidden_for_games: bool,
@@ -176,7 +178,8 @@ pub struct Launcher {
     preview: Option<Confirmation>,
     rename: Option<dialogs::Rename>,
     warnings: VecDeque<String>,
-    notice: Option<(String, Instant)>,
+    // 同帧完成的任务分别入队，成功回执与错误提示共用独立于下载行的展示区。
+    alerts: alerts::Queue,
     closing: bool,
     draft_exit: dialogs::DraftExit,
     profile: Option<Instant>,
@@ -250,7 +253,7 @@ impl Launcher {
             preview: None,
             rename: None,
             warnings: VecDeque::new(),
-            notice: None,
+            alerts: alerts::Queue::default(),
             closing: false,
             draft_exit: dialogs::DraftExit::Idle,
             profile,
@@ -472,9 +475,8 @@ impl Launcher {
         if preview_stale || upgrade_stale {
             self.warn("目标实例已变化，请重新选择。");
         }
-        // 被移除的实例释放选择和版本快照。同名目录的身份在下一次绘制前由列表复核。
-        self.carts
-            .retain(|(id, _), _| self.lib.instance(id).is_some());
+        // 连同当前没有显示的加载器草稿一起复核，不能让同名重装或换库复用旧选择。
+        self.carts.retain(|key, cart| cart.revalidate(key, &self.lib));
         // 实例消失后，日志窗口也不能继续显示它的名称或旧输出。游戏进程仍由原任务管理。
         self.consoles
             .retain(|id, _| self.lib.instance(id).is_some());
@@ -535,11 +537,14 @@ impl Launcher {
         self.downloads_busy() || self.closing
     }
 
-    pub(crate) fn has_status_bar(&self) -> bool {
+    fn has_download_bar(&self) -> bool {
         self.transfer.is_some()
             || self.downloads.pending()
-            || self.notice.is_some()
             || self.preparing_game().is_some()
+    }
+
+    pub(crate) fn has_status_bar(&self) -> bool {
+        self.has_download_bar() || !self.alerts.is_empty()
     }
 
     /// 侧栏导入本地 JAR 后，同步更新已打开的独立模组管理页，保留原有搜索和筛选。
@@ -675,7 +680,7 @@ impl Launcher {
         if !self.closing {
             self.updater.schedule(ctx, &self.lib);
         }
-        let notice = match self.updater.poll() {
+        let update_message = match self.updater.poll() {
             Ok(message) => message,
             Err(error) => {
                 // 下载失败时不能直接退出，让用户看到原因并自行决定是否重试。
@@ -686,11 +691,9 @@ impl Launcher {
                 None
             }
         };
-        if let Some(message) = notice {
+        if let Some(message) = update_message {
             // 启动时仅提示已验证的新版本，后台检查失败留在关于页供稍后重试。
-            let duration = Duration::from_secs(8);
-            self.notice = Some((message, Instant::now() + duration));
-            ctx.request_repaint_after(duration);
+            self.alert(Alert::Update, message, Duration::from_secs(8));
         }
         // 工具页关闭时也要回收进程、刷新导入实例，并解除存档写入互斥。
         match self.studio.poll(ctx, &mut self.lib) {
@@ -739,19 +742,8 @@ impl Launcher {
                     self.open_palette();
                 }
                 let screen = ui.max_rect();
-                let mut body = screen;
-                if self
-                    .notice
-                    .as_ref()
-                    .is_some_and(|(_, until)| Instant::now() >= *until)
-                {
-                    self.notice = None
-                }
-                // 底栏出现和收起时工作区跟随可见高度让位，保持文字基线落在物理像素上。
-                let status = self.has_status_bar();
-                let reveal = liquid::ease(ctx, ui.id().with("status-bar"), status);
-                let scale = ctx.pixels_per_point();
-                body.max.y -= (56. * reveal * scale).round() / scale;
+                // 分别给提示和下载预留真实空间，不在列表、翻页或联机操作上叠加点击区。
+                let (body, download_bar, alert_bar) = self.footer_layout(ui, screen);
                 if self.closing {
                     ui.disable();
                 }
@@ -870,10 +862,14 @@ impl Launcher {
                     self.report(result);
                 });
                 self.mast(ui, body, workspace, visible_left, scope.as_deref());
-                if body.bottom() < screen.bottom() {
-                    // 底栏始终按完整高度绘制，屏幕边界裁去尚未进入的部分，避免控件被纵向压扁。
-                    let bar = Rect::from_min_size(body.left_bottom(), vec2(screen.width(), 56.));
-                    self.status_bar(ui, bar);
+                if let Some(bar) = download_bar {
+                    // 动画中的下载行始终以完整高度排版，但尚未露出的按钮不能接收提示行的点击。
+                    let mut strip = ui.new_child(UiBuilder::new().id_salt("downloads").max_rect(bar));
+                    strip.shrink_clip_rect(bar.with_max_y(alert_bar.map_or(screen.bottom(), |note| note.top())));
+                    self.status_bar(&mut strip, bar);
+                }
+                if let Some(bar) = alert_bar {
+                    self.alert_bar(ui, bar);
                 }
                 self.resize_handles(ui, screen);
             });

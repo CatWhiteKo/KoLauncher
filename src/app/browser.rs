@@ -1402,15 +1402,13 @@ impl Browser {
         }
         self.poll(&app.ctx, &app.lib);
         if std::mem::take(&mut self.page_failed) {
-            // 仅用已有的短提示说明回退原因，保留原页的浏览、上一页和重试操作。
-            let duration = Duration::from_secs(3);
+            // 翻页回退只发非模态提示，下载占用底栏时仍保留原页浏览和重试操作。
             let message = if crate::locale::english() {
                 "Could not load the requested page. Kept the previous page."
             } else {
                 "翻页失败，已保留原页。"
             };
-            app.notice = Some((message.into(), Instant::now() + duration));
-            app.ctx.request_repaint_after(duration);
+            app.alert(Alert::PageFailure, message, Duration::from_secs(3));
         }
         // 进入项目、返回目录或收展版本栏时整体过渡，异步补全封面和介绍不改变页面身份。
         let project_id = self.project.as_ref().map(|p| &p.id);
@@ -1476,23 +1474,11 @@ impl Browser {
             self.icons.retain_page(&page.items);
             self.projects = Some(page);
         }
-        // 两个来源共享勾选。模组需要明确加载器，资源包和光影包只按目标游戏版本匹配。
-        let key = (self.target.clone(), self.query.kind);
-        let multi = app.lib.instance(&self.target).is_some_and(|item| {
-            item.version == self.query.mc
-                && match self.query.kind {
-                    Kind::Pack => false,
-                    Kind::Mod => {
-                        !self.query.loader.is_empty()
-                            && (item.loader.is_empty() || item.loader == self.query.loader)
-                    }
-                    Kind::Resource | Kind::Shader => self.query.loader.is_empty(),
-                }
-        });
-        let cart = if multi {
-            let item = app.lib.instance(&self.target).expect("已核对目标实例");
-            let selection = app.carts.entry(key.clone()).or_default();
-            selection.bind(item, &self.query.loader);
+        // 先按当前兼容范围绑定草稿，快捷键、每行勾选和底部提交始终引用同一个键。
+        let cart_key = app.bind_cart(&self.target, &self.query);
+        let multi = cart_key.is_some();
+        let cart = if let Some(key) = &cart_key {
+            let selection = app.carts.get_mut(key).expect("已绑定待安装列表");
             if !version && accepts_shortcuts(ui) && !ui.ctx().wants_keyboard_input() {
                 if !selection.items.is_empty()
                     && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
@@ -1689,8 +1675,8 @@ impl Browser {
                     }
                     let mut checked = false;
                     let mut check_hover = false;
-                    if multi {
-                        let selection = app.carts.get_mut(&key).expect("已绑定待安装列表");
+                    if let Some(key) = &cart_key {
+                        let selection = app.carts.get_mut(key).expect("已绑定待安装列表");
                         let (project, release) = if let Some(project) = &self.project {
                             (
                                 project,
@@ -2037,14 +2023,14 @@ impl Browser {
             }
         }
         // 固定使用页脚左侧，搜索无结果或正在翻页时也可以安装之前选中的项目。
-        if cart {
+        if cart && let Some(key) = &cart_key {
             let available = if version {
                 divider - left - 8.
             } else {
                 area.width() - 176.
             };
             app.install_cart_bar(
-                &key,
+                key,
                 ui,
                 rect(left, area.bottom() - 45., available.min(280.), 40.),
             );

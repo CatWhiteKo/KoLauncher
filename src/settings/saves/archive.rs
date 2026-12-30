@@ -56,7 +56,7 @@ fn copy(
 /// 只对入口原文做流式校验。即使 NBT 损坏或超过预览上限，也允许玩家先导出 ZIP 抢救存档。
 fn level_digest(world: &Path, job: &Job) -> Result<[u8; 32]> {
     let level = world.join("level.dat");
-    ensure!(exists(&level, false)?, "请选择含有 level.dat 的世界目录。");
+    ensure!(exists(&level, false)?, tr("请选择含有 level.dat 的世界目录。"));
     let mut input = fs::File::open(level)?;
     let size = input.metadata()?.len();
     let mut remaining = MAX_BYTES;
@@ -88,7 +88,7 @@ impl<'a> Source<'a> {
         let (world, identity) = identify_directory(root)?;
         ensure!(
             expected.is_none_or(|id| id == identity),
-            "世界目录已变化，请刷新后再操作。"
+            tr("世界目录已变化，请刷新后再操作。")
         );
         // 只读操作不创建 session.lock。先核对目标并尝试持锁，成功后才允许准备导出文件。
         Ok(Self {
@@ -169,7 +169,7 @@ pub(in crate::settings) fn visit(
     // 选择器可能在屏幕上停留很久。重新确认目录内仍有世界入口，不能把空目录当作成功备份。
     ensure!(
         exists(&root.join("level.dat"), false)?,
-        "请选择含有 level.dat 的世界目录。"
+        tr("请选择含有 level.dat 的世界目录。")
     );
     let mut files = Vec::new();
     let mut found_level = false;
@@ -209,7 +209,7 @@ pub(in crate::settings) fn visit(
         ensure!(exists(&path, false)?, "世界文件已变化。");
         let mut file = fs::File::open(path)?;
         accept(&name, &mut file, size)?;
-        job.progress("复制世界文件", i + 1, total);
+        job.progress(tr("复制世界文件"), i + 1, total);
     }
     Ok(())
 }
@@ -238,11 +238,11 @@ pub(in crate::settings) fn unzip(path: &Path, root: &Path, job: &Job) -> Result<
             "ZIP 包含不安全的文件或链接。"
         );
         if let Some(prefix) = level_prefix(name) {
-            ensure!(folder.is_none(), "压缩包里有多个世界，请选择单个世界导入。");
+            ensure!(folder.is_none(), tr("压缩包里有多个世界，请选择单个世界导入。"));
             folder = Some(prefix.to_owned());
         }
     }
-    let prefix = folder.context("压缩包内没有找到 level.dat。")?;
+    let prefix = folder.context(tr("压缩包内没有找到 level.dat。"))?;
     let mut remaining = MAX_BYTES;
     for i in 0..count {
         job.check()?;
@@ -266,7 +266,7 @@ pub(in crate::settings) fn unzip(path: &Path, root: &Path, job: &Job) -> Result<
         let mut out = create(root, target)?;
         let size = entry.size();
         copy(&mut entry, &mut out, size, &mut remaining, None, job)?;
-        job.progress("解压世界文件", i + 1, count);
+        job.progress(tr("解压世界文件"), i + 1, count);
     }
     Ok(())
 }
@@ -282,9 +282,9 @@ pub(in crate::settings) enum Transfer {
 }
 
 pub(super) fn import(item: &Instance, zip: bool, job: &Job) -> Result<Option<Transfer>> {
-    let picker = rfd::FileDialog::new().set_title("导入世界");
+    let picker = rfd::FileDialog::new().set_title(tr("导入世界"));
     let path = if zip {
-        picker.add_filter("世界压缩包", &["zip"]).pick_file()
+        picker.add_filter(tr("世界压缩包"), &["zip"]).pick_file()
     } else {
         picker.pick_folder()
     };
@@ -324,7 +324,7 @@ fn stage_world(
                 .path()
                 .canonicalize()?
                 .starts_with(path.canonicalize()?),
-            "请选择单个世界目录。"
+            tr("请选择单个世界目录。")
         );
         let mut remaining = MAX_BYTES;
         source.visit(job, |name, input, size, digest| {
@@ -333,7 +333,7 @@ fn stage_world(
         })?;
     }
     job.check()?;
-    let info = worlds::metadata(stage.path()).context("无法识别导入的世界数据。")?;
+    let info = worlds::metadata(stage.path()).context(tr("无法识别导入的世界数据。"))?;
     let title = if duplicate.is_some() {
         let name = path.file_name().context("世界目录无效。")?.to_string_lossy();
         format!("{name} - 副本")
@@ -360,9 +360,9 @@ pub(super) fn backup(
         .context("没有世界名称。")?
         .to_string_lossy();
     let Some(mut path) = rfd::FileDialog::new()
-        .set_title("导出世界备份")
+        .set_title(tr("导出世界备份"))
         .set_file_name(format!("{name}.zip"))
-        .add_filter("世界备份", &["zip"])
+        .add_filter(tr("世界备份"), &["zip"])
         .save_file()
     else {
         return Ok(None);
@@ -389,9 +389,9 @@ fn stage_backup(
     let directories = guard_backup_destination(destination)?;
     ensure!(
         directories.iter().all(|(_, id)| *id != identity),
-        "备份 ZIP 不能放在当前世界目录内。"
+        tr("备份 ZIP 不能放在当前世界目录内。")
     );
-    ensure!(!exists(&path, false)?, "目标文件已存在，请选择新的文件名。");
+    ensure!(!exists(&path, false)?, tr("目标文件已存在，请选择新的文件名。"));
     let mut temp = NamedTempFile::new_in(destination)?;
     let mut writer = ZipWriter::new(temp.as_file_mut());
     let mut remaining = MAX_BYTES;
@@ -426,7 +426,8 @@ impl Transfer {
                 );
                 temp.persist_noclobber(&path)
                     .context("无法发布备份，目标可能已存在。")?;
-                Ok(format!("备份已导出至 {}", path.display()))
+                // 只翻译操作结果，保留文件系统提供的完整路径。
+                Ok(format!("{} {}", tr("备份已导出至"), path.display()))
             }
             Self::Import(stage, stem) => {
                 let folder = item.game_dir().join("saves");
@@ -446,7 +447,7 @@ impl Transfer {
                     }
                     io::move_directory(stage.path(), &target)?;
                     let _ = stage.keep();
-                    return Ok(format!("已导入 {name}"));
+                    return Ok(format!("{} {name}", tr("已导入")));
                 }
                 bail!("同名世界过多，无法找到可用的目录名。")
             }

@@ -27,69 +27,119 @@ pub(super) fn entry_label(entry: &Path) -> String {
     format!("{loader}  {version}")
 }
 
-/// 空库用完整世界承载两个来源。整个工作区继续接收目录和文件拖放，不另设嵌套的投放框。
-fn welcome(ui: &mut Ui, area: Rect) -> Option<Action> {
-    scene::world(ui, area, false, None);
-    let inset = (area.width() * 0.064).clamp(22., 86.);
-    let x = area.left() + inset;
-    let roomy = area.width() >= if english() { 810. } else { 690. };
-    let width = if roomy {
-        area.width() * 0.52
+/// 空库只在右上角展开风景，左侧按两个操作的实际排布整体定位。
+struct WelcomeLayout {
+    landscape: Rect,
+    title: Rect,
+    title_size: f32,
+    hint: Rect,
+    create: Rect,
+    browse: Rect,
+}
+
+impl WelcomeLayout {
+    fn measure(area: Rect, english: bool) -> Self {
+        // 风景与首页一样贴住画布右上角。横向分屏限制取景宽高比，纵向分屏不放大到裁掉建筑。
+        let height = (area.height() * 0.86).min(area.width() * 0.42).min(600.);
+        let width = (area.width() * 0.68).min(height * 2.45);
+        let landscape = rect(area.right() - width, area.top(), width, height);
+
+        // 左半区保留标题、拖放提示和完整按钮文字；英文较宽时优先换行，不挤进右侧地标。
+        let inset = (area.width() * 0.08)
+            .clamp(26., 160.)
+            .max((area.width() - 1640.) * 0.5);
+        let left = area.left() + inset;
+        let space = area.center().x - left;
+        let (first, second) = if english { (224., 166.) } else { (170., 144.) };
+        let stacked = first + 12. + second > space;
+        let row = (area.height() * 0.10).clamp(42., 50.);
+        let gap = (area.height() * 0.05).clamp(14., 26.);
+        let title_size = (area.width() * 0.045).clamp(30., 52.);
+        let actions = if stacked { row * 2. + 10. } else { row };
+        // 两行按钮也计入居中高度。竖长窗口不让表单沉到插画下方，任务条占位时仍在画布内。
+        let block = title_size + 10. + 4. + 26. + gap + actions;
+        let center = area.center().y.min(area.top() + height * 0.78);
+        let title = rect(left, center - block * 0.5, space, title_size + 10.);
+        let hint = rect(left, title.bottom() + 4., space, 26.);
+        let button_width = if stacked { space.min(264.) } else { first };
+        let create = rect(left, hint.bottom() + gap, button_width, row);
+        let browse = if stacked {
+            create.translate(vec2(0., row + 10.))
+        } else {
+            rect(create.right() + 12., create.top(), second, row)
+        };
+        Self {
+            landscape,
+            title,
+            title_size,
+            hint,
+            create,
+            browse,
+        }
+    }
+}
+
+#[test]
+fn server_regression_welcome_layout() {
+    // 窄窗扣掉顶栏和任务条后，两种语言都要容纳上下排列的两个入口；全屏则恢复并排。
+    for english in [false, true] {
+        for (area, stacked) in [
+            (rect(0., 52., 704., 322.), true),
+            // 中间宽度的中文按钮能够并排，英文按钮应换行而非省略。
+            (rect(0., 52., 900., 540.), english),
+            (rect(0., 52., 1920., 968.), false),
+        ] {
+            let layout = WelcomeLayout::measure(area, english);
+            let left = area.with_max_x(area.center().x);
+            let controls = layout.create.union(layout.browse);
+            assert!(left.contains_rect(layout.title.union(layout.hint).union(controls)));
+            assert!(layout.hint.bottom() < controls.top());
+            assert!(!layout.create.intersects(layout.browse));
+            assert_eq!(layout.browse.top() > layout.create.bottom(), stacked);
+            assert_eq!(layout.landscape.right_top(), area.right_top());
+            assert!(layout.landscape.left() > area.left());
+            assert!(layout.landscape.bottom() < area.bottom());
+        }
+    }
+}
+
+/// 整个工作区继续接收目录和文件拖放，不在封面上另设投放框。
+fn welcome(ui: &Ui, area: Rect) -> Option<Action> {
+    let layout = WelcomeLayout::measure(area, english());
+    // 自动背景沿用夜间信标和浅色晴空；用户指定的背景与亮度仍由首页绘制入口统一处理。
+    let scene = if ui.visuals().dark_mode {
+        "relay"
     } else {
-        area.width() * 0.72
+        "sky"
     };
-    let tall = area.height() >= 410.;
-    let title_size = (area.width() * 0.046).clamp(29., 49.);
-    let h = if tall { 52. } else { 45. };
-    let gap = if tall { 26. } else { 16. };
-    let title = rect(
-        x,
-        area.center().y - (title_size + gap + h + 44.) * 0.5,
-        width,
-        title_size + 12.,
-    );
+    home_landscape(ui, scene, layout.landscape, None);
     line(
         ui,
-        title,
+        layout.title,
         t("添加服务端", "Add a server"),
-        title_size,
+        layout.title_size,
         true,
-        Color32::WHITE,
+        TEXT,
         Align::Min,
     );
 
-    // 标题、拖放提示和操作共用左基线，右侧建筑保留完整轮廓。
-    let hint = rect(x + 2., title.bottom() + 5., width, 26.);
+    // 提示位于页面底色上，跟随主题调整对比度；只有被裁短时才需要悬停全文。
     let text = t(
         "将服务端文件夹或启动文件拖到这里",
         "Drop a server folder or entry file here",
     );
-    line(
-        ui,
-        hint,
-        text,
-        if tall { 16. } else { 14. },
-        false,
-        COVER_MUTED,
-        Align::Min,
-    );
-    ui.interact(hint, ui.id().with("server-drop"), Sense::hover())
-        .on_hover_text(text);
-    let first = if english() { 212. } else { 170. };
-    let second = if english() { 161. } else { 144. };
-    let origin = rect(x, hint.bottom() + gap, first, h);
+    let size = if area.height() >= 410. { 16. } else { 14. };
+    if middle_line(ui, layout.hint, text, size, false, MUTED) {
+        ui.interact(layout.hint, ui.id().with("server-drop"), Sense::hover())
+            .on_hover_text(text);
+    }
+    // 创建走实例审核流程，导入仍交给目录选择器；两个来源共享外层的 Java 回收门禁。
     let label = t("从实例创建", "Create from instance");
-    if btn(ui, origin, "add", label, label, Tone::Primary).clicked() {
+    if btn(ui, layout.create, "add", label, "", Tone::Primary).clicked() {
         return Some(Action::Create);
     }
-    // 极窄的内容区让次操作另起一行，避免覆盖右边界或压缩英文标签。
-    let browse = if origin.right() + second + 24. < area.right() {
-        rect(origin.right() + 12., origin.top(), second, h)
-    } else {
-        origin.translate(vec2(0., h + 9.))
-    };
     let label = t("导入目录", "Import folder");
-    if btn(ui, browse, "folderAdd", label, label, Tone::Glass).clicked() {
+    if btn(ui, layout.browse, "folderAdd", label, "", Tone::Plain).clicked() {
         return Some(Action::Browse);
     }
     None
@@ -605,7 +655,9 @@ impl Panel {
             if lib.java_removal_pending() {
                 pane.disable();
             }
-            action = welcome(&mut pane, inner);
+            // 仅空库封面延伸到工作区边缘，仍服从顶栏、任务条和页面过渡的父级裁剪。
+            pane.set_clip_rect(area.intersect(ui.clip_rect()));
+            action = welcome(&pane, area);
         } else if !filtered && let Some(server) = lib.selected_server().cloned() {
             let locked = self.job().is_some();
             // 同目录可登记多个入口。只给文件编辑器传递本帧占用的物理目录，不借用其他核心的命令通道。

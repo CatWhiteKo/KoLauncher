@@ -191,7 +191,7 @@ fn copy(mut input: impl Read, mut output: impl Write, size: u64, job: &Job) -> R
         ensure!(done <= size, "数据包超过声明长度。");
         hash.update(&buffer[..n]);
         output.write_all(&buffer[..n])?;
-        job.download_progress("传输与校验数据包", done, size);
+        job.download_progress(tr("传输与校验数据包"), done, size);
     }
     ensure!(done == size, "数据包传输不完整。");
     Ok(hash.finalize().to_vec())
@@ -301,7 +301,7 @@ async fn download(
             let result = parts
                 .write(response, file, size, job, |count| {
                     done += count as u64;
-                    job.download_progress("正在下载数据包", done, size);
+                    job.download_progress(tr("正在下载数据包"), done, size);
                 })
                 .await;
             match result {
@@ -333,7 +333,7 @@ async fn download(
             file.write_all(&chunk)?;
             hash.update(&chunk);
             done += chunk.len() as u64;
-            job.download_progress("传输与校验数据包", done, size);
+            job.download_progress(tr("传输与校验数据包"), done, size);
         }
         ensure!(done == size, "数据包传输不完整。");
         ensure!(
@@ -393,7 +393,7 @@ pub(super) fn stage(model: &Model, source: Source, job: &Job) -> Result<Ready> {
             .all(|row| crate::packs::local_file_key(&row.name) != key),
         "世界中已有 {name}，未覆盖原文件。"
     );
-    job.progress("检查 ZIP 与数据包格式", 0, 0);
+    job.progress(tr("检查 ZIP 与数据包格式"), 0, 0);
     file.as_file().sync_all()?;
     let info = inspect::archive(file.reopen()?, model.format, true, job)?;
     // 对大包做路径交集可能需要遍历数万项，随校验一起完成，确认页只读取结果。
@@ -412,7 +412,7 @@ pub(super) fn stage(model: &Model, source: Source, job: &Job) -> Result<Ready> {
 pub(super) fn sources(model: &Model, job: &Job) -> Result<Vec<(String, PathBuf)>> {
     let _guard = model.target.check()?;
     let game = model.target.item.game_dir();
-    let mut roots = vec![("实例共享目录".to_owned(), game.join("datapacks"))];
+    let mut roots = vec![(tr("实例共享目录").to_owned(), game.join("datapacks"))];
     for entry in fs::read_dir(game.join("saves"))? {
         job.check()?;
         let path = entry?.path();

@@ -47,6 +47,7 @@ const PRIMARY_TEXT: Color32 = Color32::from_rgb(38, 29, 38);
 const TRACK_OFF: Color32 = Color32::from_rgb(102, 122, 153);
 
 pub fn face(size: f32, bold: bool) -> FontId {
+    let nominal = size;
     // 正文、辅助说明和输入框共用字号映射。补偿小字原有的二次压缩，
     // 让 90% 基准下的微软雅黑在标准 DPI 上仍有约 12 像素容纳常用汉字。
     let size = if size <= 12. {
@@ -60,7 +61,7 @@ pub fn face(size: f32, bold: bool) -> FontId {
         16.3 + (size - 18.) * 0.64
     };
     FontId::new(
-        size,
+        theme::readable_size(size, nominal),
         if bold {
             FontFamily::Name("KoBold".into())
         } else {
@@ -364,6 +365,7 @@ fn svg(key: &str) -> ColorImage {
         "kit-folder"=>include_str!("../assets/kit-folder.svg").to_owned(),
         "kit-gpu"=>include_str!("../assets/kit-gpu.svg").to_owned(),
         "kit-clock"=>include_str!("../assets/kit-clock.svg").to_owned(),
+        "multiply"=>include_str!("../assets/multiply.svg").to_owned(),
         "fox"=>include_str!("../assets/fox.svg").to_owned(),
         "world"=>include_str!("../assets/world.svg").to_owned(),
         "chest"=>include_str!("../assets/chest.svg").to_owned(),

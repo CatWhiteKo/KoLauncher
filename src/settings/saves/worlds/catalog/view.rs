@@ -383,10 +383,12 @@ fn describe(
     picture: Option<&mut Picture>,
     order: SortKey,
 ) -> Response {
-    let detail = if world.subtitle.is_empty() {
+    // 与实例内的列表同步切换模式名，实例名与存档原文不参与翻译。
+    let subtitle = world.subtitle();
+    let detail = if subtitle.is_empty() {
         site.item.label().to_owned()
     } else {
-        format!("{}   ·   {}", site.item.label(), world.subtitle)
+        format!("{}   ·   {subtitle}", site.item.label())
     };
     let metric = match order {
         SortKey::Ticks => world.info.ticks.map(|ticks| {

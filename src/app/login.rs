@@ -147,7 +147,7 @@ impl Login {
             }
             self.error.clear();
             if open::that_detached(link).is_err() {
-                self.error = "无法打开默认浏览器，请重试。".into()
+                self.error = tr("无法打开默认浏览器，请重试。").into()
             }
         }
     }

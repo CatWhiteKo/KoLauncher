@@ -127,6 +127,20 @@ pub(crate) fn swatch(ui: &Ui, area: Rect, index: u8) {
 // 色板由当前上下文在 begin_pass 提供，在 end_pass 归还，不在窗口间共享用户设置。
 thread_local! {
     static FRAME: std::cell::Cell<Option<Colors>> = const { std::cell::Cell::new(None) };
+    // 同一帧内测量与绘制读取同一个字号下限。离开该帧即清零，不影响其它窗口或后台工作。
+    static BODY_FLOOR: std::cell::Cell<f32> = const { std::cell::Cell::new(0.) };
+}
+
+/// 只照顾正文和辅助说明。刻度、小角标等专门设计的微型文字不强行撑大。
+pub(super) fn readable_size(size: f32, nominal: f32) -> f32 {
+    let floor = BODY_FLOOR.get();
+    if nominal >= 14. {
+        size.max(floor)
+    } else if nominal >= 12. {
+        size.max(floor * (11. / 12.))
+    } else {
+        size
+    }
 }
 
 pub(super) fn resolve(color: Color32) -> Color32 {
@@ -168,6 +182,7 @@ struct Palette {
     to: Colors,
     start: Option<f64>,
     initialized: bool,
+    body_floor: f32,
 }
 
 impl Default for Palette {
@@ -178,6 +193,7 @@ impl Default for Palette {
             to: BASE,
             start: None,
             initialized: false,
+            body_floor: 0.,
         }
     }
 }
@@ -204,6 +220,21 @@ impl Plugin for Palette {
     }
 
     fn on_begin_pass(&mut self, ctx: &Context) {
+        // 小窗优先收紧留白。标准 DPI 下正文至少 12 个物理像素、辅助字至少 11 个；
+        // 已由系统 DPI 放大的文字无需补偿，输入框与自绘区使用相同的字号映射。
+        let floor = 12. / ctx.pixels_per_point();
+        let floor = if floor > 14. { floor } else { 0. };
+        BODY_FLOOR.set(floor);
+        if self.body_floor != floor {
+            self.body_floor = floor;
+            ctx.style_mut(|style| {
+                style.text_styles.insert(TextStyle::Body, face(14., false));
+                style
+                    .text_styles
+                    .insert(TextStyle::Button, face(14., false));
+                style.text_styles.insert(TextStyle::Small, face(12., false));
+            });
+        }
         // 在本帧创建图元前完成插值，避免图标与文字颜色相差一帧。
         if let Some(start) = self.start {
             let t = ((ctx.input(|i| i.time) - start) / 0.28).clamp(0., 1.) as f32;
@@ -230,6 +261,7 @@ impl Plugin for Palette {
 
     fn on_end_pass(&mut self, _: &Context) {
         FRAME.with(|frame| frame.set(None));
+        BODY_FLOOR.set(0.);
     }
 
     fn output_hook(&mut self, output: &mut FullOutput) {
@@ -275,6 +307,26 @@ struct Background {
     image: Option<TextureHandle>,
     dim: u8,
 }
+
+/// 分栏按连续倍率下的净宽判断，绘制仍使用有限的字体档位。展开前多留 8 点，
+/// 已经展开时直到内容真的放不下才收起，拖动分屏边界几像素不会反复切换。
+pub(crate) fn room_for_columns(ctx: &Context, key: &str, width: f32, required: f32) -> bool {
+    let id = Id::new(("column-breakpoint", key));
+    ctx.data_mut(|data| {
+        let extra = data
+            .get_temp::<f32>(Id::new("scale-extra-width"))
+            .unwrap_or_default();
+        let buffer = match data.get_temp::<bool>(id) {
+            Some(true) => 0.,
+            Some(false) => 8.,
+            None => 4.,
+        };
+        let fits = width - extra >= required + buffer;
+        data.insert_temp(id, fits);
+        fits
+    })
+}
+
 impl Look {
     /// 根据客户区而非显示器分辨率分配空间，拖动分屏线和点击最大化走相同的计算。
     fn window_scale(&self, desktop: Vec2) -> f32 {
@@ -282,13 +334,13 @@ impl Look {
         // 宽高都翻倍时控件只放大到约 1.41 倍；小于默认窗口时不主动缩小。
         let area = desktop.x * desktop.y / (INITIAL_WINDOW.x * INITIAL_WINDOW.y);
         let growth = area.max(1.).sqrt().sqrt();
-        // 将基础倍率收敛到有限档位，避免每拖动一个像素都重新生成整套字形。
-        let base = ((BASE_UI_SCALE * growth * 40.).round() / 40.).min(1.60);
+        // 这里始终保留连续值。固定高度下拉宽窗口，布局可用宽度只会增加或保持不变。
+        let base = (BASE_UI_SCALE * growth).min(1.60);
         let preferred = base * (1. + self.zoom.clamp(-20, 25) as f32 / 100.);
-        // 仅在分屏放不下时临时让出空间，保证侧栏、四个操作和底部任务条同时可用。
-        // 上限向下取整，避免越过布局边界。回到大窗口时仍从用户原始设置计算。
-        let fit = (desktop.x / 704.).min(desktop.y / 500.);
-        preferred.min(((fit * 50.).floor() / 50.).max(0.72))
+        // 矮窗由页面收紧上下间距，不再为保留 500 点高的留白而把整套控件缩至 72%。
+        // 只临时约束当前窗口，放大后仍从个人偏好恢复，不回写设置。
+        let fit = (desktop.x / 704.).min(desktop.y / 440.);
+        preferred.min(fit.max(0.72))
     }
 
     /// 在布局前统一转换窗口与同帧输入，不用上一帧的全屏矩形绘制刚刚吸附的窗口。
@@ -299,7 +351,14 @@ impl Look {
         };
         // 原始矩形已扣除系统 DPI 和旧的应用倍率。只还原后者，避免跨屏时重复放大。
         let previous = ctx.zoom_factor();
-        let scale = self.window_scale((screen.size() * previous).round());
+        let desktop = (screen.size() * previous).round();
+        let ideal = self.window_scale(desktop);
+        // 相对用户的原始百分比向下取档，防止逐像素拖动反复栅格化字体。
+        // 将这一档暂时多出的宽度从分栏预算扣除，跨过下一档时就不会突然少掉一列。
+        let step = (1. + self.zoom.clamp(-20, 25) as f32 / 100.) / 80.;
+        let scale = ((ideal / step + 0.0001).floor() * step).min(ideal);
+        let extra = desktop.x / scale - desktop.x / ideal;
+        ctx.data_mut(|data| data.insert_temp(Id::new("scale-extra-width"), extra));
         if previous == scale {
             return;
         }
@@ -461,11 +520,43 @@ fn snapping_preserves_pointer_and_restores_zoom() {
         let scaled = input.screen_rect.unwrap();
         // 画布覆盖原客户区，鼠标仍落在同一物理位置，连续重绘不应引起倍率振荡。
         assert!((scaled.size() * ctx.zoom_factor() - desktop).length() < 0.01);
-        assert!(scaled.width() >= 702. && scaled.height() >= 498.);
+        assert!(scaled.width() >= 703. && scaled.height() >= 439.);
+        if desktop == MIN_WINDOW {
+            // 最小窗口不再为了保留大窗口的纵向间距把整页缩到 0.72 倍。
+            assert!(ctx.zoom_factor() >= 0.80);
+        }
         assert!(matches!(input.events[0], Event::PointerMoved(pos) if pos == scaled.center()));
         look.fit_window(&ctx, &mut input);
         assert_eq!(input.screen_rect, Some(scaled));
     }
     assert_eq!(ctx.zoom_factor(), 1.125);
     assert_eq!(look.zoom, 25);
+}
+
+#[test]
+fn growing_window_never_collapses_columns() {
+    // 通过真实输入阶段连续跨过原来会反向折叠的三处倍率档位，创建页再扣掉固定实例栏。
+    let ctx = Context::default();
+    let look = Look::default();
+    for (key, height, inset, required) in [
+        ("settings", 1020., 0., 926.),
+        ("create-version", 1000., 60., 800.),
+        ("mod-index", 1000., 0., 952.),
+    ] {
+        let mut expanded = false;
+        for width in 750..=960 {
+            let size = vec2(width as f32, height) / ctx.zoom_factor();
+            let mut input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            look.fit_window(&ctx, &mut input);
+            let available = input.screen_rect.unwrap().width() - inset;
+            let fits = room_for_columns(&ctx, key, available, required);
+            assert!(!expanded || fits, "{key}: {width}");
+            assert!(!fits || available >= required);
+            expanded = fits;
+        }
+        assert!(expanded);
+    }
 }

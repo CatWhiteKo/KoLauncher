@@ -156,8 +156,8 @@ fn batch_title(instance: &str, files: &[Ticket]) -> String {
 pub(crate) const MAX_DOWNLOAD_RATE: u32 = 1_048_576;
 
 pub(super) struct Queue {
-    // 底栏只切换查看位置，不调整实际队列顺序，也不跨会话保存。
-    selected: usize,
+    // 查看目标只属于当前会话，派发或重新排序不改变选中条目，也不改写下载日志。
+    selected: panel::Selection,
     log: Log,
     fault: Option<String>,
     resolving: Option<Task<Resolved>>,
@@ -201,7 +201,7 @@ impl Queue {
             ),
         };
         Self {
-            selected: 0,
+            selected: panel::Selection::default(),
             log,
             fault,
             resolving: None,
@@ -825,10 +825,8 @@ impl Launcher {
         let foreground_index = log.parallel.len();
         if log.active.is_some() {
             // 借用前台启动独立任务时，原任务始终在运行集合内，实例锁和限速计数不会出现空档。
+            // 原条目随工作线程移动，明细是否收起由底栏核对实际选中对象，不能仅因换位而关闭。
             self.background_download(keep_confirmation);
-            if !keep_confirmation {
-                progress::close(&self.ctx);
-            }
         }
         self.ctx.request_repaint();
         let entry = self.downloads.log.waiting.remove(waiting_index);

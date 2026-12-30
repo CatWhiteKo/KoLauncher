@@ -96,7 +96,8 @@ impl Launcher {
     /// 添加实例的四个来源与项目详情共用固定图标栏，切换来源时正文原点保持不变。
     pub(super) fn compact_index(&self, page: Page, width: f32) -> bool {
         matches!(page, Page::Vanilla | Page::Packs(_))
-            || (width < 952. && matches!(page, Page::Mods(_)))
+            || (matches!(page, Page::Mods(_))
+                && !theme::room_for_columns(&self.ctx, "mod-index", width, 952.))
     }
 
     /// 展示选项跟随最新设置。搜索没有匹配项时没有选中实例，汇总恢复使用全局偏好。
@@ -153,6 +154,8 @@ pub(super) struct Sidebar {
     pub(super) java_preview: java_preview::Preview,
     // 最近世界只跟随当前实例，离开首页就释放后台任务和缩略图。
     pub(super) recent: recent::Shelf,
+    // 文件占用时只保留上次的布局选择，不保留可点击的旧世界或上次读取的路径。
+    pub(super) world_layout: Option<(Id, bool)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -504,10 +507,12 @@ impl Launcher {
             Action::Desktop => {
                 let result = crate::shortcut::create(item);
                 if self.report(result).is_some() {
-                    self.notice = Some((
-                        tr("已创建桌面快捷方式").into(),
-                        Instant::now() + Duration::from_secs(3),
-                    ));
+                    // 创建结果与进行中的下载独立显示，不等待底栏空闲。
+                    self.alert(
+                        Alert::Success,
+                        tr("已创建桌面快捷方式"),
+                        Duration::from_secs(3),
+                    );
                 }
             }
             Action::Check => self.check_pack(item),
@@ -787,10 +792,34 @@ impl Launcher {
         result
     }
 
+    /// 空库的 F5 和索引刷新共用同一条路径，识别到第一个目录时即恢复侧栏和封面。
+    fn refresh_instances(&mut self, ctx: &Context) {
+        let result = self.lib.scan();
+        if self.report(result).is_some() {
+            self.instances_changed();
+            self.covers.refresh();
+            super::cover::refresh_previews(ctx);
+            self.sidebar.reveal = true;
+        }
+    }
+
     /// 常驻索引与右侧工作区在同一帧完成选择，切换后所有动作立即引用新目标。
     pub(super) fn library_layout(&mut self, ui: &mut Ui, area: Rect) -> (Rect, f32) {
         if self.library_keys(ui) && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::N)) {
             self.switch(Page::Vanilla);
+        }
+        // 只有真正空库的首页让出整条索引，搜索零结果仍要保留原输入框、分组和清空动作。
+        if self.page == Page::Library && self.lib.instances.is_empty() {
+            if self.library_keys(ui) && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5)) {
+                self.refresh_instances(ui.ctx());
+            }
+            if self.lib.instances.is_empty() {
+                self.sidebar.filtered_out = false;
+                self.sidebar.match_count = 0;
+                self.sidebar.group = None;
+                self.sidebar.last_click = None;
+                return (area, area.left());
+            }
         }
         // 浏览详情时把实例名称占用的空间交给正文。返回目录后沿用原筛选和选中项。
         let compact = self.compact_index(self.page, area.width());
@@ -1117,21 +1146,25 @@ impl Launcher {
             .clicked()
                 || (keys && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::F5)))
             {
-                let result = self.lib.scan();
-                if self.report(result).is_some() {
-                    self.instances_changed();
-                    // 网络恢复后可以直接刷新，已缓存的图片继续从本地读取。
-                    self.covers.refresh();
-                    super::cover::refresh_previews(ui.ctx());
-                    self.sidebar.reveal = true;
-                }
+                self.refresh_instances(ui.ctx());
             }
+            // 英文和最小窗口的字号下限都会改变提示长度，按输入框真正的文字空间选用短提示。
+            let hint = tr("搜索实例、版本");
+            let hint_width = ui
+                .painter()
+                .layout_no_wrap(hint.into(), face(14., false), MUTED)
+                .size()
+                .x;
             let edit = search_field(
                 ui,
                 rect(x, y + 39., w, 34.),
                 "library-search",
                 &mut self.filter,
-                if w < 178. { tr("搜索") } else { tr("搜索实例、版本") },
+                if hint_width + 72. > w {
+                    tr("搜索")
+                } else {
+                    hint
+                },
                 library,
             );
             if edit.changed() {
@@ -1262,22 +1295,8 @@ impl Launcher {
         self.sidebar.match_count = items.len();
         self.sidebar.filtered_out = !compact && !self.lib.instances.is_empty() && index.is_none();
         if items.is_empty() {
-            if compact {
-                return;
-            }
-            line(
-                ui,
-                rect(x, list.top() + 12., w, 30.),
-                if self.lib.instances.is_empty() {
-                    tr("暂无实例")
-                } else {
-                    tr("没有匹配的实例")
-                },
-                14.,
-                false,
-                MUTED,
-                Align::Center,
-            );
+            // 左侧已显示匹配数，空结果说明只在主区出现一次。切勿对隐藏的旧目标响应回车。
+            self.sidebar.last_click = None;
             return;
         }
         let mut chosen = None;
@@ -1655,35 +1674,35 @@ impl Launcher {
         // 排版使用扣除顶栏、实例索引和任务条后的真实可用区域。
         let canvas = area.with_min_y(area.top() + 52.);
         let item = self.lib.instance(&self.current);
+        let layout = layout::Layout::measure(
+            canvas,
+            ui.ctx().content_rect().bottom(),
+            item.is_some_and(Instance::sleeping),
+        );
         let layout::Layout {
             view,
             landscape,
             heading,
             launch,
             tools,
-            environment,
-            worlds,
-            shortcuts,
-        } = layout::Layout::measure(
-            canvas,
-            ui.ctx().content_rect().bottom(),
-            item.is_some_and(Instance::sleeping),
-        );
+            ..
+        } = layout;
         // 搜索不改变原选择。空库或目标被隐藏时，不保留可点击的世界或任何启动入口。
         let Some(item) = item.filter(|_| !self.sidebar.filtered_out).cloned() else {
             self.sidebar.recent = Default::default();
             home_landscape(ui, gallery::scenery_key(ui, 0), landscape, None);
-            let heading = if item.is_none() {
-                tr("创建第一个实例")
-            } else if self.sidebar.match_count > 0 {
-                tr("选择左侧实例")
-            } else {
-                tr("没有匹配的实例")
-            };
             let center = canvas.center();
-            let title = rect(view.left(), center.y - 61., view.width(), 43.);
-            line(ui, title, heading, 36., true, TEXT, Align::Center);
-            if item.is_none() {
+            if self.lib.instances.is_empty() {
+                let title = rect(view.left(), center.y - 61., view.width(), 43.);
+                line(
+                    ui,
+                    title,
+                    tr("创建第一个实例"),
+                    36.,
+                    true,
+                    TEXT,
+                    Align::Center,
+                );
                 // 两个创建来源作为一组居中，英文名称也保留完整的内边距。
                 let add = rect(center.x - 164., center.y + 8., 158., 42.);
                 if btn(ui, add, "add", tr("添加实例"), "", Tone::Primary).clicked() {
@@ -1703,10 +1722,15 @@ impl Launcher {
                     self.choose_pack();
                 }
             } else {
-                let clear = rect(center.x - 80., center.y + 8., 160., 42.);
-                if btn(ui, clear, "back", tr("清除筛选"), "", Tone::Plain).clicked() {
-                    self.clear_instance_filters();
-                }
+                // 未选中可见行时只提示下一步，不再提供另一个同时清掉分组与关键词的按钮。
+                let (icon, label) = if self.sidebar.match_count > 0 {
+                    ("back", tr("选择左侧实例"))
+                } else {
+                    ("search", tr("没有匹配的实例"))
+                };
+                glyph(ui, icon, centered(center - vec2(0., 20.), 36.), MINT);
+                let title = rect(view.left(), center.y + 8., view.width(), 34.);
+                line(ui, title, label, 22., true, MUTED, Align::Center);
             }
             return;
         };
@@ -1727,18 +1751,22 @@ impl Launcher {
         }
 
         // 不同排布共用同一组操作和焦点标识。分屏只改变区域，不切换实例或重置查询。
+        let display = self.time_display(Some(&item.id));
+        let Some(world_state) = self.prepare_worlds(ui, &item, &display) else {
+            return;
+        };
         let mut details = ui.new_child(
             UiBuilder::new()
                 .id_salt(("instance-links", &item.uuid))
-                .max_rect(view.with_min_y(environment.top())),
+                .max_rect(view.with_min_y(tools.bottom())),
         );
         // 替换文件期间冻结所有会进入配置或打开目录的入口，不能把操作交给正在移动的目录。
         if self.history_busy(&item.id) {
             details.disable();
         }
-        self.environment(&mut details, environment, &item);
-        self.recent_worlds(&mut details, worlds, &item);
-        self.shortcuts(&mut details, shortcuts, &item);
+        let links = self.environment(&mut details, &layout, &item, &display, world_state.compact);
+        self.recent_worlds(&mut details, &links, &item, world_state);
+        self.shortcuts(&mut details, &links, &item);
     }
 
     /// 图文工具栏和可选的分组菜单共用独立一行，切换显示方式不移动启动键。
@@ -1895,6 +1923,10 @@ impl Launcher {
         for factor in [1., 0.89, 0.79] {
             let size = (base * factor).max(22.).round();
             let height = (face(size, true).size * 1.32).ceil();
+            // 矮窗中即使标题只有两个字，也必须给副标题和启动按钮之间留出完整间距。
+            if height + 30. > area.height() && factor != 0.79 {
+                continue;
+            }
             let measure = |value: &str| text_width(value, size);
             let (first, last) = if 2. * height <= available {
                 gallery::title_parts(name, space, size, measure)
@@ -1952,7 +1984,8 @@ impl Launcher {
                 ui,
                 meta,
                 item,
-                fitted.contains(&item.version) || head.contains(&item.version),
+                gallery::shows_version(&fitted, &item.version)
+                    || gallery::shows_version(head, &item.version),
             );
         });
         // 独立绑定的玩家与顶栏全局账号可能不同。封面上显示实际启动身份并直接提供重新选择入口。
@@ -2039,7 +2072,14 @@ impl Launcher {
         }
     }
 
-    fn environment(&mut self, ui: &mut Ui, area: Rect, item: &Instance) {
+    fn environment(
+        &mut self,
+        ui: &mut Ui,
+        layout: &layout::Layout,
+        item: &Instance,
+        display: &TimeDisplay,
+        empty_worlds: bool,
+    ) -> layout::Details {
         // 显示实际选用的 Java 版本，悬停时可核对供应商和完整路径。
         let (runtime, java_tip) = self.java_summary(item);
         // 未指定内存时明确显示自动分配。读取失败保留进入修正页面的入口。
@@ -2068,7 +2108,6 @@ impl Launcher {
         };
         use crate::settings::Page as SettingsPage;
         // 游戏时长沿用实例与全局显示偏好。没有产生记录的实例不占用一个零秒栏目。
-        let display = self.time_display(Some(&item.id));
         let seconds = self.seconds(&item.id);
         let timed = seconds > 0 && display.visible(self.lib.instances.len());
         let playtime = time_label(seconds, display.hours_only);
@@ -2093,26 +2132,25 @@ impl Launcher {
                 SettingsPage::Studio,
             ),
         ];
-        // 参数共用同一块底色。横条直接平分；独立面板放四项时用两行两列，只有三项时逐行显示。
+        // 只测实际出现的项。按中英文的真实字宽给图标、内边距和间隔留位；
+        // 单个过长的 Java 构建号仍用中间省略，不允许它无限制地撑开所有列。
+        let count = if timed { 4 } else { 3 };
+        let measure = |text: &str, size, bold| {
+            ui.painter().layout_no_wrap(text.into(), face(size, bold), TEXT).size().x.ceil()
+        };
+        let label = fields[..count].iter().map(|(_, title, value, _)| {
+            measure(title, 13., false).max(measure(value, 14., true))
+        }).fold(0_f32, f32::max);
+        let links = layout.details(count, (label + 66.).clamp(154., 194.), empty_worlds);
+        let area = links.environment;
+        let columns = links.fields;
         ui.painter().rect_filled(area, CORNER_RADIUS, SURFACE);
-        let count = if timed {
-            fields.len()
-        } else {
-            fields.len() - 1
-        };
-        let columns = if area.height() < 128. {
-            count
-        } else if timed {
-            2
-        } else {
-            1
-        };
         let rows = count / columns;
         let width = area.width() / columns as f32;
         let height = area.height() / rows as f32;
         let padding = (width * 0.078).clamp(8., 26.);
         let side = (width * 0.174).min(height * 0.43).clamp(20., 34.);
-        let wide = height >= 62. && width >= 172.;
+        let wide = height >= 62. && width >= 154.;
         // 列分隔线避开行间留白，行分隔线两端内收。点击热区不会跨过这些边界。
         for row in 1..rows {
             ui.painter().hline(
@@ -2170,6 +2208,13 @@ impl Launcher {
                     value,
                     Align::Min,
                 )
+            } else if height >= 98. {
+                // 横向分屏时每一格可能窄而高。把标题放在图标与数值之间，利用高度而非拉成三行。
+                let center = cell.center() - vec2(0., 24.);
+                let caption = rect(cell.left() + 4., cell.center().y - 4., width - 8., 20.);
+                line(ui, caption, title, 13., false, MUTED, Align::Center);
+                let value = caption.translate(vec2(0., 22.));
+                (center, value, Align::Center)
             } else {
                 // 窄列让数值独占一行，避免图标挤掉窗口宽高或时长。
                 let center = cell.center() - vec2(0., 11.);
@@ -2188,19 +2233,12 @@ impl Launcher {
             glyph(ui, key, icon, TEXT);
             let ink = liquid::mix(TEXT, MINT, heat);
             // 只有版本构建号过长才省略中段，完整运行时与路径仍由同一入口的提示提供。
-            let measure = |text: &str, size| {
-                ui.painter()
-                    .layout_no_wrap(text.into(), face(size, true), TEXT)
-                    .size()
-                    .x
-                    .ceil()
-            };
-            let size = if (wide || columns == 1) && measure(value, 17.) <= label.width() {
+            let size = if (wide || columns == 1) && measure(value, 17., true) <= label.width() {
                 17.
             } else {
                 14.
             };
-            let fitted = fit_middle(value, label.width(), |part| measure(part, size));
+            let fitted = fit_middle(value, label.width(), |part| measure(part, size, true));
             line(ui, label, &fitted, size, true, ink, align);
             if response.clicked() {
                 if page == SettingsPage::Studio {
@@ -2211,6 +2249,7 @@ impl Launcher {
                 }
             }
         }
+        links
     }
 
     pub(super) fn folder(&mut self, path: &Path) {
@@ -2236,7 +2275,7 @@ impl Launcher {
         self.report(result);
     }
 
-    fn shortcuts(&mut self, ui: &mut Ui, area: Rect, item: &Instance) {
+    fn shortcuts(&mut self, ui: &mut Ui, links: &layout::Details, item: &Instance) {
         use crate::settings::Page as SettingsPage;
         // 管理页和物理目录不是同一个操作。仅有确定目录的入口提供右键直达，历史页继续走维护权限检查。
         #[derive(Clone, Copy)]
@@ -2278,14 +2317,10 @@ impl Launcher {
             ),
             ("history", tr("实例历史"), "History", Destination::History),
         ];
-        let (header, body) = gallery::section(area);
+        let (header, body) = gallery::section(links.shortcuts);
         line(ui, header, tr("常用工具"), 20., true, TEXT, Align::Min);
         // 矮而宽的栏目用一排六项，优先保住工具名称。常规窗口和窄栏仍用两排三项。
-        let columns = if body.height() < 132. && body.width() >= 456. {
-            6
-        } else {
-            3
-        };
+        let columns = links.columns;
         let size = body.size() / vec2(columns as f32, (shortcuts.len() / columns) as f32);
         let labeled = size.y >= 62.;
         let side = if labeled {
@@ -2469,9 +2504,18 @@ mod tests {
                 ..Default::default()
             };
             let frame = ctx.run(input, |ctx| app.frame(ctx));
-            frame.shapes.iter().any(|s| {
-                matches!(&s.shape, Shape::Text(text) if text.galley.text() == tr("离线启动"))
-            })
+            let count = |label: &str| {
+                frame.shapes.iter().filter(|shape| {
+                    matches!(&shape.shape, Shape::Text(text) if text.galley.text() == label)
+                }).count()
+            };
+            // 同一帧只允许一个空结果提示，清空只来自左侧搜索框，不在正文另设入口。
+            assert_eq!(
+                count(tr("没有匹配的实例")),
+                usize::from(app.sidebar.match_count == 0)
+            );
+            assert_eq!(count(tr("清除筛选")), 0);
+            count(tr("离线启动")) > 0
         };
         app.filter = "模组".into();
         assert!(!has_launch(&mut app));

@@ -126,6 +126,12 @@ impl Picker {
     pub(super) fn version(&self) -> &str {
         &self.mc
     }
+
+    /// 窄窗返回栏、宽窗封面和名称占位共用同一份标题，搜索只定位候选行。
+    pub(super) fn game_title(&self) -> String {
+        format!("Minecraft {}", self.version())
+    }
+
     pub(super) fn retarget(&mut self, ctx: &Context, mc: &str) {
         if self.mc != mc {
             let name = std::mem::take(&mut self.instance_name);
@@ -158,7 +164,7 @@ impl Picker {
         let short = area.height() < 468.;
         let pad = create::INSET.x;
         let top = area.top() + create::INSET.y;
-        let game = format!("Minecraft {}", self.mc);
+        let game = self.game_title();
         let mut bounds = area.shrink2(vec2(pad, 0.));
         if short && narrow {
             // 矮窗的版本号已经显示在返回栏里，缩短编辑区顶部留白。
@@ -245,9 +251,9 @@ impl Picker {
                 self.detail = None;
             }
             Action::Install => {
-                // 队列接收成功后再由工作区清空，校验或提交失败保留可编辑草稿。
+                // 提交与标题一致的已选版本；队列接收成功后再由工作区清空草稿。
                 return Some(GameRequest::Install {
-                    mc: self.mc.clone(),
+                    mc: self.version().to_owned(),
                     name: self.instance_name.trim().to_owned(),
                     loader: self.selected.clone().map(|mut loader| {
                         loader.optifine = self.optifine.file();
@@ -476,6 +482,65 @@ impl Picker {
         }
         selected
     }
+}
+
+#[cfg(test)]
+#[test]
+fn compact_create_title_uses_picked_version() -> Result<()> {
+    // 离线构造已选择 1.20.1 的面板，不在布局测试中请求加载器目录。
+    let temp = tempfile::tempdir()?;
+    let ctx = Context::default();
+    configure(&ctx);
+    let mut app = Launcher::new(ctx.clone(), Library::open(temp.path().to_owned())?, None);
+    app.loader_picker = Some(Picker {
+        mc: "1.20.1".into(),
+        instance_name: "我的实例".into(),
+        channels: [
+            ModLoader::Fabric,
+            ModLoader::Quilt,
+            ModLoader::Forge,
+            ModLoader::NeoForge,
+        ]
+        .map(|kind| Channel {
+            kind,
+            revision: game::catalog::revision(),
+            request: None,
+            builds: Vec::new(),
+            error: None,
+        }),
+        selected: None,
+        optifine: OptiFinePicker::default(),
+        detail: None,
+        filter: String::new(),
+        reset: true,
+    });
+    // 精确搜索仅将光标移到 1.20，未点击或按回车前不应切换安装目标。
+    app.catalog.editing = true;
+    app.catalog.filter = "1.20".into();
+    app.catalog.items = vec![
+        json!({"id":"1.20.1","type":"release"}),
+        json!({"id":"1.20","type":"release"}),
+    ];
+    let draw = |app: &mut Launcher, width: f32| {
+        let screen = rect(0., 0., width, 430.);
+        ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| app.versions(ui, screen.with_min_x(60.)));
+            },
+        )
+    };
+    let _ = draw(&mut app, 1080.);
+    assert_eq!(app.catalog.selected, "1.20");
+    // 缩至单栏后检查实际绘制的标题，避免仅测试格式化函数而漏掉错误的数据来源。
+    let output = draw(&mut app, 704.);
+    assert!(output.shapes.iter().any(|shape| {
+        matches!(&shape.shape, Shape::Text(text) if text.galley.text() == "Minecraft 1.20.1")
+    }));
+    Ok(())
 }
 
 /// 纹理和字形公用当前 DPI。图标、名称、构建号和下载入口均有自己的固定区域。

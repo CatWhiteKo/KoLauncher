@@ -538,7 +538,7 @@ impl Vault {
                 let size = BLOCK.min(file.size - index as u64 * BLOCK);
                 output.write_all(&verified(&pool, block, size)?)?;
             }
-            job.progress("校验并恢复世界", i + 1, data.files.len());
+            job.progress(tr("校验并恢复世界"), i + 1, data.files.len());
         }
         Ok(())
     }
@@ -924,7 +924,7 @@ pub(super) fn auto_backup(game: &Path, job: &Job) -> Result<Vec<String>> {
             {
                 return Ok(());
             }
-            job.progress(&format!("自动备份 · {}", policy.key.folder), 0, 0);
+            job.progress(&format!("{} · {}", tr("自动备份"), policy.key.folder), 0, 0);
             // 轮换失败并不影响新时间点。把警告交给本次游戏的日志，不让另一个世界的任务中止。
             if let Some(warning) = capture(&vault, game, &home, &policy, id, true, job)
                 .with_context(|| format!("无法备份 {}", policy.key.folder))?

@@ -151,7 +151,7 @@ pub(super) fn scan(
             {
                 continue;
             }
-            job.progress("识别外部世界备份", 0, 0);
+            job.progress(tr("识别外部世界备份"), 0, 0);
             match inspect(entry.path().to_owned(), selected, job) {
                 Ok(Some(row)) => view.rows.push(row),
                 Ok(None) => (),

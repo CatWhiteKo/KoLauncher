@@ -64,7 +64,7 @@ pub(super) fn overworld(root: &Path) -> Result<(PathBuf, Vec<fs::File>, Director
     if let Some(region) = descend(root, &["dimensions", "minecraft", "overworld", "region"])? {
         return Ok(region);
     }
-    descend(root, &["region"])?.context("世界还没有主世界区域文件。")
+    descend(root, &["region"])?.context(tr("世界还没有主世界区域文件。"))
 }
 
 /// 先在路径层面排除链接和特殊文件，再对打开的句柄复核，避免打开时跟随替换后的链接。
@@ -155,11 +155,11 @@ fn player(root: &Path, data: Tag<'_>) -> Result<[f64; 2]> {
         bytes = dat(&dir.join(format!("{id}.dat")))?;
         Tag::root(&bytes)?
     } else {
-        embedded.context("存档没有单人玩家记录。")?
+        embedded.context(tr("存档没有单人玩家记录。"))?
     };
     let [pos, dim, new_pos, new_dim] =
         player.map_fields(["Pos", "Dimension", "pos", "dimension"])?;
-    ensure!(in_overworld(dim.or(new_dim))?, "玩家上次退出时不在主世界。");
+    ensure!(in_overworld(dim.or(new_dim))?, tr("玩家上次退出时不在主世界。"));
     let [x, _, z] = pos.or(new_pos).context("缺少玩家坐标。")?.map_position()?;
     Ok([x, z])
 }
@@ -172,7 +172,7 @@ pub(super) fn locate(world: &WorldRef) -> Result<Landmarks> {
         // 个别位置标签损坏不能阻断地形读取，原因保留给相应定位按钮的悬浮提示。
         let (spawn, spawn_note) = match spawn(data) {
             Ok(Some(point)) => (Some(point), String::new()),
-            Ok(None) => (None, "未记录主世界出生点".to_owned()),
+            Ok(None) => (None, tr("未记录主世界出生点").to_owned()),
             Err(reason) => (None, format!("{reason:#}")),
         };
         let (player, player_note) = match player(root, data) {

@@ -172,11 +172,12 @@ pub(super) fn exists(path: &Path, dir: bool) -> Result<bool> {
 }
 
 /// 搜索框和右侧操作列按可用宽度分配。滚动列表单独裁切，不会遮住工具栏。
-fn bar(ui: &mut Ui, area: Rect, query: &mut String, hint: &str, buttons: usize) -> (Rect, Rect) {
+fn bar(ui: &mut Ui, area: Rect, query: &mut String, hint: &'static str, buttons: usize) -> (Rect, Rect) {
     let top = rect(area.left(), area.top() + 8., area.width(), 34.);
     let mut field = top;
     field.max.x -= (buttons as f32) * 40. + 8.;
-    search(ui, field, hint, query, hint);
+    // 固定原文只作控件标识，切换语言不会重建输入框或改变玩家的查询。
+    search(ui, field, hint, query, tr(hint));
     ui.painter().hline(
         area.x_range(),
         top.bottom() + 9.,

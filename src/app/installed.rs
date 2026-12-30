@@ -149,7 +149,7 @@ impl Selection {
             ui,
             rect(x, y, select_width, 36.),
             "select-visible",
-            "全选当前结果 (Ctrl+A) · 清空选择 (Esc)",
+            tr("全选当前结果 (Ctrl+A) · 清空选择 (Esc)"),
         );
         if select_all || (control.clicked() && self.files.len() < found.len()) {
             self.files = found.iter().map(|i| i.file.clone()).collect();
@@ -166,7 +166,14 @@ impl Selection {
         let label = if count == 0 {
             tr("全选").to_owned()
         } else {
-            format!("已选 {count} / {}", found.len())
+            // 窄窗优先保留选中数和总数，完整含义仍由复选框和悬浮提示提供。
+            let counts = format!("{count} / {}", found.len());
+            let selected = format!("{} {counts}", tr("已选"));
+            if ui.painter().layout_no_wrap(selected.clone(), face(14., false), TEXT).size().x <= select_width - 42. {
+                selected
+            } else {
+                counts
+            }
         };
         checkbox(
             ui,
@@ -190,7 +197,7 @@ impl Selection {
         });
         // 分享清单始终紧邻选区，勾选后只分享所选项，未勾选时分享当前可见结果。
         if !found.is_empty() && btn(ui, rect(x + select_width + 2., y + 2., 32., 32.), "share", "",
-            if count == 0 { "分享筛选结果中的模组清单" } else { "分享所选模组清单" }, Tone::Tab).clicked() {
+            if count == 0 { tr("分享筛选结果中的模组清单") } else { tr("分享所选模组清单") }, Tone::Tab).clicked() {
             let rows = found.iter().copied().filter(|item| count == 0 || self.files.contains(&item.file)).cloned().collect();
             *share = Some(share::Panel::new(rows));
         }
@@ -216,7 +223,7 @@ impl Selection {
                 rect(start + step * 2., y, 38., 36.),
                 "trash",
                 "",
-                "删除所选模组",
+                tr("删除所选模组"),
                 Tone::Plain,
             )
             .clicked()
@@ -231,7 +238,7 @@ impl Selection {
                 rect(area.right() - 36., y + 2., 34., 32.),
                 "close",
                 "",
-                "取消选择 · Esc",
+                tr("取消选择 · Esc"),
                 Tone::Tab,
             )
             .clicked()
@@ -247,7 +254,7 @@ impl Selection {
             line(
                 ui,
                 rect(right - 476., y, 104., 36.),
-                "版本",
+                tr("版本"),
                 13.,
                 false,
                 MUTED,
@@ -264,9 +271,9 @@ impl Selection {
             size,
             "order-size",
             if *by_size {
-                "恢复名称排序"
+                tr("恢复名称排序")
             } else {
-                "按文件大小降序"
+                tr("按文件大小降序")
             },
         );
         let tint = if *by_size || sort.hovered() {
@@ -274,7 +281,7 @@ impl Selection {
         } else {
             MUTED
         };
-        line(ui, size, "文件大小", 13., false, tint, Align::Max);
+        line(ui, size, tr("文件大小"), 13., false, tint, Align::Max);
         if *by_size || sort.hovered() {
             glyph(
                 ui,
@@ -341,7 +348,7 @@ impl List {
         let root = root.to_owned();
         let target = instance.target();
         let detect_conflicts = !self.hide_conflicts;
-        self.scan = Some(Task::start(ctx, "读取模组", move |job| {
+        self.scan = Some(Task::start(ctx, tr("读取模组"), move |job| {
             packs::managed::rescan(&root, &target, &previous, detect_conflicts, job)
         }));
     }
@@ -385,7 +392,7 @@ impl List {
         self.results = Some(rx);
         packs::refresh();
         let channel = self.channel;
-        self.batch = Some(Task::start(ctx, "检查模组更新", move |job| {
+        self.batch = Some(Task::start(ctx, tr("检查模组更新"), move |job| {
             packs::updates::check_many(&items, &target, channel, job, |item, result| {
                 let status = result.map_err(|err| format!("{err:#}"));
                 let _ = tx.send((item.sha1.clone(), status));
@@ -672,7 +679,11 @@ impl List {
         let check = rect(right - 194. + gap, y, 106. - gap, 36.);
         if let Some(task) = &self.batch {
             let progress = task.job.snapshot();
-            let tip = format!("正在检查 {}/{}，点击停止", progress.done, total);
+            let tip = if crate::locale::english() {
+                format!("Checking {}/{} · Click to stop", progress.done, total)
+            } else {
+                format!("正在检查 {}/{}，点击停止", progress.done, total)
+            };
             if btn(ui, check, "close", if compact { "" } else { tr("停止检查") }, &tip, Tone::Plain).clicked() {
                 self.batch = None;
                 self.results = None;
@@ -812,7 +823,7 @@ impl List {
             // 固定用户点击时的目标清单，后续检查结果和筛选变化不能增加待删除的项目。
             if matches!(action, Batch::Recycle) {
                 if items.iter().any(|item| item.locked) {
-                    app.warn("选择中包含锁定的模组，请先解锁或取消选择。");
+                    app.warn(tr("选择中包含锁定的模组，请先解锁或取消选择。"));
                     return;
                 }
                 if let Some(first) = items.first() {
@@ -845,17 +856,17 @@ impl List {
         liquid::page(&mut view, "installed-category", self.tab);
         if found.is_empty() {
             let (hint, color) = if self.scan.is_some() {
-                ("正在读取模组…", MUTED)
+                (tr("正在读取模组…"), MUTED)
             } else if self.tab == 3 && query.is_empty() {
-                ("在已识别的清单中未发现问题", MUTED)
+                (tr("在已识别的清单中未发现问题"), MUTED)
             } else if self.tab == 4 && query.is_empty() {
-                ("没有锁定的模组", MUTED)
+                (tr("没有锁定的模组"), MUTED)
             } else if self.tab == 5 && self.batch.is_some() {
-                ("正在检查模组更新…", MUTED)
+                (tr("正在检查模组更新…"), MUTED)
             } else if self.tab == 5 && query.is_empty() {
-                ("暂无可用更新", MUTED)
+                (tr("暂无可用更新"), MUTED)
             } else {
-                ("没有匹配的模组", MUTED)
+                (tr("没有匹配的模组"), MUTED)
             };
             view.centered_and_justified(|ui| {
                 ui.add(Label::new(RichText::new(hint).color(color).size(15.)).wrap())
@@ -933,7 +944,7 @@ impl List {
             Click::Delete => Action::Delete,
             Click::Update => {
                 if instance.loader.is_empty() {
-                    app.warn("原版实例尚未安装模组加载器，请先通过模组下载页添加加载器。");
+                    app.warn(tr("原版实例尚未安装模组加载器，请先通过模组下载页添加加载器。"));
                     return;
                 }
                 if matches!(self.checks.get(&item.sha1), Some(Ok(false) | Err(_))) {
@@ -943,7 +954,7 @@ impl List {
                 let local = item.clone();
                 let target = instance.target();
                 let channel = self.channel;
-                Action::Checking(Some(Task::start(&app.ctx, "检查版本", move |job| {
+                Action::Checking(Some(Task::start(&app.ctx, tr("检查版本"), move |job| {
                     packs::updates::check(&local, &target, channel, job)
                 })))
             }
@@ -989,7 +1000,7 @@ impl List {
             ui,
             rect(x, row.top(), 42., row.height()),
             "select",
-            "选择模组 · Shift 连选",
+            tr("选择模组 · Shift 连选"),
         );
         checkbox(ui, pick.id, pos2(x + 20., y), selected, false, pick.hovered());
         pick.widget_info(|| {
@@ -1130,14 +1141,14 @@ impl List {
             return Some(Click::Lock);
         }
         let (key, tip, tone) = match check {
-            Some(Ok(true)) => ("update", "选择新版或降级", Tone::Active),
-            Some(Ok(false)) => ("check", "查看历史版本或恢复已忽略的更新", Tone::Tab),
+            Some(Ok(true)) => ("update", tr("选择新版或降级"), Tone::Active),
+            Some(Ok(false)) => ("check", tr("查看历史版本或恢复已忽略的更新"), Tone::Tab),
             Some(Err(error)) => ("notice", error.as_str(), Tone::Tab),
-            None if instance.loader.is_empty() => ("update", "需先安装加载器", Tone::Tab),
+            None if instance.loader.is_empty() => ("update", tr("需先安装加载器"), Tone::Tab),
             None if item.source.is_none() => {
-                ("update", "在 Modrinth 识别文件并选择新旧版本", Tone::Tab)
+                ("update", tr("在 Modrinth 识别文件并选择新旧版本"), Tone::Tab)
             }
-            None => ("update", "检查更新或选择历史版本", Tone::Tab),
+            None => ("update", tr("检查更新或选择历史版本"), Tone::Tab),
         };
         if item.locked {
             // 锁定只限制替换及回收，仍能用同一行的开关临时禁用。
@@ -1227,7 +1238,7 @@ impl Launcher {
             return;
         };
         if self.lib.instance(&d.target.id) != Some(&d.target) {
-            self.warn("实例已变化，请重新选择模组。");
+            self.warn(tr("实例已变化，请重新选择模组。"));
             return;
         }
         // 每次点击更新都重新绑定当前文件快照，避免使用批量检查后已失效的下载地址。
@@ -1249,6 +1260,8 @@ impl Launcher {
         let mut bulk_delete = false;
         let modal = dialogs::modal("manage-mod").show(ctx, |ui| {
             ui.set_width((ctx.content_rect().width() - 76.).clamp(272., if deleting {418.} else {510.}));
+            // 用实际消耗的高度扣除标题、文件名和关系图，给英文说明和底部操作保留空间。
+            let content_top = ui.cursor().top();
             ui.horizontal(|ui| {
                 let (area, _) = ui.allocate_exact_size(Vec2::splat(24.), Sense::hover());
                 glyph(
@@ -1267,11 +1280,18 @@ impl Launcher {
                 );
                 ui.label(
                     RichText::new(match &d.action {
-                        Action::Embedded => format!("内嵌模组  {}", d.item.embedded.len()),
+                        Action::Embedded => format!("{}  {}", tr("内嵌模组"), d.item.embedded.len()),
                         Action::Relations => tr("依赖与冲突").to_owned(),
+                        Action::DeleteMany(items) if crate::locale::english() => {
+                            if items.len() == 1 {
+                                tr("删除模组").to_owned()
+                            } else {
+                                format!("Remove {} mods", items.len())
+                            }
+                        }
                         Action::DeleteMany(items) => format!("删除 {} 个模组", items.len()),
                         Action::Delete => tr("删除模组").to_owned(),
-                        _ => "选择模组版本".to_owned(),
+                        _ => tr("选择模组版本").to_owned(),
                     })
                     .font(face(19., true)),
                 );
@@ -1283,7 +1303,7 @@ impl Launcher {
                     .on_hover_text(&d.target.name);
                 ScrollArea::vertical()
                     .id_salt("recycle-list")
-                    .max_height(208.)
+                    .max_height((ctx.content_rect().height() - 310.).clamp(48., 208.))
                     .show_rows(ui, 22., items.len(), |ui, range| {
                         for index in range {
                             let name = &items[index].file;
@@ -1310,8 +1330,10 @@ impl Launcher {
                     if d.item.relations.is_empty() {
                         ui.colored_label(MUTED, tr("没有可识别的依赖声明。"));
                     } else {
+                        let used = ui.cursor().top() - content_top;
                         ScrollArea::vertical()
-                            .max_height(246.)
+                            .min_scrolled_height(36.)
+                            .max_height((ctx.content_rect().height() - used - 154.).clamp(36., 246.))
                             .id_salt("mod-relations")
                             .show(ui, |ui| {
                                 for (issue, detail) in d.item.relations.iter() {
@@ -1330,7 +1352,7 @@ impl Launcher {
                     }
                     ui.colored_label(
                         MUTED,
-                        "仅检查可识别的静态声明，实际加载结果以加载器为准。",
+                        tr("仅检查可识别的静态声明，实际加载结果以加载器为准。"),
                     );
                 }
                 Action::DeleteMany(items) => list.organization.impact(ui,&list.items,items),
@@ -1338,7 +1360,7 @@ impl Launcher {
                 Action::Checking(_) => {
                     ui.horizontal(|ui| {
                         liquid::waiting(ui);
-                        ui.label("正在获取兼容版本…");
+                        ui.label(tr("正在获取兼容版本…"));
                     });
                 }
                 Action::Versions(Err(e), _) => {
@@ -1361,14 +1383,14 @@ impl Launcher {
             }
             ui.add_space(12.);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if deleting && button(ui, "trash", "移到回收站", false).clicked() {
+                if deleting && button(ui, "trash", tr("移到回收站"), false).clicked() {
                     if matches!(d.action, Action::DeleteMany(_)) {
                         bulk_delete = true;
                     } else {
                         choice = Some(ModChange::Recycle);
                     }
                 }
-                close = button(ui, "", if deleting { "取消" } else { "关闭" }, false).clicked();
+                close = button(ui, "", if deleting { tr("取消") } else { tr("关闭") }, false).clicked();
             });
         });
         if close || modal.should_close() {

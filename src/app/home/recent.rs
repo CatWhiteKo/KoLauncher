@@ -25,7 +25,7 @@ pub(in crate::app) struct Shelf {
 }
 
 impl Shelf {
-    fn sync(&mut self, ctx: &Context, item: &Instance, lib: &Library) {
+    fn sync(&mut self, ctx: &Context, item: &Instance, lib: &Library, show_time: bool) {
         let revision = lib.icon_revision();
         let focused = ctx.input(|input| input.focused);
         // F5、换版、同名目录重新放入都会使旧结果失效；先释放旧接收端，再提交新的磁盘查询。
@@ -73,7 +73,7 @@ impl Shelf {
         } else if self.week.is_none() || self.minute == minute {
             return;
         }
-        if self.rows.len() <= 1 {
+        if show_time && self.rows.len() <= 1 {
             self.minute = minute;
             self.week = Week::read(lib, item).unwrap_or_else(|error| {
                 eprintln!("读取本机游玩日期失败，{error:#}");
@@ -81,6 +81,15 @@ impl Shelf {
             });
         }
     }
+}
+
+/// 先确认世界和统计是否实际可见，再安排下半区；同一帧不重复扫描或读取显示偏好。
+pub(super) struct WorldState {
+    pub compact: bool,
+    busy: bool,
+    pending: bool,
+    show_time: bool,
+    hours_only: bool,
 }
 
 /// 只查当前实例 UUID 的七个本地日期。按已有统计的退出日汇总，不把尚未结算的游戏分摊到各天。
@@ -353,15 +362,21 @@ impl Launcher {
         self.open_settings("", Some(SettingsPage::Studio));
     }
 
-    pub(super) fn recent_worlds(&mut self, ui: &mut Ui, area: Rect, item: &Instance) {
+    pub(super) fn prepare_worlds(
+        &mut self,
+        ui: &Ui,
+        item: &Instance,
+        display: &TimeDisplay,
+    ) -> Option<WorldState> {
         // 快速切换时只读取最终停下的实例。游戏或文件任务占用时不与写入方抢读，退出后再取新快照。
         if self.closing
             || self.hidden_for_games
             || ui.input(|input| input.viewport().minimized == Some(true))
         {
             self.sidebar.recent = Shelf::default();
-            return;
+            return None;
         }
+        let show_time = display.visible(self.lib.instances.len());
         let busy = self.instance_busy(item);
         // 文件操作的确认框出现后取消尚未完成的查询，已有的纯内存快照可以继续作为弹窗背景。
         let moving = self.rename.is_some() || self.remove.is_some() || self.sleep_request.is_some();
@@ -371,23 +386,93 @@ impl Launcher {
         if busy || pending {
             self.sidebar.recent = Shelf::default();
         } else {
-            self.sidebar.recent.sync(ui.ctx(), item, &self.lib);
+            self.sidebar
+                .recent
+                .sync(ui.ctx(), item, &self.lib, show_time);
         }
         let shelf = &self.sidebar.recent;
         // 静置时也更新“几分钟前”和跨日柱状图。失焦时无需唤醒窗口，重新激活后会重读存档。
         if !shelf.away && (!shelf.rows.is_empty() || shelf.week.is_some()) {
             ui.ctx().request_repaint_after(Duration::from_secs(60));
         }
+        // 同一实例进入启动准备、失焦后重新读取时，不把暂时缺少快照当成删除了全部世界。
+        // 只记最后一个实例的几何状态；读到新结果后立刻使用真实条数和统计开关。
+        let key = Id::new(&item.uuid);
+        let pending = pending || shelf.task.is_some();
+        let compact = if busy || pending || shelf.target.is_none() || shelf.error.is_some() {
+            self.sidebar
+                .world_layout
+                .is_some_and(|(id, compact)| id == key && compact)
+        } else {
+            let compact = shelf.rows.is_empty() && (!show_time || shelf.week.is_none());
+            self.sidebar.world_layout = Some((key, compact));
+            compact
+        };
+        Some(WorldState {
+            compact,
+            busy,
+            pending,
+            show_time,
+            hours_only: display.hours_only,
+        })
+    }
+
+    pub(super) fn recent_worlds(
+        &mut self,
+        ui: &mut Ui,
+        layout: &layout::Details,
+        item: &Instance,
+        state: WorldState,
+    ) {
+        let area = layout.worlds;
+        let shelf = &self.sidebar.recent;
         let (header, mut body) = gallery::section(area);
-        let folder = centered(header.right_center() - vec2(16., 0.), 30.);
+        let header = if layout.inline_worlds { area } else { header };
+        // 空状态只测量一次实际文案。单行布局把目录按钮留在导入动作旁边，不让两者隔着大半个屏幕。
+        let label = if !shelf.rows.is_empty() {
+            ""
+        } else if state.pending {
+            tr("正在读取…")
+        } else if shelf.error.is_some() {
+            tr("无法读取存档")
+        } else if state.busy || (area.width() < 265. && crate::locale::english()) {
+            tr("管理存档")
+        } else {
+            tr("导入与管理存档")
+        };
+        let measure = |text: &str| {
+            ui.painter()
+                .layout_no_wrap(text.into(), face(16., true), TEXT)
+                .size()
+                .x
+                .ceil()
+                + 92.
+        };
+        let row_width = if label.is_empty() { 0. } else { measure(label) };
+        let mut folder_center = header.right_center() - vec2(18., 0.);
+        if layout.inline_worlds {
+            // 等待读取和文件占用的短文案不改变目录按钮的位置。
+            let span = row_width.max(measure(tr("导入与管理存档")));
+            let divider = header.left() + span.min(header.width() - 56.) + 10.;
+            let ticks = header.shrink2(vec2(0., header.height() * 0.30));
+            ui.painter()
+                .vline(divider, ticks.y_range(), Stroke::new(1_f32, DIVIDER));
+            folder_center.x = divider + 28.;
+        }
+        let folder = centered(folder_center, header.height().clamp(24., 36.));
         let title = header.with_max_x(folder.left() - 6.);
         let text = if shelf.rows.is_empty() {
             tr("世界")
         } else {
             tr("最近世界")
         };
-        let width = line(ui, title, text, 20., true, TEXT, Align::Min);
-        if !shelf.rows.is_empty() {
+        if layout.inline_worlds {
+            // 单行时入口本身已说明用途，右侧仍是直达文件夹的独立热区，无需再加一层标题。
+            body = title;
+        } else if shelf.rows.is_empty() {
+            line(ui, title, text, 20., true, TEXT, Align::Min);
+        } else {
+            let width = line(ui, title, text, 20., true, TEXT, Align::Min);
             let arrow = centered(title.left_center() + vec2(width + 15., 0.), 14.);
             glyph(ui, "forward", arrow, MUTED);
             let heading = title.with_max_x(arrow.right() + 5.);
@@ -404,13 +489,21 @@ impl Launcher {
         }
 
         // 仅在一条世界记录和图表都能完整放下时使用下半区，不挤掉可快速进入的世界。
-        let display = self.time_display(Some(&item.id));
-        let show_week = display.visible(self.lib.instances.len()) && body.height() >= 164.;
-        if show_week && let Some(week) = &shelf.week {
-            let height = (body.height() * 0.36).clamp(54., 92.);
-            let graph = body.with_min_y(body.top() + height + 14.);
+        // 空存档入口可比世界详情更矮，把多出来的高度留给日期标签和柱形，避免半屏只剩空白。
+        let empty = shelf.rows.is_empty();
+        let minimum = if empty { 132. } else { 164. };
+        if state.show_time
+            && body.height() >= minimum
+            && let Some(week) = &shelf.week
+        {
+            let (height, gap) = if empty {
+                ((body.height() * 0.32).clamp(44., 54.), 8.)
+            } else {
+                ((body.height() * 0.36).clamp(54., 92.), 14.)
+            };
+            let graph = body.with_min_y(body.top() + height + gap);
             body.max.y = body.top() + height;
-            if let Some(date) = week.draw(ui, graph, display.hours_only) {
+            if let Some(date) = week.draw(ui, graph, state.hours_only) {
                 self.play_calendar(item, Some(date));
                 return;
             }
@@ -439,41 +532,28 @@ impl Launcher {
         }
         if shelf.rows.is_empty() {
             // 没有真实游玩时间时不猜最近世界。空库可直接前往世界页导入存档，错误详情仅在悬停时展开。
-            // 窄而高的窗口放下周统计后，英文操作名也要能在图标旁完整显示。
-            let compact = body.height() < 100. && body.width() < 265. && crate::locale::english();
-            let label = if pending || shelf.task.is_some() {
-                tr("正在读取…")
-            } else if shelf.error.is_some() {
-                tr("无法读取存档")
-            } else if busy || compact {
-                tr("管理存档")
-            } else {
-                tr("导入与管理存档")
-            };
             let tip = shelf.error.as_deref().unwrap_or_else(|| tr("管理存档"));
-            let response = hit(ui, body, "world-manager", tip);
-            let active = response.hovered() || response.has_focus();
-            row_highlight(ui, response.id, body, active, HOVER);
-            let tint = if active { MINT } else { MUTED };
-            if body.height() < 100. {
-                let icon = centered(body.left_center() + vec2(28., 0.), 42.);
-                glyph(ui, "world", icon, TEXT);
-                line(
-                    ui,
-                    body.with_min_x(icon.right() + 14.),
-                    label,
-                    16.,
-                    true,
-                    tint,
-                    Align::Min,
-                );
+            // 没有存档时只给图标、文字和箭头留出一行；空白区域不再是隐形的大按钮。
+            let height = body.height().min(64.);
+            let top = if layout.inline_worlds {
+                body.center().y - height * 0.5
             } else {
-                let side = (body.height() * 0.38).clamp(32., 64.);
-                let icon = centered(body.center() - vec2(0., 18.), side);
-                glyph(ui, "world", icon, TEXT);
-                let caption = rect(body.left(), icon.bottom() + 9., body.width(), 22.);
-                line(ui, caption, label, 15., false, tint, Align::Center);
-            }
+                body.top()
+            };
+            let row = rect(body.left(), top, body.width().min(row_width), height);
+            let response = hit(ui, row, "world-manager", tip);
+            let active = response.hovered() || response.has_focus();
+            row_highlight(ui, response.id, row, active, HOVER);
+            let tint = if active { MINT } else { MUTED };
+            let side = (row.height() * 0.72).min(42.);
+            let icon = centered(row.left_center() + vec2(6. + side * 0.5, 0.), side);
+            glyph(ui, "world", icon, TEXT);
+            let caption = row
+                .with_min_x(icon.right() + 12.)
+                .with_max_x(row.right() - 28.);
+            let used = line(ui, caption, label, 16., true, tint, Align::Min);
+            let arrow = centered(caption.left_center() + vec2(used + 14., 0.), 15.);
+            glyph(ui, "forward", arrow, tint);
             if response.clicked() {
                 self.open_settings(&item.id, Some(SettingsPage::Worlds));
             }

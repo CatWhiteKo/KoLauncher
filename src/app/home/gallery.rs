@@ -84,8 +84,27 @@ impl Launcher {
     }
 }
 
-/// 实例详情的标题换行规则。先按字宽平分，再寻找能放下整个单词的空格。
-/// 在 UTF-8 字符边界做二分查找，避免为长整合包名称逐字创建布局。
+/// 英文单词、加载器和带点的版本号都作为一个单元；中文可以逐字折行。
+/// 换行与省略共用同一份边界规则，避免第二行又把刚保住的版本号截断。
+fn title_edges(name: &str) -> Vec<usize> {
+    let mut edges = vec![0];
+    let mut previous = false;
+    for (index, letter) in name.char_indices() {
+        let word = letter.is_ascii_alphanumeric() || matches!(letter, '.' | '_' | '+');
+        if index > 0 && !(word && previous) {
+            edges.push(index);
+        }
+        previous = word;
+    }
+    edges.push(name.len());
+    edges
+}
+
+/// 独立的分隔符可由换行或省略号代替，不让一条横线单独悬在上一行末尾。
+fn separator(letter: char) -> bool {
+    letter.is_whitespace() || matches!(letter, '·' | '-' | '—' | '–' | '|' | '｜' | ':' | '：')
+}
+
 pub(super) fn title_parts(
     name: &str,
     width: f32,
@@ -96,60 +115,41 @@ pub(super) fn title_parts(
     if total <= width {
         return ("", name);
     }
+    // 先按真实字宽平分，在单词边界二分查找，避免按名称长度逐字创建文字布局。
     let limit = (total * 0.5 + face(size, true).size * 0.7).min(width);
-    let mut low = 0;
-    let mut high = name.chars().count();
-    while low < high {
-        let mid = (low + high).div_ceil(2);
-        let end = name.char_indices().nth(mid).map_or(name.len(), |(n, _)| n);
-        if measure(&name[..end]) <= limit {
-            low = mid;
-        } else {
-            high = mid - 1;
-        }
-    }
-    let cut = name.char_indices().nth(low).map_or(name.len(), |(n, _)| n);
-    // 中点左右都可能有更合适的词边界。先尝试两行都能完整放下的断点，防止把“整合包”或版本号截成两半。
-    let before = name[..cut].rfind(char::is_whitespace);
-    let after = name[cut..].find(char::is_whitespace).map(|i| cut + i);
+    let edges = title_edges(name);
+    let index = edges.partition_point(|&end| measure(&name[..end]) <= limit);
+    let cut = edges[index.saturating_sub(1)];
+    let before = name[..cut].rfind(separator);
+    let after = name[cut..].find(separator).map(|next| next + cut);
     let mut best = None;
-    for gap in [before, after].into_iter().flatten() {
-        let first = name[..gap].trim_end();
-        let second = name[gap..].trim_start();
+    // 优先空格、破折号等自然分隔，再考虑连续中文。首行必须完整，只有末行可以省略。
+    for gap in [before, after, Some(cut), edges.get(index).copied()]
+        .into_iter()
+        .flatten()
+    {
+        let first = name[..gap].trim_end_matches(separator);
+        let second = name[gap..].trim_start_matches(separator);
         if first.is_empty() || second.is_empty() {
             continue;
         }
-        let (a, b) = (measure(first), measure(second));
-        if a.max(b) > width {
+        let left = measure(first);
+        if left > width {
             continue;
         }
-        // 分隔点不宜独自落在行首或行尾。两种排法都可用时，优先让后面的生存服、测试服等后缀独占一行。
-        let separator = first.ends_with('·') || second.starts_with('·');
-        let score = (a - b).abs() + if separator { width } else { 0. };
-        if best.is_none_or(|(current, _, _)| score < current) {
+        let right = measure(second);
+        let split_word = first.len() + second.len() == name.len();
+        let score = (left - right).abs()
+            + if split_word { width * 0.30 } else { 0. }
+            + if right > width { width } else { 0. };
+        if best.is_none_or(|(previous, _, _)| score < previous) {
             best = Some((score, first, second));
         }
     }
-    if let Some((_, first, second)) = best {
-        return (first, second);
-    }
-    // 两行都装不下时仍尽量保留首行的完整单词，把省略号集中在第二行。
-    // 只在切点确实位于西文单词内部时回退，连续中文和很长的单个词仍可按字换行。
-    if name
-        .as_bytes()
-        .get(cut)
-        .is_some_and(u8::is_ascii_alphanumeric)
-        && name[..cut].ends_with(|letter: char| letter.is_ascii_alphanumeric())
-        && let Some(gap) = before
-        && measure(name[..gap].trim_end()) >= limit * 0.55
-    {
-        return (name[..gap].trim_end(), name[gap..].trim_start());
-    }
-    // 连续中文、没有空格的长单词或极长标题按字符宽度断行，末行再由调用处处理中间省略。
-    (name[..cut].trim_end(), name[cut..].trim_start())
+    best.map_or(("", name), |(_, first, second)| (first, second))
 }
 
-/// 标题末行仍然过长时，尽量保留完整的项目名和最后的版本或分组词，不在英文单词中间拼接两段残词。
+/// 末行过长时先给首尾各留约一半，再将尾词剩下的空间还给前缀。
 pub(super) fn title_tail(
     name: &str,
     width: f32,
@@ -158,29 +158,47 @@ pub(super) fn title_tail(
     if measure(name) <= width {
         return std::borrow::Cow::Borrowed(name);
     }
-    // 只尝试前几个词界，超长单词、连续中文或末词本身过长时沿用通用的首尾省略。
-    if let Some((prefix, suffix)) = name.rsplit_once(char::is_whitespace) {
-        let mut best = None;
-        for (gap, _) in prefix.match_indices(char::is_whitespace).take(12) {
-            let start = prefix[..gap].trim_end_matches([' ', '·', ':', '：']);
-            if start.is_empty() || suffix.is_empty() {
-                continue;
-            }
-            let candidate = format!("{start}…{suffix}");
-            let size = measure(&candidate);
-            if size > width {
-                break;
-            }
-            // 不为了保留词界牺牲大半行可用空间，例如以单个数字开头的整合包名称。
-            if size >= width * 0.58 {
-                best = Some(candidate);
-            }
-        }
-        if let Some(best) = best {
-            return std::borrow::Cow::Owned(best);
-        }
+    let edges = title_edges(name);
+    let limit = (width - measure("…")).max(0.);
+    let half = edges.partition_point(|&end| measure(&name[..end]) <= limit * 0.52);
+    // 第一个词超过半行时仍尽量保留；仅当单个词就已超宽才需要通用字符级省略。
+    let first = &name[..edges[half.saturating_sub(1).max(1)]];
+    if measure(first) > limit {
+        return fit_middle(name, width, measure);
     }
-    fit_middle(name, width, measure)
+    let prefix = first.trim_end_matches(separator);
+    let start = edges.partition_point(|&at| {
+        at < prefix.len() || measure(&format!("{prefix}…{}", &name[at..])) > width
+    });
+    let suffix = name[edges[start.min(edges.len() - 1)]..].trim_start_matches(separator);
+    let end = edges.partition_point(|&at| {
+        at + suffix.len() < name.len() && measure(&format!("{}…{suffix}", &name[..at])) <= width
+    });
+    let prefix = name[..edges[end.saturating_sub(1)]].trim_end_matches(separator);
+    std::borrow::Cow::Owned(format!("{prefix}…{suffix}"))
+}
+
+/// 不能把 1.21.10 或 1.21.1.2 当作标题中已经完整展示的 1.21.1。
+pub(super) fn shows_version(text: &str, version: &str) -> bool {
+    let digit = |letter: char| letter.is_ascii_digit() || letter == '.';
+    !version.is_empty()
+        && text.match_indices(version).any(|(at, _)| {
+            !text[..at].ends_with(digit) && !text[at + version.len()..].starts_with(digit)
+        })
+}
+
+#[test]
+fn title_keeps_versions_and_loaders_whole() {
+    // 故意把行宽放在小数点和加载器名称中间，验证末行省略和副标题判断采用完整版本。
+    let measure = |text: &str| text.chars().count() as f32;
+    let name = "The Pixelmon Modpack - 1.21.1 宝可梦整合包 生存存档·特别版";
+    let (first, second) = title_parts(name, 24., 32., measure);
+    assert_eq!(first, "The Pixelmon Modpack");
+    assert!(second.starts_with("1.21.1"));
+    let tail = title_tail("1.21.1 NeoForge 宝可梦整合包 生存存档·特别版", 16., measure);
+    assert!(measure(&tail) <= 16. && shows_version(&tail, "1.21.1"));
+    assert!(!tail.contains("Neo") || tail.contains("NeoForge"));
+    assert!(!shows_version("MC 1.21.10", "1.21.1"));
 }
 
 /// 侧栏与封面共用一枚像素月亮。深蓝底隔开明暗不同的实例图片，月牙内缘留出星光。
@@ -392,7 +410,8 @@ pub(super) fn edition(ui: &Ui, area: Rect, item: &Instance, version_visible: boo
 
 /// 世界列表和工具区共用标题基线，下面的空间按各自内容分配，不再叠加第二层面板。
 pub(super) fn section(area: Rect) -> (Rect, Rect) {
-    let height = (area.height() * 0.15).clamp(28., 40.);
+    // 两行底栏同时出现的最小窗口收紧标题留白，给三行世界各保留至少 24 点高度。
+    let height = (area.height() * 0.15).clamp(if area.height() < 112. { 24. } else { 28. }, 40.);
     let bottom = area.top() + height;
     let gap = (area.height() * 0.035).clamp(3., 10.);
     (area.with_max_y(bottom), area.with_min_y(bottom + gap))

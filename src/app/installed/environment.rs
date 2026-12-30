@@ -4,10 +4,10 @@ use packs::managed::Environment;
 
 fn identity(side: Environment) -> (&'static str, &'static str) {
     match side {
-        Environment::Client => ("screen", "客户端"),
-        Environment::Server => ("server", "服务端"),
-        Environment::Both => ("both-sides", "双端可用"),
-        Environment::Unknown => ("unknown-side", "环境未知"),
+        Environment::Client => ("screen", tr("客户端")),
+        Environment::Server => ("server", tr("服务端")),
+        Environment::Both => ("both-sides", tr("双端可用")),
+        Environment::Unknown => ("unknown-side", tr("环境未知")),
     }
 }
 
@@ -34,7 +34,7 @@ impl Filter {
     pub(super) fn menu(&mut self, ui: &mut Ui, items: &[Item]) -> bool {
         let before = *self;
         if ui
-            .selectable_label(!self.active(), "全部运行环境")
+            .selectable_label(!self.active(), tr("全部运行环境"))
             .clicked()
         {
             *self = Self::default();
@@ -65,7 +65,7 @@ impl Filter {
                 self.side = (!selected).then_some(side);
             }
         }
-        ui.add(crate::design::pixel_check(&mut self.nested, "仅显示含内嵌模组的文件"));
+        ui.add(crate::design::pixel_check(&mut self.nested, tr("仅显示含内嵌模组的文件")));
         before != *self
     }
 }
@@ -86,7 +86,15 @@ pub(super) fn badges(ui: &Ui, item: &Item, start: Pos2) -> (f32, bool) {
         return (22., false);
     }
     let area = centered(start + vec2(30., 0.), 20.);
-    let tip = if item.embedded_incomplete {
+    // 只根据扫描状态补充提示，不改写内嵌模组的名称、路径和判定来源。
+    let tip = if crate::locale::english() {
+        let count = item.embedded.len();
+        if item.embedded_incomplete {
+            format!("Nested mods found: {count}. Some entries could not be read.")
+        } else {
+            format!("View nested mods ({count})")
+        }
+    } else if item.embedded_incomplete {
         format!("已识别 {} 个内嵌模组，部分内容未解析", item.embedded.len())
     } else {
         format!("查看 {} 个内嵌模组", item.embedded.len())
@@ -109,7 +117,7 @@ pub(super) fn details(ui: &mut Ui, item: &Item) {
     if item.embedded_incomplete {
         ui.colored_label(
             AMBER,
-            "部分归档无法读取或超出扫描限制，以下仅列出已核实的组件。",
+            tr("部分归档无法读取或超出扫描限制，以下仅列出已核实的组件。"),
         );
     }
     // 组件没有独立的磁盘文件。路径只供核对，不提供会误操作外层模组的按钮。

@@ -155,7 +155,7 @@ pub(super) fn scan(
         Ok(value) => Some(value),
         Err(error) => {
             eprintln!("无法核验数据包格式，{error:#}");
-            notices.push("缺少可核验的客户端格式".to_owned());
+            notices.push(tr("缺少可核验的客户端格式").to_owned());
             None
         }
     };
@@ -168,7 +168,7 @@ pub(super) fn scan(
                 "数据包 {name} 的启停记录相互冲突，请先在游戏内处理。"
             );
             if !files.contains_key(name) && notices.len() < 5 {
-                notices.push(format!("缺失已启用包 {name}"));
+                notices.push(format!("{} {name}", tr("缺失已启用包")));
             }
         }
     }
@@ -261,10 +261,10 @@ fn scan_rejects_replaced_world_before_reading_level() -> Result<()> {
 pub(super) fn warnings(info: &Info, rows: &[Row], name: &str) -> Vec<String> {
     let mut warnings = Vec::new();
     if info.compatible == Some(false) {
-        warnings.push("格式与当前客户端不匹配".into());
+        warnings.push(tr("格式与当前客户端不匹配").into());
     }
     if info.terrain {
-        warnings.push("涉及地形或维度，变更前请备份世界".into());
+        warnings.push(tr("涉及地形或维度，变更前请备份世界").into());
     }
     for other in rows {
         if other.enabled == Some(false) || other.name == name {
@@ -275,12 +275,18 @@ pub(super) fn warnings(info: &Info, rows: &[Row], name: &str) -> Vec<String> {
         };
         if let Some(ns) = info.namespaces.intersection(&peer.namespaces).next() {
             if let Some(path) = info.files.intersection(&peer.files).next() {
-                warnings.push(format!(
-                    "与 {} 存在同路径资源，可能覆盖或合并 · {path}",
-                    other.name
-                ));
+                // 提示分语言组装，不能替换玩家文件名、相交的命名空间或相对资源路径。
+                warnings.push(if crate::locale::english() {
+                    format!("May override or merge a resource in {} · {path}", other.name)
+                } else {
+                    format!("与 {} 存在同路径资源，可能覆盖或合并 · {path}", other.name)
+                });
             } else {
-                warnings.push(format!("与 {} 共用命名空间 {ns}", other.name));
+                warnings.push(if crate::locale::english() {
+                    format!("Shares namespace {ns} with {}", other.name)
+                } else {
+                    format!("与 {} 共用命名空间 {ns}", other.name)
+                });
             }
         }
         if warnings.len() >= 8 {

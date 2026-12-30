@@ -25,14 +25,14 @@ pub(super) fn controls(
         (
             4,
             "pushpin",
-            "主世界出生点",
+            tr("主世界出生点"),
             marks.spawn,
             marks.spawn_note.as_str(),
         ),
         (
             3,
             "user",
-            "玩家位置",
+            tr("玩家位置"),
             marks.player,
             marks.player_note.as_str(),
         ),
@@ -48,16 +48,16 @@ pub(super) fn controls(
         ui,
         target(2),
         "partial",
-        "缩小",
+        tr("缩小"),
         Tone::Tab,
         camera.scale > Camera::min_scale(area),
     ) {
         camera.zoom(area, area.center(), 0.5);
     }
-    if widgets::tool(ui, target(1), "add", "放大", Tone::Tab, camera.scale < 32.) {
+    if widgets::tool(ui, target(1), "add", tr("放大"), Tone::Tab, camera.scale < 32.) {
         camera.zoom(area, area.center(), 2.);
     }
-    let reset = widgets::tool(ui, target(0), "refresh", "重新读取地图", Tone::Tab, true);
+    let reset = widgets::tool(ui, target(0), "refresh", tr("重新读取地图"), Tone::Tab, true);
     (bar.with_max_x(bar.right() - step * 5. - 4.), reset)
 }
 
@@ -119,7 +119,7 @@ pub(super) fn status(
     };
     line(ui, bar, &coords, 13., false, TEXT, Align::Min);
     ui.interact(bar, ui.id().with("map-coordinates"), Sense::hover())
-        .on_hover_text(format!("{coords}\n拖动平移，滚轮缩放，双击放大"));
+        .on_hover_text(format!("{coords}\n{}", tr("拖动平移，滚轮缩放，双击放大")));
 }
 
 /// 两个标记接近时将徽标分置左右，细线末端始终落在真实位置。所有装饰都裁切到地图内部。
@@ -145,8 +145,8 @@ pub(super) fn overlay(
         area.contains(*a) && area.contains(*b) && (a.x - b.x).abs() < 34. && (a.y - b.y).abs() < 86.
     });
     for (symbol, name, pos, tint, side) in [
-        ("pushpin", "出生点", marks.spawn, AMBER, -1.),
-        ("user", "玩家位置", marks.player, MINT, 1.),
+        ("pushpin", tr("出生点"), marks.spawn, AMBER, -1.),
+        ("user", tr("玩家位置"), marks.player, MINT, 1.),
     ] {
         let Some(pos) = pos else { continue };
         let pin = camera.screen(area, pos);
@@ -176,9 +176,9 @@ pub(super) fn overlay(
     // 比例尺采用二的幂次，长度随连续缩放实时变化。矮窗将空间优先留给地形。
     if empty {
         let caption = if warning.is_some() {
-            "此处地形读取失败"
+            tr("此处地形读取失败")
         } else {
-            "此处没有已保存的区块"
+            tr("此处没有已保存的区块")
         };
         let y = if area.height() > 124. {
             area.center().y + 23.
@@ -197,7 +197,13 @@ pub(super) fn overlay(
     } else if area.height() >= 110. && area.width() >= 210. {
         let blocks = 2_f64.powf((80. / camera.scale).log2().floor()).max(1.);
         let width = (blocks * camera.scale) as f32;
-        let panel = rect(area.left() + 10., area.bottom() - 36., width + 67., 26.);
+        // 英文单位更长，给比例尺留出完整的数字和单位，避免与右侧边缘重叠。
+        let (unit, reserve) = if crate::locale::english() {
+            (if blocks == 1. { "block" } else { "blocks" }, 102.)
+        } else {
+            ("格", 67.)
+        };
+        let panel = rect(area.left() + 10., area.bottom() - 36., width + reserve, 26.);
         painter.rect_filled(panel, 6., Color32::from_black_alpha(162));
         let start = panel.left_center() + vec2(9., 0.);
         let end = start + vec2(width, 0.);
@@ -209,7 +215,7 @@ pub(super) fn overlay(
         line(
             ui,
             panel.with_min_x(end.x + 7.),
-            &format!("{blocks:.0} 格"),
+            &format!("{blocks:.0} {unit}"),
             12.,
             false,
             Color32::WHITE,

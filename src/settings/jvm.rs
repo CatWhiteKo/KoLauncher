@@ -14,6 +14,99 @@ use anyhow::{Context as _, Result, ensure};
 use egui::*;
 use std::time::{Duration, Instant};
 
+// 撤销只属于本次打开的实例编辑器。分别计时，不占用文本框自己的 Ctrl+Z。
+const UNDO_WINDOW: Duration = Duration::from_secs(6);
+
+fn t(zh: &'static str, en: &'static str) -> &'static str {
+    if crate::locale::english() { en } else { zh }
+}
+
+#[derive(Clone, Copy)]
+enum Section {
+    Memory,
+    Arguments,
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Pin,
+    Inherit,
+    Undo,
+}
+
+/// 可写入的独立值与未完成的编辑原文必须分开保存，不能把校验失败的文本写回配置。
+struct Undo<Value, Editor> {
+    until: Instant,
+    value: Value,
+    editor: Editor,
+}
+
+impl<Value: Clone, Editor> Undo<Value, Editor> {
+    /// 只在到期时唤醒界面。切到其他页再回来沿用原截止时间，不重新开始计时。
+    fn visible(slot: &mut Option<Self>, ctx: &Context) -> bool {
+        let Some(item) = slot else { return false };
+        let remaining = item.until.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            *slot = None;
+            return false;
+        }
+        ctx.request_repaint_after(remaining);
+        true
+    }
+
+    /// 所有操作都先提交，再改变撤销记录。失败不消耗撤销机会，也不留下会被自动重试的旧操作。
+    fn change(
+        slot: &mut Option<Self>,
+        action: Action,
+        local: &Option<Value>,
+        global: &Option<Value>,
+        editor: impl FnOnce() -> Editor,
+        write: impl FnOnce(Option<Value>) -> Result<()>,
+    ) -> Result<Option<Editor>> {
+        match action {
+            Action::Inherit => {
+                // 即便固定的是自动内存或空参数，也要保留显式值；仅 None 表示继承。
+                let value = local
+                    .as_ref()
+                    .context(t("此项已跟随全局。", "Already using global settings."))?
+                    .clone();
+                write(None)?;
+                *slot = Some(Self {
+                    until: Instant::now() + UNDO_WINDOW,
+                    value,
+                    editor: editor(),
+                });
+            }
+            Action::Pin => {
+                // 主动固定的是当前全局值，不是上次独立设置。新选择使旧撤销立即失效。
+                ensure!(
+                    local.is_none(),
+                    "{}",
+                    t("此项已独立设置。", "Already customized.")
+                );
+                let value = global
+                    .as_ref()
+                    .context(t("缺少全局 JVM 设置。", "Global JVM settings are missing."))?;
+                write(Some(value.clone()))?;
+                *slot = None;
+            }
+            Action::Undo => {
+                // 鼠标按下和松开可能跨过截止时间，提交前再次检查时效和当前来源。
+                let item = slot
+                    .as_ref()
+                    .filter(|item| local.is_none() && Instant::now() < item.until)
+                    .context(t(
+                        "此项已改变或撤销已过期。",
+                        "This setting changed or undo expired.",
+                    ))?;
+                write(Some(item.value.clone()))?;
+                return Ok(slot.take().map(|item| item.editor));
+            }
+        }
+        Ok(None)
+    }
+}
+
 pub(super) struct Draft {
     // 滑块和精确输入共用这一个草稿，留空即为自动分配。
     allocation: String,
@@ -23,6 +116,11 @@ pub(super) struct Draft {
     arguments: String,
     argument_error: String,
     physical: u32,
+    // 两项独立恢复，避免连续操作时后一项覆盖前一项的撤销机会。
+    memory_undo: Option<Undo<Memory, (String, bool)>>,
+    arguments_undo: Option<Undo<String, String>>,
+    // 记录编辑依据的实例原值而非合并后的全局值，以便识别其他入口的写入。
+    saved: Jvm,
     // 草稿文本允许不完整。待提交快照只包含已校验的值，空字段仍表示该实例跟随全局。
     pending: Option<Jvm>,
     deadline: Option<Instant>,
@@ -34,9 +132,10 @@ impl Draft {
         self.pending.is_some() && self.deadline.is_none()
     }
 
-    fn new(effective: &Jvm) -> Self {
+    fn new(saved: &Jvm, global: &Jvm) -> Self {
+        let effective = saved.effective(global);
         let memory = effective.memory.unwrap_or_default();
-        let arguments = effective.arguments.clone().unwrap_or_default();
+        let arguments = effective.arguments.unwrap_or_default();
         let argument_error = argument_error(&arguments);
         Self {
             allocation: amount(memory.mib, false),
@@ -46,6 +145,9 @@ impl Draft {
             arguments,
             argument_error,
             physical: java::physical_mib(),
+            memory_undo: None,
+            arguments_undo: None,
+            saved: saved.clone(),
             pending: None,
             deadline: None,
         }
@@ -60,6 +162,116 @@ impl Draft {
             self.arguments = text.to_owned();
             self.argument_error = argument_error(text);
         }
+    }
+
+    /// 仅消除已经持久化的改动。另一项仍在键入时，沿用它原来的保存时刻。
+    fn accept(&mut self, saved: Jvm) {
+        self.saved = saved;
+        if self.pending.as_ref() == Some(&self.saved) {
+            self.pending = None;
+            self.deadline = None;
+        }
+    }
+
+    /// 从其他入口写入的字段优先。若同一项还存在不同的待写值，保留草稿并交给原有失败恢复入口。
+    fn observe(&mut self, current: &Jvm) -> Result<()> {
+        if self.saved == *current {
+            return Ok(());
+        }
+        let memory = self.saved.memory != current.memory;
+        let arguments = self.saved.arguments != current.arguments;
+        if let Some(pending) = &mut self.pending {
+            let conflict =
+                (memory && pending.memory != self.saved.memory && pending.memory != current.memory)
+                    || (arguments
+                        && pending.arguments != self.saved.arguments
+                        && pending.arguments != current.arguments);
+            if conflict {
+                self.deadline = None;
+                anyhow::bail!("{}", changed_message());
+            }
+            // 只更新外部改动过的字段，避免待保存的另一项把它覆盖回旧值。
+            if memory {
+                pending.memory = current.memory;
+            }
+            if arguments {
+                pending.arguments.clone_from(&current.arguments);
+            }
+        }
+        if memory {
+            self.memory_undo = None;
+            self.set_memory(current.memory.unwrap_or_default());
+        }
+        if arguments {
+            self.arguments_undo = None;
+            self.set_arguments(current.arguments.as_deref().unwrap_or_default());
+        }
+        self.accept(current.clone());
+        Ok(())
+    }
+
+    /// 继承操作只改一个字段。原文、单位和校验提示在写入成功后同步，未触及的编辑器保持原样。
+    fn change_source(
+        &mut self,
+        section: Section,
+        action: Action,
+        global: &Jvm,
+        write: impl FnOnce(&Jvm) -> Result<()>,
+    ) -> Result<()> {
+        let local = self.pending.as_ref().unwrap_or(&self.saved);
+        let mut next = self.saved.clone();
+        match section {
+            Section::Memory => {
+                let restored = Undo::change(
+                    &mut self.memory_undo,
+                    action,
+                    &local.memory,
+                    &global.memory,
+                    || (self.allocation.clone(), self.use_mib),
+                    |value| {
+                        next.memory = value;
+                        write(&next)
+                    },
+                )?;
+                if let Some(pending) = &mut self.pending {
+                    pending.memory = next.memory;
+                }
+                if let Some((text, use_mib)) = restored {
+                    self.use_mib = use_mib;
+                    self.allocation = text;
+                } else {
+                    self.set_memory(global.memory.unwrap_or_default());
+                }
+            }
+            Section::Arguments => {
+                let restored = Undo::change(
+                    &mut self.arguments_undo,
+                    action,
+                    &local.arguments,
+                    &global.arguments,
+                    || self.arguments.clone(),
+                    |value| {
+                        next.arguments = value;
+                        write(&next)
+                    },
+                )?;
+                if let Some(pending) = &mut self.pending {
+                    pending.arguments.clone_from(&next.arguments);
+                }
+                // 撤销时重新校验原文，已有错误继续可见，但只将此前的有效参数交给配置层。
+                self.set_arguments(
+                    restored
+                        .as_deref()
+                        .or(global.arguments.as_deref())
+                        .unwrap_or_default(),
+                );
+                if matches!(action, Action::Pin) {
+                    self.arguments_open = true;
+                }
+            }
+        }
+        self.accept(next);
+        Ok(())
     }
 
     fn memory(&self) -> Result<Memory> {
@@ -89,22 +301,64 @@ impl Draft {
     }
 }
 
+fn changed_message() -> &'static str {
+    t(
+        "内存或 JVM 参数已在其他位置修改，请重新读取后再调整。",
+        "Memory or JVM arguments changed elsewhere. Reload before editing.",
+    )
+}
+
+/// 自动保存与即时继承共用原实例校验。目录被同名替换或配置已改变时，不得把旧编辑写向新目标。
+fn persist(
+    lib: &mut Library,
+    scope: &str,
+    tools: Option<&super::instance::Tools>,
+    saved: &Jvm,
+    next: &Jvm,
+) -> Result<()> {
+    let _guard = if scope.is_empty() {
+        None
+    } else {
+        // 先比对打开窗口时的目录和 UUID，再锁定实际目录，防止索引尚未刷新时操作同名替身。
+        let item = lib
+            .instance(scope)
+            .filter(|item| tools.is_some_and(|tools| tools.targets(item)))
+            .context(t(
+                "原实例已移走或替换。",
+                "The original instance was moved or replaced.",
+            ))?;
+        Some(item.cover_guard()?)
+    };
+    // 先检查进程内的快照，磁盘上 launcher.json 的并发修改仍由 Library 的原子写入流程拦截。
+    ensure!(lib.jvm(scope)? == *saved, "{}", changed_message());
+    lib.set_jvm(scope, next).with_context(|| {
+        let name = lib
+            .instance(scope)
+            .map_or(tr("全局"), |item| item.name.as_str());
+        format!("无法保存「{name}」的内存与 JVM 设置。")
+    })
+}
+
 /// 写入前暂停计时。磁盘暂不可写时保留待提交快照，等下次编辑、切页或启动时重试，避免每帧重写。
 pub(super) fn flush(dialog: &mut Dialog, lib: &mut Library) -> Result<()> {
     let Some(draft) = &mut dialog.draft else {
         return Ok(());
     };
-    let Some(pending) = &draft.pending else {
+    if draft.pending.is_none() {
         return Ok(());
-    };
+    }
     draft.deadline = None;
-    lib.set_jvm(&dialog.scope, pending).with_context(|| {
-        let scope = lib
-            .instance(&dialog.scope)
-            .map_or(tr("全局"), |i| i.name.as_str());
-        format!("无法保存「{scope}」的内存与 JVM 设置。")
-    })?;
-    draft.pending = None;
+    draft.observe(&lib.jvm(&dialog.scope)?)?;
+    if let Some(pending) = &draft.pending {
+        persist(
+            lib,
+            &dialog.scope,
+            dialog.tools.as_deref(),
+            &draft.saved,
+            pending,
+        )?;
+        draft.saved = draft.pending.take().expect("已保存的 JVM 草稿");
+    }
     dialog.error.clear();
     Ok(())
 }
@@ -131,8 +385,16 @@ fn amount(value: u32, use_mib: bool) -> String {
     }
 }
 
-/// 先为继承状态预留宽度。按钮显示当前状态，悬浮说明提供点击后的行为。
-fn heading(ui: &mut Ui, symbol: &str, title: &str, global: bool, follows: bool, expand: Option<&mut bool>) -> bool {
+/// 内存和参数使用相同的链条与恢复箭头。标题右侧只写点击后的动作，不再把状态名当作恢复按钮。
+fn heading(
+    ui: &mut Ui,
+    symbol: &str,
+    title: &str,
+    global: bool,
+    follows: bool,
+    undo: bool,
+    expand: Option<&mut bool>,
+) -> Option<Action> {
     let row = widgets::slot(ui, 34.0);
     glyph(
         ui,
@@ -140,17 +402,26 @@ fn heading(ui: &mut Ui, symbol: &str, title: &str, global: bool, follows: bool, 
         centered(row.left_center() + vec2(16.0, 0.0), 31.0),
         MINT,
     );
-    let compact = row.width() < 340.0;
+    // 按标题实际宽度预留折叠箭头和撤销区。窄窗只收起按钮文字，右侧主操作不随计时跳动。
+    let title_width = ui
+        .painter()
+        .layout_no_wrap(title.to_owned(), face(18., true), TEXT)
+        .size()
+        .x;
+    let compact = row.width() < title_width + 44. + 30. + 9. + 126. + 86.;
     let mode_width = if global {
         0.0
     } else if compact {
         38.0
     } else {
-        118.0
+        126.0
     };
+    let undo_width = if compact { 36. } else { 80. };
+    let mode = rect(row.right() - mode_width, row.top() + 1., mode_width, 32.);
+    let restore = rect(mode.left() - 6. - undo_width, mode.top(), undo_width, 32.);
     let x = row.left() + 44.0;
     // 展开与继承分开命中。点击文字、图标或空白均可展开，避免用户为查看参数误改继承。
-    let mut label_end = row.right() - mode_width - 9.;
+    let mut label_end = if undo { restore.left() } else { mode.left() } - 9.;
     if let Some(open) = expand {
         let target = row.with_max_x(label_end);
         let r = crate::design::hit(ui, target, "jvm-disclosure", title);
@@ -173,33 +444,56 @@ fn heading(ui: &mut Ui, symbol: &str, title: &str, global: bool, follows: bool, 
         Align::Min,
     );
     if global {
-        return false;
+        return None;
     }
-    let mode = rect(row.right() - mode_width, row.top() + 1.0, mode_width, 32.0);
-    let (key, caption, tip, tone) = if follows {
+    let (key, caption, tip, action) = if follows {
         (
             "inherit",
-            tr("跟随全局"),
-            format!("{title}改为独立设置"),
-            Tone::Active,
+            t("改为独立设置", "Customize"),
+            t(
+                "正跟随全局，固定当前值后可单独调整",
+                "Using global settings. Pin the current value to customize it.",
+            ),
+            Action::Pin,
         )
     } else {
         (
-            "settings",
-            tr("独立设置"),
-            format!("{title}恢复跟随全局"),
-            Tone::Plain,
+            "reset",
+            t("恢复跟随全局", "Use global"),
+            t(
+                "清除此项独立设置，恢复跟随全局",
+                "Clear this override and use the global setting.",
+            ),
+            Action::Inherit,
         )
     };
-    btn(
-        ui,
-        mode,
-        key,
-        if compact { "" } else { caption },
-        &tip,
-        tone,
-    )
-    .clicked()
+    // 两个面板的按钮以字段名区分；键盘聚焦时把整个标题滚入可见区。
+    let activate = |area, icon: &str, label: &str, hint: &str, tone| {
+        let tip = format!("{title} · {hint}");
+        let response = btn(ui, area, icon, if compact { "" } else { label }, &tip, tone);
+        if response.gained_focus() {
+            ui.scroll_to_rect(row, None);
+        }
+        response.clicked()
+    };
+    if activate(mode, key, caption, tip, Tone::Plain) {
+        return Some(action);
+    }
+    if undo
+        && activate(
+            restore,
+            "area-undo",
+            t("撤销", "Undo"),
+            t(
+                "撤销恢复，找回原独立设置",
+                "Undo reset and restore the previous override.",
+            ),
+            Tone::Link,
+        )
+    {
+        return Some(Action::Undo);
+    }
+    None
 }
 
 /// 固定单位切换区，超长数值在输入框内滚动，自动档可以先选择输入单位。
@@ -553,14 +847,16 @@ fn message(ui: &mut Ui, text: &str, color: Color32) {
 pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dialog) -> Result<()> {
     let global = dialog.scope.is_empty();
     let original = lib.jvm(&dialog.scope)?;
-    let mut local = dialog
-        .draft
-        .as_ref()
-        .and_then(|d| d.pending.clone())
-        .unwrap_or_else(|| original.clone());
     let global_config = lib.jvm("")?;
-    let effective = local.effective(&global_config);
-    let draft = dialog.draft.get_or_insert_with(|| Draft::new(&effective));
+    let draft = dialog
+        .draft
+        .get_or_insert_with(|| Draft::new(&original, &global_config));
+    // 每帧先接纳其他入口的新值。冲突时仍展示原草稿，错误栏可按原有流程放弃并重新读取。
+    let observed = draft.observe(&original);
+    let mut local = draft.pending.clone().unwrap_or_else(|| original.clone());
+    let memory_undo = Undo::visible(&mut draft.memory_undo, ui.ctx());
+    let arguments_undo = Undo::visible(&mut draft.arguments_undo, ui.ctx());
+    let mut change = None;
     let mut edited = false;
     let mut flush_now = false;
     // 错误固定在正文下方。长文本滚动时仍能看见原因，边输入边校验也不会反复移动编辑器顶部。
@@ -588,6 +884,9 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
         content.max.y -= 32.0;
     }
     let mut body = widgets::pane(ui, content, "jvm-settings");
+    if observed.is_err() {
+        body.disable();
+    }
     ScrollArea::vertical()
         .id_salt("jvm-editor")
         .auto_shrink([false, false])
@@ -610,25 +909,17 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
                 });
             panel.show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                let mut follow_memory = !global && local.memory.is_none();
-                if heading(
+                let follow_memory = !global && local.memory.is_none();
+                if let Some(action) = heading(
                     ui,
                     "kit-memory",
                     tr("内存分配"),
                     global,
                     follow_memory,
+                    follow_memory && memory_undo,
                     None,
                 ) {
-                    // 解除继承时从当前生效值开始，恢复继承只移除当前这一项。
-                    edited = true;
-                    flush_now = true;
-                    local.memory = if follow_memory {
-                        draft.set_memory(effective.memory.unwrap_or_default());
-                        effective.memory
-                    } else {
-                        None
-                    };
-                    follow_memory = !follow_memory;
+                    change = Some((Section::Memory, action));
                 }
                 if follow_memory {
                     draft.set_memory(global_config.memory.unwrap_or_default());
@@ -661,25 +952,17 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
             ui.add_space(14.);
             panel.show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                let mut follow_arguments = !global && local.arguments.is_none();
-                if heading(
+                let follow_arguments = !global && local.arguments.is_none();
+                if let Some(action) = heading(
                     ui,
                     "kit-terminal",
                     tr("JVM 参数"),
                     global,
                     follow_arguments,
+                    follow_arguments && arguments_undo,
                     Some(&mut draft.arguments_open),
                 ) {
-                    draft.arguments_open = true;
-                    edited = true;
-                    flush_now = true;
-                    local.arguments = if follow_arguments {
-                        draft.set_arguments(effective.arguments.as_deref().unwrap_or_default());
-                        effective.arguments.clone()
-                    } else {
-                        None
-                    };
-                    follow_arguments = !follow_arguments;
+                    change = Some((Section::Arguments, action));
                 }
                 if follow_arguments {
                     draft.set_arguments(global_config.arguments.as_deref().unwrap_or_default());
@@ -747,6 +1030,7 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
                 ui.add_space(12.0);
             });
         });
+    observed?;
     // 输入时实时反馈错误，连续按键合并为一次原子保存。空闲时显式预约下一帧，避免须移动鼠标才会落盘。
     let now = Instant::now();
     if edited {
@@ -759,6 +1043,18 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
             .as_ref()
             .map(|_| now + Duration::from_millis(350));
     }
+    // 收集完本帧输入再提交，避免丢掉点击恢复时文本框刚收到的最后一个字符。
+    if let Some((section, action)) = change {
+        draft.change_source(section, action, &global_config, |next| {
+            persist(lib, &dialog.scope, dialog.tools.as_deref(), &original, next)
+        })?;
+        if !draft.write_failed() {
+            dialog.error.clear();
+        }
+        // 切换来源导致的失焦不提前提交另一项；已经到期的普通编辑仍在下方正常写入。
+        flush_now = false;
+        ui.ctx().request_repaint();
+    }
     if flush_now || draft.deadline.is_some_and(|when| when <= now) {
         flush(dialog, lib)?;
     } else if let Some(when) = draft.deadline {
@@ -769,10 +1065,94 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
 }
 
 #[test]
+fn jvm_undo_preserves_independent_drafts() -> Result<()> {
+    // 自动内存与空参数都是显式覆盖。模拟用户输入了一半的 MiB 数值，以及尚在防抖期的参数。
+    let global = Jvm {
+        memory: Some(Memory { mib: 4096 }),
+        arguments: Some("-XX:+UseG1GC".into()),
+    };
+    let custom = Jvm {
+        memory: Some(Memory::default()),
+        arguments: Some(String::new()),
+    };
+    let mut draft = Draft::new(&custom, &global);
+    draft.use_mib = true;
+    draft.allocation = "12.".into();
+    draft.set_arguments("-ea");
+    draft.pending = Some(Jvm {
+        memory: custom.memory,
+        arguments: Some("-ea".into()),
+    });
+    let deadline = Instant::now() + Duration::from_millis(350);
+    draft.deadline = Some(deadline);
+
+    // 恢复内存不应提前保存另一项，连续恢复参数则应记住最新的有效草稿而非空串。
+    draft.change_source(Section::Memory, Action::Inherit, &global, |next| {
+        assert_eq!(next.arguments, custom.arguments);
+        Ok(())
+    })?;
+    assert_eq!(draft.deadline, Some(deadline));
+    draft.change_source(Section::Arguments, Action::Inherit, &global, |_| Ok(()))?;
+    assert_eq!(draft.saved, Jvm::default());
+    assert!(draft.pending.is_none());
+
+    // 两次撤销各自恢复对应的值；无效文本只回编辑器，不进入待保存配置。
+    draft.change_source(Section::Memory, Action::Undo, &global, |_| Ok(()))?;
+    assert_eq!(draft.saved.memory, custom.memory);
+    assert!(draft.use_mib && draft.memory().is_err());
+    assert_eq!(draft.allocation, "12.");
+    draft.change_source(Section::Arguments, Action::Undo, &global, |_| Ok(()))?;
+    assert_eq!(draft.saved.arguments.as_deref(), Some("-ea"));
+    assert_eq!(draft.arguments, "-ea");
+    Ok(())
+}
+
+#[test]
+fn jvm_undo_rejects_stale_actions() -> Result<()> {
+    // 原文有未闭合引号时，撤销只提交原来的有效空串，并恢复原文及校验提示。
+    let global = Jvm::default().effective(&Jvm::default());
+    let mut draft = Draft::new(&global, &global);
+    draft.set_arguments("'-ea");
+    draft.change_source(Section::Arguments, Action::Inherit, &global, |_| Ok(()))?;
+    let mut external = draft.saved.clone();
+    external.memory = Some(Memory { mib: 2048 });
+    draft.observe(&external)?;
+    // 写入失败不能丢掉记录。重试成功也不得撤回另一入口刚修改的内存。
+    let failed = draft.change_source(Section::Arguments, Action::Undo, &global, |_| {
+        anyhow::bail!("模拟外部写入冲突")
+    });
+    assert!(failed.is_err() && draft.saved.arguments.is_none());
+    draft.change_source(Section::Arguments, Action::Undo, &global, |next| {
+        assert_eq!(next.memory, external.memory);
+        assert_eq!(next.arguments.as_deref(), Some(""));
+        Ok(())
+    })?;
+    assert_eq!(draft.arguments, "'-ea");
+    assert!(!draft.argument_error.is_empty());
+
+    // 同字段被重新指定或时间到期后，旧点击不得再进入写入逻辑。直接替换截止时间，无需等待。
+    draft.change_source(Section::Memory, Action::Inherit, &global, |_| Ok(()))?;
+    draft.observe(&global)?;
+    assert!(
+        draft
+            .change_source(Section::Memory, Action::Undo, &global, |_| unreachable!())
+            .is_err()
+    );
+    draft.change_source(Section::Memory, Action::Inherit, &global, |_| Ok(()))?;
+    draft.memory_undo.as_mut().unwrap().until = Instant::now();
+    assert!(
+        draft
+            .change_source(Section::Memory, Action::Undo, &global, |_| unreachable!())
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn jvm_single_heap_drag() {
     // 在内存里模拟 16 GiB 设备。直接对真实滑轨发送鼠标事件，不读写用户配置。
     let ctx = Context::default();
-    let mut draft = Draft::new(&Jvm::default());
+    let mut draft = Draft::new(&Jvm::default(), &Jvm::default());
     draft.physical = 16384;
     let mut frame = |events, follows| {
         let mut area = Rect::NOTHING;

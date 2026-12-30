@@ -2,9 +2,10 @@
 use crate::locale::tr;
 use super::widgets;
 use crate::{
+    app::LogView,
     design::{
         AMBER, BG, CORNER_RADIUS, ERROR, MINT, MUTED, TEXT, Tone, btn, centered, face, glyph, line,
-        rect, search,
+        rect,
     },
     game::Console,
     io,
@@ -214,24 +215,26 @@ impl Archive {
         // 文件选择器占据第一行，文件名中间省略。菜单仅按可见行绘制，不把数年日志逐项排版。
         let pick = rect(x, y, area.width() - 88., 36.);
         let mut menu = ui.new_child(UiBuilder::new().max_rect(pick));
-        if self.files.is_empty() || self.folder.is_some() {
+        // 刷新期间旧清单只用于按路径恢复选择，不能再打开其中的文件或目录。
+        let selected = self.files.get(self.chosen);
+        let can_pick = self.folder.is_none() && selected.is_some();
+        if !can_pick {
             menu.disable();
         }
+        let caption = if self.folder.is_some() {
+            tr("读取日志目录…")
+        } else {
+            selected.map_or(tr("选择日志文件"), |file| file.label.as_str())
+        };
         let button = btn(&menu, pick, "", "", tr("选择日志文件"), Tone::Plain);
         glyph(
-            ui,
+            &menu,
             "down",
             centered(pick.right_center() - vec2(18., 0.), 16.),
             MUTED,
         );
-        let selected = self.files.get(self.chosen);
-        let caption = if self.folder.is_some() {
-            tr("读取日志目录…")
-        } else {
-            selected.map_or(tr("暂无日志文件"), |f| f.label.as_str())
-        };
         widgets::path_line(
-            ui,
+            &menu,
             rect(x + 12., y, pick.width() - 52., 36.),
             caption,
             14.,
@@ -268,7 +271,7 @@ impl Archive {
             "folder",
             tr("打开所选日志的目录"),
             Tone::Plain,
-            !self.files.is_empty(),
+            can_pick,
         ) {
             if let Some(dir) = self.files.get(self.chosen).and_then(|f| f.path.parent()) {
                 let _guard = item.cover_guard()?;
@@ -277,55 +280,31 @@ impl Archive {
                 open::that_detached(dir)?;
             }
         }
-        if btn(
+        // 允许空目录重新扫描，但不能用反复刷新打断尚未完成的读取。
+        if widgets::tool(
             ui,
             rect(right - 36., y, 36., 36.),
             "refresh",
-            "",
             tr("刷新日志文件"),
             Tone::Plain,
-        )
-        .clicked()
-        {
+            self.folder.is_none() && self.read.is_none(),
+        ) {
             self.refresh(ui.ctx(), item);
         }
         let y = y + 46.;
-        self.follow |= search(
+        // 筛选依据未过滤的归档行，复制则只依据当前可见结果。切换到空文件也能清掉旧条件。
+        self.follow |= LogView::filters(
             ui,
-            rect(x, y, area.width() - 175., 34.),
-            "history-filter",
+            rect(x, y, area.width() - 42., 34.),
             &mut self.filter,
-            tr("搜索当前日志"),
-        )
-        .changed();
-        if btn(
-            ui,
-            rect(right - 166., y, 121., 34.),
-            "notice",
-            tr("警告和错误"),
-            tr("仅查看警告和错误"),
-            if self.problems {
-                Tone::Active
-            } else {
-                Tone::Plain
-            },
-        )
-        .clicked()
-        {
-            self.problems = !self.problems;
-            self.follow = true;
-        }
-        let term = self.filter.trim().to_lowercase();
+            &mut self.problems,
+            !self.lines.is_empty(),
+        );
+        let matches = LogView::matcher(&self.filter, self.problems);
         let filtered = self
             .lines
             .iter()
-            .filter(|(_, _, text)| {
-                (!self.problems
-                    || text.contains("ERROR")
-                    || text.contains("FATAL")
-                    || text.contains("WARN"))
-                    && (term.is_empty() || text.to_lowercase().contains(&term))
-            })
+            .filter(|entry| matches(entry))
             .collect::<Vec<_>>();
         if widgets::tool(
             ui,
@@ -343,18 +322,26 @@ impl Archive {
                     .join("\n"),
             );
         }
-        let text_area = Rect::from_min_max(pos2(x, y + 45.), pos2(right, area.bottom() - 30.));
+        // 扫描或目录为空时没有可展示的文件信息，正文收回底栏空间。
+        let selected = self
+            .files
+            .get(self.chosen)
+            .filter(|_| self.folder.is_none());
+        let bottom = area.bottom() - if selected.is_some() { 30. } else { 0. };
+        let text_area = Rect::from_min_max(pos2(x, y + 45.), pos2(right, bottom));
         ui.painter().rect_filled(text_area, CORNER_RADIUS, BG);
         let mut pane = widgets::pane(ui, text_area.shrink(10.), "archive-preview");
         // 仅切换日志文件时让预览正文入场，刷新同一文件、搜索和错误筛选都保持视图稳定。
-        if let Some(file) = self.files.get(self.chosen) {
+        if let Some(file) = selected {
             crate::design::liquid::page(&mut pane, "archive-file", &file.path);
         }
-        if filtered.is_empty() {
-            let hint = if self.read.is_some() || self.folder.is_some() {
-                tr("正在读取…")
-            } else if self.files.is_empty() {
-                tr("此实例还没有游戏日志或崩溃报告")
+        if self.read.is_some() || self.folder.is_some() {
+            Spinner::new()
+                .color(MINT)
+                .paint_at(&pane, centered(text_area.center(), 22.));
+        } else if filtered.is_empty() {
+            let hint = if self.files.is_empty() {
+                tr("暂无日志文件")
             } else if self.lines.is_empty() {
                 tr("暂无可预览的内容")
             } else {
@@ -400,30 +387,45 @@ impl Archive {
                 }
             });
         }
-        if let Some(file) = self.files.get(self.chosen) {
+        if let Some(file) = selected {
+            // 文件统计与预览范围分列，英文和较大的文件数也不能互相覆盖。
             let footer = rect(x, area.bottom() - 28., area.width(), 26.);
+            let split = x + area.width() * 0.43;
+            let english = crate::locale::english();
+            let files = self.files.len();
+            let size = file.bytes as f64 / 1024.;
+            let details = if english {
+                let unit = if files == 1 { "file" } else { "files" };
+                format!("{files} {unit}    {size:.1} KiB")
+            } else {
+                format!("{files} 个文件    {size:.1} KiB")
+            };
             line(
                 ui,
-                footer,
-                &format!(
-                    "{} 个文件    {:.1} KiB",
-                    self.files.len(),
-                    file.bytes as f64 / 1024.
-                ),
+                footer.with_max_x(split - 6.),
+                &details,
                 13.,
                 false,
                 MUTED,
                 Align::Min,
             );
-            line(
-                ui,
-                footer,
-                &format!("末尾最多 3,000 行    匹配 {} 行", filtered.len()),
-                13.,
-                false,
-                MINT,
-                Align::Max,
-            );
+            if !self.lines.is_empty() {
+                let count = filtered.len();
+                let summary = if english {
+                    format!("Up to 3,000 lines    Matches: {count}")
+                } else {
+                    format!("末尾最多 3,000 行    匹配 {count} 行")
+                };
+                line(
+                    ui,
+                    footer.with_min_x(split + 6.),
+                    &summary,
+                    13.,
+                    false,
+                    MINT,
+                    Align::Max,
+                );
+            }
         }
         Ok(())
     }

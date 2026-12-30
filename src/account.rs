@@ -1,5 +1,5 @@
 //! 离线身份和微软授权。配置只接收 Account，含访问令牌的 Player 既不能序列化，也不实现 Debug。
-use crate::{callback::Listener, io, job::Job};
+use crate::{callback::Listener, io, job::Job, locale::tr};
 use anyhow::{Context, Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use md5::Md5;
@@ -64,7 +64,7 @@ impl Account {
         let name = name.trim();
         ensure!(
             valid_name(name),
-            "玩家名需为 3–16 位英文字母、数字或下划线。"
+            tr("玩家名需为 3–16 位英文字母、数字或下划线。")
         );
         let mut digest = Md5::digest(format!("OfflinePlayer:{name}"));
         digest[6] = (digest[6] & 15) | 0x30;
@@ -107,7 +107,7 @@ pub struct AuthorizationRequired;
 
 impl std::fmt::Display for AuthorizationRequired {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(crate::locale::tr("此账号没有可用的微软授权。"))
+        f.write_str(tr("此账号没有可用的微软授权。"))
     }
 }
 
@@ -123,35 +123,35 @@ fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str> {
     v[key]
         .as_str()
         .filter(|s| !s.is_empty() && !s.contains(char::is_control))
-        .context("登录服务返回的身份资料不完整。")
+        .context(tr("登录服务返回的身份资料不完整。"))
 }
 
 fn failure(label: &str, status: u16, body: &Value) -> anyhow::Error {
     // 只映射明确的服务错误，不向日志或错误对话框写入原始响应。
     if label == "登录 Minecraft" && status == 403 {
         if body["details"]["reason"] == "ACCOUNT_SUSPENDED" {
-            return anyhow!("Minecraft 账户已被暂停使用（HTTP 403）。");
+            return anyhow!(tr("Minecraft 账户已被暂停使用（HTTP 403）。"));
         }
         if body["errorMessage"].as_str().is_some_and(|s| {
             s.to_ascii_lowercase()
                 .starts_with("invalid app registration")
         }) {
-            return anyhow!("Minecraft 未接受此应用的注册（HTTP 403），请核对游戏服务 API 授权。");
+            return anyhow!(tr("Minecraft 未接受此应用的注册（HTTP 403），请核对游戏服务 API 授权。"));
         }
-        return anyhow!("Minecraft 拒绝登录（HTTP 403），尚未核验游戏许可。");
+        return anyhow!(tr("Minecraft 拒绝登录（HTTP 403），尚未核验游戏许可。"));
     }
     if status == 404 && label == "读取角色" {
-        return anyhow!("请先在 minecraft.net 创建 Java 版角色。");
+        return anyhow!(tr("请先在 minecraft.net 创建 Java 版角色。"));
     }
     if status == 429 {
-        return anyhow!("登录请求过于频繁，请稍后重试。");
+        return anyhow!(tr("登录请求过于频繁，请稍后重试。"));
     }
     if let Some(codes) = body["error_codes"].as_array() {
         if codes.contains(&json!(50011)) {
-            return anyhow!("微软未接受桌面回调地址，请改用设备码登录。");
+            return anyhow!(tr("微软未接受桌面回调地址，请改用设备码登录。"));
         }
         if codes.contains(&json!(700016)) {
-            return anyhow!("微软个人账户未识别此应用，请核对客户端 ID 和账户类型。");
+            return anyhow!(tr("微软个人账户未识别此应用，请核对客户端 ID 和账户类型。"));
         }
     }
     let why = match body["error"].as_str().unwrap_or("") {
@@ -173,7 +173,8 @@ fn failure(label: &str, status: u16, body: &Value) -> anyhow::Error {
             _ => return anyhow!("{label}失败（HTTP {status}）。"),
         },
     };
-    anyhow!("{why}")
+    // 只翻译已匹配出的本地固定提示，不修改上方的操作标识、协议字段或返回值。
+    anyhow!("{}", tr(why))
 }
 
 struct Session<'a> {
@@ -237,7 +238,7 @@ impl Session<'_> {
 
     fn browser(&self) -> Result<Value> {
         // 静默会话无凭据或授权已失效时立即返回，不绑定端口，也不等待不可见的登录回调。
-        let notify = self.notify.context("请先重新登录此微软账号。")?;
+        let notify = self.notify.context(tr("请先重新登录此微软账号。"))?;
         // state 与 PKCE 验证串独立取样。浏览器只拿到 S256 挑战值和本次随机回环端口。
         let random = || {
             let mut bytes = [0u8; 32];
@@ -281,7 +282,7 @@ impl Session<'_> {
     }
 
     fn device(&self) -> Result<Value> {
-        let notify = self.notify.context("请先重新登录此微软账号。")?;
+        let notify = self.notify.context(tr("请先重新登录此微软账号。"))?;
         // 仅允许微软 HTTPS 验证页，短码可复制，长票据不能通过浏览器地址、界面或日志离开进程。
         let info = self.send(
             self.client
@@ -319,7 +320,7 @@ impl Session<'_> {
                 && !user.contains(device)
                 && (1..=86400).contains(&lifetime)
                 && (1..lifetime).contains(&interval),
-            "微软返回的设备代码或验证地址无效。"
+            tr("微软返回的设备代码或验证地址无效。")
         );
         // 仅采用服务端明确提供且与验证入口同源的预填链接，绝不拼接轮询凭据。
         let uri = info["verification_uri_complete"]
@@ -342,7 +343,7 @@ impl Session<'_> {
                         .min(Duration::from_millis(100)),
                 );
             }
-            ensure!(Instant::now() < deadline, "设备代码已过期，请重新登录。");
+            ensure!(Instant::now() < deadline, tr("设备代码已过期，请重新登录。"));
             let request = self.client.post(format!("{OAUTH}token")).form(&[
                 ("client_id", client_id()),
                 ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
@@ -374,7 +375,7 @@ impl Session<'_> {
         // 每次在线启动重新核验，只有过期的访问令牌才触发续期，断网或无许可均直接阻止启动。
         ensure!(
             !access.is_empty() && access != "0" && !access.contains(char::is_control),
-            "Minecraft 登录令牌无效。"
+            tr("Minecraft 登录令牌无效。")
         );
         let req = self
             .client
@@ -392,13 +393,13 @@ impl Session<'_> {
         }
         let items = body["items"]
             .as_array()
-            .context("无法读取 Minecraft 游戏许可。")?;
+            .context(tr("无法读取 Minecraft 游戏许可。"))?;
         ensure!(
             items.iter().any(|v| matches!(
                 v["name"].as_str(),
                 Some("game_minecraft" | "product_minecraft")
             )),
-            "此账户没有有效的 Minecraft Java 版许可，请检查购买或订阅状态。"
+            tr("此账户没有有效的 Minecraft Java 版许可，请检查购买或订阅状态。")
         );
         Ok(true)
     }
@@ -425,7 +426,7 @@ impl Session<'_> {
                 })),"获取 Xbox 授权")?;
             ensure!(
                 field(&v["DisplayClaims"]["xui"][0], "uhs")? == hash,
-                "Xbox 授权信息不一致。"
+                tr("Xbox 授权信息不一致。")
             );
             field(&v, "Token")?;
             Ok(v)
@@ -434,7 +435,7 @@ impl Session<'_> {
         let xuid = field(&identity["DisplayClaims"]["xui"][0], "xid")?;
         ensure!(
             xuid.parse::<u64>().is_ok_and(|id| id != 0),
-            "Xbox 未返回有效的玩家 ID。"
+            tr("Xbox 未返回有效的玩家 ID。")
         );
         let game = xsts("rp://api.minecraftservices.com/")?;
         let login=self.send(self.client.post(format!("{MC}/launcher/login")).json(&json!({
@@ -442,7 +443,7 @@ impl Session<'_> {
         })),"登录 Minecraft")?;
         // 许可和玩家资料必须来自同一个游戏令牌，只有两者都通过才向主窗口交付会话。
         let access = field(&login, "access_token")?;
-        ensure!(self.license(access)?, "游戏令牌已过期，请重新登录。");
+        ensure!(self.license(access)?, tr("游戏令牌已过期，请重新登录。"));
         let profile = self.send(
             self.client
                 .get(format!("{MC}/minecraft/profile"))
@@ -454,7 +455,7 @@ impl Session<'_> {
             uuid: field(&profile, "id")?.to_lowercase(),
             client_id: client_id().into(),
         };
-        ensure!(account.valid(), "Minecraft 返回的玩家档案不完整。");
+        ensure!(account.valid(), tr("Minecraft 返回的玩家档案不完整。"));
         // 换票时已经读取了最新正版资料，衣柜可以直接使用，避免重复发送一次档案请求。
         Ok((
             Player {
@@ -511,10 +512,10 @@ fn authorize(
 ) -> Result<Authorized> {
     session.job.check()?;
     if matches!(method, Method::Resume) {
-        let selected = expected.as_ref().context("启动时未指定微软玩家。")?;
+        let selected = expected.as_ref().context(tr("启动时未指定微软玩家。"))?;
         ensure!(
             selected.valid() && !selected.offline(),
-            "微软玩家资料无效。"
+            tr("微软玩家资料无效。")
         );
         if let Some(player) = cached.filter(|p| p.belongs_to(selected))
             && session.license(&player.access_token)?
@@ -570,7 +571,7 @@ fn finish(
     let (player, profile) = session.exchange(token)?;
     ensure!(
         expected.is_none_or(|a| a.uuid.eq_ignore_ascii_case(&player.account.uuid)),
-        "登录的玩家不一致，请返回后添加新账号。"
+        tr("登录的玩家不一致，请返回后添加新账号。")
     );
     authorized(player, Some(profile), Some(refresh), session.job)
 }
@@ -580,7 +581,7 @@ fn refresh_token<'a>(token: &'a Value, previous: Option<&'a str>) -> Result<&'a 
         .as_str()
         .filter(|s| !s.is_empty() && !s.contains(char::is_control))
         .or(previous)
-        .context("微软未返回完整授权，请重新登录。")
+        .context(tr("微软未返回完整授权，请重新登录。"))
 }
 
 #[test]

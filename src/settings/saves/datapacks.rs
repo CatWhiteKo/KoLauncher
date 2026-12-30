@@ -7,7 +7,7 @@ mod world;
 // 世界编辑与数据包提交共用同一套会话锁，其他模块不需要访问数据包的扫描和写入实现。
 pub(super) use world::{Session, session};
 
-use super::{exists, nbt, tool, widgets};
+use super::{exists, nbt, tool, tr, widgets};
 use crate::{
     design::{self, AMBER, ERROR, MINT, MUTED, TEXT, line, rect},
     io,
@@ -39,7 +39,7 @@ pub(super) fn entry(
         ui,
         area,
         "package",
-        "管理世界数据包",
+        tr("管理世界数据包"),
         design::Tone::Tab,
         !busy,
     );
@@ -149,7 +149,7 @@ impl Panel {
         let (game, world) = (game.to_owned(), world.to_owned());
         // 首次扫描、手动重试和提交后刷新都必须使用点开这一行时的物理编号。
         let identity = self.identity;
-        self.task = Some(Task::start(ctx, "读取世界数据包", move |job| {
+        self.task = Some(Task::start(ctx, tr("读取世界数据包"), move |job| {
             Ok(Output::Scan(Arc::new(world::scan(game, world, identity, job)?)))
         }));
     }
@@ -231,12 +231,12 @@ impl Panel {
                 open::that_detached(path)?;
             }
             Action::Pick(folder) => {
-                self.task = Some(Task::start(ctx, "选择数据包", move |job| {
-                    let picker = rfd::FileDialog::new().set_title("选择数据包");
+                self.task = Some(Task::start(ctx, tr("选择数据包"), move |job| {
+                    let picker = rfd::FileDialog::new().set_title(tr("选择数据包"));
                     let path = if folder {
                         picker.pick_folder()
                     } else {
-                        picker.add_filter("数据包 ZIP", &["zip"]).pick_file()
+                        picker.add_filter(tr("数据包 ZIP"), &["zip"]).pick_file()
                     };
                     let Some(path) = path else {
                         return Ok(Output::Cancel);
@@ -249,14 +249,14 @@ impl Panel {
                 }));
             }
             Action::Copy => {
-                self.task = Some(Task::start(ctx, "查找可复制的数据包", move |job| {
+                self.task = Some(Task::start(ctx, tr("查找可复制的数据包"), move |job| {
                     Ok(Output::Sources(transfer::sources(&model, job)?))
                 }));
             }
             Action::Search(term, offset) => {
                 self.query = term.clone();
                 self.view = View::Catalog;
-                self.task = Some(Task::start(ctx, "搜索 Modrinth", move |job| {
+                self.task = Some(Task::start(ctx, tr("搜索 Modrinth"), move |job| {
                     Ok(Output::Catalog(transfer::search(&mc, term, offset, job)?))
                 }));
             }
@@ -265,12 +265,12 @@ impl Panel {
                 open::that_detached(format!("https://modrinth.com/datapack/{id}"))?;
             }
             Action::Versions(id, title) => {
-                self.task = Some(Task::start(ctx, "读取适配版本", move |job| {
+                self.task = Some(Task::start(ctx, tr("读取适配版本"), move |job| {
                     Ok(Output::Versions(title, transfer::releases(&mc, &id, job)?))
                 }));
             }
             Action::Stage(source) => {
-                self.task = Some(Task::start(ctx, "准备数据包", move |job| {
+                self.task = Some(Task::start(ctx, tr("准备数据包"), move |job| {
                     Ok(Output::Preview(transfer::stage(&model, source, job)?))
                 }));
             }
@@ -282,7 +282,7 @@ impl Panel {
                 }
                 self.confirm = None;
                 let ready = self.ready.take();
-                self.task = Some(Task::start(ctx, "核验世界与数据包", move |job| {
+                self.task = Some(Task::start(ctx, tr("核验世界与数据包"), move |job| {
                     Ok(Output::Commit(model.prepare(edit, ready, job)?))
                 }));
             }
@@ -322,22 +322,22 @@ impl Panel {
             let nested =
                 self.view != View::Installed || self.ready.is_some() || self.confirm.is_some();
             let idle = self.task.is_none();
-            if nested && tool(ui, top, 1, "back", "返回", idle) {
+            if nested && tool(ui, top, 1, "back", tr("返回"), idle) {
                 action = Some(Action::Back);
             }
-            if tool(ui, top, 0, "close", "关闭数据包管理", true) {
+            if tool(ui, top, 0, "close", tr("关闭数据包管理"), true) {
                 close = true;
             }
             let folder = world.file_name().unwrap_or_default().to_string_lossy();
             // 确认页始终显示即将修改的世界，避免连续复制时把来源误当成目标。
             let title = if self.ready.is_some() || self.confirm.is_some() {
-                format!("目标世界   ·   {folder}")
+                format!("{}   ·   {folder}", tr("目标世界"))
             } else {
                 match self.view {
-                    View::Installed => format!("数据包   ·   {folder}"),
+                    View::Installed => format!("{}   ·   {folder}", tr("数据包")),
                     View::Catalog => "Modrinth".to_owned(),
                     View::Versions => self.project.clone(),
-                    View::Sources => "从其他世界或共享目录复制".to_owned(),
+                    View::Sources => tr("从其他世界或共享目录复制").to_owned(),
                 }
             };
             let space = if nested { 82. } else { 42. };
@@ -347,10 +347,10 @@ impl Panel {
             if let Some(model) = &self.model {
                 let mut parts = vec![format!("Minecraft {}", model.target.item.version)];
                 if let Some(format) = model.format {
-                    parts.push(format!("数据包格式 {format}"));
+                    parts.push(format!("{} {format}", tr("数据包格式")));
                 }
                 if self.view == View::Installed && !nested {
-                    parts.push(format!("已启用 {} / {}", model.active, model.rows.len()));
+                    parts.push(format!("{} {} / {}", tr("已启用"), model.active, model.rows.len()));
                 }
                 ui.colored_label(MUTED, parts.join("   ·   "));
             }
@@ -368,7 +368,7 @@ impl Panel {
                     rect(text.left(), text.bottom() - 2., text.width(), 3.),
                     ratio,
                 );
-                if tool(ui, row, 0, "stop", "取消操作", true) {
+                if tool(ui, row, 0, "stop", tr("取消操作"), true) {
                     self.task = None;
                 }
             }
@@ -377,7 +377,7 @@ impl Panel {
                     .on_hover_text(&self.error);
             }
             let Some(model) = self.model.clone() else {
-                if idle && design::icon(ui, "refresh", "重新读取数据包").clicked() {
+                if idle && design::icon(ui, "refresh", tr("重新读取数据包")).clicked() {
                     action = Some(Action::Refresh);
                 }
                 return;
