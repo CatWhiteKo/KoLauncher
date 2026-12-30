@@ -397,6 +397,14 @@ impl Settings {
             .map(|dialog| dialog.scope.as_str())
     }
 
+    /// 更新说明和错误已在关于页显示时，不再同时弹出内容相同的底栏提示。
+    pub(crate) fn showing_updates(&self) -> bool {
+        self.dialogs.iter().any(|dialog| {
+            !dialog.closed && dialog.request.is_none() && dialog.page == Page::About
+                && dialog.about.showing_updates()
+        })
+    }
+
     /// ZIP 发布只与当前实例的一个目录有关。保留正在浏览的项目、Java 草稿及其他实例的列表。
     pub(crate) fn refresh_media(&mut self, id: &str, kind: crate::packs::Kind) {
         for dialog in &mut self.dialogs {

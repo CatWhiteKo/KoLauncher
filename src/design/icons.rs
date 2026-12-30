@@ -44,6 +44,7 @@ macro_rules! icons {
 
 icons! {
     color: [
+        "world-import",
         "world-map", "world-edit", "voxel-pointer", "voxel-place", "voxel-remove", "voxel-ortho", "voxel-perspective", "voxel-shortcuts", "area-select", "area-move", "area-fill", "area-swap", "area-pick", "area-undo", "area-redo", "area-eye", "area-frame", "world-stats", "share", "nested", "both-sides", "unknown-side", "bell", "moon", "sunrise", "pushpin", "signal", "mod-lock", "mod-unlock", "lan-broadcast", "relations", "shirt", "cape", "favorite", "walk", "run", "turn", "focus", "unwear", "upload", "shield", "signout", "sort", "variable", "grid", "package", "update", "inspect", "trash", "flame", "inherit", "send", "automatic", "folderAdd", "mountain", "photo", "log", "cube", "download", "settings", "user", "folder", "reset", "notes", "brush", "prism", "seed", "history", "tag", "fold-versions", "show-versions", "search", "edit", "refresh", "notice", "copy", "translate", "link", "repair", "favorited",
     ],
     tint: [

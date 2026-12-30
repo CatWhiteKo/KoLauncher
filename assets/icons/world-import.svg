@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <!-- 远处的太阳与雪线保留独立的轮廓，在深色和浅色工作区都能辨认。 -->
+  <path fill="#ffab56" d="M23 2h5v1h1v1h1v5h-1v1h-1v1h-5v-1h-1V9h-1V4h1V3h1z"/>
+  <path fill="#ffdb83" d="M23 2h5v1h1v4h-1v1h-5v1h-1V8h-1V4h1V3h1z"/>
+  <path fill="#fff0b1" d="M23 3h3v1h-2v1h-1v2h-1V4h1z"/>
+  <path fill="#5079b1" d="M8 15h3v-2h2v-3h2V8h2V5h3v2h2v3h2v2h2v2h3v4H8z"/>
+  <path fill="#86bada" d="M10 15h1v-2h2v-3h2V8h2V6h2v4h-1v2h-2v2h-1v2h-5z"/>
+  <path fill="#e1f6ff" d="M13 10h2V8h2V5h3v2h2v3h-2V9h-2v2h-2v-1h-1v2h-2z"/>
+  <!-- 岩层从两侧向下收拢，前景草沿与远处山脚之间留一格暗面。 -->
+  <path fill="#3c456f" d="M1 17h30v3h-2v3h-3v2h-2v2h-4v2h-3v2h-6v-2H8v-3H5v-3H3v-3H1z"/>
+  <path fill="#796383" d="M3 19h14v5h-2v4h-3v-2H9v-2H6v-2H3zM25 20h3v2h-2v2h-2v-2h1z"/>
+  <path fill="#c28165" d="M3 19h10v2h-3v2H7v-2H3zM11 24h3v2h-3z"/>
+  <path fill="#198175" d="M1 16h4v-2h5v-1h5v1h7v-1h6v2h3v4h-3v2h-2v-1h-4v2h-9v-2H8v-1H4v1H2v-2H1z"/>
+  <path fill="#50c779" d="M1 16h4v-2h5v-1h5v1h7v-1h6v2h3v2h-6v2H13v-1H7v-1H1z"/>
+  <path fill="#b5ed78" d="M2 16h4v-1h7v1h3v1H9v-1H6v1H2zM23 14h5v1h2v1h-7z"/>
+  <!-- 河道转向前景，在岩石边缘落下；竖向高光只覆盖部分水面。 -->
+  <path fill="#268ad2" d="M17 13h4v2h3v2h-2v2h-2v9h-2v-2h-2v-8h3v-2h-2z"/>
+  <path fill="#64dbf3" d="M17 13h3v2h2v2h-2v1h-2v6h-2v-7h3v-2h-2zM19 21h1v5h-1z"/>
+  <path fill="#d7faff" d="M15 18h4v1h-2v3h-1v-3h-1zM16 26h1v2h-1z"/>
+  <!-- 近景松树用三层枝叶构成，和首页右上角的山谷风景呼应。 -->
+  <path fill="#704953" d="M7 11h3v5H7z"/>
+  <path fill="#15586a" d="M8 1h2v3h1v2h2v2h-2v1h2v2h1v2h-4v1H4v-1H2v-2h2V9h2V8H4V6h2V4h2z"/>
+  <path fill="#219a83" d="M8 1h2v3h1v2H9v2h2v1H9v2h2v1H7v1H3v-2h2V9h1V8H4V6h2V4h2z"/>
+  <path fill="#80dda0" d="M8 1h1v3H8v2H6V4h2zM6 7h3v1H7v2H5V9h1zM4 11h3v1H4z"/>
+</svg>

@@ -169,8 +169,9 @@ impl Launcher {
         let Some(message) = self.alerts.0.front_mut() else {
             return;
         };
-        // 只在普通工作区提供联机跳转，不绕过登录、设置草稿或衣柜的退出流程。
-        let jump = message.kind.room()
+        // 更新提示只跳到关于页查看版本，不把点击短提示视为授权安装。
+        let update = message.kind == Alert::Update;
+        let jump = (message.kind.room() || update)
             && self.login.is_none()
             && !self.wardrobe.open
             && self.settings.page_scope().is_none()
@@ -212,7 +213,11 @@ impl Launcher {
         if width >= label.width() - 3. {
             response.on_hover_text(&message.text);
         } else if jump {
-            response.on_hover_text(crate::rooms::t("前往联机", "Open multiplayer"));
+            response.on_hover_text(if update {
+                crate::locale::tr("关于 KoLauncher")
+            } else {
+                crate::rooms::t("前往联机", "Open multiplayer")
+            });
         }
         // 只检查实际压住提示的浮窗，顶部菜单和其他区域的操作不应拖延倒计时。
         let covered = ctx.memory(|memory| {
@@ -238,7 +243,9 @@ impl Launcher {
         message.tick(Instant::now(), readable);
         if clicked || message.remaining.is_zero() {
             self.alerts.0.pop_front();
-            if clicked {
+            if clicked && update {
+                self.open_settings("", Some(crate::settings::Page::About));
+            } else if clicked {
                 self.switch(Page::Rooms);
             }
             ctx.request_repaint();

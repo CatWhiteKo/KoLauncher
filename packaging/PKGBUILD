@@ -19,6 +19,8 @@ depends+=('libxext' 'libxrender' 'libxtst' 'libxi' 'fontconfig' 'alsa-lib' 'libp
 # pulseaudio-alsa 会改变整个系统的默认音频输出。仅在 WSLg 等需要桥接的环境选装，
 # 避免覆盖已使用其他音频后端的 Arch 桌面配置。
 optdepends=('xdg-desktop-portal: desktop file dialogs'
+            'polkit: desktop authentication for signed pacman updates'
+            'sudo: terminal authentication for updates without pkexec'
             'pulseaudio-alsa: route ALSA game audio to the WSLg PulseAudio server'
             'gnome-keyring: Microsoft account storage')
 # 保留已核验的 Linux 程序原始字节，禁止 makepkg 再次剥离或拆出调试包。

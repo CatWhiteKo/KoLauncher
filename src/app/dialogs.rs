@@ -197,6 +197,11 @@ impl Launcher {
     /// 自动隐藏和自动退出共用同一条交互边界。显式状态覆盖本帧还没绘制的弹窗，
     /// 界面焦点则覆盖设置内的文字输入、子弹窗及文件选择等局部编辑。
     pub(super) fn awaiting_interaction(&self) -> bool {
+        self.updater.awaiting_install() || self.other_interaction() || self.ctx.wants_keyboard_input()
+    }
+
+    /// 更新退出时只排除安装包自己，其他确认、诊断和编辑仍然拦截自动关窗。
+    pub(super) fn other_interaction(&self) -> bool {
         self.pending_blocks() || self.draft_exit != DraftExit::Idle
             || self.login.is_some() || self.authorizing.is_some() || self.palette.is_some()
             || self.rename.is_some() || self.remove.is_some() || self.export.is_some() || self.trial.is_some()
@@ -206,8 +211,7 @@ impl Launcher {
             || self.before_download.is_some() || self.preview.is_some() || self.upgrade.is_some()
             || !self.manual.is_empty() || !self.checks.is_empty() || self.mod_dialog_active()
             || !self.warnings.is_empty() || !self.diagnoses.is_empty() || self.running_open
-            || self.wardrobe.open || self.updater.awaiting_install()
-            || self.ctx.wants_keyboard_input() || self.ctx.memory(|memory| memory.top_modal_layer().is_some())
+            || self.wardrobe.open || self.ctx.memory(|memory| memory.top_modal_layer().is_some())
     }
 
     pub(super) fn dialogs(&mut self, ctx: &Context) {

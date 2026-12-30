@@ -2736,15 +2736,18 @@ impl Launcher {
         }
     }
 
-    pub(super) fn close_request(&mut self, ctx: &Context) {
+    pub(super) fn close_request(&mut self, ctx: &Context, updating: bool) {
         if ctx.input(|i| i.viewport().close_requested()) {
             let approved = std::mem::replace(&mut self.draft_exit, dialogs::DraftExit::Idle)
                 == dialogs::DraftExit::Approved;
-            // 确认仅适用于本次关闭请求。设置保存失败或被其他任务阻止后必须重新确认。
-            let updating = self.updater.take_confirmation();
-            if updating && !self.can_update_launcher() {
+            // 下载期间可能启动游戏或打开编辑器。安装请求不能走普通关窗的取消任务分支。
+            if updating && !self.can_exit_for_update() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                self.warn("启动器当前正在使用，请等待任务结束后重新确认更新。");
+                self.warn(if crate::locale::english() {
+                    "The launcher is busy. Finish current tasks and choose Install update again."
+                } else {
+                    "启动器正在使用中，请完成当前操作后再次点击「安装更新」。"
+                });
                 return;
             }
             // 游戏和服务端仍需持有控制台管道。此时只收起窗口，不要求放弃仍可继续的编辑。
@@ -2800,9 +2803,11 @@ impl Launcher {
                 if let Some(t) = &self.transfer {
                     t.job().cancel();
                 }
-            } else if updating && self.can_update_launcher() {
-                // 只有已完成所有保存、确定正常退出时才允许主程序打开已确认的安装包。
+            } else if updating {
+                // 所有写入均已完成，只有此时才把本次包交给主程序。普通退出始终不触发安装。
                 self.updater.arm();
+                self.closing = true;
+                return;
             }
             self.login = None;
         }

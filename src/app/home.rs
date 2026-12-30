@@ -154,8 +154,6 @@ pub(super) struct Sidebar {
     pub(super) java_preview: java_preview::Preview,
     // 最近世界只跟随当前实例，离开首页就释放后台任务和缩略图。
     pub(super) recent: recent::Shelf,
-    // 文件占用时只保留上次的布局选择，不保留可点击的旧世界或上次读取的路径。
-    pub(super) world_layout: Option<(Id, bool)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -412,6 +410,8 @@ impl Launcher {
     fn library_in_front(&self, ui: &Ui) -> bool {
         accepts_shortcuts(ui)
             && ui.is_enabled()
+            // 命令面板先接收打开指令、后绘制；同一帧的回车不能穿透到存档或启动键。
+            && self.palette.is_none()
             && self.rename.is_none()
             && self.trial.is_none()
             && self.export.is_none()
@@ -1770,7 +1770,7 @@ impl Launcher {
         if self.history_busy(&item.id) {
             details.disable();
         }
-        let links = self.environment(&mut details, &layout, &item, &display, world_state.compact);
+        let links = self.environment(&mut details, &layout, &item, &display);
         self.recent_worlds(&mut details, &links, &item, world_state);
         self.shortcuts(&mut details, &links, &item);
     }
@@ -2084,7 +2084,6 @@ impl Launcher {
         layout: &layout::Layout,
         item: &Instance,
         display: &TimeDisplay,
-        empty_worlds: bool,
     ) -> layout::Details {
         // 显示实际选用的 Java 版本，悬停时可核对供应商和完整路径。
         let (runtime, java_tip) = self.java_summary(item);
@@ -2147,7 +2146,7 @@ impl Launcher {
         let label = fields[..count].iter().map(|(_, title, value, _)| {
             measure(title, 13., false).max(measure(value, 14., true))
         }).fold(0_f32, f32::max);
-        let links = layout.details(count, (label + 66.).clamp(154., 194.), empty_worlds);
+        let links = layout.details(count, (label + 66.).clamp(154., 194.));
         let area = links.environment;
         let columns = links.fields;
         ui.painter().rect_filled(area, CORNER_RADIUS, SURFACE);
@@ -2156,7 +2155,8 @@ impl Launcher {
         let height = area.height() / rows as f32;
         let padding = (width * 0.078).clamp(8., 26.);
         let side = (width * 0.174).min(height * 0.43).clamp(20., 34.);
-        let wide = height >= 62. && width >= 154.;
+        // 窄高窗口为第四项预留了两行高度，只有三项时把图标、标题和数值依次居中。
+        let wide = height >= 62. && width >= 154. && !(columns == 3 && height >= 120.);
         // 列分隔线避开行间留白，行分隔线两端内收。点击热区不会跨过这些边界。
         for row in 1..rows {
             ui.painter().hline(
@@ -2323,14 +2323,17 @@ impl Launcher {
             ),
             ("history", tr("实例历史"), "History", Destination::History),
         ];
-        let (header, body) = gallery::section(links.shortcuts);
-        line(ui, header, tr("常用工具"), 20., true, TEXT, Align::Min);
+        let (header, body) = gallery::workspace(ui, links.shortcuts);
+        line(ui, header, tr("常用工具"), 19., true, TEXT, Align::Min);
         // 矮而宽的栏目用一排六项，优先保住工具名称。常规窗口和窄栏仍用两排三项。
         let columns = links.columns;
+        // 外沿只留一圈呼吸空间，六个入口共享底色；矮屏先让出留白，不裁掉工具名称。
+        let inset = ((body.height() - 124.) * 0.12).clamp(0., 10.);
+        let body = body.shrink2(vec2(4., inset));
         let size = body.size() / vec2(columns as f32, (shortcuts.len() / columns) as f32);
         let labeled = size.y >= 62.;
         let side = if labeled {
-            (size.y * 0.45).clamp(26., 46.)
+            (size.y * 0.43).clamp(26., 44.)
         } else {
             (size.y * 0.62).min(34.)
         };
@@ -2356,7 +2359,7 @@ impl Launcher {
             let heat = liquid::ease(child.ctx(), response.id.with("shortcut"), active);
             let down = liquid::feedback(&child, &response);
             row_highlight(&child, response.id, zone.shrink(down), active, HOVER);
-            let center = zone.center() - vec2(0., if labeled { 13. } else { 0. });
+            let center = zone.center() - vec2(0., if labeled { 12. } else { 0. });
             // 图标围绕同一条基线轻微上浮，文字留在原位，键盘聚焦时同样高亮。
             let icon = centered(
                 center + vec2(0., -2.5 * heat + down),
@@ -2364,7 +2367,7 @@ impl Launcher {
             );
             glyph(&child, key, icon, TEXT);
             if labeled {
-                let caption = rect(zone.left(), center.y + side * 0.5 + 5., zone.width(), 21.);
+                let caption = rect(zone.left(), center.y + side * 0.5 + 4., zone.width(), 20.);
                 let ink = liquid::mix(TEXT, MINT, heat);
                 // 英文资源包和截图的全称在窄列会被截掉，优先使用同义短名，提示仍展示完整名称。
                 let name = if crate::locale::english() && caption.width() < 105. {

@@ -141,11 +141,16 @@ fn main() {
     }
     // 窗口和实例库正常释放后才交接安装包。交接失败只提示用户，当前版本仍可启动。
     if let Err(error) = settings::online::handoff() {
-        eprintln!("无法打开启动器安装包，{error:#}");
+        eprintln!("启动器更新未完成，{error:#}");
+        let title = if locale::english() {
+            "KoLauncher could not complete the update."
+        } else {
+            "启动器未能完成更新。"
+        };
         rfd::MessageDialog::new()
             .set_title("KoLauncher")
             .set_level(rfd::MessageLevel::Error)
-            .set_description(format!("更新未完成，当前版本保持不变。\n\n{error:#}"))
+            .set_description(format!("{title}\n\n{error:#}"))
             .show();
     }
 }

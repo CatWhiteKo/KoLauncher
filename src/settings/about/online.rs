@@ -1,5 +1,5 @@
-//! 只检查仓库正式版，用户选择下载并确认后才交接。所有信任决定来自程序内置公钥。
-use super::{entry, verify, widgets};
+//! 自动检查不下载；只有玩家主动选择「安装更新」才能在验签完成后申请正常退出。
+use super::{entry, verify, verify::Installer, widgets};
 use crate::{
     design::*,
     io,
@@ -38,12 +38,15 @@ static API_RETRY_AT: AtomicU64 = AtomicU64::new(0);
 static PENDING: Mutex<Option<Package>> = Mutex::new(None);
 struct Package {
     folder: std::path::PathBuf,
-    // 将交接限定在本次创建的目录内，防止等待用户确认期间被替换成别的目录。
+    // 将交接限定在本次创建的目录和平台内，等待退出时不能换成其他文件。
     identity: crate::library::DirectoryId,
     version: Version,
+    installer: Installer,
 }
+#[derive(Clone)]
 struct Release {
     version: Version,
+    installer: Installer,
     notes: String,
     sums: Vec<u8>,
     sig: Vec<u8>,
@@ -55,13 +58,23 @@ enum Outcome {
     Downloaded(Package),
 }
 
+/// 后台任务本身不掌握退出权限。主动安装和只下载即使收到完全相同的包也必须分别处理。
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Request {
+    #[default]
+    Check,
+    Automatic,
+    Download,
+    Install,
+}
+
+pub(crate) enum UpdateEvent {
+    Available(String),
+    InstallReady,
+}
+
 fn t(zh: &'static str, en: &'static str) -> &'static str {
     if english() { en } else { zh }
-}
-/// 在线更新只接受原生安装包。便携归档仍可在关于页单独离线验签。
-fn filename(version: &Version) -> Result<String> {
-    let target = verify::installer_target()?;
-    Ok(format!("{}{version}{target}", verify::prefix(target)))
 }
 fn newer(version: &Version) -> Result<bool> {
     ensure!(
@@ -233,6 +246,165 @@ fn use_page(status: StatusCode) -> bool {
 mod tests {
     use super::*;
 
+    fn example_package(folder: &std::path::Path) -> Result<Package> {
+        let (_, identity) = crate::library::identify_directory(folder)?;
+        Ok(Package {
+            folder: folder.to_owned(),
+            identity,
+            version: Version::new(100, 0, 0),
+            installer: Installer::Setup,
+        })
+    }
+
+    fn example_release() -> Release {
+        Release {
+            version: Version::new(100, 0, 0),
+            installer: Installer::Setup,
+            notes: String::new(),
+            sums: vec![],
+            sig: vec![],
+            size: None,
+        }
+    }
+
+    #[test]
+    fn one_click_requests_install_only_when_idle() -> Result<()> {
+        use egui::{CentralPanel, Event, Modifiers, PointerButton, RawInput, Shape};
+        // 真实绘制窄窗中的更新区并单击主按钮，只截取选择结果，绝不启动下载。
+        let ctx = Context::default();
+        configure(&ctx);
+        let mut updater = Updater {
+            release: Some(example_release()),
+            ..Updater::default()
+        };
+        let mut draw = |busy, events| {
+            let input = RawInput {
+                screen_rect: Some(rect(0., 0., 370., 340.)),
+                events,
+                ..Default::default()
+            };
+            let mut choice = None;
+            let frame = ctx.run(input, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    choice = updater.offer(ui, busy).unwrap();
+                });
+            });
+            (frame, choice)
+        };
+        for busy in [true, false] {
+            let (output, _) = draw(busy, vec![]);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|item| match &item.shape {
+                    Shape::Text(label)
+                        if label.galley.text() == t("安装更新", "Install update") =>
+                    {
+                        Some(label.pos + label.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .context("未绘制安装更新按钮")?;
+            let click = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            draw(busy, vec![Event::PointerMoved(pos), click(true)]);
+            let (_, action) = draw(busy, vec![click(false)]);
+            assert!(action == (!busy).then_some((Installer::Setup, Request::Install)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn checks_downloads_and_cancelled_exits_never_install() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut updater = Updater {
+            request: Request::Automatic,
+            ..Updater::default()
+        };
+        assert!(matches!(
+            updater.finish(Ok(Outcome::Checked(Some(example_release()))))?,
+            Some(UpdateEvent::Available(_))
+        ));
+        assert!(!updater.take_confirmation());
+        // 下载期间普通关窗与下载完成在同一帧发生，也只能保存文件，不产生安装事件。
+        updater.request = Request::Install;
+        assert!(!updater.take_confirmation());
+        assert!(
+            updater
+                .finish(Ok(Outcome::Downloaded(example_package(temp.path())?)))?
+                .is_none()
+        );
+        assert!(updater.awaiting_install() && !updater.take_confirmation());
+        // 已验证的包可以主动继续安装，但保存设置失败后下一次关窗不能复用之前的授权。
+        updater.request_install(&Context::default());
+        assert!(updater.take_confirmation());
+        assert!(!updater.take_confirmation());
+        updater.package = None;
+        updater.request = Request::Install;
+        assert!(
+            updater
+                .finish(Err(anyhow::anyhow!("任务已取消。")))?
+                .is_none()
+        );
+        updater.request = Request::Install;
+        assert!(updater.finish(Err(anyhow::anyhow!("摘要不符"))).is_err());
+        assert!(!updater.awaiting_install() && !updater.take_confirmation());
+        Ok(())
+    }
+
+    #[test]
+    fn verified_install_closes_once_even_outside_about() -> Result<()> {
+        use egui::{RawInput, ViewportEvent, ViewportId};
+        // 在临时离线库模拟一次后台完成和下一帧的系统关闭事件，不访问发布服务器或启动安装器。
+        let temp = tempfile::tempdir()?;
+        let ctx = Context::default();
+        configure(&ctx);
+        let mut library = Library::open(temp.path().to_owned())?;
+        library
+            .accounts
+            .push(crate::account::Account::local("Player")?);
+        let mut app = crate::app::Launcher::new(ctx.clone(), library, None);
+        let package = example_package(temp.path())?;
+        app.updater.request = Request::Install;
+        app.updater.task = Some(Task::start(&ctx, "验证交接", move |_| {
+            Ok(Outcome::Downloaded(package))
+        }));
+        let frame = |app: &mut crate::app::Launcher, close: bool| {
+            let mut input = RawInput {
+                screen_rect: Some(rect(0., 0., 1040., 720.)),
+                ..Default::default()
+            };
+            if close {
+                input
+                    .viewports
+                    .get_mut(&ViewportId::ROOT)
+                    .unwrap()
+                    .events
+                    .push(ViewportEvent::Close);
+            }
+            let output = ctx.run(input, |ctx| app.frame(ctx));
+            output.viewport_output[&ViewportId::ROOT].commands.clone()
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !frame(&mut app, false).contains(&ViewportCommand::Close) {
+            ensure!(
+                std::time::Instant::now() < deadline && app.updater.downloading(),
+                "未收到更新关窗请求。"
+            );
+        }
+        assert!(PENDING.lock().unwrap().is_none());
+        let output = frame(&mut app, true);
+        assert!(!output.contains(&ViewportCommand::CancelClose));
+        let pending = PENDING.lock().unwrap().take().context("未交接安装包")?;
+        assert_eq!(pending.folder, temp.path());
+        assert!(!app.updater.awaiting_install() && !app.updater.take_confirmation());
+        Ok(())
+    }
+
     #[test]
     fn forbidden_uses_only_official_release_redirect() -> Result<()> {
         // 模拟普通拒绝、限流和官方发布页的首跳，不依赖实际匿名配额。
@@ -364,7 +536,8 @@ async fn check_release(job: &Job) -> Result<Outcome> {
     if !newer(&version)? {
         return Ok(Outcome::Checked(None));
     }
-    let name = filename(&version)?;
+    let installer = Installer::current()?;
+    let name = installer.filename(&version);
     let size = if let Some(doc) = &doc {
         let size = doc["assets"]
             .as_array()
@@ -388,7 +561,7 @@ async fn check_release(job: &Job) -> Result<Outcome> {
         &sums,
         &sig,
         &name,
-        verify::installer_target()?,
+        installer.suffix(),
     )?;
     // 说明按纯文本显示，不将网页内容解释成操作、路径或可执行命令。
     let notes = doc
@@ -400,6 +573,7 @@ async fn check_release(job: &Job) -> Result<Outcome> {
         .collect();
     Ok(Outcome::Checked(Some(Release {
         version,
+        installer,
         notes,
         sums,
         sig,
@@ -414,7 +588,11 @@ fn download(release: Release, job: &Job) -> Result<Outcome> {
 async fn download_package(release: Release, job: &Job) -> Result<Outcome> {
     // 系统安装目录可能只读，下载位置与当前程序目录无关。
     let base = install::download_directory()?;
-    let name = filename(&release.version)?;
+    ensure!(
+        release.installer == Installer::current()? && newer(&release.version)?,
+        "安装目标已变化，请重新检查启动器更新。"
+    );
+    let name = release.installer.filename(&release.version);
     let client = io::async_client()?;
     // 主请求从首次访问到正文接收完毕始终占用一个名额，额外分段由公共下载器按需申请。
     let _slot = crate::packs::game_slot(job).await?;
@@ -497,11 +675,13 @@ async fn download_package(release: Release, job: &Job) -> Result<Outcome> {
     drop(file.persist_noclobber(&path)?);
     job.progress(t("正在验证安装包", "Verifying installer"), 0, 0);
     verify::check(&path, job)?;
+    job.check()?;
     Ok(Outcome::Downloaded(Package {
         // 安装向导和系统包管理器会在主窗口退出后继续读取文件，核验通过才保留下载目录。
         folder: folder.keep(),
         identity,
         version: release.version,
+        installer: release.installer,
     }))
 }
 
@@ -510,11 +690,9 @@ pub(crate) struct Updater {
     // 使用单调时钟，避免本机调整系统日期导致反复发起请求。
     last_check: Option<std::time::Instant>,
     task: Option<Task<Outcome>>,
-    // 只有用户明确发起的安装包下载和验证需要退出等待，后台查询可以直接随窗口释放。
-    downloading: bool,
+    request: Request,
     release: Option<Release>,
     package: Option<Package>,
-    automatic: bool,
     status: String,
     confirmed: bool,
 }
@@ -545,59 +723,168 @@ impl Updater {
             ctx.request_repaint_after(left);
             return;
         }
-        if verify::installer_target().is_ok() {
+        if Installer::current().is_ok() {
             self.last_check = Some(std::time::Instant::now());
-            self.automatic = true;
-            self.task = Some(Task::start(ctx, "检查启动器更新", check));
+            self.request = Request::Automatic;
+            self.task = Some(Task::start(
+                ctx,
+                t("检查启动器更新", "Checking for updates"),
+                check,
+            ));
         }
     }
     pub(crate) fn downloading(&self) -> bool {
-        self.downloading && self.task.is_some()
+        matches!(self.request, Request::Download | Request::Install) && self.task.is_some()
     }
 
     pub(crate) fn awaiting_install(&self) -> bool {
         self.package.is_some()
     }
 
-    pub(crate) fn poll(&mut self) -> Result<Option<String>> {
-        let Some(result) = Task::take(&mut self.task) else { return Ok(None) };
-        let downloading = std::mem::take(&mut self.downloading);
-        let automatic = std::mem::take(&mut self.automatic);
+    pub(crate) fn poll(&mut self) -> Result<Option<UpdateEvent>> {
+        let Some(result) = Task::take(&mut self.task) else {
+            return Ok(None);
+        };
+        self.finish(result)
+    }
+
+    fn finish(&mut self, result: Result<Outcome>) -> Result<Option<UpdateEvent>> {
+        let request = std::mem::take(&mut self.request);
+        self.status.clear();
         match result {
             Ok(Outcome::Checked(None)) => self.status = t("已是最新版", "Up to date").into(),
             Ok(Outcome::Checked(Some(release))) => {
                 self.release = Some(release);
-                if automatic {
-                    return Ok(Some(
+                if request == Request::Automatic {
+                    return Ok(Some(UpdateEvent::Available(
                         t(
                             "发现新版 KoLauncher，请前往全局设置 → 关于",
                             "KoLauncher update available in Settings → About",
                         )
                         .into(),
-                    ));
+                    )));
                 }
             }
-            Ok(Outcome::Downloaded(package)) => self.package = Some(package),
+            Ok(Outcome::Downloaded(package)) => {
+                self.release = None;
+                self.package = Some(package);
+                // 只通知一次。此刻若启动器正忙，保留下载结果，不在稍后空闲时突然关闭。
+                if request == Request::Install {
+                    return Ok(Some(UpdateEvent::InstallReady));
+                }
+            }
             Err(error) => {
+                if error.to_string() == "任务已取消。" {
+                    return Ok(None);
+                }
                 eprintln!("启动器更新，{error:#}");
                 self.status = error.to_string();
-                if downloading && self.status != "任务已取消。" {
+                if matches!(request, Request::Install | Request::Download) {
                     return Err(error);
                 }
             }
         }
         Ok(None)
     }
+    /// 在收取任务结果和尝试保存设置之前消费本次关闭意图。普通关窗只能等待下载，不能安装。
     pub(crate) fn take_confirmation(&mut self) -> bool {
+        if self.request == Request::Install {
+            self.request = Request::Download;
+        }
         std::mem::take(&mut self.confirmed)
     }
+
+    pub(crate) fn request_install(&mut self, ctx: &Context) {
+        if self.package.is_some() && !self.confirmed {
+            self.confirmed = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+
     pub(crate) fn arm(&mut self) {
         if self.package.is_some() {
             *PENDING.lock().expect("更新交接锁异常") = self.package.take();
         }
     }
+    /// 把版本、安装动作和仅下载放在同一区域。占用或错误说明排在动作之后，避免控件跳位。
+    fn offer(&mut self, ui: &mut Ui, busy: bool) -> Result<Option<(Installer, Request)>> {
+        let (installer, title) = if let Some(package) = &self.package {
+            let label = t("签名和摘要已验证", "Signature and digest verified");
+            (
+                package.installer,
+                format!("KoLauncher {}  ·  {label}", package.version),
+            )
+        } else {
+            let release = self.release.as_ref().expect("已检查的正式版");
+            let mut title = format!("KoLauncher {CURRENT} → {}", release.version);
+            if let Some(size) = release.size {
+                title.push_str(&format!("  ·  {:.1} MiB", size as f64 / 1048576.));
+            }
+            (release.installer, title)
+        };
+        ui.add_space(8.);
+        ui.colored_label(MINT, title);
+        ui.add(egui::Label::new(install::instructions(installer)?).wrap());
+        let mut action = None;
+        ui.horizontal_wrapped(|ui| {
+            let install = ui
+                .add_enabled_ui(!busy && !self.confirmed, |ui| {
+                    button(ui, "update", t("安装更新", "Install update"), true)
+                })
+                .inner;
+            if install.clicked() {
+                install.surrender_focus();
+                action = Some(Request::Install);
+            }
+            if self.release.is_some() {
+                // 单独保存仍可在游戏运行时使用，但该操作从不申请关闭主窗口。
+                if icon(
+                    ui,
+                    "download",
+                    t("仅下载并验证安装包", "Download and verify only"),
+                )
+                .clicked()
+                {
+                    action = Some(Request::Download);
+                }
+            } else if !self.confirmed
+                && icon(ui, "close", t("稍后手动安装", "Install manually later")).clicked()
+            {
+                self.package = None;
+            }
+        });
+        if busy {
+            ui.colored_label(
+                AMBER,
+                t(
+                    "请先结束游戏、服务端、联机和文件任务，并完成待处理的编辑。",
+                    "Finish games, servers, multiplayer, file operations and pending edits first.",
+                ),
+            );
+        }
+        if !self.status.is_empty() {
+            ui.colored_label(AMBER, &self.status);
+        }
+        if let Some(package) = &self.package {
+            ui.add(
+                egui::Label::new(format!(
+                    "{}  {}",
+                    t("保存位置", "Saved in"),
+                    package.folder.display()
+                ))
+                .wrap()
+                .selectable(true),
+            );
+        } else if let Some(release) = &self.release
+            && !release.notes.is_empty()
+        {
+            ui.add(egui::Label::new(&release.notes).wrap().selectable(true));
+        }
+        Ok(action.map(|request| (installer, request)))
+    }
+
     pub(super) fn show(&mut self, ui: &mut Ui, lib: &mut Library, busy: bool) -> Result<()> {
-        if verify::PUBLIC_KEY.is_empty() || verify::installer_target().is_err() {
+        if verify::PUBLIC_KEY.is_empty() || Installer::current().is_err() {
             ui.colored_label(
                 AMBER,
                 t(
@@ -615,8 +902,8 @@ impl Updater {
             "update",
             t("启动时检查更新", "Check at startup"),
             t(
-                "仅检查 GitHub 正式版，下载和打开安装包需要确认。",
-                "Stable GitHub releases only. Confirm before downloading and opening the installer.",
+                "仅检查正式版，不自动下载或安装。",
+                "Checks stable releases without downloading or installing them.",
             ),
             Some(auto),
             true,
@@ -645,14 +932,15 @@ impl Updater {
         }
         if let Some(task) = &self.task {
             let p = task.job.snapshot();
-            if entry(
-                ui,
-                "download",
-                &p.phase,
-                t("点击取消", "Click to cancel"),
-                "close",
-                true,
-            ) {
+            let cancel = if self.request == Request::Install {
+                t(
+                    "验证通过后将自动退出 · 点击取消",
+                    "Closes after verification · Click to cancel",
+                )
+            } else {
+                t("点击取消", "Click to cancel")
+            };
+            if entry(ui, "download", &p.phase, cancel, "close", true) {
                 task.job.cancel();
             }
             let area = widgets::slot(ui, 4.);
@@ -663,85 +951,29 @@ impl Updater {
                 p.bytes
                     .and_then(|(done, total)| (total > 0).then(|| done as f32 / total as f32)),
             );
-        } else if let Some(package) = &self.package {
-            let title = format!(
-                "KoLauncher {} · {}",
-                package.version,
-                t("已验证签名和摘要", "Signature and digest verified")
-            );
-            ui.colored_label(MINT, title);
-            // 安装由外部向导接管，提前说明写入位置及便携版切换后的数据目录变化。
-            ui.label(install::instructions()?);
-            ui.add(
-                egui::Label::new(format!(
-                    "{}  {}",
-                    t("保存位置", "Saved in"),
-                    package.folder.display()
-                ))
-                .wrap()
-                .selectable(true),
-            );
-            if busy {
-                ui.colored_label(
-                    AMBER,
-                    t(
-                        "请先结束游戏、服务端和文件任务。",
-                        "Finish games, servers and file operations first.",
-                    ),
-                );
-            }
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled_ui(!busy, |ui| {
-                        button(
-                            ui,
-                            "update",
-                            t("退出并打开安装包", "Exit and open installer"),
-                            true,
-                        )
-                    })
-                    .inner
-                    .clicked()
+        } else if self.release.is_some() || self.package.is_some() {
+            if let Some((installer, request)) = self.offer(ui, busy)? {
+                self.status.clear();
+                if request == Request::Install
+                    && let Err(error) = install::available(installer)
                 {
-                    self.confirmed = true;
-                    ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+                    // 缺少授权工具时仍可选择仅下载；不退出、不发起网络请求，也不遗留安装标记。
+                    eprintln!("无法启动更新，{error:#}");
+                    self.status = error.to_string();
+                    ui.ctx().request_repaint();
+                    return Ok(());
                 }
-                if button(
-                    ui,
-                    "close",
-                    t("稍后手动安装", "Install manually later"),
-                    false,
-                )
-                .clicked()
-                {
-                    self.package = None;
-                    self.confirmed = false;
+                if let Some(item) = self.release.clone() {
+                    // 保留已验签的发布信息，取消或网络失败可以直接重试同一个版本。
+                    self.request = request;
+                    self.task = Some(Task::start(
+                        ui.ctx(),
+                        t("正在下载安装包", "Downloading installer"),
+                        move |job| download(item, job),
+                    ));
+                } else if request == Request::Install {
+                    self.request_install(ui.ctx());
                 }
-            });
-        } else if let Some(release) = &self.release {
-            let mut title = format!("KoLauncher {CURRENT} → {}", release.version);
-            if let Some(size) = release.size {
-                title.push_str(&format!("   ·   {:.1} MiB", size as f64 / 1048576.));
-            }
-            // 与下载后再次核验所用的文件名一致，不根据发布说明打开任何链接。
-            let clicked = entry(
-                ui,
-                "download",
-                &title,
-                t("下载并验证安装包", "Download and verify installer"),
-                "forward",
-                true,
-            );
-            if !release.notes.is_empty() {
-                ui.add(egui::Label::new(&release.notes).wrap().selectable(true));
-            }
-            if clicked && let Some(item) = self.release.take() {
-                self.downloading = true;
-                self.task = Some(Task::start(
-                    ui.ctx(),
-                    t("正在下载安装包", "Downloading installer"),
-                    move |job| download(item, job),
-                ));
             }
         } else if entry(
             ui,
@@ -757,7 +989,12 @@ impl Updater {
         ) {
             self.status.clear();
             self.last_check = Some(std::time::Instant::now());
-            self.task = Some(Task::start(ui.ctx(), "检查启动器更新", check));
+            self.request = Request::Check;
+            self.task = Some(Task::start(
+                ui.ctx(),
+                t("检查启动器更新", "Checking for updates"),
+                check,
+            ));
         }
         Ok(())
     }

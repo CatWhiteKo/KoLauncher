@@ -51,6 +51,7 @@ pub(crate) fn english_text(source: &'static str) -> &'static str {
         "最近世界" => "Recent worlds",
         "管理存档" => "Manage worlds",
         "导入与管理存档" => "Import or manage worlds",
+        "支持文件夹和 ZIP" => "Folders and ZIP files",
         "打开存档目录" => "Open saves folder",
         "存档目录已变化，请刷新后重试。" => "The world folder changed. Refresh and try again.",
         "存档内容已变化，请刷新后重试。" => "The world data changed. Refresh and try again.",

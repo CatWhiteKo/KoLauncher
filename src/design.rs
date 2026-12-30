@@ -379,6 +379,8 @@ fn svg(key: &str) -> ColorImage {
     // 常规 SVG 以三至四倍控件尺寸栅格化，避免为每个 16 像素的按钮常驻一张大图。
     let width = match key {
         "fox" => 224,
+        // 首页空存档插画为 32 格，放大预览时也保留山顶、树枝和瀑布的单格高光。
+        "world-import" => 128,
         // 轨道和滑钮按各自网格的四倍栅格化，让切角和亮面保持清晰。
         "switch-track" => 80,
         "switch-thumb" | "switch-check" => 48,

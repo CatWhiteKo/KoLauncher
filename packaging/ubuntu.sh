@@ -47,7 +47,7 @@ Priority: optional
 Architecture: amd64
 Maintainer: KoLauncher
 Depends: libc6 (>= $glibc), libgcc-s1, libdbus-1-3, libxkbcommon0, libvulkan1, ca-certificates
-Recommends: fonts-noto-cjk, xdg-utils, xdg-desktop-portal, libwayland-client0, libx11-6, libx11-xcb1, libxkbcommon-x11-0
+Recommends: fonts-noto-cjk, xdg-utils, xdg-desktop-portal, pkexec | policykit-1, libwayland-client0, libx11-6, libx11-xcb1, libxkbcommon-x11-0
 Description: Native Minecraft Java Edition instance manager
  Manage independent Minecraft instances, modpacks and Java runtimes.
 CONTROL

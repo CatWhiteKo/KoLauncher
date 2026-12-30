@@ -51,8 +51,14 @@ Name: "{userprograms}\KoLauncher"; Filename: "{app}\KoLauncher.exe"; WorkingDir:
 Name: "{userdesktop}\KoLauncher"; Filename: "{app}\KoLauncher.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
-; 正常安装完成后可直接打开启动器，静默安装时不拉起图形窗口。
+; 交互安装由用户勾选；只有应用内更新明确传入标识时才在静默安装成功后恢复启动器。
 Filename: "{app}\KoLauncher.exe"; Description: "{cm:LaunchProgram,KoLauncher}"; WorkingDir: "{app}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\KoLauncher.exe"; WorkingDir: "{app}"; Flags: nowait skipifnotsilent runasoriginaluser; Check: RelaunchAfterUpdate
 
 [Code]
 #include "wizard.iss"
+
+function RelaunchAfterUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:KOUPDATE|0}') = '1';
+end;

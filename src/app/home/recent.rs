@@ -13,10 +13,12 @@ use jiff::{Timestamp, civil::Date};
 pub(in crate::app) struct Shelf {
     target: Option<Instance>,
     revision: u64,
+    // 连续切换或目录占用期间只读取本机统计，不持有旧世界的路径、缩略图或点击目标。
+    deferred: bool,
     task: Option<Task<Vec<RecentWorld>>>,
     rows: Vec<WorldTile>,
     error: Option<String>,
-    // 仅在世界较少且确实有本地游玩记录时用空余位置展示近七天，不写入另一份统计。
+    // 周统计只取本机已结算的记录，存档扫描完成前也能在自己的固定区域显示。
     week: Option<Week>,
     // 只在日期可能变化时重新汇总本机统计，不让逐帧渲染重复查询历史。
     minute: i64,
@@ -25,29 +27,46 @@ pub(in crate::app) struct Shelf {
 }
 
 impl Shelf {
-    fn sync(&mut self, ctx: &Context, item: &Instance, lib: &Library, show_time: bool) {
+    fn sync(
+        &mut self,
+        ctx: &Context,
+        item: &Instance,
+        lib: &Library,
+        show_time: bool,
+        deferred: bool,
+    ) {
         let revision = lib.icon_revision();
         let focused = ctx.input(|input| input.focused);
-        // F5、换版、同名目录重新放入都会使旧结果失效；先释放旧接收端，再提交新的磁盘查询。
-        if self.target.as_ref() != Some(item) || self.revision != revision || (self.away && focused)
-        {
-            *self = Self::default();
-            if !focused {
-                return;
-            }
-            let target = item.clone();
+        // 失焦时可以继续显示已取得的快照，但新目标和延后的请求要等窗口重新获得焦点才读盘。
+        let changed = self.target.as_ref() != Some(item) || self.revision != revision;
+        let deferred = deferred || (!focused && (changed || self.deferred));
+        // F5、换版或占用状态变化都会使旧结果失效。先释放旧接收端，再决定是否需要读盘。
+        if changed || self.deferred != deferred || (self.away && focused) {
             *self = Self {
                 target: Some(item.clone()),
                 revision,
-                task: Some(Task::start(ctx, "读取最近世界", move |job| {
-                    saves::recent_worlds(&target, job)
-                })),
+                deferred,
                 ..Default::default()
             };
+            // 等选中实例稳定且窗口聚焦后才扫目录；计时摘要不必跟着这段等待消失再出现。
+            if !deferred {
+                let target = item.clone();
+                self.task = Some(Task::start(ctx, "读取最近世界", move |job| {
+                    saves::recent_worlds(&target, job)
+                }));
+            }
         }
         self.away = !focused;
-        // 只在收到结果的这一帧上传缩略图。读取失败不阻止普通启动，也不在每帧重试或弹窗。
+        // 统计来自内存中的本机历史，不等待磁盘扫描，也不因世界数量变化重新查询。
         let minute = Timestamp::now().as_second().div_euclid(60);
+        if show_time && self.minute != minute {
+            self.minute = minute;
+            self.week = Week::read(lib, item).unwrap_or_else(|error| {
+                eprintln!("读取本机游玩日期失败，{error:#}");
+                None
+            });
+        }
+        // 只在收到结果的这一帧上传缩略图。读取失败不阻止普通启动，也不在每帧重试或弹窗。
         if let Some(result) = Task::take(&mut self.task) {
             let worlds = match result {
                 Ok(worlds) => worlds,
@@ -70,43 +89,64 @@ impl Shelf {
                     key,
                 });
             }
-        } else if self.week.is_none() || self.minute == minute {
-            return;
-        }
-        if show_time && self.rows.len() <= 1 {
-            self.minute = minute;
-            self.week = Week::read(lib, item).unwrap_or_else(|error| {
-                eprintln!("读取本机游玩日期失败，{error:#}");
-                None
-            });
         }
     }
 }
 
-/// 先确认世界和统计是否实际可见，再安排下半区；同一帧不重复扫描或读取显示偏好。
+/// 数据状态只决定左栏的内容和动作，不再携带任何布局偏好。
 pub(super) struct WorldState {
-    pub compact: bool,
     busy: bool,
     pending: bool,
     show_time: bool,
     hours_only: bool,
 }
 
+/// 缩略图、周摘要和分隔线共用左边距。最窄分栏仍给世界名称留足空间。
+fn inset(width: f32) -> f32 {
+    (width * 0.04).clamp(10., 22.)
+}
+
+/// 空入口与单个世界使用相同版式。按窗口容纳周图后的保底高度选择方向，而不是按本周是否游玩。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum RowStyle {
+    List,
+    Single,
+    Featured,
+}
+
+impl RowStyle {
+    fn measure(space: Rect, count: usize) -> Self {
+        if count > 1 {
+            Self::List
+        } else if space.height() >= 156. && space.width() >= 440. {
+            Self::Featured
+        } else {
+            Self::Single
+        }
+    }
+}
+
 /// 只查当前实例 UUID 的七个本地日期。按已有统计的退出日汇总，不把尚未结算的游戏分摊到各天。
 struct Week {
     days: [(Date, Totals); 7],
-    starts: u64,
+    total: Totals,
     peak: u64,
 }
 
 impl Week {
+    // 日期的点击范围比可见柱子宽。即使窗口很宽，七个日期也不拉伸到整列。
+    const MIN_STEP: f32 = 24.;
+    const ROW_WIDTH: f32 = 328.;
+    const MAX_WIDTH: f32 = 408.;
+    const HEIGHT: f32 = 48.;
+
     fn read(lib: &Library, item: &Instance) -> Result<Option<Self>> {
         let mut date = activity::today()?;
         let mut days = [(date, Totals::default()); 7];
-        let mut starts = 0_u64;
+        let mut total = Totals::default();
         let mut peak = 0_u64;
         // 从今天向前推，跨月和跨年均由本地日期处理；同一实例换版后的多条记录仍属于同一天。
-        for (day, total) in days.iter_mut().rev() {
+        for (day, daily) in days.iter_mut().rev() {
             *day = date;
             if let Some(versions) = lib
                 .activity()
@@ -115,35 +155,115 @@ impl Week {
                 .and_then(|ids| ids.get(&item.uuid))
             {
                 for record in versions.values() {
-                    total.merge(*record);
+                    daily.merge(*record);
                 }
-                starts = starts.saturating_add(total.starts);
-                peak = peak.max(total.seconds);
+                // 周时长和启动次数只合并这七天的结算记录，与上方包含实时计时的实例总时长分开。
+                total.merge(*daily);
+                peak = peak.max(daily.seconds);
             }
             date = date.yesterday()?;
         }
-        Ok((peak > 0).then_some(Self { days, starts, peak }))
+        Ok((peak > 0).then_some(Self { days, total, peak }))
     }
 
-    fn draw(&self, ui: &Ui, area: Rect, hours_only: bool) -> Option<Date> {
-        let english = crate::locale::english();
-        let labels = if english {
-            ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+    /// 将周图固定在世界区的底边。只有存档自身无法容纳时才让出统计，不把工具挤到别处。
+    fn place(body: &mut Rect, rows: usize) -> Option<Rect> {
+        let width = (body.width() - 2. * inset(body.width())).min(Self::MAX_WIDTH);
+        // 窄栏把摘要放在日期上方。每一天仍保留整块可点击区域，不把热区缩到细柱大小。
+        let height = if width >= Self::ROW_WIDTH {
+            Self::HEIGHT
         } else {
-            ["一", "二", "三", "四", "五", "六", "日"]
+            Self::HEIGHT + 24.
         };
-        let total = match (english, self.starts) {
+        // 高度临界时优先收紧统计两侧的留白，保留两行完整的存档说明。
+        let pad = (body.height() * 0.064)
+            .min((body.height() - height - 46.) * 0.5)
+            .clamp(6., 20.);
+        let graph = rect(
+            body.center().x - width * 0.5,
+            body.bottom() - pad - height,
+            width,
+            height,
+        );
+        let bottom = graph.top() - pad;
+        // 空态和单个存档共享相同的缩略图及两行文字预算。多存档至少保留每行的可读高度。
+        let minimum = (rows as f32 * 36.).max(46.);
+        if width < Self::MIN_STEP * 7. || bottom - body.top() < minimum {
+            return None;
+        }
+        body.max.y = bottom;
+        Some(graph)
+    }
+
+    fn launches(starts: u64) -> String {
+        match (crate::locale::english(), starts) {
             (true, 1) => "1 launch".to_owned(),
             (true, count) => format!("{count} launches"),
             (false, count) => format!("{count} 次启动"),
+        }
+    }
+
+    /// 先摆放七天合计，返回剩下的日期区域。短摘要不会把柱子撑成宽色块。
+    fn summary(&self, ui: &Ui, area: Rect, hours_only: bool) -> Rect {
+        let title = tr("近 7 天");
+        let time = time_label(self.total.seconds, hours_only);
+        let count = Self::launches(self.total.starts);
+        let summary = format!("{time} · {count}");
+        // 按字体测量摘要本身，但不让时长、启动次数的位数改变七个日期的位置。
+        let measured = ui
+            .painter()
+            .layout_no_wrap(summary.clone(), face(13., false), MUTED)
+            .size()
+            .x
+            .ceil();
+        let beside = area.width() >= Self::ROW_WIDTH;
+        let (labels, graph) = if beside {
+            let span = (area.width() - 172.).clamp(Self::MIN_STEP * 7., 34. * 7.);
+            let graph = area.with_min_x(area.right() - span);
+            (area.with_max_x(graph.left() - 16.), graph)
+        } else {
+            // 窄窗横排标题与摘要，给下方每一天保留与常规窗口相同的点击高度。
+            (area, area.with_min_y(area.bottom() - Self::HEIGHT))
         };
-        // 标题和次数只占一行。静置时没有持续动画，悬停每个日期才显示精确时长。
-        let header = area.with_max_y(area.top() + 24.);
-        let width = line(ui, header, tr("近 7 天"), 15., true, TEXT, Align::Min);
-        let count = header.with_min_x(header.left() + width + 10.);
-        line(ui, count, &total, 13., false, MUTED, Align::Max);
-        let graph = area.with_min_y(header.bottom() + 8.);
+        let heading = labels.with_max_y(labels.top() + 22.);
+        let used = line(ui, heading, title, 15., true, TEXT, Align::Min);
+        let (info, align) = if beside {
+            (labels.with_min_y(labels.center().y), Align::Min)
+        } else {
+            (heading.with_min_x(heading.left() + used + 8.), Align::Max)
+        };
+        if measured <= info.width() {
+            line(ui, info, &summary, 13., false, MUTED, align);
+        } else {
+            // 横排时可将次数挪到标题旁；极窄的区域优先保留时长，悬停仍能读到完整摘要。
+            if beside {
+                let rest = heading.with_min_x(heading.left() + used + 8.);
+                let width = ui
+                    .painter()
+                    .layout_no_wrap(count.clone(), face(13., false), MUTED)
+                    .size()
+                    .x;
+                if width <= rest.width() {
+                    line(ui, rest, &count, 13., false, MUTED, Align::Max);
+                }
+            }
+            line(ui, info, &time, 13., false, MUTED, align);
+            ui.interact(info, ui.id().with("week-summary"), Sense::hover())
+                .on_hover_text(summary);
+        }
+        graph
+    }
+
+    fn draw(&self, ui: &Ui, area: Rect, hours_only: bool) -> Option<Date> {
+        let graph = self.summary(ui, area, hours_only);
         let step = graph.width() / self.days.len() as f32;
+        let labels = if !crate::locale::english() {
+            ["一", "二", "三", "四", "五", "六", "日"]
+        } else if step < 32. {
+            ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+        } else {
+            ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+        };
         let mut selected = None;
         for (index, (date, value)) in self.days.iter().enumerate() {
             let slot = rect(
@@ -166,16 +286,22 @@ impl Week {
             if response.clicked() {
                 selected = Some(*date);
             }
-            let bottom = slot.bottom() - 25.;
-            let bar = slot.with_max_y(bottom).shrink2(vec2(step * 0.22, 0.));
-            // 无记录的日期只绘制底轨，有记录的日期按本周峰值等比例显示，不凭空补齐时长。
+            // 短柱仅负责表现比例，日期与柱间留白仍属于同一个鼠标和键盘目标。
+            let bottom = slot.bottom() - 22.;
+            let bar = rect(
+                slot.center().x - 5.,
+                slot.top() + 2.,
+                10.,
+                bottom - slot.top() - 2.,
+            );
+            // 轨道比工作区底色深浅相差一级，空白日期不补虚假的游玩时长。
             ui.painter()
-                .rect_filled(bar, 4, if active { HOVER } else { SURFACE });
+                .rect_filled(bar, 3, if active { DIVIDER } else { PANEL });
             if value.seconds > 0 {
                 let ratio = value.seconds as f32 / self.peak as f32;
-                let fill = bar.with_min_y(bottom - (bar.height() * ratio).max(1.));
+                let fill = bar.with_min_y(bottom - (bar.height() * ratio).max(2.));
                 let tint = if active { AMBER } else { MINT };
-                ui.painter().rect_filled(fill, 4, tint);
+                ui.painter().rect_filled(fill, 3, tint);
             }
             let day = labels[date.weekday().to_monday_zero_offset() as usize];
             let ink = if active {
@@ -187,7 +313,7 @@ impl Week {
             };
             line(
                 ui,
-                slot.with_min_y(bottom + 4.),
+                slot.with_min_y(bottom + 2.),
                 day,
                 13.,
                 false,
@@ -198,12 +324,53 @@ impl Week {
                 let time = if value.starts == 0 {
                     tr("未记录").to_owned()
                 } else {
-                    time_label(value.seconds, hours_only)
+                    format!(
+                        "{}  ·  {}",
+                        time_label(value.seconds, hours_only),
+                        Self::launches(value.starts)
+                    )
                 };
                 response.on_hover_text(format!("{date}  ·  {time}\n{action}"));
             }
         }
         selected
+    }
+}
+
+#[test]
+fn weekly_strip_preserves_world_and_folder_targets() {
+    // 用户默认窗口、竖分屏、全屏和最小尺寸均用同一套标题与目录热区。
+    for (width, height) in [(872., 748.), (620., 704.), (1584., 998.), (504., 388.)] {
+        let canvas = rect(220., 52., width, height);
+        for footer in [0., crate::app::alerts::MAX_FOOTER] {
+            let visible = canvas.with_max_y(canvas.bottom() - footer);
+            let view = layout::Layout::measure(visible, canvas.bottom(), false);
+            let links = view.details(4, 166.);
+            let (header, space) = gallery::section(links.worlds);
+            let mut empty = space;
+            let strip = Week::place(&mut empty, 0);
+            let mut single = space;
+            assert_eq!(strip, Week::place(&mut single, 1));
+            assert_eq!(empty, single);
+            assert_eq!(RowStyle::measure(empty, 0), RowStyle::measure(single, 1));
+            // 日历对齐底部；有多个世界时，只有放不下完整列表才可省去日历。
+            for count in 0..=3 {
+                let mut list = space;
+                if let Some(graph) = Week::place(&mut list, count) {
+                    assert_eq!(Some(graph), strip);
+                    assert!(space.contains_rect(graph) && list.bottom() < graph.top());
+                    assert!(!header.intersects(graph) && !links.shortcuts.intersects(graph));
+                    assert!(graph.height() <= Week::HEIGHT + 24.);
+                } else {
+                    assert_eq!(list, space);
+                    assert!(
+                        width != 872. || footer != 0.,
+                        "默认窗口须能同时显示三条存档和周图"
+                    );
+                }
+                assert!(list.height() >= count as f32 * 24.);
+            }
+        }
     }
 }
 
@@ -236,121 +403,208 @@ struct WorldTile {
     picture: Option<TextureHandle>,
 }
 
-impl WorldTile {
-    /// 只显示确实读到的信息，窄窗优先保留最近一次游玩时间，完整名称和游戏版本仍在悬停提示里。
-    fn draw(&self, ui: &Ui, area: Rect, featured: bool, now: i64, launchable: bool) -> Response {
-        let world = &self.world;
-        let time = last_played(world.played, now);
-        let metadata = [world.mode.map(tr).unwrap_or_default(), &world.version]
-            .into_iter()
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("  ·  ");
-        // 宽行会把最近游玩时间单独对齐，窄行与悬停提示则沿用包含时间的完整说明。
-        let detail = if metadata.is_empty() {
-            time.clone()
-        } else if time.is_empty() {
-            metadata.clone()
-        } else {
-            format!("{metadata}  ·  {time}")
+/// 存档与导入入口共用一套图文定位。图标、标题、辅助信息和尾部动作各占自己的区域，
+/// 数据返回时只替换内容，不把“导入”或正在读取的占位当成可启动的存档。
+struct WorldRow<'a> {
+    key: Id,
+    picture: Option<&'a TextureHandle>,
+    fallback: &'static str,
+    title: &'a str,
+    detail: &'a str,
+    time: &'a str,
+    tip: &'a str,
+    action: Option<&'static str>,
+}
+
+impl WorldRow<'_> {
+    /// 三条记录或矮窗口使用一行：左侧名称、右侧模式和时间。空间不足时依次省略模式、时间。
+    fn captions(&self, ui: &Ui, text: Rect, single: bool, summary: &str, ink: Color32) {
+        let measure = |label: &str| {
+            ui.painter()
+                .layout_no_wrap(label.into(), face(13., false), MUTED)
+                .size()
+                .x
+                .ceil()
         };
-        let action = if world.quick.is_none() {
-            tr("管理存档")
-        } else if launchable {
-            tr("直接进入世界")
+        if text.height() < 46. {
+            let mut name = text;
+            let budget = text.width() * 0.55;
+            let stamp = if measure(summary) <= budget {
+                summary
+            } else {
+                self.time
+            };
+            let width = measure(stamp);
+            if width > 0. && width <= budget {
+                let right = text.with_min_x(text.right() - width);
+                line(ui, right, stamp, 13., false, MUTED, Align::Max);
+                name.max.x = right.left() - 12.;
+            }
+            middle_line(ui, name, self.title, 15., true, ink);
+            return;
+        }
+
+        // 普通窗口把模式、版本和时间合并在第二行。宽屏单独右对齐时间，不随名称长度跳动。
+        let mut label = text;
+        let note = if text.width() >= 300. && !self.time.is_empty() && !self.detail.is_empty() {
+            let right = text.with_min_x(text.right() - 124.);
+            line(ui, right, self.time, 13., false, MUTED, Align::Max);
+            label.max.x = right.left() - 12.;
+            self.detail
+        } else if !self.time.is_empty() && measure(summary) > text.width() {
+            self.time
         } else {
-            tr("实例或相关任务正在使用中")
+            summary
         };
-        let tip = format!("{}\n{detail}\n{action}", world.title);
-        // 暂不可启动时只说明原因，不显示手形光标、按压反馈，也不把点击改成另一种操作。
-        let enabled = ui.is_enabled() && (world.quick.is_none() || launchable);
+        // 读取中只有一行提示，其余状态沿用同一条文字基线，完整名称仍可在悬停时查看。
+        let size = if label.width() < 152. {
+            16.
+        } else if single {
+            18.
+        } else {
+            17.
+        };
+        if note.is_empty() {
+            middle_line(ui, label, self.title, size, true, ink);
+        } else {
+            let name = rect(label.left(), label.center().y - 22., label.width(), 23.);
+            let info = rect(label.left(), name.bottom(), label.width(), 21.);
+            middle_line(ui, name, self.title, size, true, ink);
+            line(ui, info, note, 13., false, MUTED, Align::Min);
+        }
+    }
+
+    fn draw(&self, ui: &Ui, area: Rect, style: RowStyle) -> Response {
+        // 大屏将单个缩略图和名称居中；普通窗口固定左图右文。空白边缘不扩大点击范围。
+        let featured = style == RowStyle::Featured;
+        let single = style != RowStyle::List;
+        let limit = if featured {
+            vec2(380., 190.)
+        } else {
+            vec2(area.width(), 116.)
+        };
+        let row = Rect::from_center_size(area.center(), area.size().min(limit));
+        let zone = row.shrink2(vec2(4., if row.height() >= 44. { 3. } else { 0. }));
+        // 保留完整详情供悬停和无障碍提示使用，不能把紧凑列表里截断的文字当作记录本身。
+        let combined;
+        let summary = if self.time.is_empty() {
+            self.detail
+        } else if self.detail.is_empty() {
+            self.time
+        } else {
+            combined = format!("{}  ·  {}", self.detail, self.time);
+            &combined
+        };
+        let description;
+        let tip = if self.time.is_empty() {
+            self.tip
+        } else {
+            description = format!("{}\n{summary}\n{}", self.title, self.tip);
+            &description
+        };
+        // 不可进入的世界与正在读取的占位只提供提示，不能在松开鼠标后突然变成另一种动作。
+        let enabled = ui.is_enabled() && self.action.is_some();
         let response = if enabled {
-            hit(ui, area, self.key, &tip)
+            hit(ui, zone, self.key, tip)
         } else {
-            ui.interact(area, ui.id().with(self.key), Sense::hover())
-                .on_hover_text(&tip)
+            ui.interact(zone, ui.id().with(self.key), Sense::hover())
+                .on_hover_text(tip)
         };
-        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, &tip));
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, tip));
         let hot = enabled && (response.hovered() || response.has_focus());
         let down = liquid::feedback(ui, &response);
         let heat = liquid::ease(ui.ctx(), response.id.with("enter"), hot);
-        row_highlight(ui, response.id, area.shrink(down), hot, HOVER);
+        row_highlight(ui, response.id, zone.shrink(down), hot, HOVER);
 
-        // 使用世界自己的方形图标，缺图时复用内置方块。交互反馈只改变图标，不让标题左右移动。
-        // 只有一个世界且没有统计数据时，独立展示图标、名称与播放标记，不把一行文字横跨整块空白。
+        // 存档优先使用自己的缩略图。窄列等比例缩小方块和空岛，给英文动作名称留出空间。
         let side = if featured {
-            (area.height() * 0.40).min(76.)
+            (row.height() - 78.).min(88.)
+        } else if single {
+            (row.height() * 0.64).min(row.width() * 0.18).min(64.)
         } else {
-            (area.height() * 0.71).clamp(22., 49.)
+            (row.height() * 0.70).clamp(20., 48.)
         };
+        let margin = inset(row.width());
         let center = if featured {
-            area.center() - vec2(0., 29.)
+            row.center() - vec2(0., 28.)
         } else {
-            area.left_center() + vec2(side * 0.5 + 6., 0.)
-        } + vec2(0., down - 2. * heat);
-        let icon = centered(center, side);
-        if let Some(image) = &self.picture {
+            row.left_center() + vec2(margin + side * 0.5, 0.)
+        };
+        let icon = centered(center + vec2(0., down - 2. * heat), side);
+        if let Some(image) = self.picture {
             Image::new((image.id(), icon.size()))
                 .corner_radius(6)
                 .paint_at(ui, icon);
         } else {
-            glyph(ui, "world", icon, TEXT);
+            glyph(ui, self.fallback, icon, TEXT);
         }
-        let text = area
+
+        // 播放和前进标记共享尾部对齐线。只有确实可以快速启动时才使用播放图标和强调底色。
+        let play = self.action == Some("play");
+        let radius = (row.height() * 0.23).min(row.width() * 0.05).clamp(9., 17.);
+        let marker = if featured {
+            icon.right_bottom() - vec2(5., 7.)
+        } else {
+            row.right_center() - vec2(margin + radius, 0.)
+        };
+        let text = row
             .with_min_x(icon.right() + 12.)
-            .with_max_x(area.right() - 36.);
+            .with_max_x(marker.x - radius - 6.);
+        let ink = liquid::mix(TEXT, MINT, heat);
         if featured {
-            let name = rect(area.left(), icon.bottom() + 8., area.width(), 24.);
-            line(ui, name, &world.title, 18., true, TEXT, Align::Center);
+            let name = rect(row.left(), center.y + side * 0.5 + 8., row.width(), 24.);
+            line(ui, name, self.title, 18., true, ink, Align::Center);
             let info = rect(name.left(), name.bottom() + 2., name.width(), 21.);
-            line(ui, info, &detail, 13., false, MUTED, Align::Center);
-        } else if area.height() >= 46. {
-            // 全屏或纵向分屏的世界列表中，时间靠近进入按钮，保留左侧名称与版本的共同起点。
-            let (text, label) = if area.width() >= 440. && !metadata.is_empty() && !time.is_empty()
-            {
-                let stamp = text.with_min_x(text.right() - 124.);
-                line(ui, stamp, &time, 14., false, MUTED, Align::Max);
-                (text.with_max_x(stamp.left() - 12.), &metadata)
-            } else {
-                // 窄列优先保留最近一次游玩时间，完整信息仍可通过悬停查看。
-                let width = ui
-                    .painter()
-                    .layout_no_wrap(detail.clone(), face(13., false), MUTED)
-                    .size()
-                    .x;
-                (
-                    text,
-                    if width <= text.width() {
-                        &detail
-                    } else {
-                        &time
-                    },
-                )
-            };
-            let name = rect(text.left(), text.center().y - 22., text.width(), 23.);
-            middle_line(ui, name, &world.title, 17., true, TEXT);
-            let info = rect(text.left(), text.center().y + 2., text.width(), 20.);
-            line(ui, info, label, 13., false, MUTED, Align::Min);
+            line(ui, info, summary, 13., false, MUTED, Align::Center);
         } else {
-            middle_line(ui, text, &world.title, 15., true, TEXT);
+            self.captions(ui, text, single, summary, ink);
         }
-        // 播放三角只代表真实的快速启动，未准备的实例和不支持的版本只显示管理入口。
-        let (symbol, color) = match (&world.quick, launchable) {
-            (Some(_), true) => ("play", MINT),
-            (None, _) => ("forward", MUTED),
-            (Some(_), false) => return response,
-        };
-        // 单个大图标的操作标记贴在图的右下角，避免标记悬在空白处或与长标题相撞。
-        let arrow = if featured {
-            let corner = icon.right_bottom() - vec2(5., 7.);
-            ui.painter().circle_filled(corner, 14., BG);
-            ui.painter().circle_filled(corner, 11., SURFACE);
-            centered(corner, 14. + heat * 2.)
-        } else {
-            centered(area.right_center() - vec2(17., 0.), 16. + heat * 2.)
-        };
-        glyph(ui, symbol, arrow, color);
+        if let Some(symbol) = self.action {
+            if featured {
+                ui.painter().circle_filled(marker, radius + 3., SURFACE);
+            }
+            if play || featured {
+                ui.painter()
+                    .circle_filled(marker, radius, if play { SELECTED } else { PANEL });
+            }
+            let size = (radius * 1.35).min(18.) + heat * 2.;
+            glyph(
+                ui,
+                symbol,
+                centered(marker, size),
+                if play || hot { MINT } else { MUTED },
+            );
+        }
         response
+    }
+}
+
+impl WorldTile {
+    /// 只展示真实的模式、版本和时间。是否支持快速进入由这份快照决定，不能在启动被占用时改变语义。
+    fn draw(&self, ui: &Ui, area: Rect, style: RowStyle, now: i64, launchable: bool) -> Response {
+        let world = &self.world;
+        let time = last_played(world.played, now);
+        let detail = [world.mode.map(tr).unwrap_or_default(), &world.version]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("  ·  ");
+        let (action, label) = match (&world.quick, launchable) {
+            (Some(_), true) => (Some("play"), tr("直接进入世界")),
+            (None, _) => (Some("forward"), tr("管理存档")),
+            (Some(_), false) => (None, tr("实例或相关任务正在使用中")),
+        };
+        WorldRow {
+            key: self.key,
+            picture: self.picture.as_ref(),
+            fallback: "world",
+            title: &world.title,
+            detail: &detail,
+            time: &time,
+            tip: label,
+            action,
+        }
+        .draw(ui, area, style)
     }
 }
 
@@ -380,36 +634,18 @@ impl Launcher {
         let busy = self.instance_busy(item);
         // 文件操作的确认框出现后取消尚未完成的查询，已有的纯内存快照可以继续作为弹窗背景。
         let moving = self.rename.is_some() || self.remove.is_some() || self.sleep_request.is_some();
-        let pending = self.sidebar.pending_selection.is_some()
-            || (moving
-                && (self.sidebar.recent.task.is_some() || self.sidebar.recent.target.is_none()));
-        if busy || pending {
-            self.sidebar.recent = Shelf::default();
-        } else {
-            self.sidebar
-                .recent
-                .sync(ui.ctx(), item, &self.lib, show_time);
-        }
-        let shelf = &self.sidebar.recent;
+        let shelf = &mut self.sidebar.recent;
+        let deferred = busy
+            || self.sidebar.pending_selection.is_some()
+            || (moving && (shelf.deferred || shelf.task.is_some() || shelf.target.is_none()));
+        shelf.sync(ui.ctx(), item, &self.lib, show_time, deferred);
         // 静置时也更新“几分钟前”和跨日柱状图。失焦时无需唤醒窗口，重新激活后会重读存档。
         if !shelf.away && (!shelf.rows.is_empty() || shelf.week.is_some()) {
             ui.ctx().request_repaint_after(Duration::from_secs(60));
         }
-        // 同一实例进入启动准备、失焦后重新读取时，不把暂时缺少快照当成删除了全部世界。
-        // 只记最后一个实例的几何状态；读到新结果后立刻使用真实条数和统计开关。
-        let key = Id::new(&item.uuid);
-        let pending = pending || shelf.task.is_some();
-        let compact = if busy || pending || shelf.target.is_none() || shelf.error.is_some() {
-            self.sidebar
-                .world_layout
-                .is_some_and(|(id, compact)| id == key && compact)
-        } else {
-            let compact = shelf.rows.is_empty() && (!show_time || shelf.week.is_none());
-            self.sidebar.world_layout = Some((key, compact));
-            compact
-        };
+        // 不保留上个实例的几何或可操作对象；过渡期间只展示当前请求的状态。
+        let pending = !busy && (shelf.deferred || shelf.task.is_some());
         Some(WorldState {
-            compact,
             busy,
             pending,
             show_time,
@@ -424,63 +660,23 @@ impl Launcher {
         item: &Instance,
         state: WorldState,
     ) {
-        let area = layout.worlds;
         let shelf = &self.sidebar.recent;
-        let (header, mut body) = gallery::section(area);
-        let header = if layout.inline_worlds { area } else { header };
-        // 空状态只测量一次实际文案。单行布局把目录按钮留在导入动作旁边，不让两者隔着大半个屏幕。
-        let label = if !shelf.rows.is_empty() {
-            ""
-        } else if state.pending {
-            tr("正在读取…")
-        } else if shelf.error.is_some() {
-            tr("无法读取存档")
-        } else if state.busy || (area.width() < 265. && crate::locale::english()) {
-            tr("管理存档")
-        } else {
-            tr("导入与管理存档")
-        };
-        let measure = |text: &str| {
-            ui.painter()
-                .layout_no_wrap(text.into(), face(16., true), TEXT)
-                .size()
-                .x
-                .ceil()
-                + 92.
-        };
-        let row_width = if label.is_empty() { 0. } else { measure(label) };
-        let mut folder_center = header.right_center() - vec2(18., 0.);
-        if layout.inline_worlds {
-            // 等待读取和文件占用的短文案不改变目录按钮的位置。
-            let span = row_width.max(measure(tr("导入与管理存档")));
-            let divider = header.left() + span.min(header.width() - 56.) + 10.;
-            let ticks = header.shrink2(vec2(0., header.height() * 0.30));
-            ui.painter()
-                .vline(divider, ticks.y_range(), Stroke::new(1_f32, DIVIDER));
-            folder_center.x = divider + 28.;
-        }
-        let folder = centered(folder_center, header.height().clamp(24., 36.));
-        let title = header.with_max_x(folder.left() - 6.);
-        let text = if shelf.rows.is_empty() {
-            tr("世界")
-        } else {
-            tr("最近世界")
-        };
-        if layout.inline_worlds {
-            // 单行时入口本身已说明用途，右侧仍是直达文件夹的独立热区，无需再加一层标题。
-            body = title;
-        } else if shelf.rows.is_empty() {
-            line(ui, title, text, 20., true, TEXT, Align::Min);
-        } else {
-            let width = line(ui, title, text, 20., true, TEXT, Align::Min);
-            let arrow = centered(title.left_center() + vec2(width + 15., 0.), 14.);
-            glyph(ui, "forward", arrow, MUTED);
-            let heading = title.with_max_x(arrow.right() + 5.);
-            let manage = hit(ui, heading, "all-worlds", tr("管理存档"));
-            if manage.clicked() {
-                self.open_settings(&item.id, Some(SettingsPage::Worlds));
-                return;
-            }
+        let (header, panel) = gallery::workspace(ui, layout.worlds);
+        // 标题和目录独立于存档查询；即使还没有返回第一条记录，仍可查看全部存档。
+        let folder = centered(
+            header.right_center() - vec2(18., 0.),
+            header.height().clamp(24., 36.),
+        );
+        let title = header.with_max_x(folder.left() - 26.);
+        let width = line(ui, title, tr("最近世界"), 19., true, TEXT, Align::Min);
+        let arrow = centered(title.left_center() + vec2(width + 12., 0.), 16.);
+        let heading = title.with_max_x(arrow.right() + 4.);
+        let manage = hit(ui, heading, "all-worlds", tr("管理存档"));
+        let hot = manage.hovered() || manage.has_focus();
+        glyph(ui, "tree-right", arrow, if hot { MINT } else { MUTED });
+        if manage.clicked() {
+            self.open_settings(&item.id, Some(SettingsPage::Worlds));
+            return;
         }
         // 存档文件夹仍可直接打开，与查看世界、备份的管理页分开。
         if btn(ui, folder, "folder", "", tr("打开存档目录"), Tone::Tab).clicked() {
@@ -488,74 +684,65 @@ impl Launcher {
             return;
         }
 
-        // 仅在一条世界记录和图表都能完整放下时使用下半区，不挤掉可快速进入的世界。
-        // 空存档入口可比世界详情更矮，把多出来的高度留给日期标签和柱形，避免半屏只剩空白。
-        let empty = shelf.rows.is_empty();
-        let minimum = if empty { 132. } else { 164. };
-        if state.show_time
-            && body.height() >= minimum
-            && let Some(week) = &shelf.week
-        {
-            let (height, gap) = if empty {
-                ((body.height() * 0.32).clamp(44., 54.), 8.)
-            } else {
-                ((body.height() * 0.36).clamp(54., 92.), 14.)
-            };
-            let graph = body.with_min_y(body.top() + height + gap);
-            body.max.y = body.top() + height;
-            if let Some(date) = week.draw(ui, graph, state.hours_only) {
-                self.play_calendar(item, Some(date));
-                return;
-            }
+        // 先按完整内容测量，避免第一次产生统计后横排突然变成竖排，或者反过来。
+        let count = shelf.rows.len();
+        let mut body = panel;
+        let graph = Week::place(&mut body, count);
+        let style = RowStyle::measure(body, count);
+        let activity = shelf.week.as_ref().filter(|_| state.show_time).zip(graph);
+        if activity.is_some() {
+            // 分隔线止于内容内边距，下面的全部可见柱子和星期都属于各自日期的点击区。
+            let span = body.shrink2(vec2(inset(body.width()), 0.));
+            ui.painter()
+                .hline(span.x_range(), body.bottom(), Stroke::new(1_f32, DIVIDER));
+        } else {
+            // 没有记录或已关闭统计时，内容在整个区域内居中，不绘制空图或占位分隔线。
+            body = panel;
         }
         // 只在用户明确点击某个世界时传递它的物理身份；普通启动键、回车和双击不会自动选档。
         let launchable = self.can_launch(item);
         let mut selected = None;
         let now = Timestamp::now().as_millisecond();
         for (index, tile) in shelf.rows.iter().enumerate() {
-            let height = body.height() / shelf.rows.len() as f32;
-            let mut row = rect(
+            let height = body.height() / count as f32;
+            let row = rect(
                 body.left(),
                 body.top() + index as f32 * height,
                 body.width(),
                 height,
             );
-            // 只在独立展示单个世界时居中放大，宽屏余白不能变成隐形的游戏启动键。
-            let featured = shelf.rows.len() == 1 && height >= 135.;
-            if featured {
-                let size = row.size().min(vec2(348., 182.));
-                row = Rect::from_center_size(row.center(), size);
-            }
-            if tile.draw(ui, row, featured, now, launchable).clicked() {
+            if tile.draw(ui, row, style, now, launchable).clicked() {
                 selected = Some(&tile.world);
             }
         }
         if shelf.rows.is_empty() {
-            // 没有真实游玩时间时不猜最近世界。空库可直接前往世界页导入存档，错误详情仅在悬停时展开。
-            let tip = shelf.error.as_deref().unwrap_or_else(|| tr("管理存档"));
-            // 没有存档时只给图标、文字和箭头留出一行；空白区域不再是隐形的大按钮。
-            let height = body.height().min(64.);
-            let top = if layout.inline_worlds {
-                body.center().y - height * 0.5
+            // 缺失游玩时间或存档损坏也可能造成空结果，不宣称目录为空。占用和读取失败各自给出真实状态。
+            let narrow = crate::locale::english() && body.width() < 350.;
+            let (title, detail) = if state.pending {
+                (tr("正在读取…"), "")
+            } else if shelf.error.is_some() {
+                (tr("无法读取存档"), tr("管理存档"))
+            } else if state.busy {
+                (tr("管理存档"), tr("实例或相关任务正在使用中"))
+            } else if narrow {
+                // 长英文动作在半屏使用短名，不允许截成缺少动词或目标的半句话。
+                (tr("导入世界"), tr("支持文件夹和 ZIP"))
             } else {
-                body.top()
+                (tr("导入与管理存档"), tr("支持文件夹和 ZIP"))
             };
-            let row = rect(body.left(), top, body.width().min(row_width), height);
-            let response = hit(ui, row, "world-manager", tip);
-            let active = response.hovered() || response.has_focus();
-            row_highlight(ui, response.id, row, active, HOVER);
-            let tint = if active { MINT } else { MUTED };
-            let side = (row.height() * 0.72).min(42.);
-            let icon = centered(row.left_center() + vec2(6. + side * 0.5, 0.), side);
-            glyph(ui, "world", icon, TEXT);
-            let caption = row
-                .with_min_x(icon.right() + 12.)
-                .with_max_x(row.right() - 28.);
-            let used = line(ui, caption, label, 16., true, tint, Align::Min);
-            let arrow = centered(caption.left_center() + vec2(used + 14., 0.), 15.);
-            glyph(ui, "forward", arrow, tint);
-            if response.clicked() {
+            let entry = WorldRow {
+                key: Id::new("world-manager"),
+                picture: None,
+                fallback: "world-import",
+                title,
+                detail,
+                time: "",
+                tip: shelf.error.as_deref().unwrap_or(title),
+                action: (!state.pending).then_some("forward"),
+            };
+            if entry.draw(ui, body, style).clicked() {
                 self.open_settings(&item.id, Some(SettingsPage::Worlds));
+                return;
             }
         } else if let Some(world) = selected
             && self.library_in_front(ui)
@@ -567,6 +754,12 @@ impl Launcher {
                 }
                 None => self.open_settings(&item.id, Some(SettingsPage::Worlds)),
             }
+            return;
+        }
+        if let Some((week, graph)) = activity
+            && let Some(date) = week.draw(ui, graph, state.hours_only)
+        {
+            self.play_calendar(item, Some(date));
         }
     }
 }

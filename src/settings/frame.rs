@@ -153,7 +153,7 @@ impl Settings {
                 }
                 Ok(())
             }
-            Page::About => dialog.about.show(ui, body, app, self.active()),
+            Page::About => dialog.about.show(ui, body, app, self.active() || self.pending_blocks()),
             _ => super::instance::show(ui, body, app, dialog, &mut self.command),
         });
         if let Err(error) = result

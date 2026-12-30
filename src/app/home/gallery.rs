@@ -408,11 +408,18 @@ pub(super) fn edition(ui: &Ui, area: Rect, item: &Instance, version_visible: boo
     line(ui, tail, label, 14., false, MUTED, Align::Min);
 }
 
-/// 世界列表和工具区共用标题基线，下面的空间按各自内容分配，不再叠加第二层面板。
+/// 世界列表和工具区共用标题基线；布局测量和实际绘制使用同一组边距。
 pub(super) fn section(area: Rect) -> (Rect, Rect) {
     // 两行底栏同时出现的最小窗口收紧标题留白，给三行世界各保留至少 24 点高度。
     let height = (area.height() * 0.15).clamp(if area.height() < 112. { 24. } else { 28. }, 40.);
     let bottom = area.top() + height;
     let gap = (area.height() * 0.035).clamp(3., 10.);
     (area.with_max_y(bottom), area.with_min_y(bottom + gap))
+}
+
+/// 各栏目只铺一层底色，标题留在外面。内部的存档、日期和工具仅在聚焦或悬停时高亮。
+pub(super) fn workspace(ui: &Ui, area: Rect) -> (Rect, Rect) {
+    let (header, body) = section(area);
+    ui.painter().rect_filled(body, CORNER_RADIUS, SURFACE);
+    (header, body)
 }

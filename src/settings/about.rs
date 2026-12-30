@@ -204,6 +204,10 @@ fn document_view(ui: &mut Ui, document: Document) -> bool {
 }
 
 impl About {
+    pub(super) fn showing_updates(&self) -> bool {
+        self.document.is_none()
+    }
+
     pub(super) fn show(
         &mut self,
         ui: &mut Ui,
@@ -230,7 +234,7 @@ impl About {
             .show(&mut pane, |ui| -> Result<()> {
                 ui.add_space(8.);
                 // 应用级更新状态在页面关闭后继续保留，避免误触返回导致下载中断。
-                let busy = writes || !app.can_update_launcher();
+                let busy = writes || self.checking.is_some() || !app.can_install_update();
                 app.updater.show(ui, &mut app.lib, busy)?;
                 ui.separator();
                 if entry(
@@ -263,7 +267,7 @@ impl About {
                     title,
                     detail,
                     "folder",
-                    configured && self.checking.is_none(),
+                    configured && self.checking.is_none() && !app.updater.downloading(),
                 ) {
                     self.verified = None;
                     self.checking = Some(Task::start(ui.ctx(), tr("验证更新包"), |job| {

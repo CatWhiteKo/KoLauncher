@@ -671,6 +671,15 @@ impl Launcher {
             && !self.covers.busy() && !self.favorites.writing() && !self.wardrobe.writing() && self.doctor.is_none()
     }
 
+    pub(crate) fn can_install_update(&self) -> bool {
+        self.can_update_launcher() && self.downloads.resolver().is_none() && !self.other_interaction()
+    }
+
+    fn can_exit_for_update(&self) -> bool {
+        self.can_install_update() && !self.ctx.wants_keyboard_input()
+            && self.ctx.input(|input| input.raw.dropped_files.is_empty())
+    }
+
     /// 只在首页和主页面设置停稳后交还闲置内存。下载、授权、游戏和文件写入期间不整理。
     #[cfg(windows)]
     pub(crate) fn idle_workspace(&self) -> Option<Id> {
@@ -694,6 +703,11 @@ impl Launcher {
     }
 
     pub(crate) fn frame(&mut self, ctx: &Context) {
+        use crate::settings::online::UpdateEvent;
+
+        // 在接收后台结果前锁定关窗原因。即使同帧下载完成或最后一次保存失败，普通退出也不安装。
+        let close_requested = ctx.input(|input| input.viewport().close_requested());
+        let updating = close_requested && self.updater.take_confirmation();
         self.poll_history_change();
         self.poll_tasks();
         // 离开模组列表后仍接收预设写入结果，防止保存失败只能下次进入收藏页才看到。
@@ -705,21 +719,26 @@ impl Launcher {
         if !self.closing {
             self.updater.schedule(ctx, &self.lib);
         }
-        let update_message = match self.updater.poll() {
-            Ok(message) => message,
+        let install_ready = match self.updater.poll() {
+            Ok(Some(UpdateEvent::Available(message))) => {
+                if !self.settings.showing_updates() {
+                    self.alert(Alert::Update, message, Duration::from_secs(8));
+                }
+                false
+            }
+            Ok(Some(UpdateEvent::InstallReady)) => true,
+            Ok(None) => false,
             Err(error) => {
                 // 下载失败时不能直接退出，让用户看到原因并自行决定是否重试。
                 if self.closing {
                     self.closing = false;
                     self.warn(error);
+                } else if !self.settings.showing_updates() {
+                    self.alert(Alert::Warning, error.to_string(), Duration::from_secs(8));
                 }
-                None
+                false
             }
         };
-        if let Some(message) = update_message {
-            // 启动时仅提示已验证的新版本，后台检查失败留在关于页供稍后重试。
-            self.alert(Alert::Update, message, Duration::from_secs(8));
-        }
         // 工具页关闭时也要回收进程、刷新导入实例，并解除存档写入互斥。
         match self.studio.poll(ctx, &mut self.lib) {
             Ok(true) => self.instances_changed(),
@@ -767,7 +786,23 @@ impl Launcher {
             }
             self.warn(error);
         } else {
-            self.close_request(ctx);
+            self.close_request(ctx, updating);
+            // 本帧已经确定交接，不再接受拖入、快捷键或队列提交。
+            if updating && self.closing {
+                return;
+            }
+            if install_ready && !close_requested && !self.closing {
+                if self.can_exit_for_update() {
+                    self.updater.request_install(ctx);
+                } else if !self.settings.showing_updates() {
+                    let message = if crate::locale::english() {
+                        "Update verified. Finish current tasks, then install in Settings → About."
+                    } else {
+                        "更新已验证，当前操作结束后可在全局设置 → 关于继续安装。"
+                    };
+                    self.alert(Alert::Update, message, Duration::from_secs(8));
+                }
+            }
         }
         if !self.closing {
             self.dropped(ctx)

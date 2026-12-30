@@ -1,4 +1,4 @@
-//! 只校验玩家选中的本地发布包。先验证原始清单签名，再核对平台、版本和文件摘要。
+//! 离线验签、在线下载和退出交接共用同一套发布包身份与流式校验。
 use crate::{io, job::Job};
 use anyhow::{Context, Result, ensure};
 use ring::signature::{ED25519, UnparsedPublicKey};
@@ -11,7 +11,7 @@ pub(super) const PUBLIC_KEY: &str = env!("KO_UPDATE_PUBLIC_KEY");
 
 // Arch 的包名遵守 pacman 约定，pkgrel 和架构均包含在签名覆盖的后缀内。
 const ARCH_PACKAGE: &str = "-1-x86_64.pkg.tar.zst";
-pub(super) fn prefix(target: &str) -> &'static str {
+fn prefix(target: &str) -> &'static str {
     if target == ARCH_PACKAGE {
         "kolauncher-"
     } else {
@@ -66,40 +66,107 @@ pub(super) fn target() -> Result<&'static str> {
     Ok(target)
 }
 
-/// 在线更新和离线验证使用相同的安装包命名规则，不根据下载地址猜测文件类型。
-pub(super) fn installer_target() -> Result<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("windows", "x86_64") => Ok("-Windows-x86_64-Setup.exe"),
-        // Arch 及其衍生系统使用 pacman 发布包，其他 Linux 系统默认提供 DEB。
-        ("linux", "x86_64") if Path::new("/etc/arch-release").is_file() => Ok(ARCH_PACKAGE),
-        ("linux", "x86_64") => Ok("-Linux-x86_64.deb"),
-        ("macos", "aarch64") => Ok("-macOS-arm64.dmg"),
-        _ => anyhow::bail!("当前平台没有匹配的官方安装包。"),
+/// 从检查新版到系统交接始终携带同一个安装目标，不能由下载地址或文件关联选择安装程序。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Installer {
+    Setup,
+    Pacman,
+    Deb,
+    Dmg,
+}
+
+impl Installer {
+    pub(super) fn current() -> Result<Self> {
+        match (std::env::consts::OS, std::env::consts::ARCH) {
+            ("windows", "x86_64") => Ok(Self::Setup),
+            ("macos", "aarch64") => Ok(Self::Dmg),
+            ("linux", "x86_64") => {
+                // 部分 Arch 衍生版没有 arch-release。Debian 上单独装了 pacman 工具时仍应选 DEB。
+                let arch = Path::new("/etc/arch-release").is_file();
+                let debian = Path::new("/etc/debian_version").is_file();
+                if arch || (!debian && Path::new("/usr/bin/pacman").is_file()) {
+                    Ok(Self::Pacman)
+                } else if debian || Path::new("/usr/bin/dpkg").is_file() {
+                    Ok(Self::Deb)
+                } else {
+                    anyhow::bail!("当前 Linux 系统没有匹配的官方安装包。")
+                }
+            }
+            _ => anyhow::bail!("当前平台没有匹配的官方安装包。"),
+        }
+    }
+
+    pub(super) fn suffix(self) -> &'static str {
+        match self {
+            Self::Setup => "-Windows-x86_64-Setup.exe",
+            Self::Pacman => ARCH_PACKAGE,
+            Self::Deb => "-Linux-x86_64.deb",
+            Self::Dmg => "-macOS-arm64.dmg",
+        }
+    }
+
+    pub(super) fn filename(self, version: &Version) -> String {
+        let suffix = self.suffix();
+        format!("{}{version}{suffix}", prefix(suffix))
     }
 }
 
-pub(super) fn check(path: &Path, job: &Job) -> Result<String> {
-    verify_file(path, Some(job))
+/// 先拒绝链接，再核对已打开的常规文件。Windows 同时禁止写入和替换，直至安装程序启动。
+pub(super) fn open_package(path: &Path) -> Result<fs::File> {
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(
+        io::regular(&metadata) && metadata.is_file() && metadata.len() > 0,
+        "需要选择非空的常规文件。"
+    );
+    let mut options = fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        };
+        options
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let opened = file.metadata()?;
+    ensure!(
+        opened.is_file() && io::regular(&opened) && opened.len() == metadata.len(),
+        "校验期间安装包已被替换。"
+    );
+    Ok(file)
 }
 
-/// 退出后的交接没有界面任务，复用相同的清单和摘要校验，避免只信任下载时的结果。
-pub(super) fn verify_file(path: &Path, job: Option<&Job>) -> Result<String> {
+pub(super) fn check(path: &Path, job: &Job) -> Result<String> {
+    verify_file(path, Some(job), &open_package(path)?)
+}
+
+/// 文件名、签名清单仍取自本次下载目录；摘要只从即将交给安装工具的已打开文件读取。
+pub(super) fn verify_file(path: &Path, job: Option<&Job>, mut file: &fs::File) -> Result<String> {
     ensure!(!PUBLIC_KEY.is_empty(), "当前构建没有内置发布公钥。");
     let name = path
         .file_name()
         .and_then(|s| s.to_str())
         .context("文件名不正确。")?;
-    // 先限制为本机对应的两种后缀，再由签名校验完整文件名、版本与摘要。
-    let installer = installer_target()?;
-    // Linux 的两个安装包使用相同的架构，允许在本机离线核验任意一种。
-    let target = if cfg!(target_os = "linux") && name.ends_with(ARCH_PACKAGE) {
-        ARCH_PACKAGE
-    } else if cfg!(target_os = "linux") && name.ends_with("-Linux-x86_64.deb") {
-        "-Linux-x86_64.deb"
-    } else if name.ends_with(installer) {
-        installer
+    // 离线检查允许核验同架构 Linux 的两种系统包，在线安装另外严格限定本机包管理器。
+    let archive = target()?;
+    let target = if name.ends_with(archive) {
+        archive
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        if name.ends_with(ARCH_PACKAGE) {
+            ARCH_PACKAGE
+        } else {
+            Installer::Deb.suffix()
+        }
     } else {
-        target()?
+        Installer::current()?.suffix()
     };
     let sums = io::read_limited(&path.with_file_name("SHA256SUMS"), 16384)
         .context("无法读取同目录的 SHA256SUMS，请下载对应版本的校验清单。")?;
@@ -108,12 +175,7 @@ pub(super) fn verify_file(path: &Path, job: Option<&Job>) -> Result<String> {
     let digest = expected(&hex::decode(PUBLIC_KEY)?, &sums, &signature, name, target)?;
 
     // 在工作线程逐块计算哈希，关闭窗口后及时取消。仅读取普通文件，不解压或执行包内内容。
-    let metadata = fs::symlink_metadata(path)?;
-    ensure!(
-        io::regular(&metadata) && metadata.is_file() && metadata.len() > 0,
-        "需要选择非空的常规文件。"
-    );
-    let mut file = fs::File::open(path)?;
+    let mut remaining = file.metadata()?.len();
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 65536];
     loop {
@@ -124,10 +186,13 @@ pub(super) fn verify_file(path: &Path, job: Option<&Job>) -> Result<String> {
         if count == 0 {
             break;
         }
+        remaining = remaining
+            .checked_sub(count as u64)
+            .context("校验期间安装包大小发生变化。")?;
         hasher.update(&buffer[..count]);
     }
     ensure!(
-        hasher.finalize()[..] == digest,
+        remaining == 0 && hasher.finalize()[..] == digest,
         "SHA-256 与已签名的清单不符，请勿安装此文件。"
     );
     Ok(name.to_owned())
@@ -152,8 +217,27 @@ fn signed_manifest_binds_name_hash_and_platform() -> Result<()> {
     let setup = "-Windows-x86_64-Setup.exe";
     let installer = format!("KoLauncher-{}{setup}", env!("CARGO_PKG_VERSION"));
     sums.extend_from_slice(format!("{}  {installer}\n", hex::encode(hash)).as_bytes());
+    let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
+    let mac = Installer::Dmg.filename(&current);
+    let deb = Installer::Deb.filename(&current);
+    assert_eq!(Installer::Pacman.filename(&current), arch);
+    assert_eq!(mac, format!("KoLauncher-{current}-macOS-arm64.dmg"));
+    assert_eq!(deb, format!("KoLauncher-{current}-Linux-x86_64.deb"));
+    for file in [&mac, &deb] {
+        sums.extend_from_slice(format!("{}  {file}\n", hex::encode(hash)).as_bytes());
+    }
     let signature = pair.sign(&sums);
     let sig = signature.as_ref();
+    assert_eq!(
+        expected(key, &sums, sig, &mac, Installer::Dmg.suffix())?[..],
+        hash[..]
+    );
+    assert_eq!(
+        expected(key, &sums, sig, &deb, Installer::Deb.suffix())?[..],
+        hash[..]
+    );
+    assert!(expected(key, &sums, sig, &deb, ARCH_PACKAGE).is_err());
+    assert!(expected(key, &sums, sig, &mac, "-macOS-arm64.zip").is_err());
     assert_eq!(expected(key, &sums, sig, &installer, setup)?[..], hash[..]);
     assert!(expected(key, &sums, sig, &name, setup).is_err());
     assert_eq!(expected(key, &sums, sig, &name, target)?[..], hash[..]);
