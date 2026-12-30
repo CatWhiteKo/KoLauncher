@@ -34,23 +34,12 @@ fn decode(path: PathBuf) -> Result<Option<(PathBuf, ColorImage)>> {
     )))
 }
 
-/// 主题、背景和滑块共用固定的左侧标题列，英文界面按最长标题留出空间。
-fn caption_width() -> f32 {
-    if english() { 178. } else { 112. }
-}
-
-fn caption(ui: &mut Ui, icon: &str, title: &str) {
-    let width = caption_width();
+/// 外观标题与下方偏好行对齐，选项和滑块只占用标题列以外的空间。
+fn caption(ui: &mut Ui, width: f32, title: &str) {
     let (slot, _) = ui.allocate_exact_size(vec2(width, 34.), Sense::hover());
-    glyph(
-        ui,
-        icon,
-        centered(slot.left_center() + vec2(21., 0.), 20.),
-        MINT,
-    );
     line(
         ui,
-        slot.with_min_x(slot.left() + 46.),
+        slot.with_min_x(slot.left() + widgets::SETTING_INSET),
         title,
         15.,
         true,
@@ -95,6 +84,24 @@ impl Panel {
     }
     pub(super) fn look(&mut self, ui: &mut Ui, lib: &mut Library) -> Result<()> {
         let mut look = lib.activity().look.clone();
+        // 按当前语言的实际粗体字宽共享标题列；额外两像素吸收非整数缩放的取整误差。
+        let theme = t("主题", "Theme");
+        let background = t("背景", "Background");
+        let scale_title = t("界面缩放", "Scale");
+        let dim_title = t("背景压暗", "Dim background");
+        let caption_width = [theme, background, scale_title, dim_title]
+            .into_iter()
+            .map(|title| {
+                ui.painter()
+                    .layout_no_wrap(title.into(), face(15., true), TEXT)
+                    .size()
+                    .x
+                    .ceil()
+            })
+            .fold(0., f32::max)
+            + widgets::SETTING_INSET
+            + 2.;
+        let column = caption_width + ui.spacing().item_spacing.x;
         // 页头负责预览当前背景；正文直接展示五种可操作的主题，避免页面重复绘制整幅风景。
         let names = [
             t("星夜", "Starlight"),
@@ -107,7 +114,7 @@ impl Panel {
         let gap = 6.;
         let metrics = names.map(|name| widgets::choice_size(ui, name, true));
         let needed = metrics.iter().map(|p| p.0).fold(0., f32::max) * 5. + 4. * gap;
-        let stacked = ui.available_width() - 8. < caption_width() + needed + 44.;
+        let stacked = ui.available_width() - 8. < column + needed + 44.;
         let height = metrics[0].1;
         let area = widgets::slot(ui, if stacked { height + 38. } else { height });
         let top = if stacked {
@@ -115,9 +122,9 @@ impl Panel {
         } else {
             area.center().y - 17.
         };
-        let heading = rect(area.left(), top, caption_width(), 34.);
+        let heading = rect(area.left(), top, column, 34.);
         let mut label = widgets::pane(ui, heading, "appearance-title");
-        caption(&mut label, "brush", t("主题", "Theme"));
+        caption(&mut label, caption_width, theme);
         let reset = centered(pos2(area.right() - 17., top + 17.), 34.);
         let choices = if stacked {
             area.with_min_y(area.top() + 38.)
@@ -154,7 +161,7 @@ impl Panel {
             self.zoom = None;
         }
         ui.horizontal_wrapped(|ui| {
-            caption(ui, "mountain", t("背景", "Background"));
+            caption(ui, caption_width, background);
             for (n, label) in [
                 t("随页面", "Automatic"),
                 t("山谷", "Valley"),
@@ -203,9 +210,9 @@ impl Panel {
             visuals.slider_trailing_fill = true;
             visuals.handle_shape = egui::style::HandleShape::Circle;
         };
-        // 让每个标题和滑块作为整体换行，避免在窄窗口里出现孤立的标题。
+        // 每个滑块至少保留 96 像素轨道和 78 像素数值区；窄窗时标题与滑块一起换行。
         let half = (ui.available_width() - 24.) * 0.5;
-        let split = half >= if english() { 360. } else { 294. };
+        let split = half >= column + 96. + 78.;
         let area = widgets::slot(ui, if split { 34. } else { 76. });
         let (left, right) = if split {
             (
@@ -221,7 +228,7 @@ impl Panel {
         // 缩放只在松开时改变实际布局，防止鼠标跟随滑块产生反复跳变。
         let mut scale = widgets::pane(ui, left, "interface-scale");
         scale.horizontal_centered(|ui| {
-            caption(ui, "screen", t("界面缩放", "Scale"));
+            caption(ui, caption_width, scale_title);
             // 数字输入与百分号预留固定空间，两种语言的滑轨使用相同的剩余宽度。
             ui.spacing_mut().slider_width = (ui.available_width() - 78.).clamp(64., 280.);
             rail(ui);
@@ -234,7 +241,7 @@ impl Panel {
         });
         let mut dim = widgets::pane(ui, right, "background-dim");
         dim.horizontal_centered(|ui| {
-            caption(ui, "prism", t("背景压暗", "Dim background"));
+            caption(ui, caption_width, dim_title);
             ui.spacing_mut().slider_width = (ui.available_width() - 78.).clamp(64., 280.);
             rail(ui);
             let mut value = self.dim.unwrap_or(look.dim);
@@ -244,21 +251,16 @@ impl Panel {
                 look.dim = value;
             }
         });
-        let row = widgets::slot(ui, 56.);
-        if widgets::setting_row(
+        widgets::toggle(
             ui,
-            row,
-            "pause",
+            "reduce-motion",
             t("减少动态效果", "Reduce motion"),
             t(
                 "关闭界面过渡动画，保留进度条动画",
                 "Disable interface transitions and keep progress bars animated",
             ),
-            Some(look.still),
-            true,
-        ) {
-            look.still = !look.still;
-        }
+            &mut look.still,
+        );
         if look != lib.activity().look {
             lib.change_activity(|a| a.look = look.clone())?;
             look.apply(ui.ctx(), self.image.clone());
@@ -270,7 +272,7 @@ impl Panel {
         if widgets::setting_row(
             ui,
             row,
-            "clock",
+            "track-activity",
             t("仅在本机记录游戏统计", "Track activity locally"),
             t(
                 "按退出日记录，遵循实例的时长设置。关闭后保留历史。",

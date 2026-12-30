@@ -1035,7 +1035,8 @@ fn render_button(ui: &Ui, r: &Response, key: &str, text: &str, tone: Tone) {
     }
 }
 
-pub fn btn(ui: &Ui, area: Rect, key: &str, text: &str, tip: &str, tone: Tone) -> Response {
+/// 让普通按钮与按需显示的图标共用命中区、键盘焦点、读屏名称和提示。
+fn button_response(ui: &Ui, area: Rect, key: &str, text: &str, tip: &str) -> Response {
     let response = hit(ui, area, (key, text, tip), tip);
     response.widget_info(|| {
         WidgetInfo::labeled(
@@ -1044,7 +1045,28 @@ pub fn btn(ui: &Ui, area: Rect, key: &str, text: &str, tip: &str, tone: Tone) ->
             if text.is_empty() { tip } else { text },
         )
     });
+    response
+}
+
+pub fn btn(ui: &Ui, area: Rect, key: &str, text: &str, tip: &str, tone: Tone) -> Response {
+    let response = button_response(ui, area, key, text, tip);
     render_button(ui, &response, key, text, tone);
+    response
+}
+
+/// 次要操作随所属区域显示，但每帧都登记真实按钮。键盘聚焦和拖出按钮前的按压同样可见。
+pub(crate) fn context_icon(
+    ui: &Ui,
+    area: Rect,
+    key: &str,
+    tip: &str,
+    tone: Tone,
+    visible: bool,
+) -> Response {
+    let response = button_response(ui, area, key, "", tip);
+    if visible || response.hovered() || response.has_focus() || response.is_pointer_button_down_on() {
+        render_button(ui, &response, key, "", tone);
+    }
     response
 }
 

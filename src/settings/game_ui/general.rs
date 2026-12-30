@@ -204,34 +204,15 @@ fn window(ui: &mut Ui, value: &mut Global, mut local: Option<&mut Overrides>, h:
 }
 
 /// 每组只占一块底板。宽窗左右等高；每行独立定位，继承标志与开关始终留在自己的组内。
-fn section(
-    ui: &Ui,
-    area: Rect,
-    icon: &str,
-    title: &str,
-    count: usize,
-) -> impl Fn(usize) -> Rect + use<> {
+fn section(ui: &Ui, area: Rect, title: &str, count: usize) -> impl Fn(usize) -> Rect + use<> {
     ui.painter().rect_filled(area, CORNER_RADIUS, SURFACE);
-    let head = area.shrink2(vec2(16., 0.)).with_max_y(area.top() + 44.);
-    glyph(
-        ui,
-        icon,
-        centered(head.left_center() + vec2(14., 1.), 28.),
-        TEXT,
-    );
-    line(
-        ui,
-        head.with_min_x(head.left() + 38.),
-        title,
-        16.,
-        true,
-        TEXT,
-        Align::Min,
-    );
-    // 上沿隔线以两侧文字基线内收，避免与圆角外轮廓相接。
+    // 行内开关的标题距命中区左侧 10 像素，组名与隔线沿用同一文字起点。
+    let bounds = area.shrink2(vec2(8., 0.));
+    let head = bounds.shrink2(vec2(10., 0.)).with_max_y(area.top() + 44.);
+    line(ui, head, title, 16., true, TEXT, Align::Min);
     ui.painter()
         .hline(head.x_range(), head.bottom(), Stroke::new(1_f32, DIVIDER));
-    let rows = area.shrink2(vec2(8., 7.)).with_min_y(head.bottom() + 3.);
+    let rows = bounds.with_min_y(head.bottom() + 3.).with_max_y(area.bottom() - 7.);
     let h = rows.height() / count as f32;
     move |i| rect(rows.left(), rows.top() + i as f32 * h, rows.width(), h)
 }
@@ -278,7 +259,7 @@ fn controls(ui: &mut Ui, value: &mut Global, mut local: Option<&mut Overrides>, 
     };
 
     // 控制台的三个动作互相独立，保留各自的解释与默认继承关系。
-    let row = section(ui, left, "kit-terminal", tr("控制台"), console.len());
+    let row = section(ui, left, tr("控制台"), console.len());
     toggle(
         ui,
         row(0),
@@ -308,7 +289,7 @@ fn controls(ui: &mut Ui, value: &mut Global, mut local: Option<&mut Overrides>, 
     );
 
     // 总时长与实例时长分别控制，二者都隐藏时保留原有小时显示选项但暂时禁用。
-    let row = section(ui, right, "kit-clock", tr("游戏时长"), time.len());
+    let row = section(ui, right, tr("游戏时长"), time.len());
     toggle(
         ui,
         row(0),
@@ -433,7 +414,8 @@ fn gpu_options(ui: &mut Ui, preference: Field<'_, crate::global::GpuPreference>,
     // 先量出单选项和标题宽度，再分配行高。实例继承图标独占右侧，文字不侵入其热区。
     let extra = if preference.local.is_some() { 37. } else { 0. };
     let line_width = ui.available_width() - 8.;
-    let minimum = label_width(ui, title, 16.) + 66.;
+    // 标题两侧各留 8 像素，另留 8 像素隔开选项区，不再为装饰图标提前换行。
+    let minimum = label_width(ui, title, 16.) + 24.;
     let controls = choices
         .iter()
         .map(|(_, label, _)| widgets::choice_size(ui, label, false).0)
@@ -464,15 +446,9 @@ fn gpu_options(ui: &mut Ui, preference: Field<'_, crate::global::GpuPreference>,
         if stacked { 31. } else { 42. },
     );
     // 标题与真实适配器型号左对齐，平台选项整组靠右，与上方尺寸输入框保持相同的操作方向。
-    glyph(
-        ui,
-        "kit-gpu",
-        centered(header.left_center() + vec2(22., 0.), 32.),
-        TEXT,
-    );
     line(
         ui,
-        header.with_min_x(header.left() + 47.),
+        header.shrink2(vec2(8., 0.)),
         title,
         16.,
         true,

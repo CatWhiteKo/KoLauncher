@@ -396,33 +396,37 @@ fn label_width(ui: &Ui, text: &str, size: f32) -> f32 {
         .ceil()
 }
 
-/// 组标题与其下的开关、编辑框共用起始边距。右侧为动作或提示留出的空间由调用处决定。
-fn group(ui: &Ui, row: Rect, icon: &str, title: &str) {
-    glyph(
-        ui,
-        icon,
-        centered(row.left_center() + vec2(11., 0.), 18.),
-        MINT,
-    );
-    line(
-        ui,
-        rect(row.left() + 28., row.top(), row.width() - 28., row.height()),
-        title,
-        16.,
-        true,
-        TEXT,
-        Align::Min,
-    );
+/// 标题与开关、编辑框左对齐，按实际译文宽度给右侧状态或提示分配剩余空间。
+fn group(ui: &Ui, row: Rect, title: &str) -> Rect {
+    let text = row.shrink2(vec2(10., 0.));
+    let width = line(ui, text, title, 16., true, TEXT, Align::Min);
+    text.with_min_x(text.left() + width + 12.)
+}
+
+/// 命令与环境变量的说明较长，窄窗放不下时移到标题下方，避免与标题重叠或丢掉句尾。
+fn group_with_hint(ui: &mut Ui, row: Rect, title: &str, hint: &str) {
+    let room = group(ui, row, title);
+    let width = ui
+        .painter()
+        .layout_no_wrap(hint.into(), face(13., false), MUTED)
+        .size()
+        .x;
+    if width > room.width() {
+        note(ui, hint);
+    } else {
+        line(ui, room, hint, 13., false, MUTED, Align::Max);
+    }
 }
 
 /// 安全提示和功能说明随可用宽度换行，实际占用的高度参与滚动范围计算。
 fn note(ui: &mut Ui, text: &str) {
-    let width = (ui.available_width() - 20.).max(1.);
+    // 扣除滚动区预留的 8 像素和两侧各 10 像素的文字边距。
+    let width = (ui.available_width() - 28.).max(1.);
     let galley = ui
         .painter()
         .layout(text.to_owned(), face(13., false), MUTED, width);
     let row = widgets::slot(ui, galley.size().y + 8.);
-    ui.painter().galley(row.min + vec2(6., 4.), galley, MUTED);
+    ui.painter().galley(row.min + vec2(10., 4.), galley, MUTED);
 }
 
 fn divider(ui: &mut Ui, gap: f32) {
@@ -521,10 +525,10 @@ fn tweaks(
     // 实验性标记属于旧版服务。让它与组名分居标题行两侧，英文长标题也不会覆盖开关。
     ui.add_space(12.);
     let header = widgets::slot(ui, 30.);
-    group(ui, header, "globe", tr("旧版服务"));
+    let status = group(ui, header, tr("旧版服务"));
     line(
         ui,
-        header.shrink2(vec2(10., 0.)),
+        status,
         tr("实验性"),
         13.,
         true,
@@ -550,7 +554,7 @@ fn tweaks(
     );
     divider(ui, 22.);
     let header = widgets::slot(ui, 30.);
-    group(ui, header, "cube", tr("本地库"));
+    group(ui, header, tr("本地库"));
     note(ui, tr("路径留空时优先查找系统库，找不到时使用游戏附带的库"));
     ui.add_space(4.);
 
@@ -708,22 +712,7 @@ fn commands(
     );
     divider(ui, 24.);
     let header = widgets::slot(ui, 34.);
-    group(ui, header, "variable", tr("命令变量"));
-    let info = rect(
-        header.left() + 160.,
-        header.top(),
-        header.width() - 166.,
-        34.,
-    );
-    line(
-        ui,
-        info,
-        tr("点击变量名复制"),
-        13.,
-        false,
-        MUTED,
-        Align::Max,
-    );
+    group_with_hint(ui, header, tr("命令变量"), tr("点击变量名复制"));
     // 变量名和说明都用实测宽度选列数，窄屏切为一列，完整保留点击复制的变量名。
     let variables = [
         ("$INST_NAME", tr("实例名称")),
@@ -741,7 +730,8 @@ fn commands(
         .iter()
         .map(|(_, detail)| label_width(ui, detail, 13.))
         .fold(0., f32::max);
-    let columns = if header.width() >= 2. * (name_span + detail_span + 48.) {
+    // 每列另计 4 像素列间距、两段各 10 像素留白和 26 像素复制图标区。
+    let columns = if header.width() >= 2. * (name_span + detail_span + 50.) {
         2
     } else {
         1
@@ -770,7 +760,7 @@ fn commands(
             }
             line(
                 ui,
-                rect(slot.left() + 6., slot.top(), name_span, slot.height()),
+                rect(slot.left() + 10., slot.top(), name_span, slot.height()),
                 name,
                 13.,
                 true,
@@ -780,9 +770,9 @@ fn commands(
             line(
                 ui,
                 rect(
-                    slot.left() + name_span + 16.,
+                    slot.left() + name_span + 20.,
                     slot.top(),
-                    slot.width() - name_span - 42.,
+                    slot.width() - name_span - 46.,
                     slot.height(),
                 ),
                 detail,
@@ -803,9 +793,11 @@ fn commands(
         tr("加载前仅提供已设的 JVM 参数，Java 路径尚未确定。包装器在游戏目录运行。"),
     );
     let work = widgets::slot(ui, 24.);
+    // 目录文字接续上方说明的左边界，完整路径的悬停范围仍覆盖整行。
+    let content = work.with_min_x(work.left() + 10.);
     let label = line(
         ui,
-        work,
+        content,
         tr("其余命令的工作目录"),
         13.,
         false,
@@ -814,12 +806,7 @@ fn commands(
     );
     if widgets::path_line(
         ui,
-        rect(
-            work.left() + label + 10.,
-            work.top(),
-            work.width() - label - 14.,
-            24.,
-        ),
+        content.with_min_x(content.left() + label + 10.).with_max_x(content.right() - 4.),
         &path,
         13.,
         MUTED,
@@ -843,25 +830,15 @@ fn environment(
         .map(|overrides| overrides.variable_sources(global));
     ui.add_space(18.);
     let header = widgets::slot(ui, 30.);
-    group(ui, header, "variable", tr("自定义变量"));
-    let description = rect(
-        header.left() + 160.,
-        header.top(),
-        header.width() - 166.,
-        30.,
-    );
-    line(
+    group_with_hint(
         ui,
-        description,
+        header,
+        tr("自定义变量"),
         if local.is_some() {
             tr("停用继承的变量仅对此实例生效")
         } else {
             tr("仅传给游戏与自定义命令，不修改系统环境")
         },
-        13.,
-        false,
-        MUTED,
-        Align::Max,
     );
     ui.add_space(10.);
     let labels = widgets::slot(ui, 30.);

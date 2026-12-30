@@ -160,49 +160,22 @@ fn entry(ui: &Ui, row: Rect, page: Page, current: Page, compact: bool) -> bool {
     response
         .widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, label));
     let hover = response.hovered() || response.has_focus();
-    // 当前页的短标记与选中底色一起收展，滚动时跟随真实行坐标。
+    // 当前项用整行底色和字重区分，避免同一状态再叠加一条侧标。
     let amount = liquid::rail_item(ui, &response, row, selected);
-    if amount > 0. {
-        let mark =
-            Rect::from_center_size(row.left_center() + vec2(1.5, 0.), vec2(3., 16. * amount));
-        ui.painter()
-            .rect_filled(mark, CORNER_RADIUS, MINT.gamma_multiply(amount));
-    }
     if response.has_focus() {
         ui.painter()
             .rect_stroke(row, CORNER_RADIUS, Stroke::new(1_f32, MINT), StrokeKind::Inside);
     }
-    let center = if compact {
-        row.center()
+    // 展开时直接按栏目名浏览，文字和组标题共用起点。窄栏只画图标，焦点和提示保持不变。
+    let heat = liquid::ease(ui.ctx(), response.id.with("entry-heat"), hover);
+    let ink = liquid::mix(liquid::mix(MUTED, TEXT, heat), MINT, amount);
+    if compact {
+        glyph(ui, icon, centered(row.center(), 18. + 1.5 * heat), ink);
     } else {
-        row.left_center() + vec2(22., 0.)
-    };
-    // 图标随底色轻微放大。标签左对齐，选中时加粗不移动起点或相邻行。
-    let heat = liquid::ease(ui.ctx(), response.id.with("icon-heat"), hover);
-    glyph(
-        ui,
-        icon,
-        centered(center, 18. + 1.5 * heat),
-        liquid::mix(liquid::mix(MUTED, TEXT, heat), MINT, amount),
-    );
-    if !compact {
-        let text = rect(row.left() + 40., row.top(), row.width() - 46., row.height());
-        line(
-            ui,
-            text,
-            label,
-            15.,
-            selected,
-            liquid::mix(liquid::mix(MUTED, TEXT, heat), MINT, amount),
-            Align::Min,
-        );
+        let text = row.shrink2(vec2(12., 0.));
+        line(ui, text, label, 15., selected, ink, Align::Min);
         if response.hovered()
-            && ui
-                .painter()
-                .layout_no_wrap(label.into(), face(15., selected), TEXT)
-                .size()
-                .x
-                > text.width()
+            && ui.painter().layout_no_wrap(label.into(), face(15., selected), TEXT).size().x > text.width()
         {
             return response.on_hover_text(label).clicked() && !selected;
         }
@@ -212,7 +185,7 @@ fn entry(ui: &Ui, row: Rect, page: Page, current: Page, compact: bool) -> bool {
 
 /// 侧栏占满窗口高度。宽度不足时收起文字，高度不足时让导航独立滚动。
 pub(super) fn sidebar(ui: &mut Ui, body: &mut Rect, dialog: &mut Dialog) {
-    // 展开时给英文粗体标签、图标和两侧热区留足宽度，宽屏下侧栏不跟着窗口无限增长。
+    // 展开时给英文粗体标签和两侧热区留足宽度，宽屏下侧栏不跟着窗口无限增长。
     let width = (body.width() * 0.18).clamp(196., 248.);
     // 与实例库一样优先给右侧留出 730，放不下完整侧栏时直接沿用 60 宽的图标栏。
     let compact = !design::theme::room_for_columns(ui.ctx(), "settings", body.width(), 196. + 730.);

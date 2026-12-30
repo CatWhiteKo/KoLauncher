@@ -2,9 +2,9 @@
 use super::*;
 use crate::app::alerts::MAX_FOOTER;
 
-// 运行参数按图文并排的最小宽度预留空间，工具按六个有效点击目标估算最小行宽。
-const FIELD_WIDTH: f32 = 154.;
-const SIX_TOOLS_WIDTH: f32 = 456.;
+// 两行文字不再预留装饰图标列。按最长的常见参数和四个独立按钮估算换行边界。
+const FIELD_WIDTH: f32 = 122.;
+const FOUR_TOOLS_WIDTH: f32 = 304.;
 
 /// 首屏主操作只与客户区有关。读取存档、切换参数项数和底栏进出均不移动启动按钮。
 pub(super) struct Layout {
@@ -113,19 +113,20 @@ impl Layout {
     }
 
     /// 栏目位置只取决于窗口。实例内容仅决定参数带内部的排法，不参与下方工作区分栏。
-    pub(super) fn details(&self, count: usize, cell_width: f32) -> Details {
+    pub(super) fn details(&self, count: usize) -> Details {
         let lower = self.lower;
         let width = lower.width();
         let gap = self.gap;
         let stable = self.stable_bottom - lower.top();
         if self.panoramic {
-            // 上下分屏每个栏目独占一列。四项可排方阵，三项只有连图标下方的数值也放不下时才逐行排。
+            // 上下分屏时先排成名称与值左右对齐的清单。矮窗再改成两列或三列，
+            // 只看底栏完全展开时的高度，不因 Java 探测结果或翻译长度来回改排。
             let gutter = (width * 0.038).min(62.);
             let column = (width - 2. * gutter) / 3.;
-            let fields = if count == 4 {
-                2
-            } else if column < (cell_width - 40.) * 3. && stable >= 132. {
+            let fields = if stable >= count as f32 * 40. {
                 1
+            } else if count == 4 {
+                2
             } else {
                 3
             };
@@ -145,9 +146,9 @@ impl Layout {
         // 版本或首次出现游玩时长也不会改变世界标题、目录和常用工具的位置。
         let minimum_links = if self.portrait { 2. * 106. + gap } else { 106. };
         let room = stable - minimum_links - gap * 0.75;
-        let wrap = width < FIELD_WIDTH * 4. && room >= 120.;
+        let wrap = width < FIELD_WIDTH * 4. && room >= 108.;
         let strip = if wrap {
-            (self.height * 0.15).clamp(124., 168.).min(room)
+            (self.height * 0.14).clamp(108., 136.).min(room)
         } else {
             strip_height(self.height)
         };
@@ -188,24 +189,24 @@ impl Layout {
     }
 }
 
-/// 高度紧张时先缩小内边距，仍允许图标和数值各占一行。
+/// 参数名和数值各占一行，省下的高度留给最近世界和工具区。
 fn strip_height(height: f32) -> f32 {
-    (height * 0.118).clamp(48., 100.)
+    (height * 0.10).clamp(48., 82.)
 }
 
 /// 只看底栏完全展开后的保底面积，不能按当前动画帧的剩余高度切换列数。
 fn tool_columns(width: f32, reserved: f32) -> usize {
     let (_, body) = gallery::section(rect(0., 0., width, reserved));
-    if body.height() < 132. && width >= SIX_TOOLS_WIDTH {
-        6
+    if body.height() < 118. && width >= FOUR_TOOLS_WIDTH {
+        4
     } else {
-        3
+        2
     }
 }
 
 /// 普通窗口给三条存档与紧凑统计留出空间；矮窗最多借用当前未占用的底栏，绝不越界。
 fn section_area(area: Rect, reserved: f32, columns: usize) -> Rect {
-    let target = if columns == 6 { 164. } else { 224. };
+    let target = if columns == 4 { 164. } else { 224. };
     area.with_max_y(area.bottom().min(area.top() + reserved.max(target)))
 }
 
@@ -228,11 +229,16 @@ fn sections_fit_full_split_and_short_windows() {
             // 提示单独出现、下载出现和两者并存时，主按钮和图文工具栏完全不动。
             assert_eq!(busy.launch, normal.launch);
             assert_eq!(busy.tools, normal.tools);
-            // 换到有时长的实例、读取出更长的版本号，都只允许改变参数栏内部的排列。
-            let reference = busy.details(3, 154.);
-            for (count, cell) in [(3, 154.), (4, 174.), (4, 194.)] {
-                let details = busy.details(count, cell);
-                let initial = normal.details(count, cell);
+            // 显示时长只改变参数栏内部的排列；四个工具在最矮窗口也不会被底栏挤出。
+            let reference = busy.details(3);
+            for count in [3, 4] {
+                let details = busy.details(count);
+                let initial = normal.details(count);
+                assert!(matches!(details.columns, 2 | 4));
+                assert_eq!(count % details.fields, 0);
+                let tools = gallery::section(details.shortcuts).1;
+                assert!(tools.height() / (4 / details.columns) as f32 >= 32.);
+                assert!(tools.width() / details.columns as f32 >= 72.);
                 assert_eq!(reference.environment, details.environment);
                 assert_eq!(reference.worlds, details.worlds);
                 assert_eq!(reference.shortcuts, details.shortcuts);

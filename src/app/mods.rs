@@ -195,7 +195,7 @@ impl Launcher {
 impl ModCatalog {
     /// 来源栏按可用宽度折叠，两个入口都保留列表、Modrinth 与 CurseForge 三个目标。
     pub(crate) fn source_width(width: f32) -> f32 {
-        if width < 700. { 150. } else { 360. }
+        if width < 700. { 150. } else { 318. }
     }
 
     /// 所有来源使用固定点击面。切换时仅移动选中底板，文字、图标和键盘焦点保持稳定。
@@ -223,8 +223,9 @@ impl ModCatalog {
         }
         for (i, (source, key, name)) in entries.into_iter().enumerate() {
             let tone = if source == selected { Tone::Selected } else { Tone::Tab };
-            let (label, tip) = if step < 100. { ("", name) } else { (name, "") };
-            if btn(ui, slot(i), key, label, tip, tone).clicked() && source != selected {
+            // 宽窗直接读来源名，只有窄栏用图标代替文字；同一项不同时展示两套标识。
+            let (icon, label, tip) = if step < 100. { (key, "", name) } else { ("", name, "") };
+            if btn(ui, slot(i), icon, label, tip, tone).clicked() && source != selected {
                 ui.ctx().request_repaint();
                 return source;
             }

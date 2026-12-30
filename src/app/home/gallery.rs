@@ -346,17 +346,9 @@ pub(super) fn tool(ui: &Ui, area: Rect, key: &str, short: &str, title: &str) -> 
     }
 }
 
-/// 版本行使用对应的方块与加载器图案。无需同一行反复写 Minecraft，短窗口先保留游戏版本。
+/// 加载器图标由左侧实例索引展示。标题下只排版本文字，短窗口优先保留游戏版本。
 pub(super) fn edition(ui: &Ui, area: Rect, item: &Instance, version_visible: bool) {
     let loader = loader_title(&item.loader);
-    let key = match item.loader.as_str() {
-        "forge" => "loader-forge",
-        "neoforge" => "loader-neoforge",
-        "fabric" => "loader-fabric",
-        "quilt" => "loader-quilt",
-        "liteloader" => "mods",
-        _ => "release",
-    };
     let mut full = format!("{} {}", loader, item.loader_version)
         .trim_end()
         .to_owned();
@@ -375,10 +367,10 @@ pub(super) fn edition(ui: &Ui, area: Rect, item: &Instance, version_visible: boo
     };
     let mut left = area.left();
     let cy = area.center().y;
-    // 标题已经完整带出版本号的情况下只显示加载器；原版不重复两个方块。
+    // 标题展示过版本号就不再重复。否则留出细分隔线及其两侧间距。
     if !version_visible {
         let long = format!("Minecraft {}", item.version);
-        let reserve = if item.loader.is_empty() { 29. } else { 54. };
+        let reserve = 29.;
         let show_brand = measure(&long) + measure(&full) + reserve <= area.width();
         let version = if show_brand {
             long.as_str()
@@ -390,14 +382,10 @@ pub(super) fn edition(ui: &Ui, area: Rect, item: &Instance, version_visible: boo
         let span = rect(left, area.top(), width, area.height());
         middle_line(ui, span, version, 14., false, MUTED);
         left += width + 14.;
-        // 细竖线不依赖字体中的分隔符宽度，在所有语言中均对齐图标中心。
+        // 细竖线不依赖字体中的分隔符宽度，在所有语言中均对齐文字行中心。
         ui.painter()
             .vline(left, cy - 6. ..=cy + 6., Stroke::new(1_f32, DIVIDER));
         left += 14.;
-    }
-    if !item.loader.is_empty() && area.right() - left >= measure(loader) + 26. {
-        glyph(ui, key, centered(pos2(left + 9., cy), 18.), TEXT);
-        left += 25.;
     }
     let tail = area.with_min_x(left);
     let label = if measure(&full) <= tail.width() {

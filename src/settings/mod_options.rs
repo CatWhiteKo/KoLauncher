@@ -1,5 +1,5 @@
 //! 模组安装与更新共用的全局偏好。输入只绑定库中的配置，保存失败由外层显示。
-use super::widgets::toggle;
+use super::widgets::{SETTING_INSET, setting_label, toggle};
 use crate::{
     design::{TEXT, face},
     library::Library,
@@ -19,7 +19,7 @@ pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
     let mut prefs = lib.mod_preferences().clone();
     toggle(
         ui,
-        "mods",
+        "track-metadata",
         t("跟踪模组元数据", "Track mod metadata"),
         t(
             "为新安装的模组记录来源和版本，已有记录会保留。",
@@ -29,7 +29,7 @@ pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
     );
     toggle(
         ui,
-        "automatic",
+        "install-dependencies",
         t("自动安装必需依赖", "Install required dependencies"),
         t(
             "安装或更新单个模组及批量选择时补齐前置模组。",
@@ -39,7 +39,7 @@ pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
     );
     toggle(
         ui,
-        "notice",
+        "detect-conflicts",
         t("检测并显示模组冲突", "Detect mod conflicts"),
         t(
             "在模组列表中标记模组声明的冲突。",
@@ -49,7 +49,7 @@ pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
     );
     toggle(
         ui,
-        "package",
+        "suggest-upgrade",
         t(
             "提示更新已有整合包实例",
             "Offer to update existing modpacks",
@@ -64,6 +64,8 @@ pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
     // 指定渠道时同时约束手选和批量更新。默认仅在批量更新时跟随已装版本。
     ui.add_space(6.);
     ui.horizontal_wrapped(|ui| {
+        // 渠道标题与上下开关共用文字起点，选项仍按正文可用宽度换行。
+        ui.add_space(SETTING_INSET);
         ui.label(
             RichText::new(t("模组更新渠道", "Mod update channel"))
                 .font(face(15., true))
@@ -99,14 +101,15 @@ pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
             });
     });
     ui.add_space(16.);
-    ui.label(
+    setting_label(
+        ui,
         RichText::new(t("受限文件补齐", "Restricted files"))
             .font(face(17., true))
             .color(TEXT),
     );
     toggle(
         ui,
-        "folder",
+        "scan-subfolders",
         t("搜索下载目录的子文件夹", "Search download subfolders"),
         t(
             "同时检查临时添加的目录，跳过符号链接和目录联接。",
@@ -116,7 +119,7 @@ pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
     );
     toggle(
         ui,
-        "download",
+        "move-matched",
         t("移动匹配的模组", "Move matching mods"),
         t(
             "匹配的 JAR 移入缓存，跨盘时先核验副本再回收原件。",

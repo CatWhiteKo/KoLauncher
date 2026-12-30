@@ -2,7 +2,7 @@
 use super::*;
 use crate::locale::tr;
 
-// 各个来源沿用相同的中性色图标，强调色只用于当前来源。
+// 添加实例的来源直接显示名称，空间不够时才用图标和悬停提示。
 const SOURCES: [(Page, &str, &str); 4] = [
     (Page::Vanilla, "游戏下载", "cube"),
     (Page::Packs(Source::CurseForge), "CurseForge", "package"),
@@ -454,8 +454,8 @@ impl Launcher {
             });
             let available = import.left() - 10. - strip.left() - inset;
             let spacing =
-                ((available - labels.iter().sum::<f32>()) / SOURCES.len() as f32).min(56.);
-            let compact = spacing < 32.;
+                ((available - labels.iter().sum::<f32>()) / SOURCES.len() as f32).min(40.);
+            let compact = spacing < 16.;
             let mut x = strip.left() + inset;
             for ((page, text, icon), label) in SOURCES.into_iter().zip(labels) {
                 let width = if compact {
@@ -472,12 +472,12 @@ impl Launcher {
                 });
                 let hover = response.hovered() || response.has_focus();
                 liquid::hover(ui, response.id, area.shrink2(vec2(2., 6.)), hover, HOVER);
-                // 标记滑动时联动图标明暗与按压深度，字符基线始终对齐。
+                // 选中标记只覆盖当前可见的文字或图标，切换页面不改变其余来源的位置。
                 let amount = liquid::ease(ui.ctx(), response.id.with("source"), selected);
                 let heat = liquid::ease(ui.ctx(), response.id.with("heat"), hover);
                 let press = liquid::feedback(ui, &response);
                 let color = liquid::mix(liquid::mix(MUTED, TEXT, heat), MINT, amount);
-                let span = if compact { 18. } else { label + 26. };
+                let span = if compact { 18. } else { label };
                 let left = area.center().x - span * 0.5;
                 if selected {
                     liquid::selection(
@@ -487,22 +487,10 @@ impl Launcher {
                         MINT,
                     );
                 }
-                glyph(
-                    ui,
-                    icon,
-                    centered(pos2(left + 9., area.center().y), 18. + heat - press * 2.),
-                    color,
-                );
-                if !compact {
-                    line(
-                        ui,
-                        rect(left + 25., strip.top(), label + 2., strip.height()),
-                        title,
-                        15.,
-                        true,
-                        color,
-                        Align::Min,
-                    );
+                if compact {
+                    glyph(ui, icon, centered(area.center(), 18. + heat - press * 2.), color);
+                } else {
+                    line(ui, area, title, 15., true, color, Align::Center);
                 }
                 if response.clicked() && !selected {
                     self.switch(page);

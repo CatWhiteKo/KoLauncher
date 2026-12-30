@@ -15,7 +15,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Hash)]
 enum Field {
     Instances,
     Template,
@@ -116,18 +116,13 @@ pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
         let row = widgets::slot(ui, 38.);
         // 标题在窄窗口里也必须为重新启动提示和新增入口保留空间。
         let reserve = if add { 40. } else { 0. } + if restart { 28. } else { 0. };
-        let span = design::line(
-            ui,
-            row.shrink2(vec2(8., 0.))
-                .with_max_x(row.right() - reserve - 8.),
-            text,
-            17.,
-            true,
-            MINT,
-            Align::Min,
-        );
+        let heading = row
+            .with_min_x(row.left() + widgets::SETTING_INSET)
+            .with_max_x(row.right() - reserve - 8.);
+        let span = design::line(ui, heading, text, 17., true, MINT, Align::Min);
         if restart {
-            let icon = centered(row.left_center() + vec2(span + 26., 0.), 18.);
+            // 重启提示紧跟实际显示的标题，省略长译文时也不覆盖右侧新增按钮。
+            let icon = centered(heading.left_center() + vec2(span + 18., 0.), 18.);
             glyph(ui, "refresh", icon, AMBER);
             ui.interact(icon, ui.id().with(("folder-restart", text)), Sense::hover())
                 .on_hover_text(t(
@@ -155,14 +150,12 @@ pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
     let mut rows = vec![
         (
             Field::Instances,
-            "grid",
             t("实例", "Instances"),
             lib.root.join("instances"),
             t("新实例的保存位置", "Location for new instances"),
         ),
         (
             Field::Template,
-            "folder",
             t("实例模板", "Instance template"),
             lib.root.join("instance-template"),
             t(
@@ -172,7 +165,6 @@ pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
         ),
         (
             Field::Icons,
-            "photo",
             t("实例图标", "Instance icons"),
             lib.root.join("icons"),
             t(
@@ -182,7 +174,6 @@ pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
         ),
         (
             Field::Mods,
-            "mods",
             t("Mod 快速访问", "Local mod imports"),
             lib.root.join("mods"),
             t(
@@ -192,7 +183,6 @@ pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
         ),
         (
             Field::Java,
-            "java",
             t("自动下载的 Java", "Managed Java"),
             base.join("java"),
             t(
@@ -202,7 +192,6 @@ pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
         ),
         (
             Field::Skins,
-            "brush",
             t("皮肤", "Skins"),
             lib.root.clone(),
             t(
@@ -216,7 +205,6 @@ pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
     for i in 0..values.extra.len() {
         rows.push((
             Field::Extra(i),
-            "folder",
             t("实例目录", "Instance folder"),
             PathBuf::new(),
             t(
@@ -227,7 +215,7 @@ pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
     }
     // 用局部返回值区分新增和更换已有路径，确保选择器结束后只写一项。
     let extra_changed = values.extra != active.extra;
-    for (i, (field, symbol, label, default, tip)) in rows.into_iter().enumerate() {
+    for (i, (field, label, default, tip)) in rows.into_iter().enumerate() {
         if i == count {
             heading(
                 ui,
@@ -236,7 +224,8 @@ pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
                 true,
             );
         }
-        ui.push_id(("folder", i), |ui| {
+        // 目录字段已包含附加目录的序号，行与末端操作共用此作用域，不依赖图标或路径文本。
+        ui.push_id(("folder", field), |ui| {
             let extra = matches!(field, Field::Extra(_));
             let current = field.path(&mut values);
             let custom = !current.as_os_str().is_empty();
@@ -248,7 +237,7 @@ pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
             let clicked = widgets::setting_row(
                 ui,
                 area,
-                symbol,
+                "choose-folder",
                 label,
                 &location.display().to_string(),
                 None,

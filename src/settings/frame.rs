@@ -3,7 +3,7 @@
 use super::{Dialog, Page, Settings, widgets};
 use crate::{
     design::{
-        self, AMBER, BG, DIVIDER, ERROR, MINT, MUTED, OUTLINE, PANEL, SURFACE, TEXT, Tone, btn,
+        self, AMBER, BG, DIVIDER, ERROR, MUTED, OUTLINE, PANEL, SURFACE, TEXT, Tone, btn,
         centered, face, glyph, line, liquid, rect,
     },
     io, java,
@@ -603,30 +603,9 @@ fn launcher_page(
                     // 常规页首屏预览当前外观，主题、背景和语言使用同一配置作用域。
                     ui.spacing_mut().item_spacing.y = 9.;
                     app.studio.appearance(ui, &mut app.lib)?;
-                    // 左侧图标与通知行对齐，右侧语言选项直接切换，无需额外的确认操作。
+                    // 语言名称与通知行左对齐，文字只占用首个语言按钮之前的空间。
                     let mut language = app.lib.language();
                     let row = widgets::slot(ui, 58.);
-                    glyph(
-                        ui,
-                        "translate",
-                        centered(row.left_center() + vec2(21., 0.), 20.),
-                        MINT,
-                    );
-                    line(
-                        ui,
-                        rect(
-                            row.left() + 46.,
-                            row.top(),
-                            row.width() - 250.,
-                            row.height(),
-                        ),
-                        tr("界面语言"),
-                        16.,
-                        true,
-                        TEXT,
-                        Align::Min,
-                    );
-                    // 保持两种语言的命中区固定，选中底色按旧值只绘制一次，再沿同一轨道移动。
                     let cell = |index: usize| {
                         rect(
                             row.right() - 194. + index as f32 * 94.,
@@ -635,6 +614,16 @@ fn launcher_page(
                             34.,
                         )
                     };
+                    line(
+                        ui,
+                        widgets::setting_text(row, cell(0)),
+                        tr("界面语言"),
+                        15.,
+                        true,
+                        TEXT,
+                        Align::Min,
+                    );
+                    // 保持两种语言的命中区固定，选中底色按旧值只绘制一次，再沿同一轨道移动。
                     let selected = usize::from(language == Language::En);
                     liquid::selection(
                         ui,
@@ -668,7 +657,7 @@ fn launcher_page(
                     if widgets::setting_row(
                         ui,
                         row,
-                        "bell",
+                        "desktop-notifications",
                         if english {
                             "Desktop notifications"
                         } else {
@@ -706,7 +695,8 @@ fn launcher_page(
                         app.open_backup_center();
                     }
                     ui.add_space(8.);
-                    ui.label(
+                    widgets::setting_label(
+                        ui,
                         RichText::new(if en {
                             "Automatic snapshots"
                         } else {
@@ -715,18 +705,19 @@ fn launcher_page(
                         .font(face(16., true))
                         .color(TEXT),
                     );
-                    ui.colored_label(
-                        MUTED,
-                        if en {
+                    widgets::setting_label(
+                        ui,
+                        RichText::new(if en {
                             "Full snapshots are kept until you set a retention policy in Instance history."
                         } else {
                             "每次备份完整实例，可在实例历史中设置保留数量或容量。"
-                        },
+                        })
+                        .color(MUTED),
                     );
-                    for (trigger, glyph, zh, english, detail, hint) in [
+                    // 用实际触发类型区分三行，不依赖显示顺序或当前语言。
+                    for (trigger, zh, english, detail, hint) in [
                         (
                             Trigger::Change,
-                            "history",
                             "切换版本前",
                             "Before a version change",
                             "包含游戏和加载器版本",
@@ -734,7 +725,6 @@ fn launcher_page(
                         ),
                         (
                             Trigger::Update,
-                            "download",
                             "批量更新模组前",
                             "Before bulk mod updates",
                             "发现可用更新后备份一次",
@@ -742,7 +732,6 @@ fn launcher_page(
                         ),
                         (
                             Trigger::Exit,
-                            "play",
                             "游戏退出后",
                             "After playing",
                             "仅在正常退出后执行",
@@ -754,7 +743,7 @@ fn launcher_page(
                         if widgets::setting_row(
                             ui,
                             area,
-                            glyph,
+                            ("backup", std::mem::discriminant(&trigger)),
                             if en { english } else { zh },
                             if en { hint } else { detail },
                             Some(enabled),
@@ -841,42 +830,35 @@ fn download_page(
 fn services_page(ui: &mut Ui, lib: &mut Library, dialog: &mut Dialog) -> Result<()> {
     let mut options = lib.options();
     let original = options.clone();
-    ui.label(
+    widgets::setting_label(
+        ui,
         RichText::new(tr("CurseForge · 文件下载与补齐"))
             .font(face(18.0, true))
             .color(TEXT),
     );
-    ui.label(
+    widgets::setting_label(
+        ui,
         RichText::new(tr(
             "用于 CurseForge 整合包、单独安装的资源和 FTB 引用的文件。",
         ))
         .font(face(13.0, false))
         .color(MUTED),
     );
-    let first = widgets::slot(ui, 56.0);
-    if widgets::setting_row(
+    // 两个独立的选项仍由本页统一保存，行高与点击范围使用公共开关的默认值。
+    widgets::toggle(
         ui,
-        first,
-        "globe",
+        "match-modrinth",
         tr("在 Modrinth 查找同一文件"),
         tr("分流大文件并补齐缺件，仅发送 SHA-1。"),
-        Some(options.match_modrinth),
-        true,
-    ) {
-        options.match_modrinth = !options.match_modrinth;
-    }
-    let second = widgets::slot(ui, 56.0);
-    if widgets::setting_row(
+        &mut options.match_modrinth,
+    );
+    widgets::toggle(
         ui,
-        second,
-        "automatic",
+        "watch-downloads",
         tr("自动识别本地文件"),
         tr("仅在等待补齐时检查下载目录。关闭后仍可拖入文件。"),
-        Some(options.watch_downloads),
-        true,
-    ) {
-        options.watch_downloads = !options.watch_downloads;
-    }
+        &mut options.watch_downloads,
+    );
 
     if original != options {
         lib.set_options(&options)?;
@@ -1084,7 +1066,15 @@ fn download_location(ui: &mut Ui, lib: &mut Library, dialog: &mut Dialog) -> Res
         row.height(),
     );
     let enabled = dialog.directory.is_none();
-    if widgets::setting_row(ui, folder, "download", tr("下载目录"), &text, None, enabled) {
+    if widgets::setting_row(
+        ui,
+        folder,
+        "download-directory",
+        tr("下载目录"),
+        &text,
+        None,
+        enabled,
+    ) {
         dialog.directory = Some(Task::start(ui.ctx(), tr("选择下载目录"), move |job| {
             let mut picker = rfd::FileDialog::new().set_title(tr("选择下载目录"));
             if let Some(location) = location {

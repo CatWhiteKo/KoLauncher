@@ -345,7 +345,7 @@ fn weekly_strip_preserves_world_and_folder_targets() {
         for footer in [0., crate::app::alerts::MAX_FOOTER] {
             let visible = canvas.with_max_y(canvas.bottom() - footer);
             let view = layout::Layout::measure(visible, canvas.bottom(), false);
-            let links = view.details(4, 166.);
+            let links = view.details(4);
             let (header, space) = gallery::section(links.worlds);
             let mut empty = space;
             let strip = Week::place(&mut empty, 0);

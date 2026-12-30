@@ -297,8 +297,9 @@ impl Covers {
             None => paint(None),
         }
 
-        // 换图入口贴近画布右上角。只有存在个人图片时才提供恢复操作。
+        // 换图和恢复只在指针移入风景或键盘聚焦时显示。失败提示和保存进度不随指针隐藏。
         let photo = rect(area.right() - 46., area.top() + 13., 30., 30.);
+        let visible = ui.rect_contains_pointer(area) || self.failed || ui.input(|i| i.has_touch_screen());
         if self.saving_icon {
             // 只暂时禁用封面入口，避免保存图标时右上角的操作突然消失。
             ui.disable();
@@ -312,7 +313,7 @@ impl Covers {
             );
             return;
         }
-        if btn(ui, photo, "photo", "", tr("更换实例封面"), Tone::Glass).clicked()
+        if context_icon(ui, photo, "photo", tr("更换实例封面"), Tone::Glass, visible).clicked()
             && let Some(path) = rfd::FileDialog::new()
                 .set_title(tr("选择实例封面"))
                 .add_filter(tr("图片"), EXTENSIONS)
@@ -326,7 +327,7 @@ impl Covers {
             .as_ref()
             .is_some_and(|(_, origin)| *origin == Origin::Custom)
         {
-            if btn(ui, reset, "reset", "", tr("恢复自动封面"), Tone::Glass).clicked() {
+            if context_icon(ui, reset, "reset", tr("恢复自动封面"), Tone::Glass, visible).clicked() {
                 self.replace(ui.ctx(), item, None);
             }
         } else if self.failed

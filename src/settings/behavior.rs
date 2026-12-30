@@ -1,7 +1,7 @@
 //! 实例操作、创建时机与下次启动时使用的日志策略。
-use super::widgets::{choice, setting_icon, slot, toggle};
+use super::widgets::{choice, setting_label, setting_text, slot, toggle};
 use crate::{
-    design::{MINT, MUTED, TEXT, face, line, liquid, rect},
+    design::{MINT, TEXT, face, line, liquid, rect},
     library::{Library, preferences::RenameMode},
 };
 use anyhow::Result;
@@ -11,17 +11,15 @@ fn t(zh: &'static str, en: &'static str) -> &'static str {
     if crate::locale::english() { en } else { zh }
 }
 
-/// 分组标题与首个单选项的文字、下方图标的左缘对齐。用字重和留白分组，不叠加底板。
+/// 分组标题与首个单选项、下方开关的文字左缘对齐。用字重和留白分组，不叠加底板。
 fn heading(ui: &mut Ui, text: &str) {
     ui.add_space(4.);
-    ui.horizontal(|ui| {
-        ui.add_space(12.);
-        // 窄窗允许英文标题自然换行，下面的选项仍按各自的实际字宽排列。
-        let title = RichText::new(text)
+    setting_label(
+        ui,
+        RichText::new(text)
             .font(face(17., true))
-            .color(liquid::mix(TEXT, MINT, 0.45));
-        ui.add(Label::new(title).wrap());
-    });
+            .color(liquid::mix(TEXT, MINT, 0.45)),
+    );
 }
 
 pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
@@ -45,7 +43,7 @@ pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
     });
     toggle(
         ui,
-        "gear",
+        "double-click-edit",
         t("双击打开实例设置", "Double-click to edit"),
         t(
             "关闭时，双击实例直接启动游戏。",
@@ -55,7 +53,7 @@ pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
     );
     toggle(
         ui,
-        "grid",
+        "menu-bar",
         t("用菜单栏替代工具栏", "Use a menu bar"),
         t(
             "将实例快捷操作收进分组菜单。",
@@ -68,7 +66,7 @@ pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
     heading(ui, t("创建实例", "Create instances"));
     toggle(
         ui,
-        "download",
+        "prepare-games",
         t("创建游戏实例时下载游戏文件", "Download files for new games"),
         t(
             "关闭时只创建实例，首次启动再准备游戏和加载器。",
@@ -78,7 +76,7 @@ pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
     );
     toggle(
         ui,
-        "package",
+        "prepare-packs",
         t(
             "安装整合包时下载游戏文件",
             "Download game files with modpacks",
@@ -90,14 +88,13 @@ pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
         &mut value.prepare_packs,
     );
 
-    // 输入框右缘对齐下方开关，日志图标和标题复用设置行的列宽，整行不额外响应点击。
+    // 输入框右缘对齐下方开关，标题复用设置行的文字边界，整行不额外响应点击。
     heading(ui, t("控制台", "Console"));
     let row = slot(ui, 40.);
     let field = rect(row.right() - 133., row.center().y - 15., 120., 30.);
-    let label = setting_icon(ui, row, field, "log", 20., liquid::mix(MUTED, MINT, 0.35));
     line(
         ui,
-        label,
+        setting_text(row, field),
         t("日志行数上限", "Line limit"),
         15.,
         true,
@@ -114,7 +111,7 @@ pub(super) fn show(ui: &mut Ui, lib: &mut Library) -> Result<()> {
     );
     toggle(
         ui,
-        "terminal",
+        "stop-at-limit",
         t("达到上限时停止记录", "Stop at the limit"),
         t(
             "关闭时滚动保留最新日志。下次启动游戏或服务端时生效。",

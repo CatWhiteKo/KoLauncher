@@ -453,46 +453,26 @@ impl Version {
                     hit(ui, area, &build.version, &label)
                 };
                 let active = !blocked && (response.hovered() || response.has_focus());
-                // 浏览构建时保留当前版本的蓝色侧标，悬停其他版本仅给出轻微底色反馈。
+                // 已选构建保留高亮和勾选，悬停或 Tab 聚焦其他构建时不改变实际选择。
                 let checked = self.selected.as_ref().is_some_and(|l| {
                     l.kind == channel.kind && l.version == build.version
                 });
                 create::list_row(ui, response.id, area, checked, active, response.has_focus());
-                line(
-                    ui,
-                    rect(
-                        area.left() + 14.,
-                        area.top(),
-                        area.width() - 178.,
-                        area.height(),
-                    ),
-                    &build.version,
-                    16.,
-                    true,
-                    if blocked { MUTED } else if checked { MINT } else { TEXT },
-                    Align::Min,
-                );
-                if build.recommended || build.preview {
-                    line(
-                        ui,
-                        rect(area.right() - 157., area.top(), 106., area.height()),
-                        if build.recommended {
-                            tr("推荐")
-                        } else {
-                            tr("预览版")
-                        },
-                        13.,
-                        true,
-                        if build.recommended { MINT } else { AMBER },
-                        Align::Max,
-                    );
-                }
-                if !blocked {
-                    // 进入全部构建时仍可辨认当前已选版本。
-                    select_icon(ui, area, checked);
-                    if response.clicked() {
-                        selected = Some(channel.choose(build));
-                    }
+                // 先排推荐或预览状态，普通构建无需为最长的英文标签预留整列。
+                let (status, color) = if build.recommended {
+                    (tr("推荐"), MINT)
+                } else if build.preview {
+                    (tr("预览版"), AMBER)
+                } else {
+                    ("", MUTED)
+                };
+                let title = create::version_label_area(ui, area, checked && !blocked, status, true, color);
+                // 长构建号保留首尾以区分不同后缀，整行仍提供完整名称或禁用原因的悬浮提示。
+                let ink = if blocked { MUTED } else if checked { MINT } else { TEXT };
+                middle_line(ui, title, &build.version, 16., true, ink);
+                // 构建行只有一个命中区，不再重复绘制空单选圈；移除 Java 时仍禁止选择。
+                if !blocked && response.clicked() {
+                    selected = Some(channel.choose(build));
                 }
             }
         });
@@ -610,7 +590,7 @@ fn paint_row(
     );
 }
 
-// 单选的空槽与选中勾号使用同一套像素图，整行保持原有点击范围。
+// 加载器主列表的单选区和构建下拉区操作不同，保留单选圈与勾号来标明点击位置。
 fn select_icon(ui: &Ui, row: Rect, selected: bool) {
     let center = row.right_center() - vec2(22., 0.);
     if selected {

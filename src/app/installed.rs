@@ -1105,26 +1105,28 @@ impl List {
             line(ui, rect(right - 355., y - 16., 99., 32.), &size, 13., false, MUTED, Align::Max);
         }
 
-        // 图标状态来自同一份后台快照。提示只展示首个问题，点击查看完整依赖和被依赖项。
+        // 平时只留下开关和需要注意的状态。悬停显示整行操作，触屏没有悬停则保留原入口。
+        // 所有图标的位置固定，不因移入行、检查结果或版本锁变化挤动名称、大小和版本列。
+        let reveal = hovered || ui.input(|i| i.has_touch_screen());
         let detail = item
             .relations
             .first()
             .filter(|r| r.0)
             .map_or(tr("查看依赖与冲突"), |r| r.1.as_str());
         let issue = item.issues > 0;
-        if btn(
+        if context_icon(
             ui,
             centered(pos2(right - 228., y), 34.),
             if issue { "notice" } else { "relations" },
-            "",
             detail,
             if issue { Tone::Active } else { Tone::Tab },
+            reveal || issue,
         )
         .clicked()
         {
             return Some(Click::Relations);
         }
-        if btn(
+        if context_icon(
             ui,
             centered(pos2(right - 189., y), 34.),
             if item.locked {
@@ -1132,49 +1134,53 @@ impl List {
             } else {
                 "mod-unlock"
             },
-            "",
             if item.locked {
                 tr("解除版本锁")
             } else {
                 tr("锁定当前版本")
             },
             if item.locked { Tone::Active } else { Tone::Tab },
+            reveal || item.locked,
         )
         .clicked()
         {
             return Some(Click::Lock);
         }
-        let (key, tip, tone) = match check {
-            Some(Ok(true)) => ("update", tr("选择新版或降级"), Tone::Active),
-            Some(Ok(false)) => ("check", tr("查看历史版本或恢复已忽略的更新"), Tone::Tab),
-            Some(Err(error)) => ("notice", error.as_str(), Tone::Tab),
-            None if instance.loader.is_empty() => ("update", tr("需先安装加载器"), Tone::Tab),
-            None if item.source.is_none() => {
-                ("update", tr("在 Modrinth 识别文件并选择新旧版本"), Tone::Tab)
+        // 锁定时保留解锁入口和启停开关，不再显示不可用的更新、删除图标或注册它们的点击区。
+        if !item.locked {
+            let (key, tip, tone) = match check {
+                Some(Ok(true)) => ("update", tr("选择新版或降级"), Tone::Active),
+                Some(Ok(false)) => ("check", tr("查看历史版本或恢复已忽略的更新"), Tone::Tab),
+                Some(Err(error)) => ("notice", error.as_str(), Tone::Tab),
+                None if instance.loader.is_empty() => ("update", tr("需先安装加载器"), Tone::Tab),
+                None if item.source.is_none() => {
+                    ("update", tr("在 Modrinth 识别文件并选择新旧版本"), Tone::Tab)
+                }
+                None => ("update", tr("检查更新或选择历史版本"), Tone::Tab),
+            };
+            if context_icon(
+                ui,
+                centered(pos2(right - 149., y), 38.),
+                key,
+                tip,
+                tone,
+                reveal || matches!(check, Some(Ok(true) | Err(_))),
+            )
+            .clicked()
+            {
+                return Some(Click::Update);
+            } else if context_icon(
+                ui,
+                centered(pos2(right - 103., y), 38.),
+                "trash",
+                tr("删除模组"),
+                Tone::Tab,
+                reveal,
+            )
+            .clicked()
+            {
+                return Some(Click::Delete);
             }
-            None => ("update", tr("检查更新或选择历史版本"), Tone::Tab),
-        };
-        if item.locked {
-            // 锁定只限制替换及回收，仍能用同一行的开关临时禁用。
-            for (offset, icon) in [(149., "update"), (103., "trash")] {
-                let slot = centered(pos2(right - offset, y), 36.);
-                glyph(ui, icon, slot.shrink(9.), OUTLINE);
-                ui.interact(slot, ui.id().with(("locked", icon)), Sense::hover())
-                    .on_hover_text(tr("请先解除版本锁"));
-            }
-        } else if btn(ui, centered(pos2(right - 149., y), 38.), key, "", tip, tone).clicked() {
-            return Some(Click::Update);
-        } else if btn(
-            ui,
-            centered(pos2(right - 103., y), 38.),
-            "trash",
-            "",
-            tr("删除模组"),
-            Tone::Tab,
-        )
-        .clicked()
-        {
-            return Some(Click::Delete);
         }
         let track = rect(right - 62., y - 11., 41., 22.);
         let toggle = hit(

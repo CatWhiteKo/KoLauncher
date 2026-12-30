@@ -899,7 +899,7 @@ impl Updater {
         if widgets::setting_row(
             ui,
             row,
-            "update",
+            "auto-updates",
             t("启动时检查更新", "Check at startup"),
             t(
                 "仅检查正式版，不自动下载或安装。",
@@ -914,6 +914,8 @@ impl Updater {
         if lib.auto_updates() {
             let mut behavior = lib.behavior();
             ui.horizontal(|ui| {
+                // 检查间隔跟随上方开关的标题对齐，数值仍由原输入框编辑。
+                ui.add_space(widgets::SETTING_INSET);
                 ui.label(t("运行期间每隔", "While running, check every"));
                 ui.add(
                     egui::DragValue::new(&mut behavior.update_hours)

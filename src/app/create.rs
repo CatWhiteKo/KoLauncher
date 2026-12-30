@@ -81,7 +81,6 @@ struct Row {
     id: String,
     detail: String,
     latest: bool,
-    snapshot: bool,
 }
 
 impl Launcher {
@@ -115,7 +114,6 @@ impl Launcher {
                     id: id.into(),
                     detail: date,
                     latest: i == 0 && self.catalog.channel < 2,
-                    snapshot: self.catalog.channel == 1,
                 })
             })
             .collect();
@@ -324,7 +322,7 @@ impl Launcher {
         // 只过渡版本行，保留上方搜索框焦点和选项卡滑块原有的连续动画。
         liquid::page(&mut pane, "version-channel", self.catalog.channel);
         pane.spacing_mut().item_spacing.y = 0.;
-        // 首屏按整行均分，底部不再露出半个方块图标；虚拟列表和键盘定位共用步长。
+        // 首屏按整行均分，虚拟列表和键盘定位共用步长，避免底部只露出半行文字。
         let target = if panel.height() < 480. { 44. } else { 50. };
         let step = (bounds.height() / (bounds.height() / target).round().max(1.))
             .floor()
@@ -339,6 +337,8 @@ impl Launcher {
         let initial = !narrow
             && (self.loader_picker.is_none()
                 || previous.is_none() && self.catalog.filter.trim().is_empty());
+        // 搜索框或无焦点时回车作用于索引行；Tab 移到其他控件后，不再给旧索引画目标箭头。
+        let enter_on_index = edit.has_focus() || ui.memory(|memory| memory.focused().is_none());
         scroll.show_rows(&mut pane, step, rows.len(), |ui, range| {
             for i in range {
                 let (_, slot) = ui.allocate_space(vec2(ui.available_width() - 6., step));
@@ -348,7 +348,8 @@ impl Launcher {
                 } else {
                     previous == Some(i)
                 };
-                if version_row(ui, row, &rows[i], selected, index == i, narrow) {
+                let cursor = enter_on_index && index == i;
+                if version_row(ui, row, &rows[i], selected, cursor, narrow) {
                     index = i;
                     activate = true;
                 }
@@ -429,16 +430,14 @@ impl Launcher {
             editor.min.y += 40.;
         }
         if !ready {
-            // 首次加载时左侧已有等待提示，避免右侧「请选择」占位图在本地快照到达前闪现。
+            // 首次加载时左侧已有等待提示，避免右侧「请选择」在本地快照到达前闪现。
             if self.catalog.items.is_empty() && self.catalog.request.is_some() {
                 return;
             }
-            // 筛选后原目标不可见时不允许误装旧版本。
-            let center = editor.center();
-            glyph(ui, "world", centered(center - vec2(0., 22.), 56.), TEXT);
+            // 筛选后原目标不可见时只显示居中的操作提示，不提供旧版本的安装入口。
             line(
                 ui,
-                rect(editor.left(), center.y + 18., editor.width(), 30.),
+                editor.shrink2(INSET),
                 tr("请在左侧选择游戏版本"),
                 15.,
                 false,
@@ -465,7 +464,29 @@ impl Launcher {
     }
 }
 
-/// 日期与操作标识各自有独立的右侧空间，快照和开发版的长标识只在名称区省略。
+/// 游戏版本和加载器构建共用末列。只为已选项画勾，切换选择时右对齐的日期和状态不跳动。
+pub(super) fn version_label_area(
+    ui: &Ui,
+    row: Rect,
+    selected: bool,
+    detail: &str,
+    bold: bool,
+    color: Color32,
+) -> Rect {
+    if selected {
+        glyph(ui, "check", centered(row.right_center() - vec2(22., 0.), 17.), MINT);
+    }
+    // 先按当前字体绘制右侧信息，版本号使用剩余宽度；没有日期或状态时不留空白文字列。
+    let content = row.shrink2(vec2(14., 0.)).with_max_x(row.right() - 38.);
+    let span = line(ui, content, detail, 13., bold, color, Align::Max);
+    if span > 0. {
+        content.with_max_x((content.right() - span - 12.).max(content.left()))
+    } else {
+        content
+    }
+}
+
+/// 版本类型由上方分组标明，行首直接对齐版本号，最新标记紧跟名称。
 fn version_row(
     ui: &Ui,
     row: Rect,
@@ -478,44 +499,28 @@ fn version_row(
     response.widget_info(|| {
         WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, &version.id)
     });
-    let hover = response.hovered() || response.has_focus();
+    // 行自身获得 Tab 焦点时由 egui 处理回车，指示随焦点移动，不改动已选版本和搜索索引。
+    let cursor = cursor || response.has_focus();
     list_row(
         ui,
         response.id,
         row,
         selected,
         // 搜索导致原目标暂时不可见时，宽窗也要指明回车将打开哪一行。
-        hover || (cursor && !selected),
+        response.hovered() || (cursor && !selected),
         response.has_focus(),
     );
-    // 搜索和键盘定位的行优先显示完整版本号。日期右对齐，单栏为进入箭头预留空间。
-    let heat = liquid::ease(ui.ctx(), response.id.with("version-heat"), hover);
-    let down = liquid::feedback(ui, &response);
-    let center = row.center().y;
-    glyph(
-        ui,
-        if version.snapshot {
-            "snapshot"
-        } else {
-            "release"
-        },
-        centered(row.left_center() + vec2(24., -heat), 23. + 2. * heat - 3. * down),
-        TEXT,
-    );
-    let end = row.right() - if narrow { 38. } else { 14. };
-    let date = rect(end - 92., row.top(), 92., row.height());
-    let start = row.left() + 47.;
-    let tag = if version.latest {
-        if crate::locale::english() { 54. } else { 42. }
+    // 用本地化标签的实际宽度保留间距，长快照名只在版本号一列省略。
+    let content = version_label_area(ui, row, selected, &version.detail, false, MUTED);
+    let latest = tr("最新");
+    let title = if version.latest {
+        let width = ui.painter()
+            .layout_no_wrap(latest.to_owned(), face(12., false), MUTED)
+            .size().x.ceil();
+        content.with_max_x((content.right() - width - 8.).max(content.left()))
     } else {
-        0.
+        content
     };
-    let title = rect(
-        start,
-        row.top(),
-        date.left() - start - tag - 13.,
-        row.height(),
-    );
     let span = line(
         ui,
         title,
@@ -526,21 +531,21 @@ fn version_row(
         Align::Min,
     );
     if version.latest {
-        let badge = rect(start + span + 8., center - 10., tag, 20.);
-        // 最新版本只留简短文本，避免左标、底板、勾选和角标同时抢占注意力。
-        line(ui, badge, tr("最新"), 12., false, if selected { MINT } else { MUTED }, Align::Min);
+        let badge = content.with_min_x(content.left() + span + 8.);
+        line(ui, badge, latest, 12., false, if selected { MINT } else { MUTED }, Align::Min);
     }
-    line(ui, date, &version.detail, 13., false, MUTED, Align::Max);
-    // 单栏下不为每项重复绘制箭头，仅在键盘定位或悬停时显现进入配置的方向。
-    if narrow && (selected || cursor || heat > 0.) {
+    // 勾表示已确认的草稿，强调色箭头指向回车目标；单栏鼠标悬停只用次级色提示可进入配置。
+    let heat = liquid::ease(ui.ctx(), response.id.with("version-heat"), narrow && response.hovered());
+    if !selected && (cursor || heat > 0.) {
+        let down = liquid::feedback(ui, &response);
         glyph(
             ui,
             "forward",
-            centered(row.right_center() - vec2(20. - 3. * heat, 0.), 16.),
-            if selected || cursor {
+            centered(row.right_center() - vec2(22. - 3. * heat, 0.), 16. - 2. * down),
+            if cursor {
                 MINT
             } else {
-                liquid::mix(Color32::TRANSPARENT, MINT, heat)
+                liquid::mix(Color32::TRANSPARENT, MUTED, heat)
             },
         );
     }
