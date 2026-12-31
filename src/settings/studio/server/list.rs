@@ -1,6 +1,24 @@
 //! 服务端工作区。左侧画廊始终保留选择，右侧在创建、导入和所选服务端的独立会话之间切换。
 use super::*;
 
+/// 用右侧实际显示的页面标识切换，只有切服需要登记 ID；名称、目录和搜索词不参与过渡。
+#[derive(Hash)]
+enum ServerPage<'a> {
+    Welcome,
+    Discovering,
+    Import,
+    Create,
+    Detail(&'a str),
+    Filtered,
+}
+
+impl ServerPage<'_> {
+    fn enter(self, ui: &mut Ui) {
+        // 所有分支共用 server-details 面板的同一槽位，返回原服也能识别中间经过的页面。
+        liquid::page(ui, "server-detail", self);
+    }
+}
+
 /// 只展示实际入口包含的信息。保留加载器完整坐标，普通 JAR 不根据文件名猜版本。
 pub(super) fn entry_label(entry: &Path) -> String {
     let component = |n| {
@@ -27,7 +45,7 @@ pub(super) fn entry_label(entry: &Path) -> String {
     format!("{loader}  {version}")
 }
 
-/// 空库只在右上角展开风景，左侧按两个操作的实际排布整体定位。
+/// 两种布局共用左侧操作区。只有经典封面需要为右上角的独立风景留出位置。
 struct WelcomeLayout {
     landscape: Rect,
     title: Rect,
@@ -58,7 +76,12 @@ impl WelcomeLayout {
         let actions = if stacked { row * 2. + 10. } else { row };
         // 两行按钮也计入居中高度。竖长窗口不让表单沉到插画下方，任务条占位时仍在画布内。
         let block = title_size + 10. + 4. + 26. + gap + actions;
-        let center = area.center().y.min(area.top() + height * 0.78);
+        // 全屏世界没有右上角插画的高度限制，标题和两行按钮按正文可用高度一起居中。
+        let center = if glass::active() {
+            area.center().y
+        } else {
+            area.center().y.min(area.top() + height * 0.78)
+        };
         let title = rect(left, center - block * 0.5, space, title_size + 10.);
         let hint = rect(left, title.bottom() + 4., space, 26.);
         let button_width = if stacked { space.min(264.) } else { first };
@@ -104,32 +127,35 @@ fn server_regression_welcome_layout() {
 }
 
 /// 整个工作区继续接收目录和文件拖放，不在封面上另设投放框。
-fn welcome(ui: &Ui, area: Rect) -> Option<Action> {
+fn welcome(ui: &mut Ui, area: Rect) -> Option<Action> {
     let layout = WelcomeLayout::measure(area, english());
-    // 自动背景沿用夜间信标和浅色晴空；用户指定的背景与亮度仍由首页绘制入口统一处理。
-    let scene = if ui.visuals().dark_mode {
-        "relay"
+    // 角色模式沿用全屏机位和左侧压光，不再绘制封面。浅色主题在这块裸露的世界上也用浅字。
+    let (title, hint, secondary) = if glass::active() {
+        (Color32::WHITE, COVER_MUTED, Tone::Glass)
     } else {
-        "sky"
+        let background = if ui.visuals().dark_mode { "relay" } else { "sky" };
+        home_landscape(ui, background, layout.landscape, None);
+        (TEXT, MUTED, Tone::Plain)
     };
-    home_landscape(ui, scene, layout.landscape, None);
+    // 经典风景和全屏场景都已画完，只让欢迎文字和操作原位入场。
+    ServerPage::Welcome.enter(ui);
     line(
         ui,
         layout.title,
         t("添加服务端", "Add a server"),
         layout.title_size,
         true,
-        TEXT,
+        title,
         Align::Min,
     );
 
-    // 提示位于页面底色上，跟随主题调整对比度；只有被裁短时才需要悬停全文。
+    // 提示与标题共用左边线，整页仍由应用层接收拖放，不把投放区域缩到说明文字上。
     let text = t(
         "将服务端文件夹或启动文件拖到这里",
         "Drop a server folder or entry file here",
     );
     let size = if area.height() >= 410. { 16. } else { 14. };
-    if middle_line(ui, layout.hint, text, size, false, MUTED) {
+    if middle_line(ui, layout.hint, text, size, false, hint) {
         ui.interact(layout.hint, ui.id().with("server-drop"), Sense::hover())
             .on_hover_text(text);
     }
@@ -139,7 +165,7 @@ fn welcome(ui: &Ui, area: Rect) -> Option<Action> {
         return Some(Action::Create);
     }
     let label = t("导入目录", "Import folder");
-    if btn(ui, layout.browse, "folderAdd", label, "", Tone::Plain).clicked() {
+    if btn(ui, layout.browse, "folderAdd", label, "", secondary).clicked() {
         return Some(Action::Browse);
     }
     None
@@ -225,17 +251,37 @@ fn card(
         WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, &server.name)
     });
 
-    // 描边只向预留间距扩出，不随焦点挤压相邻封面。选中用勾区别于悬停，运行灯独立显示。
+    // 焦点、选中和进程状态彼此独立。每个缩略图继续使用登记序号，命中区仍是整张卡片。
     let hover = response.hovered() || response.has_focus();
     let lift = liquid::ease(ui.ctx(), response.id.with("server-cover"), hover);
-    let cover = area.shrink(2.).translate(vec2(0., -lift));
-    scene::thumbnail(ui, cover, index);
+    let framed = glass::active();
+    let cover = if framed {
+        // 让出左侧金色指示线和底部服名。极窄的图标栏只保留缩略图，名称仍可悬停查看。
+        let amount = liquid::ease(ui.ctx(), response.id.with("server-selected"), selected);
+        if amount > 0. {
+            glass::selected(ui, area, amount);
+        }
+        let image = area.shrink(6.);
+        if compact { image } else { image.with_max_y(area.bottom() - 30.) }
+    } else {
+        area.shrink(2.)
+    };
+    let cover = cover.translate(vec2(0., -lift));
+    scene::thumbnail(ui, cover, index, !framed);
     // 只有已实际校验失败的封面才压暗。尚未打开的条目不扫描磁盘，也不按名称猜测能否启动。
     if matches!(status, details::Status::Missing) {
         ui.painter()
             .rect_filled(cover, CORNER_RADIUS, Color32::from_black_alpha(100));
     }
-    if selected || lift > 0. {
+    if framed {
+        // 细边随焦点提亮，选中标识由外层玻璃提供，避免在照片上再套一层粗框。
+        ui.painter().rect_stroke(
+            cover,
+            CORNER_RADIUS,
+            Stroke::new(1_f32, Color32::from_white_alpha((38. + 116. * lift) as u8)),
+            StrokeKind::Inside,
+        );
+    } else if selected || lift > 0. {
         let outline = if selected {
             MINT
         } else {
@@ -256,7 +302,7 @@ fn card(
             Color32::from_rgba_unmultiplied(6, 16, 38, 205),
         );
     };
-    if selected {
+    if selected && !framed {
         let at = cover.left_top() + vec2(offset, offset);
         badge(at);
         glyph(
@@ -272,13 +318,18 @@ fn card(
         status.indicator_on_art(ui, at);
     }
     if !compact {
-        let label = cover.with_min_y(cover.bottom() - 36.).shrink2(vec2(8., 0.));
+        // 角色模式的服名落在玻璃上而非照片里，亮色主题必须使用常规前景色。
+        let label = if framed {
+            area.with_min_y(area.bottom() - 30.).shrink2(vec2(8., 0.))
+        } else {
+            cover.with_min_y(cover.bottom() - 36.).shrink2(vec2(8., 0.))
+        };
         server_name(
             ui,
             label,
             &server.name,
             if label.width() < 106. { 14. } else { 15. },
-            Color32::WHITE,
+            if framed { TEXT } else { Color32::WHITE },
             Align::Center,
         );
     }
@@ -587,7 +638,9 @@ impl Panel {
         if !self.creating || !self.creator.world_header(ui, caption) {
             line(ui, caption, title, 22., true, TEXT, Align::Min);
         }
+        // 返回栏和世界选项保持稳定，切换来源或审核步骤只更新创建页内部的槽位。
         if let Some(found) = &self.choices {
+            ServerPage::Import.enter(ui);
             ScrollArea::vertical()
                 .id_salt("server-entries")
                 .auto_shrink([false, false])
@@ -597,6 +650,7 @@ impl Panel {
                 });
         } else {
             // 创建新服只沿用来源实例和全局偏好，不沿用左侧选中项的独立 Java。
+            ServerPage::Create.enter(ui);
             self.creator.show(ui, lib, busy, java)?;
         }
         Ok(action)
@@ -611,7 +665,14 @@ impl Panel {
         java: crate::app::ServerJava,
     ) -> Result<()> {
         let empty = lib.servers().is_empty();
-        let mut content = area;
+        // 空库欢迎页直接使用全屏世界。即使尚未登记服务端，扫描、选择入口和创建表单也必须有保护底。
+        let welcome_only = empty && !self.creating && self.choices.is_none() && self.discovering.is_none();
+        let framed = glass::active() && !welcome_only;
+        let gutter = if framed { glass::gutter(area) } else { 0. };
+        // 最矮窗口出现任务条时先收窄纵向留白，给返回栏、审核区和固定底栏保留至少 285 点正文。
+        let vertical = gutter.min(((area.height() - 301.) * 0.5).max(0.));
+        let frame = area.shrink2(vec2(gutter, vertical));
+        let mut content = frame;
         let mut action = None;
         let mut filtered = false;
         // 常规窗口保留两列封面，窄窗优先给右侧控制台留宽度，极窄时收成单列可悬停的缩略图。
@@ -622,14 +683,19 @@ impl Panel {
             } else {
                 (area.width() * 0.274).clamp(178., 334.)
             };
-            let side = area.with_max_x(area.left() + width);
-            content.min.x = side.right();
-            ui.painter().rect_filled(side, 0, SURFACE);
-            ui.painter().vline(
-                side.right() - 0.5,
-                side.y_range(),
-                Stroke::new(1_f32, DIVIDER),
-            );
+            let side = frame.with_max_x(frame.left() + width);
+            content.min.x = side.right() + gutter.min(18.);
+            if framed {
+                // 画廊和正文之间露出同机位的世界，分界交给两个面板自身的细边。
+                glass::panel(ui, side);
+            } else {
+                ui.painter().rect_filled(side, 0, SURFACE);
+                ui.painter().vline(
+                    side.right() - 0.5,
+                    side.y_range(),
+                    Stroke::new(1_f32, DIVIDER),
+                );
+            }
             let mut pane = widgets::pane(
                 ui,
                 side.shrink2(vec2(if compact { 7. } else { 12. }, 15.)),
@@ -638,11 +704,21 @@ impl Panel {
             pane.spacing_mut().item_spacing.y = 7.;
             (action, filtered) = self.sidebar(&mut pane, lib, compact);
         }
-        let margin = (content.width() * 0.035).clamp(13., 34.);
-        let inner = content.shrink2(vec2(margin, (content.height() * 0.031).clamp(11., 24.)));
+        // 固定玻璃层不随选服动画平移；标题、工具和滚动内容共享同一裁剪区域。
+        let inner = if framed {
+            glass::panel(ui, content);
+            content.shrink2(vec2(
+                (content.width() * 0.028).clamp(12., 26.),
+                (content.height() * 0.026).clamp(8., 20.),
+            ))
+        } else {
+            let margin = (content.width() * 0.035).clamp(13., 34.);
+            content.shrink2(vec2(margin, (content.height() * 0.031).clamp(11., 24.)))
+        };
         let mut pane = widgets::pane(ui, inner, "server-details");
         pane.spacing_mut().item_spacing.y = 8.;
         if let Some(task) = &self.discovering {
+            ServerPage::Discovering.enter(&mut pane);
             working(&mut pane, task);
         } else if self.creating || self.choices.is_some() {
             let busy = busy || self.sessions.values().any(|state| state.backup.is_some() || state.pending.is_some());
@@ -654,7 +730,7 @@ impl Panel {
             }
             // 仅空库封面延伸到工作区边缘，仍服从顶栏、任务条和页面过渡的父级裁剪。
             pane.set_clip_rect(area.intersect(ui.clip_rect()));
-            action = welcome(&pane, area);
+            action = welcome(&mut pane, area);
         } else if !filtered && let Some(server) = lib.selected_server().cloned() {
             let locked = self.job().is_some();
             // 同目录可登记多个入口。只给文件编辑器传递本帧占用的物理目录，不借用其他核心的命令通道。
@@ -671,34 +747,41 @@ impl Panel {
                 );
             }
             let state = self.sessions.entry(server.id.clone()).or_default();
-            // 左侧切换只替换右侧内容。按稳定标识隔离输入焦点、文本撤销、日志滚动和菜单。
-            let pending = liquid::content(&mut pane, "server-detail", &server.id, inner, |ui| {
-                ui.push_id(("server", &server.id), |ui| {
+            // 先在公共面板识别切服，再隔离每个服的焦点、撤销栈和日志滚动，避免带动左栏和玻璃。
+            ServerPage::Detail(&server.id).enter(&mut pane);
+            let pending = pane
+                .push_id(("server", &server.id), |ui| {
                     state.show(ui, lib, &server, locked, busy, &running_dirs)
                 })
-                .inner
-            })?;
+                .inner?;
             action = pending.or(action);
         } else {
             // 当前项已被筛掉时，不让右侧的开停服按钮继续作用于一个不可见目标。
-            let h = (inner.height() * 0.5).min(172.);
-            scene::island(
-                &pane,
-                rect(
-                    inner.left(),
-                    inner.center().y - h * 0.5 - 22.,
-                    inner.width(),
-                    h,
-                ),
-            );
-            line(
-                &pane,
+            // 筛选隐藏当前项时，玻璃中只保留居中的选择提示，不另画一个悬浮世界。
+            let caption = if framed {
+                inner
+            } else {
+                let h = (inner.height() * 0.5).min(172.);
+                scene::island(
+                    &pane,
+                    rect(
+                        inner.left(),
+                        inner.center().y - h * 0.5 - 22.,
+                        inner.width(),
+                        h,
+                    ),
+                );
                 rect(
                     inner.left(),
                     inner.center().y + h * 0.5 - 4.,
                     inner.width(),
                     24.,
-                ),
+                )
+            };
+            ServerPage::Filtered.enter(&mut pane);
+            line(
+                &pane,
+                caption,
                 t("选择一个服务端", "Select a server"),
                 15.,
                 false,
@@ -758,10 +841,16 @@ impl register::Found {
                 );
                 let response = hit(ui, area, path, &path.display().to_string());
                 let hover = response.hovered() || response.has_focus();
-                ui.painter().rect_filled(area, CORNER_RADIUS, SURFACE);
+                ui.painter().rect_filled(area, CORNER_RADIUS, group_fill(SURFACE));
                 row_highlight(ui, response.id, area, hover, HOVER);
                 let label = entry_label(path);
-                scene::rack(ui, centered(area.center_top() + vec2(0., 27.), 40.), &label);
+                // 同一目录内的不同入口仍由实际坐标和相对路径区分，不再用彩色机柜装饰玻璃。
+                let center = area.center_top() + vec2(0., 27.);
+                if glass::active() {
+                    glyph(ui, "server", centered(center, 24.), if hover { MINT } else { TEXT });
+                } else {
+                    scene::rack(ui, centered(center, 40.), &label);
+                }
                 let text = area.shrink2(vec2(10., 0.)).with_min_y(area.top() + 47.);
                 server_name(
                     ui,

@@ -1,17 +1,8 @@
 //! 实例详情的风景分配与标题排版。设置页也可以按同一实例身份取景。
 use super::*;
 
-// 暖色与冷色交替，实例之间通过不同地标区分。初雪主题将晴空调到第一位。
-const SCENES: [&str; 8] = [
-    "starlight",
-    "valley",
-    "sky",
-    "blossom",
-    "aurora",
-    "windmill",
-    "mesa",
-    "relay",
-];
+// 同一 UUID 始终分配到同一世界，封面和角色场景分别选择远景与近景机位。
+const SCENES: &[Location] = Location::ALL;
 
 /// 仅在本次打开的库里维护分配，不向 launcher.json 或实例目录写入图片编号。
 #[derive(Default)]
@@ -36,7 +27,7 @@ impl Scenes {
                 self.slots.insert(uuid, slot);
             }
         }
-        // 每次选目前使用最少的场景。八张之内不重复，删除旧实例后也能复用空出的风景。
+        // 每次选目前使用最少的场景。用完一轮才重复，删除旧实例后也能复用空出的风景。
         for item in &lib.instances {
             if !self.slots.contains_key(&item.uuid) {
                 let slot = (0..SCENES.len())
@@ -57,14 +48,16 @@ impl Scenes {
 
 /// 首页风景与实例设置都通过同一入口选择主题，手动选择的图片有更高优先级。
 pub(super) fn scenery_key(ui: &Ui, index: usize) -> &'static str {
-    if ui.visuals().dark_mode {
-        return SCENES[index];
+    location(ui, index).cover()
+}
+
+/// 初雪主题仍将晴空调到首位。手动固定某张照片时不会经过这个分配逻辑。
+pub(super) fn location(ui: &Ui, index: usize) -> Location {
+    match (ui.visuals().dark_mode, SCENES[index]) {
+        (false, Location::Snow) => Location::Airship,
+        (false, Location::Airship) => Location::Snow,
+        (_, place) => place,
     }
-    SCENES[match index {
-        0 => 2,
-        2 => 0,
-        _ => index,
-    }]
 }
 
 impl Launcher {
@@ -289,7 +282,7 @@ pub(super) fn sleep_summary(ui: &Ui, area: Rect, item: &Instance, color: Color32
     }
 }
 
-/// 图标和常显文字作为整体居中，共用命中区和键盘焦点。只有短名和省略号需要悬停补充全称。
+/// 图标从各自分栏的起点排起，首项与封面标题对齐。窄窗和单图标按钮保持居中。
 pub(super) fn tool(ui: &Ui, area: Rect, key: &str, short: &str, title: &str) -> Response {
     let response = hit(ui, area, ("scene-tool", key), "");
     response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), title));
@@ -306,18 +299,20 @@ pub(super) fn tool(ui: &Ui, area: Rect, key: &str, short: &str, title: &str) -> 
         );
     }
     // 窄窗先缩小图文间距和图标，给四字标题保留稳定宽度。更多菜单没有文字，图标仍居中。
-    let compact = area.width() < 118. && !short.is_empty();
-    let side = if compact {
+    let compact = area.width() < 124. && !short.is_empty();
+    let side = if short.is_empty() {
+        23.
+    } else if compact {
         20.
     } else {
-        (area.height() * 0.56).clamp(22., 29.)
+        (area.height() * 0.42).clamp(22., 27.)
     };
     let ink = liquid::mix(TEXT, MINT, heat);
     let mut center = area.center();
     let mut needs_tip = short.is_empty();
     if !short.is_empty() {
         // 先排完整名称，给两侧各留四个点。仅当文字确实放不下时才使用短名。
-        let gap = if compact { 6. } else { 10. };
+        let gap = if compact { 6. } else { 12. };
         let font = if compact { 14. } else { 16. };
         let layout = |text: &str| {
             ui.painter()
@@ -328,12 +323,18 @@ pub(super) fn tool(ui: &Ui, area: Rect, key: &str, short: &str, title: &str) -> 
             label = layout(short);
             needs_tip = true;
         }
-        // 图标向左让出文字和间距的一半，使图文组合与点击区的水平中心重合。
-        center.x -= (gap + label.size().x) * 0.5;
-        let origin = pos2(center.x + side * 0.5 + gap, center.y - label.size().y * 0.5);
-        ui.painter()
-            .with_clip_rect(area.intersect(ui.clip_rect()))
-            .galley(origin, label, ink);
+        // 实测字体仍放不下时改为整格单图标，不让过长的英文把图标推到相邻热区。
+        if side + gap + label.size().x + 4. <= area.width() {
+            center.x = if compact {
+                center.x - (gap + label.size().x) * 0.5
+            } else {
+                area.left() + 3. + side * 0.5
+            };
+            let origin = pos2(center.x + side * 0.5 + gap, center.y - label.size().y * 0.5);
+            ui.painter().with_clip_rect(area.intersect(ui.clip_rect())).galley(origin, label, ink);
+        } else {
+            needs_tip = true;
+        }
     }
     // 图标只在自己的位置浮动，文字基线和相邻按钮不会跟着按压或悬停移动。
     center.y += down - 2.5 * heat;
@@ -346,68 +347,66 @@ pub(super) fn tool(ui: &Ui, area: Rect, key: &str, short: &str, title: &str) -> 
     }
 }
 
-/// 加载器图标由左侧实例索引展示。标题下只排版本文字，短窗口优先保留游戏版本。
+/// 根据实例实际组件选择标志。原版也用正式版方块表示，不从标题猜测加载器。
 pub(super) fn edition(ui: &Ui, area: Rect, item: &Instance, version_visible: bool) {
     let loader = loader_title(&item.loader);
-    let mut full = format!("{} {}", loader, item.loader_version)
-        .trim_end()
-        .to_owned();
+    let symbol = match item.loader.as_str() {
+        "forge" => "loader-forge",
+        "neoforge" => "loader-neoforge",
+        "fabric" => "loader-fabric",
+        "quilt" => "loader-quilt",
+        "liteloader" => "mods",
+        _ => "release",
+    };
+    // 完整的复合加载器和游戏版本始终保留在悬停说明中，短窗口只收起次要文字。
+    let mut full = format!("{} {}", loader, item.loader_version).trim_end().to_owned();
     if let Some(lite) = &item.extra_lite {
         full.push_str(&format!(" + LiteLoader {lite}"));
     }
     let tooltip = format!("Minecraft {}\n{}", item.version, full);
-    ui.interact(area, ui.id().with("mc-detail"), Sense::hover())
-        .on_hover_text(tooltip);
-    let measure = |s: &str| {
-        ui.painter()
-            .layout_no_wrap(s.into(), face(14., false), MUTED)
-            .size()
-            .x
-            .ceil()
+    ui.interact(area, ui.id().with("mc-detail"), Sense::hover()).on_hover_text(tooltip);
+    let compact = area.width() < 275. || area.height() < 22.;
+    let font = if compact { 14. } else { 17. };
+    let side = if compact { 16. } else { 19. };
+    let gap = if compact { 9. } else { 14. };
+    let ink = if ui.visuals().dark_mode { Color32::from_rgb(223, 238, 255) } else { TEXT };
+    let measure = |label: &str| {
+        ui.painter().layout_no_wrap(label.into(), face(font, false), ink).size().x.ceil()
     };
     let mut left = area.left();
-    let cy = area.center().y;
-    // 标题展示过版本号就不再重复。否则留出细分隔线及其两侧间距。
+    let center = area.center().y;
+    // 标题已含完整游戏版本时只画组件组。否则依次为分隔线、图标和最短加载器名留位。
     if !version_visible {
         let long = format!("Minecraft {}", item.version);
-        let reserve = 29.;
-        let show_brand = measure(&long) + measure(&full) + reserve <= area.width();
-        let version = if show_brand {
+        let reserve = 2. * gap + side + 6.;
+        let version = if measure(&long) + reserve + measure(&full) <= area.width() {
             long.as_str()
         } else {
             item.version.as_str()
         };
-        let width = measure(version)
-            .min((area.width() - measure(loader) - reserve).max(area.width() * 0.42));
-        let span = rect(left, area.top(), width, area.height());
-        middle_line(ui, span, version, 14., false, MUTED);
-        left += width + 14.;
-        // 细竖线不依赖字体中的分隔符宽度，在所有语言中均对齐文字行中心。
-        ui.painter()
-            .vline(left, cy - 6. ..=cy + 6., Stroke::new(1_f32, DIVIDER));
-        left += 14.;
+        let budget = (area.width() - reserve - measure(loader)).max(area.width() * 0.38);
+        let width = measure(version).min(budget);
+        middle_line(ui, area.with_max_x(left + width), version, font, false, ink);
+        left += width + gap;
+        ui.painter().vline(
+            left,
+            center - 7. ..=center + 7.,
+            Stroke::new(1_f32, liquid::mix(TEXT, MUTED, 0.5).gamma_multiply(0.55)),
+        );
+        left += gap;
     }
-    let tail = area.with_min_x(left);
-    let label = if measure(&full) <= tail.width() {
-        &full
-    } else {
-        loader
-    };
-    line(ui, tail, label, 14., false, MUTED, Align::Min);
+    glyph(ui, symbol, centered(pos2(left + side * 0.5, center), side), TEXT);
+    let tail = area.with_min_x(left + side + 6.);
+    let label = if measure(&full) <= tail.width() { &full } else { loader };
+    line(ui, tail, label, font, false, ink, Align::Min);
 }
 
-/// 世界列表和工具区共用标题基线；布局测量和实际绘制使用同一组边距。
+
+
+/// 世界列表与工具区共用标题和内容基线。最矮的 100 点栏目仍可放下三个 24 点存档。
 pub(super) fn section(area: Rect) -> (Rect, Rect) {
-    // 两行底栏同时出现的最小窗口收紧标题留白，给三行世界各保留至少 24 点高度。
-    let height = (area.height() * 0.15).clamp(if area.height() < 112. { 24. } else { 28. }, 40.);
+    let height = (area.height() * 0.18).clamp(24., 32.);
     let bottom = area.top() + height;
-    let gap = (area.height() * 0.035).clamp(3., 10.);
+    let gap = (4. + (area.height() - 100.) * 0.20).clamp(3., 16.);
     (area.with_max_y(bottom), area.with_min_y(bottom + gap))
-}
-
-/// 各栏目只铺一层底色，标题留在外面。内部的存档、日期和工具仅在聚焦或悬停时高亮。
-pub(super) fn workspace(ui: &Ui, area: Rect) -> (Rect, Rect) {
-    let (header, body) = section(area);
-    ui.painter().rect_filled(body, CORNER_RADIUS, SURFACE);
-    (header, body)
 }

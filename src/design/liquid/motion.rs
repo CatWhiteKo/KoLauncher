@@ -11,14 +11,54 @@ pub(super) struct Page {
     pub(super) last: u64,
 }
 
-/// 原生端拿到的是需要替换的区域和动效参数，没有上一页的业务对象或交互事件。
+/// 只用页面层级决定节奏和覆盖关系。实例封面的原位叠化与工作区返回是两种不同的交接。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Passage {
+    Workspace { returning: bool },
+    Settings,
+    Instance,
+    Tab,
+}
+
+impl Passage {
+    /// 同一次操作同时改变工作区和页签时，只播放外层，避免新正文又被压暗一次。
+    fn priority(self) -> u8 {
+        match self {
+            Self::Workspace { .. } => 3,
+            Self::Settings | Self::Instance => 2,
+            Self::Tab => 1,
+        }
+    }
+
+    /// 原生交叠和只画新页面的路径共用节奏。小范围的标签切换更快，连续浏览时不用等整页落定。
+    pub(crate) fn seconds(self) -> f32 {
+        match self {
+            Self::Workspace { .. } => 0.29,
+            Self::Settings => 0.23,
+            Self::Instance => INSTANCE_TIME,
+            Self::Tab => 0.18,
+        }
+    }
+
+    /// 首尾两行的启动时间差占总时长的比例，负值代表从下向上交接。这里没有任何像素位移。
+    #[cfg(windows)]
+    pub(crate) fn stagger(self) -> f32 {
+        match self {
+            Self::Workspace { returning: false } => 0.38,
+            Self::Workspace { returning: true } => -0.38,
+            Self::Settings => 0.28,
+            Self::Tab => 0.18,
+            Self::Instance => 0.,
+        }
+    }
+}
+
+/// 原生端只接收需要替换的区域和节奏，不持有上一页的业务对象或交互事件。
 #[cfg(windows)]
 #[derive(Clone, Copy)]
 pub(crate) struct Transition {
     pub area: Rect,
-    pub seconds: f32,
-    pub lift: f32,
-    pub(crate) priority: u8,
+    pub passage: Passage,
 }
 
 /// 在 egui 多轮布局之前清空一次请求，重算时保留第一轮检测到的页面变化。
@@ -39,7 +79,10 @@ pub(crate) fn take_transition(ctx: &Context) -> Option<Transition> {
 pub fn blending_instance(ctx: &Context) -> bool {
     #[cfg(windows)]
     {
-        state(ctx, |s| s.pending.is_some_and(|plan| plan.lift == 0.))
+        state(ctx, |s| {
+            s.pending
+                .is_some_and(|plan| plan.passage == Passage::Instance)
+        })
     }
     #[cfg(not(windows))]
     {
@@ -49,12 +92,24 @@ pub fn blending_instance(ctx: &Context) -> bool {
 }
 
 /// 初次打开只让主工作区进入。允许原生绘制器复用上一页时，目标页始终按最终位置和颜色排版。
-fn arrival(ui: &Ui, slot: &'static str, key: impl Hash, seconds: f64, bounds: Rect) -> (f32, bool) {
+fn arrival(ui: &Ui, slot: &'static str, key: impl Hash, bounds: Rect) -> (f32, bool) {
     // 进入与返回共用同一份页面状态，方向只作用于本次原生合成，不参与内容身份计算。
     let returning = slot == "workspace-back";
-    let slot = if returning { "workspace" } else { slot };
-    let startup = slot == "workspace";
-    // 一级切换覆盖侧栏，但窗口标题栏、常驻导航、下载底栏始终直接响应。子页只替换自己的正文。
+    // 共享角色转场有自己的入场和返程，不能再叠一层含人物的原生交接。
+    let shared_actor = slot == "workspace-character";
+    let slot = if returning || shared_actor {
+        "workspace"
+    } else {
+        slot
+    };
+    let passage = match slot {
+        "workspace" => Passage::Workspace { returning },
+        "settings-content" => Passage::Settings,
+        "instance-detail" | "instance-title" => Passage::Instance,
+        _ => Passage::Tab,
+    };
+    let seconds = passage.seconds() as f64;
+    // 只有主画布中的可见区域能借用上一帧；授权表单、独立窗口和含临时数据的子页只绘制当前内容。
     let area = bounds.intersect(ui.clip_rect());
     let inline = ui.layer_id().order == Order::Background && area.is_positive();
     let use_frames = inline
@@ -63,6 +118,7 @@ fn arrival(ui: &Ui, slot: &'static str, key: impl Hash, seconds: f64, bounds: Re
             "workspace"
                 | "instance-detail"
                 | "settings-content"
+                | "java-list"
                 | "version-channel"
                 | "browser-project"
                 | "browser-pagination"
@@ -73,45 +129,24 @@ fn arrival(ui: &Ui, slot: &'static str, key: impl Hash, seconds: f64, bounds: Re
                 | "media-source"
                 | "mod-source"
                 | "component-step"
+                | "create-mode"
                 | "create-step"
+                | "mod-first-step"
+                | "wardrobe-outfits"
                 | "loader-builds"
                 | "about-document"
         );
-    #[cfg(windows)]
-    let request = match slot {
-        "workspace" => Transition {
-            area,
-            // 全页只做短距离移动，防止宽侧栏切换时上下位移与横向宽度变化抢夺注意力。
-            seconds: 0.26,
-            lift: if returning { -8. } else { 10. },
-            priority: 3,
-        },
-        // 实例复用同一个管理界面，原位交叠能保持相同像素清晰，标题另有短距离入场。
-        "instance-detail" => Transition {
-            area,
-            seconds: INSTANCE_TIME,
-            lift: 0.,
-            priority: 2,
-        },
-        "settings-content" => Transition {
-            area,
-            seconds: 0.22,
-            lift: 8.,
-            priority: 2,
-        },
-        _ => Transition {
-            area,
-            seconds: 0.18,
-            lift: 5.,
-            priority: 1,
-        },
-    };
-    let anchored = ui.opacity() < 1. || ui.input(|i| i.pointer.any_down());
-    // 当前实例被移走时，旧封面可能仍包含刚刚失效的确认框。不要再把这一帧合成回来。
+    let anchored = ui.opacity() < 1. || ui.input(|input| input.pointer.any_down());
     let details = slot == "instance-detail";
+    let startup = slot == "workspace";
     let slot = ui.id().with(("content", slot));
     let key = Id::new(key);
     state(ui.ctx(), |s| {
+        // 同帧可能重排过一次，上一轮申请的整页合成也不能带到共享角色的画面中。
+        #[cfg(windows)]
+        if shared_actor {
+            s.pending = None;
+        }
         if s.still {
             return (1., false);
         }
@@ -125,41 +160,57 @@ fn arrival(ui: &Ui, slot: &'static str, key: impl Hash, seconds: f64, bounds: Re
             anchored: false,
             last: s.frame,
         });
-        if page.key != key {
-            page.key = key;
-            if details && s.invalid_instance {
-                page.start = f64::NEG_INFINITY;
-            } else if s.composite && use_frames {
+        let changed = page.key != key;
+        page.key = key;
+        page.last = s.frame;
+        // 多轮布局只认层级最高的变化。随父页面出现的子页仍要登记新身份，下一帧不能再补播。
+        let nested = inline && s.page_priority > passage.priority();
+        if inline && (changed || shared_actor) {
+            s.page_priority = s.page_priority.max(passage.priority());
+        }
+        // 移走实例时旧确认框已经失效；共享人物的姿势、浮栏和灯光则全部交给人物自己的时间线。
+        if shared_actor || nested || (details && s.invalid_instance) {
+            page.start = f64::NEG_INFINITY;
+        } else if changed {
+            if s.composite && use_frames {
                 // 同一帧只提交最高层的一次切换，避免新页面里的标签页触发第二轮过渡。
                 #[cfg(windows)]
-                if s.pending.is_none_or(|p| p.priority < request.priority) {
-                    s.pending = Some(request);
+                if s.pending
+                    .is_none_or(|plan| plan.passage.priority() < passage.priority())
+                {
+                    s.pending = Some(Transition { area, passage });
                 }
                 page.start = f64::NEG_INFINITY;
             } else if s.now - page.start >= seconds {
-                // 连续按方向键时沿用尚未结束的淡入，避免每次选中下一行都把正文压暗。
+                // 从静止状态进入新页时播放完整淡入。
                 page.start = s.now;
                 page.anchored = false;
+            } else if passage != Passage::Instance {
+                // 快速换页时保留已经亮起的一部分，但至少给新内容留下四分之三的入场时间。
+                // 连按方向键不会反复从最低透明度开始，临近结束才切换也不会瞬间跳到终点。
+                page.start = page.start.max(s.now - seconds * 0.25);
             }
         }
-        // 一旦进入拖动或按压，本次过渡只继续淡入。松手时不再跳回半途的位移。
+        // 只有经典实例标题仍可微移。一旦按下鼠标，松手也不再跳回半途的位置。
         page.anchored |= anchored;
-        page.last = s.frame;
         let t = ((s.now - page.start) / seconds).clamp(0., 1.) as f32;
         s.moving |= t < 1.;
-        // 快速显现后柔和减速。用同一进度驱动亮度和位移，避免接近结束时突然停住。
         (1. - (1. - t).powi(2) * (1. + 0.35 * t), !page.anchored)
     })
 }
 
-/// 二级页只淡入自己的正文，标题、筛选和父级导航保持稳定。
+/// 标签已占用上方布局空间时，从当前光标下方开始合成，保留滑块的独立动画。
 pub fn page(ui: &mut Ui, slot: &'static str, key: impl Hash) {
-    // 标签已占用上方布局空间时，从当前光标下方开始合成，保留滑块的独立动画。
     let bounds = ui.available_rect_before_wrap().intersect(ui.max_rect());
-    let (t, _) = arrival(ui, slot, key, 0.16, bounds);
-    // 已在一级页面的淡入过程中时，避免二级内容再次叠加大幅降亮。
-    if t < 1. {
-        ui.set_opacity(ui.opacity().min(0.72 + 0.28 * t));
+    page_in(ui, slot, key, bounds);
+}
+
+/// 绝对定位的工具栏不会推进布局光标。由调用方提供正文范围，不能把固定导航一起带入过渡。
+pub(crate) fn page_in(ui: &mut Ui, slot: &'static str, key: impl Hash, bounds: Rect) {
+    let (progress, _) = arrival(ui, slot, key, bounds);
+    // 没有可用的上一帧时，直接从当前背景上显现新内容；父级已在淡入则不重复乘透明度。
+    if progress < 1. {
+        ui.set_opacity(ui.opacity().min(0.36 + 0.64 * progress));
     }
 }
 
@@ -172,7 +223,7 @@ pub(super) fn shift(item: &mut ClippedShape, delta: Vec2, bounds: Rect) {
     }
 }
 
-/// 一级正文在原位排版并轻微上浮。单独记录图层内的范围，避免带动侧栏、弹窗和窗口按钮。
+/// 正文按原位排版，先记录父级画笔状态，再在区域结束时恢复，不影响后续绘制的常驻控件。
 pub fn content<R>(
     ui: &mut Ui,
     slot: &'static str,
@@ -181,23 +232,21 @@ pub fn content<R>(
     draw: impl FnOnce(&mut Ui) -> R,
 ) -> R {
     // 没有上一帧缓存时只移动标题，避免相同的工具栏和背景随每次切换反复上下跳动。
-    if slot == "instance-detail" && !state(ui.ctx(), |s| s.composite) {
+    if slot == "instance-detail" && !compositing(ui.ctx()) {
         return draw(ui);
     }
-    // 标题只需微移，交叠本身已承担淡入。避免标题重复降低不透明度或比侧栏晚停。
+    // 页面和磨砂玻璃始终在最终坐标绘制。仅经典封面标题保留五点以内的入场，不触碰任何风景图元。
     let title = slot == "instance-title";
-    let seconds = if title { INSTANCE_TIME as f64 } else { 0.26 };
-    let (t, can_move) = arrival(ui, slot, key, seconds, bounds);
+    let (t, can_move) = arrival(ui, slot, key, bounds);
     let opacity = ui.opacity();
-    // 一级与嵌套工作区同时切换时只对最外层执行一次变换。位移按物理像素取整，
-    // 高 DPI 下仍能利用每个像素，文字和输入框边线始终对齐。
-    if t < 1. && !(title && state(ui.ctx(), |s| s.composite)) {
-        ui.set_opacity(opacity.min(0.74 + 0.26 * t));
+    if t < 1. && !(title && compositing(ui.ctx())) {
+        let floor = if title { 0.74 } else { 0.26 };
+        ui.set_opacity(opacity.min(egui::lerp(floor..=1., t)));
     }
-    let lift = if title { 5. } else { 9. };
-    let dy = (lift * (1. - t)).round_to_pixels(ui.painter().pixels_per_point());
+    // 五点的短行程不能先取整，否则高刷屏也只能看到几个固定位置。
+    let dy = if title && can_move { 5. * (1. - t) } else { 0. };
     let layer = ui.layer_id();
-    let start = if can_move && dy > 0. {
+    let start = if dy > 0. {
         Some(
             ui.ctx()
                 .graphics(|g| g.get(layer).map_or(0, |list| list.next_idx().0)),
@@ -210,10 +259,23 @@ pub fn content<R>(
     // 仅位移尚未收敛的帧遍历本层图元，剩余淡入由画笔直接处理。
     if let Some(start) = start {
         let clip = ui.clip_rect().intersect(bounds);
-        ui.ctx().graphics_mut(|g| {
-            if let Some(list) = g.get_mut(layer) {
-                for i in start..list.next_idx().0 {
-                    list.mutate_shape(ShapeIdx(i), |item| shift(item, vec2(0., dy), clip));
+        let whole = dy.round_to_pixels(ui.painter().pixels_per_point());
+        ui.ctx().graphics_mut(|graphics| {
+            if let Some(list) = graphics.get_mut(layer) {
+                for index in start..list.next_idx().0 {
+                    list.mutate_shape(ShapeIdx(index), |item| {
+                        // egui 会吸附整段文字的起点。整数部分移动画笔，余量只写入本次出画的行位置。
+                        // 行内字形仍由原布局共享；动画结束后恢复原始像素对齐，不改点击范围。
+                        if let Shape::Text(text) = &mut item.shape {
+                            text.pos.y += whole;
+                            for row in &mut Arc::make_mut(&mut text.galley).rows {
+                                row.pos.y += dy - whole;
+                            }
+                            item.clip_rect = item.clip_rect.translate(vec2(0., dy)).intersect(clip);
+                        } else {
+                            shift(item, vec2(0., dy), clip);
+                        }
+                    });
                 }
             }
         });
@@ -224,7 +286,7 @@ pub fn content<R>(
 /// 宽栏按目标宽度排版，只让可见边界滑动。调整窗口尺寸时跟随实际宽度，不追逐每个像素。
 pub fn rail(ui: &Ui, slot: &'static str, wide: Rect, compact: bool) -> Rect {
     // 原生端将新旧两种侧栏与页面一起合成，不再让正在收窄的空白面板挡住新正文。
-    if slot == "library-rail" && state(ui.ctx(), |s| s.composite) {
+    if slot == "library-rail" && compositing(ui.ctx()) {
         return if compact {
             wide.with_max_x(wide.left() + 60.)
         } else {

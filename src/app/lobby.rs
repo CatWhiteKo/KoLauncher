@@ -4,6 +4,7 @@ mod host;
 mod pane;
 
 use super::*;
+use crate::design::scene;
 use crate::packs::room::{self, Manifest};
 use crate::rooms::{Command as RoomCommand, Guests, Local, Request, Route, Session, State, Ticket, t};
 use crate::settings::saves::Quick;
@@ -225,8 +226,19 @@ impl Launcher {
     pub(super) fn room_page(&mut self, ui: &mut Ui, canvas: Rect) {
         // 无论从通知还是导航返回，断开原因只保留在联机表单，不重复占用底部提示栏。
         self.alerts.clear_room();
-        let area = canvas.shrink2(vec2((canvas.width() * 0.024).clamp(14., 34.), 16.));
+        // 标题栏和底部任务条已从画布中扣除。角色模式只收一次外边距，经典封面保持原取景。
+        let area = if scene::active() {
+            canvas.shrink(scene::gutter(canvas))
+        } else {
+            canvas.shrink2(vec2((canvas.width() * 0.024).clamp(14., 34.), 16.))
+        };
         let state = self.lobby.session.as_ref().map(Session::state);
+        // 入口用 None，连接、待审批、房主、访客只取枚举分支，不把核对码、访客信息或延迟放入动效键。
+        // 失败帧不绘制独立页面，等返回入口时再切换一次。
+        if !matches!(&state, Some(State::Failed(_))) {
+            let view = state.as_ref().map(std::mem::discriminant);
+            liquid::page(ui, "room-view", view);
+        }
         match state {
             None => {
                 let sources = self.room_sources();
@@ -246,25 +258,37 @@ impl Launcher {
                     t("正在连接房主", "Connecting to host")
                 };
                 let detail = waiting.map(|code| format!("{}  ·  {code}", t("核对码", "Match code")));
-                banner(
-                    ui,
-                    area,
-                    if hosting { "relay" } else { "starlight" },
-                    title,
-                    detail.as_deref().unwrap_or("iroh"),
-                    156.,
-                );
-                ui.put(
-                    centered(area.center(), 44.),
-                    Spinner::new().color(Color32::WHITE),
-                );
-                let cancel =
-                    Rect::from_center_size(area.right_bottom() - vec2(90., 48.), vec2(124., 40.));
-                if btn(ui, cancel, "close", t("取消", "Cancel"), "", Tone::Glass).clicked() {
+                let subtitle = detail.as_deref().unwrap_or("iroh");
+                let (cancel, tone) = if scene::active() {
+                    // 等待时沿用入口的中轴和玻璃底，让进度、审批核对码、取消键始终相邻。
+                    let size = area.size().min(vec2(408., 230.));
+                    let frame = Rect::from_center_size(area.center(), size);
+                    scene::panel(ui, frame);
+                    let inner = frame.shrink(24.);
+                    let cancel = Rect::from_center_size(
+                        inner.center_bottom() - vec2(0., 21.),
+                        vec2(144., 42.),
+                    );
+                    scene_intro(ui, inner.with_max_y(cancel.top() - 20.), None, title, subtitle);
+                    (cancel, Tone::Plain)
+                } else {
+                    // 经典模式的取消键仍贴在插画右下角，标题继续为它预留宽度。
+                    let image = if hosting { "relay" } else { "starlight" };
+                    banner(ui, area, image, title, subtitle, 156.);
+                    ui.put(
+                        centered(area.center(), 44.),
+                        Spinner::new().color(Color32::WHITE),
+                    );
+                    let center = area.right_bottom() - vec2(90., 48.);
+                    (Rect::from_center_size(center, vec2(124., 40.)), Tone::Glass)
+                };
+                if btn(ui, cancel, "close", t("取消", "Cancel"), "", tone).clicked() {
                     self.lobby.leave();
                 }
             }
             Some(State::Hosting { version, guests }) => {
+                // 房主切换访客、邀请、环境时不挪动底栏，长列表仍在原滚动区内浏览。
+                let area = pane::workspace(ui, area, 388.);
                 if self.lobby.hosting(ui, area, &version, &guests) {
                     self.begin_sharing(ui.ctx());
                 }
@@ -416,6 +440,49 @@ struct EntryCards {
 }
 
 impl EntryCards {
+    /// 两扇工作区直接取用身后的同一幅世界。只平移右栏，输入框和主操作始终成对对齐。
+    fn glass(ui: &Ui, area: Rect, failure: &str) -> Self {
+        // 限制单栏宽度，宽屏多出的空间留给周围景物。窄屏先收栏间距，不挤压输入内容。
+        let gap = (area.width() * 0.022).clamp(14., 28.);
+        let width = ((area.width() - gap) * 0.5).min(408.);
+        let right = vec2(width + gap, 0.);
+        let reserve = if failure.is_empty() { 0. } else { 48. };
+        let height = (width * 0.8).min(area.height() - reserve);
+        // 失败提示能放在下方时不移动表单；仅在矮窗中把整组向上让出必要空间。
+        let top = (area.center().y - height * 0.5).min(area.bottom() - height - reserve);
+        let frame = rect(area.center().x - width - gap * 0.5, top, width, height);
+        scene::panel(ui, frame);
+        scene::panel(ui, frame.translate(right));
+
+        // 从底边向上安排主操作和输入行，给手填端口的返回键保留至少 40 点高度。
+        let inset = (height * 0.09).min(((height - 158.) * 0.5).max(8.));
+        let inner = frame.shrink2(vec2(width * 0.075, inset));
+        let row = (height * 0.15).clamp(40., 48.);
+        let spacing = (height * 0.04).clamp(6., 14.);
+        let action = inner.with_min_y(inner.bottom() - row);
+        let input = action.translate(vec2(0., -row - spacing));
+        let cover = inner.with_max_y(input.top() - spacing * 1.6);
+
+        // 错误可来自任意一侧或断开的旧会话。共用一行有保护底的反馈，不把主题色直接画在雪地上。
+        let note = (!failure.is_empty()).then(|| {
+            let text = ui
+                .painter()
+                .layout_no_wrap(failure.into(), face(14., false), ERROR);
+            let center = pos2(area.center().x, frame.bottom() + 29.);
+            let size = vec2((text.size().x + 36.).min(width * 2. + gap), 38.);
+            let strip = Rect::from_center_size(center, size);
+            scene::panel(ui, strip);
+            strip.shrink2(vec2(16., 0.))
+        });
+        Self {
+            cover,
+            input,
+            action,
+            right,
+            note,
+        }
+    }
+
     fn measure(area: Rect, failed: bool) -> Self {
         // 宽屏留白放在整组外侧，既不把两个入口推到屏幕两端，也不把输入框拉得过长。
         let gap = (area.width() * 0.045).clamp(20., 52.);
@@ -468,8 +535,51 @@ fn room_entry_cards_center_and_fit() {
     }
 }
 
-/// 入口不使用会话中的全幅暗底横幅。风景从右上角退到页面底色，文字与表单共用左基线。
+/// 入口和房间内沿用同一组标识：向外开放世界、与好友会合。经典模式仍使用对应的实拍封面。
+fn room_icon(image: &str) -> &'static str {
+    if image == "relay" {
+        "line-globe"
+    } else {
+        "line-users"
+    }
+}
+
+/// 将标题、步骤提示和状态图标排在同一条中轴上。连接时用真实进度环替代入口标识。
+fn scene_intro(ui: &Ui, area: Rect, icon: Option<&str>, title: &str, subtitle: &str) {
+    // 先保留两行文字的基线。紧凑窗口按实际字宽收小英文提示，不改变端口或邀请码的内容。
+    let detail = area.with_min_y(area.bottom() - 23.);
+    let measured = ui
+        .painter()
+        .layout_no_wrap(subtitle.into(), face(15., false), MUTED);
+    let size = (15. * (detail.width() - 2.) / measured.size().x.max(1.)).clamp(13., 15.);
+    line(ui, detail, subtitle, size, false, MUTED, Align::Center);
+    if measured.size().x * size / 15. > detail.width() {
+        ui.interact(detail, ui.id().with(("room-step", icon)), Sense::hover())
+            .on_hover_text(subtitle);
+    }
+
+    // 标题与操作区之间的距离由两栏共享；极矮时先让出图标，不让文字压住输入行。
+    let font = (area.width() * 0.082).clamp(22., 28.).min((area.height() - 30.).max(16.));
+    let heading = area.with_max_y(detail.top() - 4.);
+    let heading = heading.with_min_y((heading.bottom() - font - 10.).max(area.top()));
+    line(ui, heading, title, font, true, TEXT, Align::Center);
+    let mark = area.with_max_y(heading.top() - 6.);
+    if mark.height() >= 22. {
+        let bounds = centered(mark.center(), mark.height().min(48.));
+        if let Some(key) = icon {
+            glyph(ui, key, bounds, MINT);
+        } else {
+            Spinner::new().color(MINT).paint_at(ui, bounds);
+        }
+    }
+}
+
+/// 角色模式只画工作区内的线图与说明；经典入口仍由右上角插画过渡到左下方文字。
 fn entry_cover(ui: &Ui, area: Rect, image: &str, title: &str, subtitle: &str) {
+    if scene::active() {
+        scene_intro(ui, area, Some(room_icon(image)), title, subtitle);
+        return;
+    }
     // 矮窗同步收窄取景，避免切掉屋顶；左侧和下侧复用首页的主题渐隐。
     let height = area.height() - 12.;
     let width = (area.width() * 0.92).min(height * 2.45);
@@ -528,7 +638,11 @@ impl Lobby {
             action,
             right,
             note,
-        } = EntryCards::measure(area, !self.failure.is_empty());
+        } = if scene::active() {
+            EntryCards::glass(ui, area, &self.failure)
+        } else {
+            EntryCards::measure(area, !self.failure.is_empty())
+        };
         // 失败说明紧跟本组操作，宽屏也不必到窗口底部寻找错误原因。
         if let Some(note) = note {
             line(ui, note, &self.failure, 14., false, ERROR, Align::Center);
@@ -773,6 +887,14 @@ impl Launcher {
             ui.ctx().request_repaint();
             return;
         };
+        // 没有环境清单时只需要连接摘要和启动栏；有清单时按行给差异列表留空间，超出后继续滚动。
+        let height = self
+            .lobby
+            .environment
+            .manifest
+            .as_ref()
+            .map_or(176., |host| 252. + host.mods.len().clamp(2, 7) as f32 * 44.);
+        let area = pane::workspace(ui, area, height);
         let bar = area.with_min_y(area.bottom() - 46.);
         let cover = area.with_max_y(bar.top() - 10.);
         // 优先上次明确选中的实例，其次是与房主版本相同的当前实例。启动前始终由用户确认。
@@ -856,9 +978,27 @@ impl Launcher {
         } else {
             // 手动端口、未授权分享和无法识别的房源仍保留原来的快速进入与复制地址。
             let detail = format!("{}   ·   {}", version, t("环境未知", "Environment unknown"));
-            banner(ui, cover, "starlight", t("已连接房主", "Connected to host"), &detail, 0.);
-            if cover.height() >= 148. {
-                badge(ui, cover, &route_text(route), "");
+            let title = t("已连接房主", "Connected to host");
+            if scene::active() {
+                // 先按实际选路文字预留右侧位置。信号与延迟直接落在玻璃内，不叠旧封面的深色角标。
+                let status = route_text(route);
+                let width = ui
+                    .painter()
+                    .layout_no_wrap(status.clone(), face(15., true), TEXT)
+                    .size()
+                    .x;
+                let signal = cover.with_min_x(cover.right() - width.ceil() - 30.);
+                let headline = cover.with_max_x(signal.left() - 16.);
+                pane::scene_heading(ui, headline, "starlight", title, &detail);
+                let icon = centered(signal.left_center() + vec2(10., 0.), 20.);
+                glyph(ui, "signal", icon, MINT);
+                let label = signal.with_min_x(icon.right() + 6.);
+                line(ui, label, &status, 15., true, TEXT, Align::Max);
+            } else {
+                banner(ui, cover, "starlight", title, &detail, 0.);
+                if cover.height() >= 148. {
+                    badge(ui, cover, &route_text(route), "");
+                }
             }
         }
         // 先检查普通启动互斥。占用期间不读取可能尚在更新的清单，解除占用后重新判断。

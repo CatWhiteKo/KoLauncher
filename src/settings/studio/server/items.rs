@@ -332,6 +332,24 @@ const DECORATIONS: &[(&str, Item)] = &[
 
 /// 规则页使用独立的像素图词典。按完整规则 ID 选图，不因为两个规则曾共用一个线条图标而混用物件。
 pub(super) fn rule(ui: &Ui, key: &str, area: Rect) {
+    // 规则内容的独立图案用于辨认具体条目；通用搜索、分组和等待控件在角色模式改走统一线图。
+    if glass::active() {
+        let icon = match key {
+            "find_rule" => "search",
+            "clear_rule" => "close",
+            "waiting_rule" => "clock",
+            "group_common" => "line-sliders",
+            "group_player" => "line-users",
+            "group_world" => "globe",
+            "group_mobs" => "cube",
+            "group_commands" => "terminal",
+            "custom_rule" => "add",
+            _ => "",
+        };
+        if !icon.is_empty() {
+            return glyph(ui, icon, centered(area.center(), area.width().min(22.)), TEXT);
+        }
+    }
     // 保留已有物件的原始配色和像素，供配置页与规则页共用纹理。
     let known = match key {
         "immediate_respawn" => "history",
@@ -345,7 +363,8 @@ pub(super) fn rule(ui: &Ui, key: &str, area: Rect) {
         _ => "",
     };
     if !known.is_empty() {
-        return symbol(ui, known, area, Color32::WHITE);
+        // 规则网格保留与相邻条目相同的原版物件风格，不把内容缩略图混作工具栏图标。
+        return pixel_symbol(ui, known, area, Color32::WHITE);
     }
     // 按需构建索引，整页只创建一份原图缓存；不同渲染上下文独立上传纹理。
     type Art = (&'static Item, OnceLock<Arc<ColorImage>>);
@@ -371,6 +390,23 @@ pub(super) fn rule(ui: &Ui, key: &str, area: Rect) {
 
 /// 配置页的小物件。未收录的键原样交给项目图标库，保留其主题着色。
 pub(super) fn symbol(ui: &Ui, key: &str, area: Rect, tint: Color32) {
+    if glass::active() {
+        // 经典分区用插画代指功能。玻璃中直接按功能选取已有图标，不额外生成纹理资源。
+        let icon = match key {
+            "book" => "notes",
+            "fox" => "line-users",
+            "world" => "globe",
+            "camera" => "focus",
+            "release" => "cube",
+            "chest" => "package",
+            other => other,
+        };
+        return glyph(ui, icon, area, tint);
+    }
+    pixel_symbol(ui, key, area, tint);
+}
+
+fn pixel_symbol(ui: &Ui, key: &str, area: Rect, tint: Color32) {
     static IMAGES: [OnceLock<Arc<ColorImage>>; SYMBOLS.len()] =
         [const { OnceLock::new() }; SYMBOLS.len()];
     let Some(index) = SYMBOLS.iter().position(|(name, _)| *name == key) else {

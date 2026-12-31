@@ -4,7 +4,7 @@ use crate::locale::tr;
 use super::{Dialog, widgets};
 use crate::{
     design::{
-        AMBER, BG, CORNER_RADIUS, ERROR, MINT, MUTED, OUTLINE, PANEL, SURFACE, TEXT, Tone, btn,
+        AMBER, BG, CORNER_RADIUS, ERROR, MINT, MUTED, OUTLINE, PANEL, TEXT, Tone, btn,
         centered, face, glyph, line, liquid, rect,
     },
     java::{self, Jvm, Memory},
@@ -895,7 +895,8 @@ pub(super) fn show(ui: &mut Ui, area: Rect, lib: &mut Library, dialog: &mut Dial
             // 两项可独立继承。分别包住其输入和错误，使收起参数时内存刻度、右侧来源按钮仍然对齐。
             let page_top = ui.max_rect().top();
             let panel = Frame::new()
-                .fill(SURFACE)
+                // 内存与启动参数和常规页同级，只分组，不再铺一层独立的不透明面板。
+                .fill(crate::design::scene::inset(ui))
                 .corner_radius(CORNER_RADIUS)
                 .inner_margin(Margin {
                     left: 16,

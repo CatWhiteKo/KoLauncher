@@ -33,6 +33,10 @@ pub(super) fn install_button(
 }
 
 pub(super) fn modal(key: &str) -> Modal {
+    // 模态窗口需要盖住信息密集的正文，只统一圆角和外沿反光，不使用会透字的面板材质。
+    let floating = scene::active();
+    let radius = if floating { scene::RADIUS } else { CORNER_RADIUS };
+    let edge = if floating { OUTLINE.gamma_multiply(0.64) } else { OUTLINE };
     Modal::new(Id::new(key)).frame(
         Frame::new()
             .fill(SURFACE)
@@ -41,8 +45,8 @@ pub(super) fn modal(key: &str) -> Modal {
                 offset: [0, 8], blur: 24, spread: 0, color: Color32::from_black_alpha(50),
             })
             .inner_margin(Margin::same(18))
-            .stroke(Stroke::new(1.0_f32, OUTLINE))
-            .corner_radius(CORNER_RADIUS),
+            .stroke(Stroke::new(1.0_f32, edge))
+            .corner_radius(radius),
     )
 }
 

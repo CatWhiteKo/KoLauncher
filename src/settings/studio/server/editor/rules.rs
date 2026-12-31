@@ -179,7 +179,10 @@ impl Rules {
             response.widget_info(|| {
                 WidgetInfo::selected(WidgetType::SelectableLabel, true, active, name)
             });
-            if active {
+            if active && glass::active() {
+                // 筛选后没有选中分组时不画指示线，保持原有搜索和分类切换语义。
+                glass::selected(ui, area, 1.);
+            } else if active {
                 ui.painter().rect_filled(area, CORNER_RADIUS, SELECTED);
             } else {
                 row_highlight(

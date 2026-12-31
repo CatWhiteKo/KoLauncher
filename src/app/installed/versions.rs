@@ -1,7 +1,7 @@
 //! 单模组的新版、历史版本和忽略记录共用同一份已校验的发布列表，避免重新选择时误换发布。
 use super::*;
 
-#[derive(Default, PartialEq, Copy, Clone)]
+#[derive(Default, PartialEq, Copy, Clone, Hash)]
 enum Tab {
     #[default]
     New,
@@ -25,6 +25,8 @@ impl Picker {
         item: &Item,
         versions: &mut Available,
     ) -> Option<ModChange> {
+        // 降级确认替换整个选择器；真实版本号、文件名和依赖内容不作为动效身份。
+        liquid::page(ui, "mod-version-view", self.confirm.is_some());
         if let Some(i) = self.confirm {
             let old = &versions.history[i];
             let (added, removed) = versions.dependency_changes(old);
@@ -67,6 +69,8 @@ impl Picker {
                 }
             }
         });
+        // 普通分类只替换标签下方的列表，等本轮点击生效后再读取新分类。
+        liquid::page(ui, "mod-version-tab", self.tab);
         let older = self.tab == Tab::Older;
         let hidden = self.tab == Tab::Ignored;
         let rows: Vec<_> = if older {

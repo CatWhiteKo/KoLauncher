@@ -516,7 +516,8 @@ fn draw_section(
     ui.add_space(5.);
     Frame::new()
         .corner_radius(CORNER_RADIUS)
-        .fill(if message { SELECTED } else { PANEL })
+        // 长表单只用浅色层分组，避免多段实底把外层玻璃完全盖住。
+        .fill(group_fill(if message { SELECTED } else { PANEL }))
         .inner_margin(Margin::symmetric(16, 13))
         .show(ui, |ui| {
             let width = ui.available_width();
@@ -636,7 +637,10 @@ fn draw_emblem(ui: &Ui, area: Rect, icon: &str, title: &str, message: bool) {
             | "terminal"
             | "clock"
     );
-    let size = if message {
+    let size = if glass::active() {
+        // 线图按相同视觉重量排列，分区标题仍沿用原来的中轴和基线。
+        28.
+    } else if message {
         (area.width() - 4.).min(62.)
     } else if pixel {
         48.
@@ -649,7 +653,7 @@ fn draw_emblem(ui: &Ui, area: Rect, icon: &str, title: &str, message: bool) {
         center - vec2(0., 13.)
     };
     let art = section_art(icon, point, size);
-    if message && area.width() >= 76. {
+    if !glass::active() && message && area.width() >= 76. {
         // 书页两侧的像素星点和场景中的光点呼应，全部落在插图栏内。
         for offset in [vec2(-30., -16.), vec2(30., 17.)] {
             let star = point + offset;
@@ -668,7 +672,7 @@ fn draw_emblem(ui: &Ui, area: Rect, icon: &str, title: &str, message: bool) {
 
 /// 狐狸原图为横向画幅，窄窗移至组名左侧时也保持尾巴和脚下投影的比例。
 fn section_art(icon: &str, center: Pos2, size: f32) -> Rect {
-    let ratio = if icon == "fox" { 1.4 } else { 1. };
+    let ratio = if !glass::active() && icon == "fox" { 1.4 } else { 1. };
     Rect::from_center_size(center, vec2(size * ratio, size))
 }
 

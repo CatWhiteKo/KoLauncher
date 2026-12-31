@@ -431,6 +431,18 @@ impl List {
         )
     }
 
+    /// 确认清单为空后，只在操作栏和下载入口后留玻璃；扫描、报错或矮窗口仍使用完整正文。
+    pub(super) fn empty_prompt(&self, area: Rect) -> Option<Rect> {
+        if self.scan.is_some() || !self.empty() {
+            return None;
+        }
+        // 和实际排版共用正文及工具栏的高度，确保缩放后的两个下载按钮始终在可读区域内。
+        let body = Self::body(area, false);
+        let free = body.with_min_y(body.top() + 38.);
+        (free.height() >= 230. && free.width() >= 366.)
+            .then(|| Rect::from_center_size(free.center(), vec2(366., 202.)))
+    }
+
     /// 空目录保留历史、目录和刷新。扫描或读取失败时使用同一个居中区域，
     /// 避免把权限错误误报成未安装，也不让加载器选择先于本地扫描结果出现。
     fn empty_view(
@@ -489,8 +501,13 @@ impl List {
             return;
         }
         let icon = centered(center - vec2(0., 18.), 60.);
-        pane.painter().rect_filled(icon, CORNER_RADIUS, SELECTED);
-        glyph(&pane, "mods", icon.shrink(13.), MINT);
+        // 入口已经有面板承托，不在图标下再套一个实心方块。
+        if scene::active() {
+            glyph(&pane, "mods", icon.shrink(9.), MINT);
+        } else {
+            pane.painter().rect_filled(icon, CORNER_RADIUS, SELECTED);
+            glyph(&pane, "mods", icon.shrink(13.), MINT);
+        }
         line(&pane, rect(body.left(), center.y + 22., body.width(), 30.), hint, 18., true, color, Align::Center);
     }
 
@@ -517,7 +534,9 @@ impl List {
             (1., Source::CurseForge, "package", "CurseForge"),
         ] {
             let slot = Rect::from_center_size(center + vec2(side * 74., 0.), vec2(138., 40.));
-            if btn(ui, slot, icon, label, tr("浏览兼容模组"), Tone::Active).clicked() {
+            // 两个平台同级，使用相同的次操作外观，避免看起来像已有两个选中项。
+            let tone = if scene::active() { Tone::Plain } else { Tone::Active };
+            if btn(ui, slot, icon, label, tr("浏览兼容模组"), tone).clicked() {
                 return Some(source);
             }
         }

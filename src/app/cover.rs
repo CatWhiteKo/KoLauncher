@@ -244,8 +244,8 @@ impl Covers {
         badge: Rect,
         scene: &str,
     ) {
-        // 图片区域独立于标题和操作区。交叠中的两张图片采用同一个渐隐边界，不会闪出矩形底框。
-        let paint = |picture| home_landscape(ui, scene, area, picture);
+        // 自选封面、项目图片和内置风景都铺满详情区。异步交叠共用同一条操作行与渐隐边界。
+        let paint = |picture| instance_landscape(ui, scene, area, picture);
         if !ui.is_enabled() && self.selected.as_ref() != Some(item) {
             // 目录操作尚未完成时不展示其他实例的缓存，也不启动会回写图片的任务。
             paint(None);

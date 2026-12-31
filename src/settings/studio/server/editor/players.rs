@@ -809,7 +809,8 @@ impl Form {
         };
         let area = row(ui, height);
         let strip = Rect::from_center_size(area.center(), vec2(area.width().min(780.), height));
-        ui.painter().rect_filled(strip, CORNER_RADIUS, PANEL);
+        // 姓名和 UUID 沿用同一块分组底，透出外层玻璃，不改变头像和输入区域的分配。
+        ui.painter().rect_filled(strip, CORNER_RADIUS, group_fill(PANEL));
         let area = strip.shrink2(vec2(10., 0.));
         let image_width = if roomy {
             (area.width() * 0.31).min(236.)

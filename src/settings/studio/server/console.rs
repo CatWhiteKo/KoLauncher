@@ -369,7 +369,8 @@ impl View {
         if panel.height() < 1. {
             return Ok(());
         }
-        ui.painter().rect_filled(panel, CORNER_RADIUS, SURFACE);
+        // 日志已有外层玻璃保护，只给可滚动的输出区上一层薄底，命令输入和状态色维持原样。
+        ui.painter().rect_filled(panel, CORNER_RADIUS, group_fill(SURFACE));
         let mut output = widgets::pane(ui, panel, "server-console");
         self.output(&mut output, panel, console, live);
         Ok(())

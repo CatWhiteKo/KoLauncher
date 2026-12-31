@@ -200,8 +200,12 @@ impl Version {
             let (title, size, color) = if short {
                 (banner, 22., TEXT)
             } else {
-                postcard(ui, "sky", banner, None);
-                // 标题固定在左下角暗部，保留右上角飞艇的轮廓。
+                if scene::active() {
+                    scene::vista(ui, banner);
+                } else {
+                    postcard(ui, "sky", banner, None);
+                }
+                // 标题固定在左下角暗部，保留右侧地标。
                 let inset = (h * 0.13).clamp(12., 22.);
                 (banner.shrink(inset).with_min_y(banner.bottom() - inset - 38.), 33., Color32::WHITE)
             };

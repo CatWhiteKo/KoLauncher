@@ -4,7 +4,7 @@ use super::{Dialog, Page, Settings, widgets};
 use crate::{
     design::{
         self, AMBER, BG, DIVIDER, ERROR, MUTED, OUTLINE, PANEL, SURFACE, TEXT, Tone, btn,
-        centered, face, glyph, line, liquid, rect,
+        centered, face, glyph, line, liquid, rect, scene,
     },
     io, java,
     job::Task,
@@ -27,8 +27,16 @@ impl Settings {
     ) {
         // 按本次打开的设置分隔焦点、滚动位置和动画，并将所有内容裁剪在工作区内。
         let mut pane = widgets::pane(ui, area, dialog.id());
-        pane.painter().rect_filled(area, 0, BG);
-        self.content(&mut pane, area, app, dialog, busy);
+        // 场景目录直接浮在风景上。矮窗口优先把可用高度交给表单，最外侧只保留必要的安全距离。
+        let bounds = if scene::active() {
+            let gutter = scene::gutter(area);
+            let vertical = gutter.min(((area.height() - 330.) * 0.5).max(4.));
+            area.shrink2(vec2(gutter, vertical))
+        } else {
+            pane.painter().rect_filled(area, 0, BG);
+            area
+        };
+        self.content(&mut pane, bounds, app, dialog, busy);
     }
 
     pub(super) fn java_window(
@@ -90,71 +98,13 @@ impl Settings {
         busy: bool,
     ) {
         let ctx = ui.ctx().clone();
-        let request = dialog.request.is_some();
-        let pad = if request {
-            // 独立的 Java 补选窗口没有侧栏和横幅，保留原来的窗口内边距。
-            18.
-        } else {
+        // 先完成导航点击，再按本帧真正绘制的栏目决定是否过渡。左栏的滚动、焦点和选中条始终独立。
+        if dialog.request.is_none() {
             super::navigation::sidebar(ui, &mut body, dialog);
-            // 自带来源切换的三个栏目将整行宽度留给工具，其他栏目在标题右侧展示当前作用域的风景。
-            let tools = matches!(dialog.page, Page::Mods | Page::Resources | Page::Shaders);
-            // 来源栏右端预留 16；普通页按侧栏分配后的净宽计算一次，标题、目录操作和正文共用。
-            let pad = if tools {
-                16.
-            } else {
-                padding(body, dialog.page)
-            };
-            let h = if tools {
-                (body.height() * 0.10).clamp(48., 64.)
-            } else if dialog.page == Page::Launcher {
-                // 启动器页把背景预览直接放进页头。四个页签共用固定高度，切换时工具栏不会移动。
-                (body.height() * 0.20).clamp(78., 158.)
-            } else {
-                (body.height() * 0.127).clamp(54., 104.)
-            };
-            let top = rect(body.left(), body.top(), body.width(), h);
-            body.min.y = top.bottom() + if tools { 14. } else { 8. };
-            header(ui, top, app, dialog, tools, pad);
-            if tools && dialog.tools.is_some() {
-                super::instance::header_action(ui, top, app, dialog);
-            }
-            pad
-        };
-        body = body.shrink2(vec2(pad, 0.0));
-        body.max.y -= if request { 18.0 } else { 8.0 };
-        if !dialog.error.is_empty() {
-            let strip = rect(body.left(), body.bottom() - 32.0, body.width(), 32.0);
-            error_strip(ui, strip, dialog);
-            body.max.y -= 34.0;
         }
-        // 正文切换独立于窗口的进出动画，标题和左侧导航不随正文位移。
-        let key = (dialog.page, dialog.downloads);
-        let result = liquid::content(ui, "settings-content", key, body, |ui| match dialog.page {
-            Page::Game => super::game_ui::show(ui, body, &mut app.lib, dialog),
-            Page::Java => {
-                // 正常的未准备实例也可选择本机 Java；已有清单损坏时先修复，不绕过实例校验。
-                if !request && dialog.requirement.is_some() {
-                    self.start_search(&ctx, &app.lib, true);
-                }
-                self.java_page(ui, body, app, dialog, busy)
-            }
-            Page::Jvm => super::jvm::show(ui, body, &mut app.lib, dialog),
-            Page::Behavior | Page::ModOptions | Page::Folders | Page::Network | Page::Services => {
-                global_options(ui, body, &mut app.lib, dialog)
-            }
-            Page::Downloads => download_page(ui, body, app, dialog),
-            Page::Launcher => launcher_page(ui, body, app, dialog, self),
-            Page::Studio => {
-                // 全局工具可以选择任一实例，检查所有实例的写入任务，避免复制到正在更新的目录。
-                let occupied = busy || self.active() || app.lib.instances.iter().any(|item| app.instance_busy(item));
-                // 实例对比完成后，可直接进入同一份受管快照列表恢复副本。
-                if app.studio.show(ui, body, &mut app.lib, occupied)? {
-                    app.open_backup_center();
-                }
-                Ok(())
-            }
-            Page::About => dialog.about.show(ui, body, app, self.active() || self.pending_blocks()),
-            _ => super::instance::show(ui, body, app, dialog, &mut self.command),
+        // 标题、工具栏和玻璃边缘随同正文一起在原处交接，避免不同栏目的内边距造成一圈瞬切。
+        let result = liquid::content(ui, "settings-content", dialog.page, body, |ui| {
+            self.section(ui, body, app, dialog, busy)
         });
         if let Err(error) = result
             && dialog.error != format!("{error:#}")
@@ -177,6 +127,101 @@ impl Settings {
         }
         if dialog.closed {
             ctx.request_repaint();
+        }
+    }
+
+    /// 只绘制本帧选中的右侧栏目。补选窗口复用相同的排版，不再重复处理导航或返回键。
+    fn section(
+        &mut self,
+        ui: &mut Ui,
+        mut body: Rect,
+        app: &mut crate::app::Launcher,
+        dialog: &mut Dialog,
+        busy: bool,
+    ) -> Result<()> {
+        let request = dialog.request.is_some();
+        let pad = if request {
+            // 独立的 Java 补选窗口没有侧栏和横幅，保留原来的窗口内边距。
+            18.
+        } else {
+            // 自带来源切换的三个栏目将整行宽度留给工具，其他栏目在标题右侧展示当前作用域的风景。
+            let tools = matches!(dialog.page, Page::Mods | Page::Resources | Page::Shaders);
+            // 来源栏右端预留 16；普通页按侧栏分配后的净宽计算一次，标题、目录操作和正文共用。
+            let pad = if tools {
+                16.
+            } else {
+                padding(body, dialog.page)
+            };
+            let immersive = scene::active();
+            let h = if immersive {
+                // 场景的页头保留一段全景，不另开一扇截取了其他机位的横幅。
+                (body.height() * 0.095).clamp(48., 76.)
+            } else if tools {
+                (body.height() * 0.10).clamp(48., 64.)
+            } else if dialog.page == Page::Launcher {
+                // 启动器页把背景预览直接放进页头。四个页签共用固定高度，切换时工具栏不会移动。
+                (body.height() * 0.20).clamp(78., 158.)
+            } else {
+                (body.height() * 0.127).clamp(54., 104.)
+            };
+            let top = rect(body.left(), body.top(), body.width(), h);
+            if immersive {
+                // 有来源控件的标题和内容共用同一层玻璃，普通标题直接排在风景上。
+                let sheet = if tools {
+                    body
+                } else {
+                    body.with_min_y(top.bottom())
+                };
+                scene::panel(ui, sheet);
+                let inset = (sheet.height() * 0.03).clamp(10., 22.);
+                body.min.y = top.bottom() + if tools { 12. } else { inset };
+                body.max.y -= (inset - 8.).max(0.);
+            } else {
+                body.min.y = top.bottom() + if tools { 14. } else { 8. };
+            }
+            header(ui, top, app, dialog, tools, pad);
+            if tools && dialog.tools.is_some() {
+                super::instance::header_action(ui, top, app, dialog);
+            }
+            pad
+        };
+        body = body.shrink2(vec2(pad, 0.0));
+        body.max.y -= if request { 18.0 } else { 8.0 };
+        if !dialog.error.is_empty() {
+            let strip = rect(body.left(), body.bottom() - 32.0, body.width(), 32.0);
+            error_strip(ui, strip, dialog);
+            body.max.y -= 34.0;
+        }
+        match dialog.page {
+            Page::Game => super::game_ui::show(ui, body, &mut app.lib, dialog),
+            Page::Java => {
+                // 正常的未准备实例也可选择本机 Java；已有清单损坏时先修复，不绕过实例校验。
+                if !request && dialog.requirement.is_some() {
+                    self.start_search(ui.ctx(), &app.lib, true);
+                }
+                self.java_page(ui, body, app, dialog, busy)
+            }
+            Page::Jvm => super::jvm::show(ui, body, &mut app.lib, dialog),
+            Page::Behavior | Page::ModOptions | Page::Folders | Page::Network | Page::Services => {
+                global_options(ui, body, &mut app.lib, dialog)
+            }
+            Page::Downloads => download_page(ui, body, app, dialog),
+            Page::Launcher => launcher_page(ui, body, app, dialog, self),
+            Page::Studio => {
+                // 全局工具可以选择任一实例，检查所有实例的写入任务，避免复制到正在更新的目录。
+                let occupied = busy
+                    || self.active()
+                    || app.lib.instances.iter().any(|item| app.instance_busy(item));
+                // 实例对比完成后，可直接进入同一份受管快照列表恢复副本。
+                if app.studio.show(ui, body, &mut app.lib, occupied)? {
+                    app.open_backup_center();
+                }
+                Ok(())
+            }
+            Page::About => dialog
+                .about
+                .show(ui, body, app, self.active() || self.pending_blocks()),
+            _ => super::instance::show(ui, body, app, dialog, &mut self.command),
         }
     }
 
@@ -296,16 +341,21 @@ fn header(
 ) {
     let mid = area.center().y;
     let title = dialog.page.heading();
-    let size = if tools {
+    let open_sky = scene::active() && !tools;
+    let size = if open_sky {
+        (area.height() * 0.45).clamp(24., 31.)
+    } else if tools {
         24.
     } else {
         (area.height() * 0.36).clamp(23., 30.)
     };
     let tone = if tools {
-        // 来源、筛选与配置编辑器有自己的操作区，沿用纯色标题栏并与下方内容分开。
-        ui.painter()
-            .hline(area.x_range(), area.bottom(), Stroke::new(1_f32, DIVIDER));
+        // 工具区的细分隔线在玻璃板内与正文两侧对齐，不穿过圆角边线。
+        let rule = if scene::active() { area.shrink2(vec2(pad, 0.)) } else { area };
+        ui.painter().hline(rule.x_range(), area.bottom(), Stroke::new(1_f32, DIVIDER));
         Tone::Tab
+    } else if open_sky {
+        Tone::Glass
     } else {
         // 按本机字体实测标题宽度，避免长英文名与高亮的天空、雪山相接。
         let width = ui
@@ -314,8 +364,8 @@ fn header(
             .size()
             .x;
         let image = if dialog.page == Page::Launcher {
-            // 外观设置以主页第一幅风景为参照，选择手动背景、调节压暗或恢复默认都实时体现在这里。
-            design::theme::background(ui, "starlight")
+            // 封面布局继续预览对应主题的宽幅图；角色布局已直接透出全屏实景。
+            design::theme::background_for(ui, "northern-valley", "sky")
         } else {
             app.settings_picture(ui, &dialog.scope)
         };
@@ -343,7 +393,8 @@ fn header(
     let x = area.left() + pad;
     let width = right - x;
     let heading = rect(x, area.top(), width, area.height());
-    line(ui, heading, title, size, true, TEXT, Align::Min);
+    let ink = if open_sky { scene::INK } else { TEXT };
+    line(ui, heading, title, size, true, ink, Align::Min);
 }
 
 fn error_strip(ui: &Ui, area: Rect, dialog: &mut Dialog) {

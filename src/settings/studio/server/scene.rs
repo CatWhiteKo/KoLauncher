@@ -89,14 +89,25 @@ pub(super) fn world(ui: &Ui, area: Rect, compact: bool, index: Option<usize>) {
     }
 }
 
-/// 选服和选实例复用同一套缩略图。滚动到视口之外的封面不解码、不上传。
-pub(super) fn thumbnail(ui: &Ui, area: Rect, index: usize) {
+/// 选服和选实例共用取景与预览缓存。只有文字直接压在图片上时才需要下缘遮罩。
+pub(super) fn thumbnail(ui: &Ui, area: Rect, index: usize, caption_on_art: bool) {
     if !area.is_positive() || !ui.is_rect_visible(area) {
         return;
     }
     let scene = Landscape::at(index);
-    let picture = scenery_preview(ui, scene.key);
+    // 角色模式按登记次序分配首页相册的小图，不因打开列表就预载十张高清图。
+    // 经典模式仍按服务端封面编号取景，筛选、选服和更名均不改变缩略图顺序。
+    let picture = if glass::active() {
+        let places = crate::design::Location::ALL;
+        places[index % places.len()].plate().thumbnail(ui)
+    } else {
+        scenery_preview(ui, scene.key)
+    };
     scene.paint(ui, area, &picture, pos2(0.68, 0.47), pos2(0.52, 0.44));
+    // 玻璃画廊把服名放在图下，此处保留原景的明暗和细节，窄栏中更容易区分相邻服务端。
+    if !caption_on_art {
+        return;
+    }
     shade(ui, area, "server-gallery-shade", |_, y| {
         let fade = ((y - 0.32) / 0.68).clamp(0., 1.);
         0.04 + 0.91 * fade * fade * (3. - 2. * fade)

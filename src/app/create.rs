@@ -54,8 +54,14 @@ fn heading(ui: &Ui, area: Rect, title: &str) {
 pub(super) fn list_row(ui: &Ui, id: Id, row: Rect, selected: bool, hover: bool, focused: bool) {
     // 两层共用同一行的身份，但分别计时，鼠标离开后仍保留键盘选中态。
     row_highlight(ui, id, row, hover || focused, HOVER);
-    row_highlight(ui, id.with("chosen"), row, selected, SELECTED);
-    // 选择使用一块完整底色，版本行、加载器和复选框不再叠加侧边色条。
+    if scene::active() {
+        // 版本列表与首页共用选中语义；按行单独插值，快速按方向键不会给相邻项目重复上色。
+        let amount = liquid::ease(ui.ctx(), id.with("chosen"), selected);
+        scene::selected(ui, row, amount);
+    } else {
+        row_highlight(ui, id.with("chosen"), row, selected, SELECTED);
+    }
+    // 只有键盘焦点再加一圈清晰的外框。
     if focused {
         ui.painter()
             .rect_stroke(row, CORNER_RADIUS, Stroke::new(1_f32, MINT), StrokeKind::Inside);
@@ -182,6 +188,8 @@ impl Launcher {
             Tone::Plain).clicked()
         {
             self.open_projects();
+            // 当前版本列表还没画完，直接重排到向导，不把半张空面板当成切页起点。
+            ui.ctx().request_discard("切换到先选模组向导");
             return None;
         }
         // 编辑加载器构建时 Ctrl+F 优先交给右边的构建筛选，两个输入框仍可直接点选。
@@ -205,6 +213,9 @@ impl Launcher {
         }
         let tabs = rect(area.left(), area.top() + FILTER_Y, area.width(), 36.);
         // 版本类型是列表筛选条件。仅当前项有滑动底色，和窗口顶部的主导航区分开。
+        if scene::active() {
+            scene::track(ui, tabs, BG);
+        }
         let span = (tabs.width() - 6.) / 4.;
         let tab = |i: usize| {
             rect(
@@ -369,17 +380,26 @@ impl Launcher {
 
     /// 正常窗口直接并排选版本和配置。单栏模式保留原索引、关键词、列表位置和创建草稿。
     pub(super) fn versions(&mut self, ui: &mut Ui, area: Rect) {
-        // 两种创建方式共用同一个工作区和离页取消边界，互不消费搜索、方向键及安装事件。
-        if matches!(self.loader_picker, Some(loaders::Picker::Projects(_))) {
-            self.project_workspace(ui, workspace(area, false));
+        // 两种创建方式共用同一个工作区。先在分支返回前登记模式，进入向导和返回版本列表都能切页。
+        // 普通创建从空选择到已有草稿仍是同一模式，窄窗列表和编辑器之间的切换交给下方步骤处理。
+        let projects = matches!(self.loader_picker, Some(loaders::Picker::Projects(_)));
+        let body = workspace(area, false);
+        liquid::page_in(ui, "create-mode", projects, body);
+        if projects {
+            let mut content = body;
+            if scene::active() {
+                // 先选模组的每一步都沿用同一块阅读面，切换匹配列表时不重复叠加模糊。
+                scene::panel(ui, body);
+                content = body.shrink2(INSET);
+            }
+            self.project_workspace(ui, content);
             return;
         }
         // 版本列表和配置栏必须同时有足够宽度；缩放换档本身不切换步骤或改变选择。
         let narrow = !theme::room_for_columns(ui.ctx(), "create-version", area.width(), 800.);
         // 单栏布局才需要在版本列表和配置页之间切换，双栏布局由各栏单独处理。
-        liquid::page(ui, "create-step", narrow && self.catalog.editing);
+        liquid::page_in(ui, "create-step", narrow && self.catalog.editing, body);
         // 版本清单贴合画布，安装草稿独立占据右侧主面板。窄窗只显示当前步骤。
-        let body = workspace(area, false);
         let mut editor = body;
         let mut ready = true;
         if !narrow || !self.catalog.editing {
@@ -388,22 +408,28 @@ impl Launcher {
             } else {
                 // 按最小可读宽度分别给搜索框和加载器分配空间，超宽窗口不继续拉长版本行。
                 let width = (body.width() * 0.42).round().clamp(344., 448.);
-                editor.min.x = body.left() + width + 10.;
-                ui.painter().rect_filled(editor, CORNER_RADIUS, SURFACE);
+                let gap = if scene::active() { scene::gutter(body).min(18.) } else { 10. };
+                editor.min.x = body.left() + width + gap;
+                scene::surface(ui, editor);
                 body.with_max_x(body.left() + width)
             };
+            // 实景下两栏分别柔焦。中间只露出一条原景，避免表单和版本清单互相干扰。
+            if scene::active() {
+                scene::panel(ui, list);
+            }
             ready = self.version_list(ui, list, narrow);
             if narrow || matches!(self.loader_picker, Some(loaders::Picker::Projects(_))) {
                 return;
             }
         } else {
-            ui.painter().rect_filled(body, CORNER_RADIUS, SURFACE);
+            scene::surface(ui, body);
             let back = rect(body.left() + 10., body.top() + 5., 36., 34.);
             let clicked = btn(ui, back, "back", "", tr("返回游戏版本列表"), Tone::Tab).clicked();
             // 单栏只展示已确认的草稿；搜索光标可能停在另一行，不能拿来推断安装目标。
             let Some(loaders::Picker::Version(picker)) = &self.loader_picker else {
                 self.catalog.editing = false;
-                ui.ctx().request_repaint();
+                // 草稿已失效，本轮还没有可显示的编辑器，直接改画可用列表。
+                ui.ctx().request_discard("恢复可用的版本列表");
                 return;
             };
             if clicked
@@ -412,7 +438,8 @@ impl Launcher {
                     && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)))
             {
                 self.catalog.editing = false;
-                ui.ctx().request_repaint();
+                // 返回键只画在编辑器最上方。本次提交改画完整列表，不提交只有箭头的中间帧。
+                ui.ctx().request_discard("返回版本列表");
                 return;
             }
             // 低矮窗口把封面标题移到返回栏，仍与默认实例名共用同一个已选版本。

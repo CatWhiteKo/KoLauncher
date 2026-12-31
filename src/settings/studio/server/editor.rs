@@ -382,7 +382,10 @@ fn tile(
         WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), selected, tip)
     });
     let hover = response.hovered() || response.has_focus();
-    if selected {
+    if selected && glass::active() {
+        // 名单与服务端画廊共享选中指示，不再同时显示底部标记。
+        glass::selected(ui, area, 1.);
+    } else if selected {
         ui.painter().rect_filled(area, CORNER_RADIUS, SELECTED);
         let mark = Rect::from_center_size(area.center_bottom() - vec2(0., 2.), vec2(18., 3.));
         ui.painter().rect_filled(mark, 2, MINT);
@@ -410,6 +413,16 @@ fn tile(
 /// 只为真实的名单条目绘制本地头像，新建位置与规则使用各自的矢量图形。
 fn stage(ui: &Ui, area: Rect, player: Option<players::Buddy>, symbol: &str) {
     if !ui.is_rect_visible(area) {
+        return;
+    }
+    // 玻璃工作区已有世界背景。保留可识别名单成员的头像；空位只画对应的线图，不重复绘制雪岛。
+    if glass::active() {
+        let side = (area.width().min(area.height()) * 0.68).min(96.);
+        if let Some(buddy) = player {
+            buddy.paint(ui, centered(area.center(), side));
+        } else {
+            glyph(ui, symbol, centered(area.center(), side.min(34.)), MUTED);
+        }
         return;
     }
     // 左侧雪岛按可用短边等比缩放。新建和规则页沿用原有尺寸。

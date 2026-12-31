@@ -2394,6 +2394,8 @@ impl Launcher {
                 Prompt::Prepared(id) => {
                     // 首页可能在后台。首次写入 version.json 不一定触发 MMC 索引刷新。
                     self.sidebar.java_preview.invalidate(&id);
+                    // 刚写入的客户端可能是图库中首个包含原版手持物的版本。
+                    self.sidebar.expedition.client_prepared();
                     self.lobby.invalidate_joinable();
                     self.settings.refresh_runtime(&self.lib, &id);
                 }

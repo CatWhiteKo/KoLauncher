@@ -86,9 +86,15 @@ impl Launcher {
         let center = area.center().x;
         let right = area.right() - pad;
         let strip = rect(area.left(), y, area.width(), 48.);
-        ui.painter().rect_filled(strip, 0, SURFACE);
+        // 模组目录已在来源和列表下方共用玻璃，避免再用一条不透明色带遮住上沿的圆角。
+        let rule = if scene::active() {
+            strip.shrink2(vec2(pad, 0.))
+        } else {
+            ui.painter().rect_filled(strip, 0, SURFACE);
+            strip
+        };
         ui.painter().hline(
-            strip.x_range(),
+            rule.x_range(),
             strip.bottom() - 0.5,
             Stroke::new(1.0_f32, DIVIDER),
         );
@@ -210,7 +216,7 @@ impl ModCatalog {
             group.disable();
         }
         let ui = &group;
-        ui.painter().rect_filled(track, CORNER_RADIUS, BG);
+        scene::track(ui, track, BG);
         let entries = [
             (None, "mods", tr("已安装")),
             (Some(Source::Modrinth), "mountain", "Modrinth"),

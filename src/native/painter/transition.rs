@@ -9,9 +9,12 @@ pub(super) struct Blend {
     source: Vec<u32>,
     pub target: Vec<u32>,
     pub area: Region,
-    lift: f32,
+    // 各行入场的时间差，与窗口分辨率无关。整个交接始终按相同坐标读写。
+    stagger: f32,
     seconds: f32,
     start: Option<Instant>,
+    // 上一次提交的时间位置用来跳过已经落定的行，不积攒历史位图。
+    progress: f32,
 }
 
 impl Region {
@@ -53,8 +56,11 @@ impl Blend {
         scale: f32,
         plan: Transition,
     ) -> Option<Self> {
-        let mut area = Region::clipped(plan.area, scale, width, pixels.len() / width)?;
-        // 快速折返从已显示帧接续，减小第二次起步的距离，避免连续切页重复下沉。
+        // 子页的狭窄裁剪框可能在物理像素取整后变空，此时不能丢掉上一场仍在播放的交叠。
+        let Some(mut area) = Region::clipped(plan.area, scale, width, pixels.len() / width) else {
+            return previous;
+        };
+        // 快速折返时从已经显示的颜色接续，缩短第二次的等待，避免连续点击时出现拖尾。
         let interrupted = previous.is_some();
         // 新请求可能只改变子页。旧过渡尚未结束的部分也需要抵达最终状态。
         let (mut source, target) = if let Some(prev) = previous {
@@ -68,16 +74,15 @@ impl Blend {
         for row in pixels.chunks_exact(width).skip(area.y).take(area.height) {
             source.extend_from_slice(&row[area.x..area.x + area.width]);
         }
-        // 进入和返回共用位移上限，保证短面板也只在自身区域内采样。
-        let limit = area.height as f32 * 0.1;
+        // 只调整交接时间，DPI 缩放只用于计算裁切框，不再影响画面中的任一像素位置。
         Some(Self {
             source,
             target,
             area,
-            lift: (plan.lift * scale).clamp(-limit, limit)
-                * if interrupted { 0.5 } else { 1. },
-            seconds: plan.seconds * if interrupted { 0.88 } else { 1. },
+            stagger: plan.passage.stagger() * if interrupted { 0.5 } else { 1. },
+            seconds: plan.passage.seconds() * if interrupted { 0.84 } else { 1. },
             start: None,
+            progress: 0.,
         })
     }
 
@@ -105,62 +110,79 @@ impl Blend {
         // 新页面首次排版、上传纹理和绘制的时间不计入播放进度，首帧与旧画面严格衔接。
         let start = self.start.get_or_insert_with(Instant::now);
         let t = (start.elapsed().as_secs_f32() / self.seconds).min(1.);
-        // 透明度和亚像素位移都已到达最终取整值时，不再额外请求视觉上相同的帧。
-        self.sample(pixels, width, t)
+        // 最后一行的颜色达到目标后不再额外请求相同画面。
+        self.sample(pixels, width, t, dirty)
     }
 
-    fn sample(&self, pixels: &mut [u32], width: usize, t: f32) -> bool {
-        // 亮度变化在前段完成，后段只让文字自然减速落位。整体画面不经过黑场或白场。
-        let r = self.area;
-        // 实例切换时没有全页位移，用完整时间交叠封面。其他页面仍为末段减速预留时间。
-        let fade = if self.lift == 0. { t } else { (t * 1.45).min(1.) };
-        let alpha = (256. * fade * fade * (3. - 2. * fade)).round() as u32;
-        // 尾段将小于四分之一像素的位移平滑收敛到零，字形提早恢复锐利，静止后不再重复混合。
-        let returning = self.lift < 0.;
-        let offset = self.lift.abs() * (1. - t).powi(3);
-        let offset = if offset < 0.25 { offset * (8. * offset - 16. * offset * offset) } else { offset };
-        let rows = offset.floor() as usize;
-        let fraction = (offset.fract() * 256.).round() as u32;
-        for y in 0..r.height {
-            let index = (r.y + y) * width + r.x;
-            let output = &mut pixels[index..index + r.width];
-            let old = &self.source[y * r.width..(y + 1) * r.width];
-            // 相邻两条扫描线按位移的小数部分采样。低 DPI 下仍能在两行像素之间平滑移动。
-            // 返回时从下方取样，进入时从上方取样。到达裁切边界就复制边缘行，
-            // 不把相邻导航、标题或下载底栏的像素混入工作区。
-            let available = if returning { r.height - 1 - y } else { y };
-            let delta = rows.min(available) * width;
-            let start = if returning { index + delta } else { index - delta };
-            let first = &self.target[start..start + r.width];
-            if alpha == 0 {
-                output.copy_from_slice(old);
-            } else if fraction == 0 || available <= rows {
-                // 实例切换时工具栏、大面积共用背景通常一致，直接复制相同行，跳过逐通道计算。
-                if alpha == 256 || old == first {
-                    output.copy_from_slice(first);
-                } else {
-                    blend_row(output, old, first, alpha);
-                }
-            } else {
-                let adjacent = if returning { start + width } else { start - width };
-                let next = &self.target[adjacent..adjacent + r.width];
-                if alpha == 256 {
-                    blend_row(output, first, next, fraction);
-                } else {
-                    // 一次写入完成行间采样与新旧页面混合，减少高分屏下的内存往返。
-                    for (((dst, &a), &b), &prev) in output.iter_mut().zip(first).zip(next).zip(old) {
-                        *dst = mix(prev, mix(a, b, fraction), alpha);
-                    }
-                }
+    fn sample(
+        &mut self,
+        pixels: &mut [u32],
+        width: usize,
+        progress: f32,
+        dirty: Option<Region>,
+    ) -> bool {
+        use rayon::prelude::*;
+
+        // 源帧、目标帧和实际位图始终使用同一屏幕坐标，只把不同扫描线分派给不同绘制线程。
+        let area = self.area;
+        let spread = self.stagger.abs();
+        let last = area.height.saturating_sub(1);
+        let delay = spread / last.max(1) as f32;
+        let duration = 1. - spread;
+        let previous = std::mem::replace(&mut self.progress, progress);
+        let paint = |(row, line): (usize, &mut [u32])| {
+            // 一整行只求一次权重。起点就是当前显示内容；已到终点的行只响应后续真实交互。
+            let order = if self.stagger < 0. { last - row } else { row };
+            let start = order as f32 * delay;
+            let screen_row = area.y + row;
+            let updated = dirty.is_some_and(|patch| {
+                screen_row >= patch.y
+                    && screen_row < patch.y + patch.height
+                    && patch.x < area.x + area.width
+                    && patch.x + patch.width > area.x
+            });
+            if progress <= start || (previous >= start + duration && !updated) {
+                return;
             }
+            let index = screen_row * width + area.x;
+            let output = &mut line[area.x..area.x + area.width];
+            let origin = row * area.width;
+            let old = &self.source[origin..origin + area.width];
+            let new = &self.target[index..index + area.width];
+            // 没动过的山脊和天空无需反复写回。若目标刚恢复到旧色，仍要清掉上帧残留的中间色。
+            if old == new {
+                if updated {
+                    output.copy_from_slice(new);
+                }
+                return;
+            }
+            let phase = ((progress - start) / duration).min(1.);
+            let weight = (256. * phase * phase * (3. - 2. * phase)).round() as u32;
+            if weight == 256 {
+                output.copy_from_slice(new);
+            } else if weight != 0 {
+                blend_row(output, old, new, weight);
+            }
+        };
+        let rows = &mut pixels[area.y * width..(area.y + area.height) * width];
+        if let Some(pool) = super::workers(area) {
+            // 让每批线程处理连续的多行，不为每个像素或每行创建独立任务。
+            pool.install(|| {
+                rows.par_chunks_mut(width)
+                    .enumerate()
+                    .with_min_len(24)
+                    .for_each(paint)
+            });
+        } else {
+            rows.chunks_exact_mut(width).enumerate().for_each(paint);
         }
-        alpha < 256 || rows > 0 || fraction > 0
+        progress < 1.
     }
 }
 
 // GDI 的 BGRA 按两对独立通道同时插值。两份权重相加恒为 256，最大累加值不会跨越 16 位。
 #[inline(always)]
-fn mix(a: u32, b: u32, t: u32) -> u32 {
+pub(super) fn mix(a: u32, b: u32, t: u32) -> u32 {
     const MASK: u32 = 0x00ff_00ff;
     let pair = |x, y| ((x & MASK) * (256 - t) + (y & MASK) * t + 0x0080_0080) >> 8 & MASK;
     pair(a, b) | pair(a >> 8, b >> 8) << 8
@@ -176,37 +198,77 @@ fn blend_row(output: &mut [u32], a: &[u32], b: &[u32], weight: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::design::liquid::Passage;
+
+    #[test]
+    fn scene_transition_keeps_matching_pixels_and_reverses_the_order() {
+        // 背景每行都有不同色值，位移或相邻行插值都会破坏它。只替换中间两列模拟页面文字。
+        let background: Vec<u32> = (0..128)
+            .map(|index| 0xff00_0000 + index * 0x010203)
+            .collect();
+        for returning in [false, true] {
+            let plan = Transition {
+                area: egui::Rect::from_min_max(egui::pos2(2., 2.), egui::pos2(6., 14.)),
+                passage: Passage::Workspace { returning },
+            };
+            let mut frame = background.clone();
+            let mut target = background.clone();
+            for row in 2..14 {
+                let index = row * 8 + 3;
+                frame[index..index + 2].fill(0xff00_0000);
+                target[index..index + 2].fill(0xffff_ffff);
+            }
+            // 从实际可见的黑色文字开始，检查首帧、半程方向和末帧；左右两侧的风景始终逐像素相等。
+            let start = frame.clone();
+            let mut blend = Blend::begin(None, &frame, 8, 1., plan).unwrap();
+            blend.target = target;
+            assert!(blend.sample(&mut frame, 8, 0., None));
+            assert_eq!(frame, start);
+            assert!(blend.sample(&mut frame, 8, 0.5, None));
+            for (index, pixel) in frame.iter().enumerate() {
+                if start[index] == blend.target[index] {
+                    assert_eq!(*pixel, background[index]);
+                } else {
+                    assert!(*pixel > start[index] && *pixel < blend.target[index]);
+                }
+            }
+            assert_eq!(frame[2 * 8 + 3] < frame[13 * 8 + 3], returning);
+            assert!(!blend.sample(&mut frame, 8, 1., None));
+            assert_eq!(frame, blend.target);
+        }
+    }
 
     #[test]
     fn interrupted_transition_continues_from_visible_pixels() {
         // 取画布中间的一块正文，边缘保留静止的标题栏和侧栏。
         let plan = Transition {
             area: egui::Rect::from_min_max(egui::pos2(2., 2.), egui::pos2(6., 14.)),
-            seconds: 0.265,
-            lift: 1.,
-            priority: 3,
+            passage: Passage::Workspace { returning: false },
         };
         let mut frame = vec![0xff11_2233; 8 * 16];
         let mut blend = Blend::begin(None, &frame, 8, 1., plan).unwrap();
         blend.target.fill(0xfffc_fefe);
-        blend.sample(&mut frame, 8, 0.35);
+        blend.sample(&mut frame, 8, 0.35, None);
         assert_eq!(frame[0], 0xff11_2233);
         assert_ne!(frame[18], frame[0]);
         assert_ne!(frame[18], blend.target[18]);
 
         // 半途反向时复用目标缓冲，起点必须和屏幕完全一致，落点则精确等于新页。
         let visible = frame.clone();
-        let reverse = Transition { lift: -1., ..plan };
+        let reverse = Transition {
+            passage: Passage::Workspace { returning: true },
+            ..plan
+        };
         let mut back = Blend::begin(Some(blend), &frame, 8, 1., reverse).unwrap();
         back.target.fill(0xff11_2233);
-        back.sample(&mut frame, 8, 0.);
+        back.sample(&mut frame, 8, 0., None);
         assert_eq!(frame, visible);
-        // 最后一行必须钳在正文边界，下一行的亮色不应渗入画面。
+        // 最后一行不应受到裁剪范围外的亮色影响；比较同一行的两个相同目标。
         back.target[14 * 8 + 2] = 0xffff_ffff;
-        back.sample(&mut frame, 8, 0.25);
-        assert_eq!(frame[13 * 8 + 2], frame[12 * 8 + 2]);
+        back.sample(&mut frame, 8, 0.25, None);
+        assert_eq!(frame[13 * 8 + 2], frame[13 * 8 + 3]);
         back.target[14 * 8 + 2] = frame[14 * 8 + 2];
-        back.sample(&mut frame, 8, 1.);
+        back.sample(&mut frame, 8, 1., None);
         assert_eq!(frame, back.target);
     }
 }

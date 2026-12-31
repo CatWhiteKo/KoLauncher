@@ -1,5 +1,6 @@
 //! 将试衣台按角色相同的正交投影绘制。水平拖动只转动人物，俯仰和缩放则对整个舞台生效。
 use super::{Camera, gait::FLOOR, mesh::V};
+use crate::design::scene;
 use egui::{Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, Ui, vec2};
 
 // 台面和双脚共用步态模块的落地高度，八边形的外接半宽和切角位置沿用同样的模型单位。
@@ -34,10 +35,19 @@ impl Projection {
             (-radius, -cut),
         ]
         .map(|(x, z)| self.point(x, 0., z));
-        painter.add(Shape::convex_polygon(points.to_vec(), tint, Stroke::NONE));
+        // 场景台面是一层透光玻璃，用一笔细亮边代替多层实心嵌槽。
+        let rim = if scene::active() {
+            Stroke::new(
+                (self.unit * 0.075).clamp(0.7, 1.5),
+                scene::QUIET.gamma_multiply(0.62),
+            )
+        } else {
+            Stroke::NONE
+        };
+        painter.add(Shape::convex_polygon(points.to_vec(), tint, rim));
     }
 
-    /// 三个朝向镜头的立面沿同一条前缘向下延伸。整块底座不透明，侧切面单独受光。
+    /// 三个朝向镜头的立面沿同一条前缘向下延伸，侧切面单独受光。
     fn walls(&self, painter: &Painter) {
         let front = [
             (-RADIUS, CORNER),
@@ -45,19 +55,28 @@ impl Projection {
             (CORNER, RADIUS),
             (RADIUS, CORNER),
         ];
-        let layers = [
-            (THICKNESS, Color32::from_rgb(21, 22, 41)),
-            (1.07, Color32::from_rgb(51, 56, 88)),
-            (0.91, Color32::from_rgb(105, 117, 172)),
-            (0.74, Color32::from_rgb(41, 44, 72)),
-            (0.32, Color32::from_rgb(66, 71, 110)),
-            (0.14, Color32::from_rgb(131, 140, 186)),
-        ];
+        // 角色布局收薄底座，仅保留深蓝侧壁和上沿反光；经典布局沿用原有分层金属结构。
+        let layers: &[_] = if scene::active() {
+            &[
+                (THICKNESS, Color32::from_rgb(12, 26, 47)),
+                (0.89, Color32::from_rgb(28, 48, 76)),
+                (0.20, Color32::from_rgb(92, 119, 153)),
+            ]
+        } else {
+            &[
+                (THICKNESS, Color32::from_rgb(21, 22, 41)),
+                (1.07, Color32::from_rgb(51, 56, 88)),
+                (0.91, Color32::from_rgb(105, 117, 172)),
+                (0.74, Color32::from_rgb(41, 44, 72)),
+                (0.32, Color32::from_rgb(66, 71, 110)),
+                (0.14, Color32::from_rgb(131, 140, 186)),
+            ]
+        };
         // 从底至顶按前缘画实心条带，上层覆盖相邻边的羽化区，避免抗锯齿缝中透出背景。
         for (edge, endpoints) in front.windows(2).enumerate() {
             let (x0, z0) = endpoints[0];
             let (x1, z1) = endpoints[1];
-            for (drop, color) in layers {
+            for &(drop, color) in layers {
                 let points = vec![
                     self.point(x0, 0., z0),
                     self.point(x1, 0., z1),
@@ -70,6 +89,15 @@ impl Projection {
                 let shade = Color32::from_rgb(lit(color.r()), lit(color.g()), lit(color.b()));
                 painter.add(Shape::convex_polygon(points, shade, Stroke::NONE));
             }
+        }
+        if scene::active() {
+            // 台座正面只保留与首页选中条同色的短灯，随镜头一起俯仰，不在人物脚边增加按钮。
+            let strip = Rect::from_min_max(
+                self.point(-1.85, 0.27, RADIUS),
+                self.point(1.85, 0.68, RADIUS),
+            );
+            painter.rect_filled(strip, (strip.height() * 0.5).max(0.), scene::GOLD);
+            return;
         }
         // 黄铜嵌件固定在正面，随侧壁一起压扁。接近垂直俯视时不再留下悬空的方块。
         for x in [-4.72, 4.72] {
@@ -140,7 +168,12 @@ pub(super) fn draw(ui: &Ui, camera: Camera, rect: Rect, feet: [V; 2]) {
     let mut floor = Projection {
         origin: camera.center(rect) + vec2(0., FLOOR * vertical),
         unit,
-        vertical,
+        // 只收窄脚下的侧壁高度，不改变脚跟、接触阴影和相机的真实投影。
+        vertical: if scene::active() {
+            vertical * 0.52
+        } else {
+            vertical
+        },
         depth,
     };
     // 相机刚越过水平线时固定侧壁上沿，只把底缘向接地点收起，避免脚与底座之间突然出现缝隙。
@@ -170,9 +203,18 @@ pub(super) fn draw(ui: &Ui, camera: Camera, rect: Rect, feet: [V; 2]) {
     if 2. * RADIUS * floor.depth * ui.pixels_per_point() > 0.5 {
         // 外圈浅色切边与深色嵌槽沿同一平面向内收。投影后近处和远处厚度一致。
         let inner = RADIUS - 0.4;
-        floor.lid(painter, RADIUS, Color32::from_rgb(126, 135, 183));
-        floor.lid(painter, RADIUS - 0.16, Color32::from_rgb(54, 59, 94));
-        floor.lid(painter, inner, Color32::from_rgb(87, 92, 138));
+        if scene::active() {
+            // 让雪地或晚霞微微透出台面，鞋底仍贴合同一个阴影平面。
+            floor.lid(
+                painter,
+                RADIUS,
+                Color32::from_rgba_unmultiplied(25, 46, 76, 162),
+            );
+        } else {
+            floor.lid(painter, RADIUS, Color32::from_rgb(126, 135, 183));
+            floor.lid(painter, RADIUS - 0.16, Color32::from_rgb(54, 59, 94));
+            floor.lid(painter, inner, Color32::from_rgb(87, 92, 138));
+        }
         // 步态模块给出的是转向前的世界坐标。先转到台面方位，再以脚底高度决定柔化程度。
         floor.shadow(
             painter,

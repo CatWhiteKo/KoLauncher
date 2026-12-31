@@ -5,7 +5,7 @@ use egui::{Color32, Mesh, Pos2, Rect, Vec2, epaint::Vertex, pos2, vec2};
 use image::RgbaImage;
 
 /// 单位为皮肤像素。X 向屏幕右，Y 向下，Z 正方向朝向观察者。
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct V(pub(super) f32, pub(super) f32, pub(super) f32);
 
 impl V {
@@ -13,15 +13,15 @@ impl V {
         Self(self.0 + b.0, self.1 + b.1, self.2 + b.2)
     }
 
-    fn minus(self, b: Self) -> Self {
+    pub(super) fn minus(self, b: Self) -> Self {
         Self(self.0 - b.0, self.1 - b.1, self.2 - b.2)
     }
 
-    fn scale(self, factor: f32) -> Self {
+    pub(super) fn scale(self, factor: f32) -> Self {
         Self(self.0 * factor, self.1 * factor, self.2 * factor)
     }
 
-    fn dot(self, b: Self) -> f32 {
+    pub(super) fn dot(self, b: Self) -> f32 {
         self.0 * b.0 + self.1 * b.1 + self.2 * b.2
     }
 
@@ -45,6 +45,90 @@ impl V {
     }
 }
 
+/// 装备和身体共用模型坐标。四角按外法线绕序排列，材质坐标以原版模型的 16 格为单位。
+#[derive(PartialEq)]
+pub(super) struct Quad {
+    pub(super) points: [V; 4],
+    pub(super) uv: [f32; 4],
+}
+
+/// 镜头的地平线和景深，以人物模型中心为原点。默认倒数为零，对应衣柜与平行光的正交投影。
+#[derive(Clone, Copy, Default)]
+pub(super) struct Lens {
+    horizon: f32,
+    inverse_depth: f32,
+    // 一格模型单位在原片中轴上的高度，随竖向视场角和拍摄距离改变。
+    fraction: f32,
+}
+
+impl Lens {
+    pub(super) fn perspective(eye: V, vertical_fov: f32) -> Self {
+        let focal = 0.5 / (vertical_fov.to_radians() * 0.5).tan();
+        Self {
+            horizon: eye.1,
+            inverse_depth: eye.2.recip(),
+            fraction: focal / eye.2,
+        }
+    }
+
+    /// 由同一镜头求出鞋底在原片中的位置和真实可见身高，最后才应用壁纸裁切。
+    pub(super) fn framing(self, crown: f32, sole: f32, crop: Rect) -> Option<(f32, f32)> {
+        self.is_perspective().then(|| {
+            let floor = 0.5 + (sole - self.horizon) * self.fraction;
+            let height = (sole - crown) * self.fraction;
+            ((floor - crop.top()) / crop.height(), height / crop.height())
+        })
+    }
+
+    pub(super) fn is_perspective(self) -> bool {
+        self.inverse_depth > 0.
+    }
+
+    /// 直接混合投影方程里的两个系数。正交镜头没有地平线，不让它把透视镜头的光轴拉向零点。
+    pub(super) fn blend(self, target: Self, amount: f32) -> Self {
+        let start = self.inverse_depth * (1. - amount);
+        let end = target.inverse_depth * amount;
+        let inverse_depth = start + end;
+        if inverse_depth == 0. {
+            return Self::default();
+        }
+        Self {
+            horizon: (self.horizon * start + target.horizon * end) / inverse_depth,
+            inverse_depth,
+            fraction: egui::lerp(self.fraction..=target.fraction, amount),
+        }
+    }
+
+    /// 拉远观察点而不平移光轴，让近大远小自然收敛到试衣台的正交投影。
+    pub(super) fn flatten(self, amount: f32) -> Self {
+        Self {
+            inverse_depth: self.inverse_depth * (1. - amount),
+            ..self
+        }
+    }
+
+    /// 透视镜头的视线由面上所在的点指向眼睛，不可仍按全局正 Z 剔除头顶和鞋底。
+    fn toward(self, point: V) -> V {
+        V(0., self.horizon * self.inverse_depth, 1.).minus(point.scale(self.inverse_depth))
+    }
+
+    /// 以角色中轴处为一比一尺度。近脚、远脚、挂链、灯光及投影都做完全相同的透视除法。
+    pub(super) fn screen(self, point: V) -> Pos2 {
+        let depth = point.2 * self.inverse_depth;
+        let factor = (1. - depth).recip();
+        pos2(point.0 * factor, (point.1 - self.horizon * depth) * factor)
+    }
+}
+
+/// 首页主相机和投影相机都携带同一组世界坐标面片；衣柜不附加场景或装备。
+#[derive(Default)]
+pub(super) struct Stage<'a> {
+    pub(super) held: &'a [Quad],
+    pub(super) held_opacity: f32,
+    pub(super) lens: Lens,
+    pub(super) lighting: Option<&'a dyn Fn(V, V) -> Color32>,
+}
+
 /// 关节在世界空间的位置与部件相对关节的偏移分开记录，头和肢体绕各自的连接点旋转。
 struct Part {
     size: V,
@@ -53,6 +137,37 @@ struct Part {
     rotation: V,
     // 肘或膝以下绕局部 X 轴弯曲，刚性部件将这个角度设为零。
     bend: f32,
+}
+
+impl Part {
+    /// 肩点、肘截面和臂宽只算一处。细臂与普通臂的掌心跟着袖口走，不需要按皮肤手调。
+    fn arm(pose: &Pose, slim: bool, index: usize) -> Self {
+        let arm = pose.arms[index];
+        let width = if slim { 3. } else { 4. };
+        let side = if index == 0 { -1. } else { 1. };
+        Self {
+            size: V(width, 12., 4.),
+            joint: arm.joint.plus(V(0., if slim { 0.5 } else { 0. }, 0.)),
+            offset: V(side * (width * 0.5 - 1.), 4., 0.),
+            rotation: arm.rotation,
+            bend: arm.bend,
+        }
+    }
+
+    /// 弯曲的小臂先绕肘关节转，再随整条手臂绕肩转；手和握柄用同一条变换链。
+    fn lower(&self, local: V) -> V {
+        local
+            .rotate(V(self.bend, 0., 0.))
+            .plus(self.offset)
+            .rotate(self.rotation)
+            .plus(self.joint)
+    }
+}
+
+/// 掌心位于末端四格的中间。传入手腕局部偏移即可得到握柄上任意一点的世界坐标。
+pub(super) fn grip(pose: &Pose, slim: bool, left: bool) -> impl Fn(V) -> V {
+    let arm = Part::arm(pose, slim, usize::from(left));
+    move |offset| arm.lower(V(0., 4., 0.).plus(offset))
 }
 
 /// 相机坐标中的多边形保留完整的三维边界。沿其他部件的平面切开时同步插值纹理坐标。
@@ -68,11 +183,34 @@ struct Face {
     color: Color32,
 }
 
+/// 双面衣物、实体内层和原版装备有不同的背面与受光规则，但不影响遮挡顺序。
+#[derive(PartialEq)]
+enum Surface {
+    Body,
+    Outer,
+    Item,
+}
+
 struct Scene<'a> {
     camera: Camera,
     skin: &'a RgbaImage,
     atlas: Vec2,
+    lens: Lens,
+    held_opacity: f32,
+    // 仅首页提供场景光照函数，衣柜和收藏预览仍使用原来的白色柔光。
+    lighting: Option<&'a dyn Fn(V, V) -> Color32>,
     faces: Vec<Face>,
+}
+
+/// 固定在试衣镜头上方的柔光。转场最后一帧与试衣台使用完全相同的面光照。
+pub(super) fn studio_light(normal: V) -> Color32 {
+    let diffuse = normal.dot(V(0.19, -0.57, 0.80)).max(0.);
+    let light = (0.67 + 0.36 * diffuse + 0.09 * normal.2).min(1.);
+    Color32::from_rgb(
+        (255. * light) as u8,
+        (251. * light + 4.) as u8,
+        (238. * light + 17.) as u8,
+    )
 }
 
 impl Scene<'_> {
@@ -105,7 +243,7 @@ impl Scene<'_> {
                     -1 => V(x, -radius, z),
                     // 转角的平分面与两段侧面相交。弯曲外侧稍微伸展，内侧收短，始终保持截面厚度。
                     0 => V(x, -z * (part.bend * 0.5).tan(), z),
-                    _ => V(x, radius, z).rotate(V(part.bend, 0., 0.)),
+                    _ => return part.lower(V(x, radius, z)).rotate(camera),
                 };
                 point
                     .plus(part.offset)
@@ -181,42 +319,84 @@ impl Scene<'_> {
         {
             return;
         }
-        let [a, b, c, d] = points;
-        let normal = b.minus(a).cross(d.minus(a));
-        let normal = normal.scale(normal.dot(normal).sqrt().recip());
-        // 不透明基础层剔除背面。外层衣物为双面，镂空边缘可以看到另一侧的内壁。
-        if normal.2.abs() < 0.0001 || (normal.2 < 0. && inflate == 0.) {
-            return;
-        }
-        let normal = normal.scale(normal.2.signum());
-        // 固定在镜头上方的柔光。正面接近纹理原色，侧面和底面保留略冷的环境光。
-        let diffuse = normal.dot(V(0.19, -0.57, 0.80)).max(0.);
-        let light = (0.67 + 0.36 * diffuse + 0.09 * normal.2).min(1.);
-        let color = Color32::from_rgb(
-            (255. * light) as u8,
-            (251. * light + 4.) as u8,
-            (238. * light + 17.) as u8,
-        );
-        let vertex = |point, x: u32, y: u32| Corner {
-            point,
-            uv: pos2(
-                x as f32 * scale / self.atlas.x,
-                (base + (y as f32 - base) * scale) / self.atlas.y,
-            ),
-        };
-        let (y0, y1) = if flip {
+        let (top, bottom) = if flip {
             (y + height, y)
         } else {
             (y, y + height)
         };
+        let row = |value: u32| base + (value as f32 - base) * scale;
+        self.quad(
+            points,
+            [
+                x as f32 * scale,
+                row(top),
+                (x + width) as f32 * scale,
+                row(bottom),
+            ],
+            if inflate > 0. {
+                Surface::Outer
+            } else {
+                Surface::Body
+            },
+        );
+    }
+
+    /// 皮肤、披风和物品共享背面剔除、法线光照及分割平面。不能在投影之后比较掌心和镐头的深浅。
+    fn quad(&mut self, points: [V; 4], uv: [f32; 4], surface: Surface) {
+        let [a, b, c, d] = points;
+        let normal = b.minus(a).cross(d.minus(a));
+        let length = normal.dot(normal).sqrt();
+        // 原版挂链的两个尺寸中有一个为零，退化面不参与分割，也不能用它去归一化。
+        if length < 0.00001 {
+            return;
+        }
+        let normal = normal.scale(length.recip());
+        // 不透明基础层剔除背面。外层衣物为双面，镂空边缘可以看到另一侧的内壁。
+        let facing = normal.dot(self.lens.toward(a));
+        if facing.abs() < 0.0001 || (facing < 0. && surface != Surface::Outer) {
+            return;
+        }
+        let normal = normal.scale(facing.signum());
+        let color = if let Some(lighting) = self.lighting {
+            // 每个袖口、裤腿与外层衣物使用各自的面法线和中心，而非将整张完成图染成单色。
+            let center = a.plus(b).plus(c).plus(d).scale(0.25);
+            let energy = lighting(normal, center);
+            if surface == Surface::Item {
+                // 原版物品自带明暗色阶。把场景能量转成颜色乘数再采样，避免暖色夕阳把钻石压成暗绿。
+                // 掠射面的反光更弱，让一格厚的镐刃和木柄仍有清晰的侧棱。
+                let reflectance = 0.76 + 0.24 * normal.2.max(0.);
+                let channel = |light: u8| ((f32::from(light) * 255.).sqrt() * reflectance) as u8;
+                Color32::from_rgb(
+                    channel(energy.r()),
+                    channel(energy.g()),
+                    channel(energy.b()),
+                )
+            } else {
+                energy
+            }
+        } else {
+            studio_light(normal)
+        };
+        // 主相机和地影相机都要收起物品，不能让已经淡去的镐头继续投下完整黑影。
+        let color = if surface == Surface::Item {
+            color.gamma_multiply(self.held_opacity)
+        } else {
+            color
+        };
+        // 原版挂环的反面允许交换左右纹理坐标，不能先把两个端点按大小排序。
+        let vertex = |point, across, down| Corner {
+            point,
+            uv: pos2(across / self.atlas.x, down / self.atlas.y),
+        };
+        let [left, top, right, bottom] = uv;
         self.faces.push(Face {
             normal,
             color,
             points: vec![
-                vertex(a, x, y0),
-                vertex(b, x + width, y0),
-                vertex(c, x + width, y1),
-                vertex(d, x, y1),
+                vertex(a, left, top),
+                vertex(b, right, top),
+                vertex(c, right, bottom),
+                vertex(d, left, bottom),
             ],
         });
     }
@@ -270,20 +450,19 @@ fn partition(face: Face, normal: V, offset: f32, far: &mut Vec<Face>, near: &mut
 }
 
 /// 二叉空间分割按远到近生成绘制顺序，避免只按部件中心的深度排序导致整条手臂突然穿过衣服。
-fn project(mut faces: Vec<Face>, mesh: &mut Mesh, origin: Pos2, unit: f32) {
+fn project(mut faces: Vec<Face>, mesh: &mut Mesh, origin: Pos2, unit: f32, lens: Lens) {
     let Some(split) = faces.pop() else { return };
     let (mut far, mut near) = (Vec::new(), Vec::new());
     let offset = split.normal.dot(split.points[0].point);
     for face in faces {
         partition(face, split.normal, offset, &mut far, &mut near);
     }
-    project(far, mesh, origin, unit);
+    project(far, mesh, origin, unit, lens);
     // 裁切后仍为凸多边形，第一点与相邻两点组成三角扇，各三角形共享实际顶点。
     let first = mesh.vertices.len() as u32;
     for (index, corner) in split.points.iter().enumerate() {
-        let V(x, y, _) = corner.point;
         mesh.vertices.push(Vertex {
-            pos: origin + vec2(x, y) * unit,
+            pos: origin + lens.screen(corner.point).to_vec2() * unit,
             uv: corner.uv,
             color: split.color,
         });
@@ -292,7 +471,7 @@ fn project(mut faces: Vec<Face>, mesh: &mut Mesh, origin: Pos2, unit: f32) {
             mesh.add_triangle(first, current - 1, current);
         }
     }
-    project(near, mesh, origin, unit);
+    project(near, mesh, origin, unit, lens);
 }
 
 pub(super) fn build(
@@ -302,15 +481,43 @@ pub(super) fn build(
     skin: &RgbaImage,
     slim: bool,
     cape: Option<&RgbaImage>,
+    stage: Option<Stage<'_>>,
 ) -> Mesh {
+    let Stage {
+        held,
+        held_opacity,
+        lens,
+        lighting,
+    } = stage.unwrap_or_default();
     let mut scene = Scene {
         camera,
         skin,
+        lens,
+        held_opacity,
+        lighting,
         atlas: cape.map_or(vec2(64., 64.), |c| {
             vec2(c.width() as f32, 64. + c.height() as f32)
         }),
-        faces: Vec::with_capacity(60),
+        faces: Vec::with_capacity(60 + held.len()),
     };
+    // 收起道具后保留图集尾部的物品行，避免身体的 UV 改变，但不再切分或绘制透明道具。
+    let base = scene.atlas.y;
+    if !held.is_empty() {
+        scene.atlas.y += 16.;
+    }
+    if !held.is_empty() && held_opacity > 0. {
+        // 先压入物品，逆序分割时先用大块的身体平面切开握柄。
+        let view = V(-camera.pitch, camera.yaw, 0.);
+        for face in held {
+            let [left, top, right, bottom] = face.uv;
+            let points = face.points.map(|point| point.rotate(view));
+            scene.quad(
+                points,
+                [left, top + base, right, bottom + base],
+                Surface::Item,
+            );
+        }
+    }
     if cape.is_some() {
         // 披风沿肩线随躯干扭转，背面图案取自图集的 (1,1)..(11,17)。
         scene.cuboid(
@@ -326,24 +533,12 @@ pub(super) fn build(
         );
     }
     // 对应实际的右臂、左臂、右腿、左腿 UV；纤细手臂肩点下移半格。
-    let arm_width = if slim { 3. } else { 4. };
-    for (i, side, arm_uv, sleeve_uv, leg_uv, pants_uv) in [
-        (0, -1., [40, 16], [40, 32], [0, 16], [0, 32]),
-        (1, 1., [32, 48], [48, 48], [16, 48], [0, 48]),
+    for (i, arm_uv, sleeve_uv, leg_uv, pants_uv) in [
+        (0, [40, 16], [40, 32], [0, 16], [0, 32]),
+        (1, [32, 48], [48, 48], [16, 48], [0, 48]),
     ] {
-        let arm = &pose.arms[i];
         let leg = &pose.legs[i];
-        scene.skin(
-            Part {
-                size: V(arm_width, 12., 4.),
-                joint: arm.joint.plus(V(0., if slim { 0.5 } else { 0. }, 0.)),
-                offset: V(side * (arm_width * 0.5 - 1.), 4., 0.),
-                rotation: arm.rotation,
-                bend: arm.bend,
-            },
-            arm_uv,
-            sleeve_uv,
-        );
+        scene.skin(Part::arm(pose, slim, i), arm_uv, sleeve_uv);
         scene.skin(
             Part {
                 size: V(4., 12., 4.),
@@ -385,6 +580,7 @@ pub(super) fn build(
         &mut mesh,
         camera.center(rect),
         camera.unit(rect),
+        lens,
     );
     mesh
 }

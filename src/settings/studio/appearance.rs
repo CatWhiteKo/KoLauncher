@@ -1,37 +1,52 @@
 //! 主题实时预览与逐日统计。图片只在用户选择或启动器恢复本机选择时读取一次。
+mod home;
+
 use super::*;
+use crate::design::theme::{Wallpaper, WallpaperLight};
 use jiff::civil::Date;
 use library::activity::{Totals, today};
 use std::collections::BTreeMap;
 
+/// 两张待上传的位图只在后台任务交付前共存，不在设置面板再保留一份缓存。
+struct Decoded {
+    path: PathBuf,
+    picture: ColorImage,
+    soft: ColorImage,
+    light: WallpaperLight,
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
-    image: Option<TextureHandle>,
-    load: Option<Task<Option<(PathBuf, ColorImage)>>>,
+    load: Option<Task<Option<Decoded>>>,
     month: Option<Date>,
     pub(super) selected: String,
     pub(super) reveal: Option<ActivityTarget>,
     zoom: Option<i16>,
     dim: Option<u8>,
 }
-fn decode(path: PathBuf) -> Result<Option<(PathBuf, ColorImage)>> {
+fn decode(path: PathBuf) -> Result<Option<Decoded>> {
     // 只读本机绝对文件。限制文件和解码尺寸，不通过 HTTP 或网络共享加载远程背景。
     ensure!(
         path.is_absolute()
             && (cfg!(unix) || path.to_string_lossy().as_bytes().get(1) == Some(&b':')),
         "请选择本机图片。"
     );
-    let data = io::read_limited(&path, 32 << 20)?;
-    let image = io::decode_image(&data, false)?
-        .thumbnail(2560, 1600)
-        .into_rgba8();
-    Ok(Some((
+    // 只解码一次。先在缩放前取样，避免透明区的隐藏颜色被缩放混入受光和柔焦图。
+    let source = io::decode_image(&io::read_limited(&path, 32 << 20)?, false)?;
+    // 返回 None 只表示用户取消选图；背景没有可见像素时按读取失败提示，并保留上次选择。
+    let (soft, light) = Wallpaper::sample(&source).context("背景图片未取到可见像素。")?;
+    // 原图仍走原有缩放与颜色转换路径，转换前释放解码源，避免同时持有三份大图。
+    let image = source.thumbnail(2560, 1600).into_rgba8();
+    drop(source);
+    Ok(Some(Decoded {
         path,
-        ColorImage::from_rgba_unmultiplied(
+        picture: ColorImage::from_rgba_unmultiplied(
             [image.width() as usize, image.height() as usize],
             &image,
         ),
-    )))
+        soft,
+        light,
+    }))
 }
 
 /// 外观标题与下方偏好行对齐，选项和滑块只占用标题列以外的空间。
@@ -66,9 +81,10 @@ impl Panel {
     }
     pub(super) fn poll(&mut self, ctx: &Context, lib: &mut Library) -> Result<()> {
         if let Some(result) = Task::take(&mut self.load)
-            && let Some((path, image)) = result.context("无法读取背景图片，请重新选择。")?
+            && let Some(decoded) = result.context("无法读取背景图片，请重新选择。")?
         {
             // 解码成功才提交偏好，避免损坏的图片覆盖现有预览。
+            let path = decoded.path;
             if lib.activity().look.image.as_ref() != Some(&path)
                 || lib.activity().look.backdrop != 3
             {
@@ -77,8 +93,14 @@ impl Panel {
                     a.look.backdrop = 3;
                 })?;
             }
-            self.image = Some(ctx.load_texture("ko-wallpaper", image, TextureOptions::LINEAR));
-            lib.activity().look.apply(ctx, self.image.clone());
+            // 偏好写入成功后再一次性替换全局缓存，角色和其他页面始终看到同一张图。
+            let wallpaper = Wallpaper {
+                picture: ctx.load_texture("ko-wallpaper", decoded.picture, TextureOptions::LINEAR),
+                // 本机柔焦小图交给场景按需上传。只使用实例封面时不占用角色页的纹理。
+                soft: decoded.soft.into(),
+                light: decoded.light,
+            };
+            lib.activity().look.apply(ctx, Some(wallpaper));
         }
         Ok(())
     }
@@ -86,10 +108,11 @@ impl Panel {
         let mut look = lib.activity().look.clone();
         // 按当前语言的实际粗体字宽共享标题列；额外两像素吸收非整数缩放的取整误差。
         let theme = t("主题", "Theme");
+        let home_title = t("首页布局", "Home layout");
         let background = t("背景", "Background");
         let scale_title = t("界面缩放", "Scale");
         let dim_title = t("背景压暗", "Dim background");
-        let caption_width = [theme, background, scale_title, dim_title]
+        let caption_width = [theme, home_title, background, scale_title, dim_title]
             .into_iter()
             .map(|title| {
                 ui.painter()
@@ -156,10 +179,11 @@ impl Panel {
         {
             look = Default::default();
             self.load = None;
-            self.image = None;
             self.dim = None;
             self.zoom = None;
         }
+        // 直接编辑本帧的外观值，沿用上方的整组还原与行末的变更保存。
+        home::row(ui, caption_width, home_title, &mut look.home);
         ui.horizontal_wrapped(|ui| {
             caption(ui, caption_width, background);
             for (n, label) in [
@@ -173,7 +197,6 @@ impl Panel {
                 if widgets::choice(ui, &mut look.backdrop, n as u8, label, None).clicked() {
                     self.load = None;
                     look.image = None;
-                    self.image = None;
                 }
             }
             if icon(ui, "photo", t("选择本机图片", "Choose local image")).clicked() {
@@ -256,14 +279,15 @@ impl Panel {
             "reduce-motion",
             t("减少动态效果", "Reduce motion"),
             t(
-                "关闭界面过渡动画，保留进度条动画",
-                "Disable interface transitions and keep progress bars animated",
+                "关闭界面过渡和首页人物待机动画，保留进度条动画",
+                "Disable transitions and home character motion, keeping progress bars animated",
             ),
             &mut look.still,
         );
         if look != lib.activity().look {
             lib.change_activity(|a| a.look = look.clone())?;
-            look.apply(ui.ctx(), self.image.clone());
+            // 更换主题、缩放或压暗时复用已上传的素材，退出本机模式则由 apply 一并释放。
+            look.apply(ui.ctx(), theme::wallpaper(ui));
         }
         Ok(())
     }

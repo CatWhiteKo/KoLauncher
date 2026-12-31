@@ -4,7 +4,7 @@ use super::{Command, Dialog, Page, components, logs, media, notes, saves, widget
 use crate::locale::tr;
 use crate::{
     app::{Browser, Launcher, LogView, ModCatalog, ModList},
-    design::{ACCENT_FILL, BG, CORNER_RADIUS, MUTED, Tone, btn, line, liquid, rect},
+    design::{ACCENT_FILL, BG, MUTED, Tone, btn, line, liquid, rect},
     library::Instance,
     packs::{Kind, Source},
 };
@@ -100,7 +100,7 @@ pub(super) fn media_width(top: Rect) -> f32 {
 fn sources(ui: &Ui, top: Rect, selected: Option<Source>) -> Option<Source> {
     let width = media_width(top);
     let track = rect(top.right() - 58. - width, top.center().y - 19., width, 38.);
-    ui.painter().rect_filled(track, CORNER_RADIUS, BG);
+    crate::design::scene::track(ui, track, BG);
     let slot = |i: usize| {
         let w = (track.width() - 6.) / 3.;
         rect(track.left() + 3. + w * i as f32, track.top() + 3., w, 32.)

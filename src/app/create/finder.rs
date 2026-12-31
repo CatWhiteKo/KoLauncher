@@ -194,6 +194,11 @@ impl Finder {
             liquid::progress(ui, ui.id().with("finder-wait"), track, None, MINT);
             return None;
         }
+        // 只处理添加实例的检索页，不影响复用此组件的迁移替换界面。
+        // 等结果就绪后在固定父级切换列表或空态，保留下层各页的滚动位置；搜索词和等待状态不参与。
+        if target.is_none() {
+            liquid::page(ui, "finder-results", (self.source, self.page));
+        }
         if self.items.is_empty() {
             let message = if !self.error.is_empty() {
                 &self.error

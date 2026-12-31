@@ -56,6 +56,8 @@ impl Panel {
             if !self.error.is_empty() {
                 ui.colored_label(ERROR, &self.error);
             }
+            // 撤销确认与历史列表共享固定标题，切换时不记录条目内容或位置信息。
+            liquid::page(ui, "mod-history-view", self.selected.is_some());
             if let Some(index) = self.selected {
                 let entry = &self.entries[index];
                 ui.separator();

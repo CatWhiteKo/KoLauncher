@@ -3,7 +3,7 @@ use super::{Dialog, Page, widgets};
 use crate::{
     design::{
         self, SURFACE, CORNER_RADIUS, DIVIDER, MINT, MUTED, SELECTED, TEXT, centered, face, glyph, line,
-        liquid, rect,
+        liquid, rect, scene,
     },
     locale::tr,
 };
@@ -160,19 +160,44 @@ fn entry(ui: &Ui, row: Rect, page: Page, current: Page, compact: bool) -> bool {
     response
         .widget_info(|| WidgetInfo::selected(WidgetType::SelectableLabel, true, selected, label));
     let hover = response.hovered() || response.has_focus();
-    // 当前项用整行底色和字重区分，避免同一状态再叠加一条侧标。
-    let amount = liquid::rail_item(ui, &response, row, selected);
+    // 板外导航始终是白字。当前项用首页同款金色短线和细轮廓；画面再亮也由目录光区承托。
+    let immersive = scene::active();
+    let heat = liquid::ease(ui.ctx(), response.id.with("entry-heat"), hover);
+    let (ink, focus) = if immersive {
+        let amount = liquid::ease(ui.ctx(), response.id.with("selected"), selected);
+        let base = row.shrink(liquid::feedback(ui, &response));
+        liquid::hover(ui, response.id, base, hover && !selected, Color32::from_white_alpha(21));
+        if amount > 0. {
+            let (plate, edge) = scene::marker(base, false, amount);
+            ui.painter().add(plate);
+            ui.painter().add(edge);
+        }
+        (liquid::mix(scene::QUIET, scene::INK, amount.max(heat)), scene::INK)
+    } else {
+        let amount = liquid::rail_item(ui, &response, row, selected);
+        (liquid::mix(liquid::mix(MUTED, TEXT, heat), MINT, amount), MINT)
+    };
     if response.has_focus() {
         ui.painter()
-            .rect_stroke(row, CORNER_RADIUS, Stroke::new(1_f32, MINT), StrokeKind::Inside);
+            .rect_stroke(row, CORNER_RADIUS, Stroke::new(1_f32, focus), StrokeKind::Inside);
     }
-    // 展开时直接按栏目名浏览，文字和组标题共用起点。窄栏只画图标，焦点和提示保持不变。
-    let heat = liquid::ease(ui.ctx(), response.id.with("entry-heat"), hover);
-    let ink = liquid::mix(liquid::mix(MUTED, TEXT, heat), MINT, amount);
-    if compact {
-        glyph(ui, icon, centered(row.center(), 18. + 1.5 * heat), ink);
-    } else {
-        let text = row.shrink2(vec2(12., 0.));
+    // 宽栏给每一组留出同一条图标轴。窄栏只收起文字，真实的版本方块和世界缩略图不受导航键影响。
+    if compact || immersive {
+        let key = match (immersive, page) {
+            (true, Page::Version) => "line-cube",
+            (true, Page::Worlds) => "line-world",
+            _ => icon,
+        };
+        let center = if compact { row.center() } else { row.left_center() + vec2(23., 0.) };
+        let tint = if immersive && selected { scene::GOLD } else { ink };
+        glyph(ui, key, centered(center, 18. + 1.5 * heat), tint);
+    }
+    if !compact {
+        let text = if immersive {
+            row.with_min_x(row.left() + 43.).with_max_x(row.right() - 8.)
+        } else {
+            row.shrink2(vec2(12., 0.))
+        };
         line(ui, text, label, 15., selected, ink, Align::Min);
         if response.hovered()
             && ui.painter().layout_no_wrap(label.into(), face(15., selected), TEXT).size().x > text.width()
@@ -186,7 +211,12 @@ fn entry(ui: &Ui, row: Rect, page: Page, current: Page, compact: bool) -> bool {
 /// 侧栏占满窗口高度。宽度不足时收起文字，高度不足时让导航独立滚动。
 pub(super) fn sidebar(ui: &mut Ui, body: &mut Rect, dialog: &mut Dialog) {
     // 展开时给英文粗体标签和两侧热区留足宽度，宽屏下侧栏不跟着窗口无限增长。
-    let width = (body.width() * 0.18).clamp(196., 248.);
+    let immersive = scene::active();
+    let width = if immersive {
+        (body.width() * 0.19).clamp(206., 250.)
+    } else {
+        (body.width() * 0.18).clamp(196., 248.)
+    };
     // 与实例库一样优先给右侧留出 730，放不下完整侧栏时直接沿用 60 宽的图标栏。
     let compact = !design::theme::room_for_columns(ui.ctx(), "settings", body.width(), 196. + 730.);
     // 以目标宽度布局，图标和文字按滑动边界裁剪。不同设置窗口各自保持进度。
@@ -197,22 +227,28 @@ pub(super) fn sidebar(ui: &mut Ui, body: &mut Rect, dialog: &mut Dialog) {
     } else {
         wide
     };
-    body.min.x = rail.right();
+    // 给目录留独立的一道透景间距。只有可用宽度足够时才展开文字，不与右侧表单相压。
+    let gap = if immersive { scene::gutter(*body).min(20.) } else { 0. };
+    body.min.x = rail.right() + gap;
     let clip = ui.clip_rect();
     // 两种设置都与主标题栏直接相接，无需重复绘制标题、应用标识和窗口圆角。
     let global = dialog.scope.is_empty();
-    ui.painter().rect_filled(visible, 0, SURFACE);
-    ui.painter().vline(
-        visible.right(),
-        visible.y_range(),
-        Stroke::new(1_f32, DIVIDER),
-    );
+    if !immersive {
+        ui.painter().rect_filled(visible, 0, SURFACE);
+        ui.painter().vline(
+            visible.right(),
+            visible.y_range(),
+            Stroke::new(1_f32, DIVIDER),
+        );
+    }
     ui.shrink_clip_rect(visible.intersect(rail));
     let groups = if global { GLOBAL } else { INSTANCE };
     // 每组共用相同的行距。仅当总高度超过视口时才需要滚动条。
     // 横向半屏先收紧上下边距和分隔线，图标栏保持固定热区，展开后两边留白随栏宽增长。
     let short = rail.height() < 500.;
-    let side = if compact {
+    let side = if immersive {
+        0.
+    } else if compact {
         7.
     } else {
         (rail.width() * 0.05).round()
@@ -237,7 +273,7 @@ pub(super) fn sidebar(ui: &mut Ui, body: &mut Rect, dialog: &mut Dialog) {
     let maximum = (rail.height() * 0.052).clamp(43., 50.);
     let step = ((list.height() - space) / count).clamp(minimum, maximum);
     let free = list.height() - count * step - space;
-    if !compact {
+    if !compact && !immersive {
         valley(ui, rail, free);
     }
     let mut pane = widgets::pane(ui, list, "settings-navigation");
@@ -262,9 +298,10 @@ pub(super) fn sidebar(ui: &mut Ui, body: &mut Rect, dialog: &mut Dialog) {
                     let title = section(group[0]);
                     let label = r.shrink2(vec2(14., 0.));
                     let width = ui.painter().layout_no_wrap(title.into(), face(12., true), MUTED).size().x;
-                    line(ui, label, title, 12., true, MUTED, Align::Min);
+                    let quiet = if immersive { scene::QUIET.gamma_multiply(0.84) } else { MUTED };
+                    line(ui, label, title, 12., true, quiet, Align::Min);
                     let from = label.left() + width + 10.;
-                    if from + 12. < label.right() {
+                    if !immersive && from + 12. < label.right() {
                         ui.painter().hline(from..=label.right(), label.center().y, Stroke::new(1_f32, DIVIDER));
                     }
                 } else if i > 0 {
@@ -273,7 +310,7 @@ pub(super) fn sidebar(ui: &mut Ui, body: &mut Rect, dialog: &mut Dialog) {
                     ui.painter().hline(
                         r.shrink2(vec2(9., 0.)).x_range(),
                         r.center().y,
-                        Stroke::new(1_f32, DIVIDER),
+                        Stroke::new(1_f32, if immersive { Color32::from_white_alpha(45) } else { DIVIDER }),
                     );
                 }
                 for &page in *group {

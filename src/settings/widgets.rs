@@ -115,8 +115,7 @@ pub(super) fn tab_strip<const N: usize>(
     });
     // 先画一条连续的浅色轨道，再画唯一的活动底色。跨段滑动时始终从所有图文下方经过。
     let track = row.with_max_x(right).shrink2(vec2(0., 1.));
-    ui.painter()
-        .rect_filled(track, CORNER_RADIUS, liquid::mix(SURFACE, HOVER, 0.5));
+    design::scene::track(ui, track, liquid::mix(SURFACE, HOVER, 0.5));
     if let Some(&cell) = cells.get(current) {
         // 只有布局相同才沿用上一次的滑动位置，缩窗或换语言时旧坐标可能已经位于右侧控件内。
         let slide = ui.id().with((
@@ -208,7 +207,7 @@ pub(super) fn choice<T: PartialEq>(
         ui.painter().rect_filled(
             surface.shrink2(vec2(3., 1.) * (1. - amount)),
             CORNER_RADIUS,
-            design::ACCENT_FILL.gamma_multiply(amount),
+            design::scene::segment(design::ACCENT_FILL).gamma_multiply(amount),
         );
     }
     if response.has_focus() {
@@ -235,7 +234,7 @@ pub(super) fn choice<T: PartialEq>(
         title,
         14.,
         true,
-        liquid::mix(TEXT, design::ACCENT_TEXT, amount),
+        liquid::mix(TEXT, if design::scene::active() { MINT } else { design::ACCENT_TEXT }, amount),
         Align::Center,
     );
     response

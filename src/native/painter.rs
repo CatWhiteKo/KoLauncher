@@ -2,6 +2,7 @@
 //! 不需要常驻显卡设备、交换链、上传缓冲及每张纹理的额外副本。
 mod damage;
 mod raster;
+pub(super) mod scenery;
 mod transition;
 use crate::design::liquid::Transition;
 use damage::{Damage, Region};
@@ -257,6 +258,15 @@ impl Painter {
         u64::from(size.width) * u64::from(size.height) <= 4096 * 2160
     }
 
+    /// 从授权页、联机会话或隐藏状态返回时可能还没有同尺寸的旧画面，不能提前承诺播放交叠。
+    pub(super) fn has_frame(&self, window: &Window) -> bool {
+        let size = window.inner_size();
+        self.retained
+            && self.surface.as_ref().is_some_and(|surface| {
+                surface.width == size.width as usize && surface.height == size.height as usize
+            })
+    }
+
     /// 按 egui 的顺序先更新再绘制，最后释放。截图、模组图标等直接共享原始像素。
     pub(super) fn paint(
         &mut self,
@@ -442,8 +452,49 @@ impl Painter {
     }
 }
 
+/// 先判断像素量再按需创建绘制线程池，小图标、光标和短条带直接在当前线程完成。
+fn workers(area: Region) -> Option<&'static rayon::ThreadPool> {
+    (area.width * area.height >= 128 * 1024)
+        .then(crate::design::paint_pool)
+        .filter(|pool| pool.current_num_threads() > 1)
+}
+
 /// 整帧缓存和分段提交共用同一条绘制路径，只绘制脏区内可见的三角形。
 fn draw_region(
+    frame: &mut [u32],
+    width: usize,
+    band: Region,
+    damage: &Damage,
+    primitives: &[ClippedPrimitive],
+    scale: f32,
+    textures: &HashMap<TextureId, Texture>,
+) -> Result<()> {
+    use rayon::prelude::*;
+
+    // 封面首帧也能直接并行采样，避免第一次切实例时仍在主线程串行处理整张风景。
+    let Some(pool) = workers(band) else {
+        return draw_band(frame, width, band, damage, primitives, scale, textures);
+    };
+    // 分割连续扫描线，保留原始行距和屏幕坐标。同一个像素只属于一个条带，透明叠放顺序不变。
+    let rows = band.height.div_ceil(pool.current_num_threads() * 2).max(16);
+    let extent = (band.height - 1) * width + band.width;
+    pool.install(|| {
+        frame[..extent]
+            .par_chunks_mut(rows * width)
+            .enumerate()
+            .try_for_each(|(index, pixels)| {
+                let part = Region {
+                    y: band.y + index * rows,
+                    height: rows.min(band.height - index * rows),
+                    ..band
+                };
+                draw_band(pixels, width, part, damage, primitives, scale, textures)
+            })
+    })
+}
+
+/// 所有分段完成后才把位图交给窗口线程提交，工作线程不访问窗口或 GDI 句柄。
+fn draw_band(
     frame: &mut [u32],
     width: usize,
     band: Region,
@@ -461,7 +512,9 @@ fn draw_region(
             continue;
         }
         let Primitive::Mesh(mesh) = &primitive.primitive else {
-            anyhow::bail!("窗口绘制不支持外部图形回调。");
+            // 仅接受启动器自身提交的风景交叠。人物和交互控件仍按原始顺序画在它上面。
+            scenery::paint(primitive, frame, width, band, scale, textures)?;
+            continue;
         };
         let texture = textures.get(&mesh.texture_id).context("找不到绘制纹理。")?;
         raster::draw(

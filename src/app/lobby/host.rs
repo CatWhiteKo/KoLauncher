@@ -205,6 +205,8 @@ impl Lobby {
                 || guests.peers.iter().any(|peer| peer.invite == *id)
         });
         let mut share = false;
+        // 在固定父级记录选中的分页；下层滚动区仍按页各自记忆位置，访客数量和审批倒计时不触发切页。
+        liquid::page(ui, "room-admin-page", self.host.page);
         pane::scroll(ui, body, ("room-admin", self.host.page), |ui| {
             if !self.host.error.is_empty() {
                 ui.label(RichText::new(&self.host.error).color(ERROR));

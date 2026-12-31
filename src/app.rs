@@ -314,6 +314,9 @@ impl Launcher {
         if self.compact_index(page, width) != self.compact_index(self.page, width)
             || matches!(page, Page::Servers | Page::Rooms)
             || matches!(self.page, Page::Servers | Page::Rooms)
+            // 角色首页没有常驻侧栏，进出时连同标题栏一起重新排版，不能复用上页的点击区。
+            || (self.lib.activity().look.home == theme::HomeLayout::Character
+                && (page == Page::Library || self.page == Page::Library))
         {
             // 服务端列表独占左侧区域，切换时不能残留旧实例索引的命中区域。
             self.ctx.request_discard("更新工作区侧栏");
@@ -406,9 +409,16 @@ impl Launcher {
         };
         // 退出前必须完成最后一次选择。等待期间即使没有其他动画也会按时唤醒。
         let remaining = due.saturating_duration_since(Instant::now());
-        if !remaining.is_zero() && !ctx.input(|i| i.viewport().close_requested()) {
-            ctx.request_repaint_after(remaining);
-            return Ok(());
+        if !ctx.input(|input| input.viewport().close_requested()) {
+            if !remaining.is_zero() {
+                ctx.request_repaint_after(remaining);
+                return Ok(());
+            }
+            // 场景切换可能被衣柜交接暂停或被再次选择打断。等真正落定后再同步刷盘，不用固定时间猜测。
+            if self.sidebar.backdrop.changing() {
+                ctx.request_repaint();
+                return Ok(());
+            }
         }
         // 实例已移除、重命名或由其他动作接管时，不把过时标识写回配置。
         let save = *id == self.current && self.lib.instance(id).is_some() && id != self.lib.last();
@@ -692,14 +702,14 @@ impl Launcher {
         if let Some(scope) = self.settings.page_scope() {
             Some(Id::new(("settings", scope)))
         } else {
-            (self.page == Page::Library).then(|| Id::new("library"))
+            (self.page == Page::Library).then(|| Id::new(("library", self.lib.activity().look.home)))
         }
     }
 
     // 授权页可能显示短码，切入切出均不将其作为上一页参与合成。
     #[cfg(windows)]
     pub(crate) fn allow_transition(&self) -> bool {
-        self.login.is_none() && !self.closing
+        self.login.is_none() && !self.closing && !self.sidebar.expedition.departing()
     }
 
     pub(crate) fn frame(&mut self, ctx: &Context) {
@@ -825,10 +835,16 @@ impl Launcher {
                 let scope = self.settings.page_scope()
                     .filter(|_| self.login.is_none())
                     .map(str::to_owned);
+                // 先推进往返时间线，再确定导航和正文的归属。落地时人物、透明顶栏和实例栏同帧交接。
+                let shared_actor = self.wardrobe_motion(
+                    ui, body, self.wardrobe.open && scope.is_none() && self.login.is_none() && !self.closing,
+                );
                 let show_library = self.login.is_none() && !self.wardrobe.open && scope.is_none();
-                // 存档管理、同步和版本切换都可能替换世界；返回实例库后按磁盘重新取最近记录。
-                if !show_library || self.page != Page::Library {
-                    self.sidebar.recent = Default::default();
+                // 正在联机时可能展示核对码或房间凭证。与授权和实时控制台一样只淡入当前内容，不缓存旧画面。
+                if self.login.is_some() || self.running_open || self.log_view.is_some()
+                    || (show_library && self.page == Page::Rooms && self.lobby.active())
+                {
+                    liquid::prevent_replay(ctx);
                 }
                 // 日志复制、快捷启动等入口可能在模组页外切换当前实例。保留新选择，
                 // 同时退出旧工作区，绝不将原本选中的批量操作或安装候选移交给另一个实例。
@@ -837,24 +853,46 @@ impl Launcher {
                 {
                     self.switch(Page::Library);
                 }
-                // 服务端页使用完整画布，实例列表和游戏快捷键在该页均不参与交互。
-                let (workspace, visible_left) = if show_library && !matches!(self.page, Page::Servers | Page::Rooms) {
+                // 布局偏好控制视觉风格，只有实例库才把导航和人物交给首页。其他页面保留各自的快捷键和焦点。
+                let immersive = scene::active();
+                let character = show_library && self.page == Page::Library && immersive;
+                // 离开封面立即释放世界扫描结果。场景页只有角色、实例列表和快捷操作，不在后台读存档。
+                if !show_library || self.page != Page::Library || character {
+                    self.sidebar.recent = Default::default();
+                }
+                // 非首页保留同机位取景，但不运行人物动作；回到封面布局后马上释放整套场景资源。
+                if immersive && !character {
+                    self.workspace_scene(ui, scope.is_some(), shared_actor);
+                } else if !immersive {
+                    self.sidebar.backdrop = Default::default();
+                }
+                if !immersive || self.login.is_some() {
+                    self.sidebar.expedition = Default::default();
+                } else if !character && !shared_actor {
+                    self.sidebar.expedition.leave_scene();
+                }
+                // 角色场景拥有自己的悬浮索引。服务端和联机也使用完整画布，但不接收实例快捷键。
+                let (workspace, visible_left) = if show_library && !character
+                    && !matches!(self.page, Page::Servers | Page::Rooms)
+                {
                     self.library_layout(ui, body)
                 } else {
                     (body, body.left())
                 };
-                // 实例库内部切换由详情区接管，避免整页再次上浮。模组页随实例更换整个目录。
+                // 实例库内部切换由详情区接管，避免整页再次交叠。模组页随实例更换整个目录。
                 // 搜索隐藏目标时同时撤掉模组正文与来源栏，仍保留原目录及浏览进度供清除筛选后恢复。
                 let target = matches!(self.page, Page::Mods(_))
                     .then_some((&self.current, self.sidebar.filtered_out));
                 let page = match &scope {
-                    Some(id) => Id::new(("settings", id)),
-                    None => Id::new((self.page, target, self.login.is_some(), self.wardrobe.open)),
+                    // 在外观页切换布局也交由同一转场合成，不重置子页面和已编辑的内容。
+                    Some(id) => Id::new(("settings", id, immersive)),
+                    None => Id::new((self.page, target, self.login.is_some(), self.wardrobe.open, character)),
                 };
                 // 比较前后两页共用的导航。切换实例时保留列表，切换下载来源时也保留来源栏。
                 // 侧栏宽度或页面类型发生变化时，两种布局连同侧栏一起过渡，不露出空白。
                 let canvas = body.with_min_y(body.top() + 52.);
                 let shared = show_library.then(|| match self.page {
+                    Page::Library if character => "character",
                     Page::Library => "library",
                     Page::Servers => "servers",
                     Page::Rooms => "rooms",
@@ -869,31 +907,51 @@ impl Launcher {
                     data.insert_temp(id, layout);
                     previous
                 });
-                // 退出全屏设置、衣柜，或由二级工作区回到实例库时，让正文从上方轻落。
+                // 退出全屏设置、衣柜或回到实例库时，按相反顺序交接前景，风景机位始终不变。
                 // 同层筛选、切换来源或仅调整窗口尺寸不改变转场方向。
                 let returning = show_library && previous.is_some_and(|(from, _)| {
                     from.is_none() || (self.page == Page::Library && from != shared)
                 });
-                let canvas_bounds = if previous == Some(layout) && show_library {
+                // 同一栏内换来源时保留来源栏。首页、设置、账号与常规导航互换时，透明顶栏也随前景交接。
+                // 普通工作区之间仍保留顶栏选中滑块的实时反馈，所有区域都避开下载与通知条。
+                let canvas_bounds = if previous == Some(layout) && show_library && !character {
                     let top = if matches!(self.page, Page::Library | Page::Servers | Page::Rooms) { 52. } else { 100. };
-                    workspace.with_min_y(body.top() + top)
+                    workspace.with_min_y(workspace.top() + top)
+                } else if immersive && (character || !show_library || previous.is_some_and(|(from, _)| {
+                    matches!(from, None | Some("character"))
+                })) {
+                    body
                 } else {
                     canvas
                 };
-                let motion = if returning { "workspace-back" } else { "workspace" };
+                let mut departure = None;
+                let motion = if shared_actor {
+                    "workspace-character"
+                } else if returning {
+                    "workspace-back"
+                } else {
+                    "workspace"
+                };
                 liquid::content(ui, motion, page, canvas_bounds, |ui| {
                     if self.login.is_some() {
                         self.login_view(ui, body);
                     } else if self.wardrobe.open && scope.is_none() {
                         // 同一窗口只存在一个账号入口，衣柜不接收实例栏的快捷键或滚动事件。
                         let area = Rect::from_min_max(body.min + vec2(0., 52.), body.max);
-                        self.wardrobe_view(ui, area);
+                        // 后方尚未显现的账号和皮肤按钮不能收到第二次点击，标题栏返回和 Esc 仍然可用。
+                        let mut center = ui.new_child(UiBuilder::new().id_salt("wardrobe").max_rect(body));
+                        if shared_actor {
+                            center.disable();
+                            center.set_opacity(ui.opacity());
+                        }
+                        self.wardrobe_view(&mut center, area);
                     } else if scope.is_none() {
                         let mut content =
                             ui.new_child(UiBuilder::new().id_salt("workspace").max_rect(workspace));
                         // 正文从第一帧就按最终宽度排版，侧栏经过的部分暂不参与绘制或点击。
                         content.shrink_clip_rect(workspace.with_min_x(visible_left.max(workspace.left())));
                         match self.page {
+                            Page::Library if character => departure = self.character_home(&mut content, body),
                             Page::Library => {
                                 // 只交接右侧实例内容，常驻按钮和相同封面保持在原像素位置。
                                 // 仅在详情和筛选占位之间交接一次，继续输入相同状态的查询不重播动画。
@@ -935,7 +993,17 @@ impl Launcher {
                     self.settings = settings;
                     self.report(result);
                 });
-                self.mast(ui, body, workspace, visible_left, scope.as_deref());
+                // 账号标题随旧导航退出而显现。不改变系统窗口按钮的命中位置，也不影响下方任务条。
+                let opacity = ui.opacity();
+                if shared_actor {
+                    ui.multiply_opacity(self.sidebar.expedition.header_opacity());
+                }
+                self.mast(ui, body, workspace, visible_left, scope.as_deref(), character);
+                ui.set_opacity(opacity);
+                if let Some(tools) = departure && !ctx.will_discard() {
+                    self.sidebar.expedition.record_home(ui, body, tools);
+                    self.open_wardrobe();
+                }
                 if let Some(bar) = download_bar {
                     // 动画中的下载行始终以完整高度排版，但尚未露出的按钮不能接收提示行的点击。
                     let mut strip = ui.new_child(UiBuilder::new().id_salt("downloads").max_rect(bar));

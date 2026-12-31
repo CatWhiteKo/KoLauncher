@@ -112,6 +112,8 @@ impl Panel {
                 ui.colored_label(ERROR, &self.error);
             }
             ui.separator();
+            // 列表、方案预览和编辑确认共用同一标题。后台检查或写入不重新触发切页。
+            liquid::page(ui, "mod-profile-view", (self.plan.is_some(), self.confirm.is_some()));
             let height = (ctx.content_rect().height() - 280.).clamp(90., 350.);
             if self.loading.is_some() || self.checking.is_some() {
                 liquid::waiting(ui);

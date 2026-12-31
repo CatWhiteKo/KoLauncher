@@ -356,7 +356,9 @@ impl Components {
             body.painter().rect_filled(
                 row.shrink2(vec2(0., 2.)),
                 CORNER_RADIUS,
-                design::liquid::mix(PANEL, HOVER, heat),
+                // 玻璃上的组件行静止时轻透，悬停时加深反馈，点击范围不变。
+                design::liquid::mix(PANEL, HOVER, heat)
+                    .gamma_multiply(if design::scene::active() { 0.58 + 0.36 * heat } else { 1. }),
             );
             glyph(
                 &body,

@@ -1,9 +1,12 @@
-//! 原生界面的公共字体、插画、图标和交互控件。尺寸均以逻辑像素计，在高 DPI 下由渲染器缩放。
+//! 原生界面的公共字体、风景、图标和交互控件。尺寸均以逻辑像素计，在高 DPI 下由渲染器缩放。
 use crate::locale::tr;
 #[cfg(windows)]
 mod fonts;
 mod icons;
 pub mod liquid;
+mod location;
+pub(crate) mod scene;
+pub(crate) use location::{CharacterScene, Location};
 pub(crate) mod theme;
 use egui::{
     epaint::{
@@ -12,6 +15,22 @@ use egui::{
     *,
 };
 use std::sync::Arc;
+
+/// 实例封面、原生转场和角色渲染共用同一组绘制线程，不要求用户先进入衣柜才能并行绘制。
+pub(crate) fn paint_pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        // 不与文件校验共用队列。限制并行度，为窗口输入、下载和正在运行的游戏留出余量。
+        let threads = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(6);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|index| format!("paint-{index}"))
+            .build()
+            .expect("无法初始化角色绘制线程")
+    })
+}
 
 // 初始尺寸和系统允许的最小尺寸都以桌面逻辑像素表示，不随应用内的缩放偏好改变。
 // 600 宽能进入高 DPI 屏幕的左右分屏，360 高能进入 768 高桌面的上下分屏。
@@ -335,9 +354,11 @@ pub(crate) fn texture(
     texture
 }
 
+/// 只栅格化界面符号。手持物由游戏模型和角色三维网格统一投影。
 fn svg(key: &str) -> ColorImage {
-    // 独立物件和小尺寸像素图统一走内嵌资源，不再用描边路径生成符号。
+    // 首页导航使用统一的线性符号，独立物件和小尺寸像素图继续使用各自的内嵌资源。
     let source=match key {
+        name if name.starts_with("line-") => icons::outline(name),
         "ko"=>include_str!("../assets/ko.svg").to_owned(),
         // 主导航有专用的像素图案，其他工具栏仍沿用各自的图标。
         "nav-library"=>include_str!("../assets/nav-library.svg").to_owned(),
@@ -384,6 +405,7 @@ fn svg(key: &str) -> ColorImage {
         // 轨道和滑钮按各自网格的四倍栅格化，让切角和亮面保持清晰。
         "switch-track" => 80,
         "switch-thumb" | "switch-check" => 48,
+        name if name.starts_with("line-") => 96,
         name if name.starts_with("nav-") => 100,
         name if name.starts_with("kit-") => 144,
         "ko" | "world" | "chest" | "camera" | "book" | "microsoft" | "release" | "snapshot" => 120,
@@ -438,7 +460,8 @@ pub fn glyph(ui: &Ui, key: &str, area: Rect, color: Color32) {
         return;
     }
     // 相同物件的小图和大图共用缓存。彩色图保留原色，仍接收调用处的禁用和过渡透明度。
-    let key = icons::canonical(key);
+    // 角色布局用与场景顶部相同的轮廓线。真实方块、品牌及加载器物件仍然使用原始彩色素材。
+    let key = if scene::active() { icons::scene_key(key) } else { icons::canonical(key) };
     let image = texture(ui.ctx(), key, || svg(key));
     let tint = if icons::tinted(key) {
         // 小符号跟随文字颜色，避免浅色主题和主按钮上的勾、箭头丢失对比度。
@@ -555,6 +578,14 @@ fn scene_crop(texture: TextureHandle, area: Rect) -> (TextureHandle, Rect) {
     let size = texture.size_vec2();
     let scale = (area.width() / size.x).max(area.height() / size.y);
     let span = area.size() / scale / size;
+    // 雪谷在 1016 : 492 时显示完整原片。窄屏逐渐移向狐狸与屋顶，宽屏优先保留山腰和湖面。
+    // 判断实际纹理而非请求键，手动指定的全景与照片仍沿用各自的取景规则。
+    if texture.name() == "northern-valley" {
+        let crop = (Vec2::splat(1.) - span).max(Vec2::ZERO);
+        let left = crop.x * (0.5 + ((crop.x - 0.02) * 1.5).clamp(0., 0.235));
+        let top = crop.y * (0.5 + (crop.y * 0.4).min(0.18));
+        return (texture, rect(left, top, span.x, span.y));
+    }
     let left = (0.735 - span.x * 0.735).clamp(0., (1. - span.x).max(0.));
     let top = (1. - span.y) * 0.40;
     (texture, rect(left, top, span.x, span.y))
@@ -591,14 +622,14 @@ pub(crate) fn settings_banner(ui: &Ui, area: Rect, picture: TextureHandle, reser
         .image(fade.id(), view, rect(0., 0., 1., 1.), theme::resolve(BG));
 }
 
-/// 首页与独立封面共用取景和异步图片的交叠，绘制完底图后再分别处理边缘。
+/// 首页与独立封面共用取景和异步交叠。返回本帧实际参与绘制的底图，避免遮罩再次查询主题和纹理。
 fn panorama(
     ui: &Ui,
     key: &str,
     area: Rect,
     picture: Option<(&TextureHandle, Rect, f32)>,
     corners: CornerRadius,
-) {
+) -> Option<TextureHandle> {
     let image = |texture: &TextureHandle, uv: Rect, opacity: f32| {
         Image::new((texture.id(), area.size()))
             .uv(uv)
@@ -607,18 +638,82 @@ fn panorama(
             .paint_at(ui, area);
     };
     // 尚未加载完成时复用全景，获得完整不透明图片后即可跳过底图绘制。
-    if picture.is_none_or(|(_, _, opacity)| opacity < 1.) {
+    let scene = if picture.is_none_or(|(_, _, opacity)| opacity < 1.) {
         // 场景键已按当前配色选定，避免初雪主题把所有实例都展开成同一张晴空。
         let (background, uv) = scene_crop(theme::background_for(ui, key, key), area);
         image(&background, uv, 1.);
-    }
+        Some(background)
+    } else {
+        None
+    };
     if let Some((texture, uv, opacity)) = picture {
         image(texture, uv, opacity);
     }
     theme::shade(ui, area, corners);
+    scene
 }
 
-/// 首页风景从右上方延伸到画布，左缘留给实例名称，下缘回到运行参数所在的实色背景。
+/// 封面下沿的渐变和实际工具行共用同一尺寸，不能随窗口比例变化而错位。
+pub(crate) fn instance_action_band(height: f32) -> f32 {
+    (height * (72. / 492.)).clamp(36., 86.)
+}
+
+/// 经典首页将原来的全景直接铺到操作行，主题压暗、异步交叠与自选图裁剪仍由同一套绘制负责。
+pub(crate) fn instance_landscape(
+    ui: &Ui,
+    key: &str,
+    area: Rect,
+    picture: Option<(&TextureHandle, Rect, f32)>,
+) {
+    let scene = panorama(ui, key, area, picture, CornerRadius::ZERO);
+    // 按真实图源选择文字保护强度。仅当自动雪谷确实在画面里时才放开左侧山脊的亮度；
+    // 用户照片渐入期间同步增强对比度，不能在最后一帧突然切换整幅遮罩。
+    let protect = if ui.visuals().dark_mode
+        && scene.is_some_and(|image| image.name() == "northern-valley")
+    {
+        picture.map_or(0., |(_, _, amount)| amount)
+    } else {
+        1.
+    };
+    let background = theme::resolve(BG);
+    let shadow = if background == BG { Color32::from_rgb(8, 17, 40) } else { background };
+    // 各渐变只需每个色标两枚顶点。直接按当前主题与画布尺寸插值，不生成逐像素遮罩或重复解码。
+    let mut mesh = epaint::Mesh::default();
+    let mut gradient = |bounds: Rect, horizontal: bool, tint: Color32, stops: &[(f32, f32)]| {
+        for (index, &(position, alpha)) in stops.iter().enumerate() {
+            let start = mesh.vertices.len() as u32;
+            let color = tint.gamma_multiply(alpha);
+            if horizontal {
+                let left = bounds.left() + bounds.width() * position;
+                mesh.colored_vertex(pos2(left, bounds.top()), color);
+                mesh.colored_vertex(pos2(left, bounds.bottom()), color);
+            } else {
+                let top = bounds.top() + bounds.height() * position;
+                mesh.colored_vertex(pos2(bounds.left(), top), color);
+                mesh.colored_vertex(pos2(bounds.right(), top), color);
+            }
+            if index > 0 {
+                mesh.add_triangle(start - 2, start - 1, start);
+                mesh.add_triangle(start, start - 1, start + 1);
+            }
+        }
+    };
+    // 左边保留山谷纵深，右半不盖住极光和屋灯。明亮照片与浅色主题在标题后保留更多底色。
+    gradient(area, true, shadow, &[
+        (0., 0.72 + 0.16 * protect),
+        (0.34, 0.24 + 0.48 * protect),
+        (0.60, 0.36 * protect),
+        (0.78, 0.),
+    ]);
+    // 下沿先柔和收起雪地，再在操作行后补足对比度。最后一行精确回到画布色，不留横向接缝。
+    gradient(area, false, background, &[(0.69, 0.), (0.81, 0.227), (0.94, 0.90), (1., 1.)]);
+    let band = instance_action_band(area.height());
+    let actions = area.with_min_y(area.bottom() - band);
+    gradient(actions, false, background, &[(0., 0.), (0.40, 0.79), (0.96, 1.), (1., 1.)]);
+    ui.painter().add(Shape::mesh(mesh));
+}
+
+/// 联机和服务端页的嵌入风景仍从右上方延伸到画布，左侧及底边与周围实色背景相接。
 pub(crate) fn home_landscape(
     ui: &Ui,
     key: &str,
@@ -657,6 +752,11 @@ pub(crate) fn home_landscape(
 /// 联机和版本页的独立封面仍使用四角圆框与深色文字保护层。
 pub fn postcard(ui: &Ui, key: &str, area: Rect, picture: Option<(&TextureHandle, Rect, f32)>) {
     panorama(ui, key, area, picture, CORNER_RADIUS);
+    postcard_shade(ui, area);
+}
+
+/// 同一套文字保护既可覆盖传统封面，也可压住玻璃窗内透出的真实场景。
+fn postcard_shade(ui: &Ui, area: Rect) {
     // 左下角保证标题可读，保留上部天空和右侧主体的颜色。遮罩只生成一次，缩放时复用。
     let shade = texture(ui.ctx(), "postcard-shade", || {
         let mut mask = ColorImage::filled([64, 96], Color32::TRANSPARENT);
@@ -676,74 +776,137 @@ pub fn postcard(ui: &Ui, key: &str, area: Rect, picture: Option<(&TextureHandle,
         .paint_at(ui, area);
 }
 
-/// 角色预览与实例封面共享同一份夜景纹理，各自为不同宽高比选择画面和光照。
+/// 角色场景与实例封面各用独立机位的游戏实拍图，复用相同的解码与纹理缓存。
 pub fn scenery(ui: &Ui, key: &str) -> TextureHandle {
-    // 复用最近两张全景，反复切换实例库和版本页时不再同步解码两张 PNG。
-    // DPI 或窗口尺寸越过回差范围时一并释放旧分辨率，避免同一张图保留两种尺寸。
-    #[derive(Clone, Default)]
-    struct Scenes {
-        small: bool,
-        recent: Vec<TextureHandle>,
-    }
+    cached_scenery(ui, key, |small| panorama_pixels(Location::cover_bytes(key, false), small))
+}
+
+/// 已显示的两张风景用于折返，另设一个尚未上传的候选槽，快速扫过实例列表不会排队解码整座库。
+#[derive(Clone, Default)]
+struct Scenery {
+    small: bool,
+    recent: Vec<TextureHandle>,
+    pending: Option<PendingPhoto>,
+}
+
+#[derive(Clone)]
+struct PendingPhoto {
+    key: &'static str,
+    camera: Option<Location>,
+    pixels: Arc<std::sync::OnceLock<Arc<ColorImage>>>,
+}
+
+/// 预取与正式显示使用同一套物理像素阈值和回差，跨屏时立即放弃不再匹配的候选照片。
+fn scenery_cache<T>(ui: &Ui, visit: impl FnOnce(&mut Scenery) -> T) -> T {
     let ctx = ui.ctx();
-    let id = Id::new("current-scene");
     let pixels = ctx.content_rect().size() * ctx.pixels_per_point();
-    let was_small = ctx.data_mut(|d| d.get_temp_mut_or_default::<Scenes>(id).small);
-    let small = pixels.x <= if was_small { 1240. } else { 1120. }
-        && pixels.y <= if was_small { 870. } else { 790. };
-    let cached = ctx.data_mut(|d| {
-        let cache = d.get_temp_mut_or_default::<Scenes>(id);
+    ctx.data_mut(|data| {
+        let cache = data.get_temp_mut_or_default::<Scenery>(Id::new("current-scene"));
+        let small = pixels.x <= if cache.small { 1240. } else { 1120. }
+            && pixels.y <= if cache.small { 870. } else { 790. };
         if cache.small != small {
             cache.recent.clear();
+            cache.pending = None;
             cache.small = small;
         }
-        let i = cache.recent.iter().position(|image| image.name() == key)?;
-        cache.recent.swap(0, i);
-        Some(cache.recent[0].clone())
+        visit(cache)
+    })
+}
+
+/// 只准备内置图片，不碰实例文件、用户壁纸或网络。预取和正式命中同一个槽时至多解码一次。
+pub(crate) fn prepare_scenery(ui: &Ui, place: Location, character: bool, selected: bool) {
+    let key = if character {
+        place.plate().key
+    } else {
+        place.cover()
+    };
+    let request = scenery_cache(ui, |cache| {
+        if cache.recent.iter().any(|texture| texture.name() == key)
+            || cache.pending.as_ref().is_some_and(|photo| {
+                photo.key == key || (!selected && photo.pixels.get().is_none())
+            })
+        {
+            return None;
+        }
+        // 直接点选可以替换仍在排队的悬停预测。队列只持弱引用，过期的请求轮到时直接跳过。
+        let pixels = Arc::new(std::sync::OnceLock::new());
+        let request = Arc::downgrade(&pixels);
+        cache.pending = Some(PendingPhoto {
+            key,
+            camera: character.then_some(place),
+            pixels,
+        });
+        Some((cache.small, request))
+    });
+    if let Some((small, pixels)) = request {
+        // 只把像素送回缓存，不从工作线程调用界面或触发一次无意义的刷新。
+        paint_pool().spawn(move || {
+            let Some(pixels) = pixels.upgrade() else {
+                return;
+            };
+            pixels.get_or_init(|| {
+                Arc::new(if character {
+                    place.plate().pixels(small)
+                } else {
+                    panorama_pixels(Location::cover_bytes(key, false), small)
+                })
+            });
+        });
+    }
+}
+
+fn cached_scenery(ui: &Ui, key: &str, make: impl FnOnce(bool) -> ColorImage) -> TextureHandle {
+    let (cached, pending, small) = scenery_cache(ui, |cache| {
+        let cached = cache
+            .recent
+            .iter()
+            .position(|image| image.name() == key)
+            .map(|index| {
+                cache.recent.swap(0, index);
+                cache.recent[0].clone()
+            });
+        let pending = cache
+            .pending
+            .as_ref()
+            .filter(|photo| photo.key == key)
+            .cloned();
+        if pending
+            .as_ref()
+            .is_some_and(|photo| photo.pixels.get().is_some())
+        {
+            cache.pending = None;
+        }
+        (cached, pending, cache.small)
     });
     if let Some(handle) = cached {
         return handle;
     }
-    let texture = ctx.load_texture(
-        key,
-        panorama_pixels(scene_bytes(key, false), small),
-        TextureOptions::LINEAR,
-    );
-    ctx.data_mut(|d| {
-        let cache = d.get_temp_mut_or_default::<Scenes>(id);
+    // 快速连选时只在新图尚未显现的交叠初段借用同一机位的预览，绝不在窗口线程等待解码。
+    // 预览不进入高清缓存；原片就绪后直接接手当前进度，不再次播放切换或重新计算人物动作。
+    let pixels = if let Some(photo) = pending {
+        let Some(pixels) = photo.pixels.get() else {
+            ui.ctx().request_repaint();
+            return match photo.camera {
+                Some(place) => place.plate().thumbnail(ui),
+                None => scenery_preview(ui, key),
+            };
+        };
+        pixels.clone()
+    } else {
+        Arc::new(make(small))
+    };
+    let texture = ui.ctx().load_texture(key, pixels, TextureOptions::LINEAR);
+    scenery_cache(ui, |cache| {
         cache.recent.truncate(1);
         cache.recent.insert(0, texture.clone());
     });
     texture
 }
 
-/// 大图和小图始终由相同的资源键取出。构建脚本已提前缩放，界面无需再解码原图来制作缩略图。
-fn scene_bytes(key: &str, preview: bool) -> &'static [u8] {
-    macro_rules! picture {
-        ($name:literal) => {
-            if preview {
-                include_bytes!(concat!(env!("OUT_DIR"), "/scene-", $name, ".png"))
-            } else {
-                include_bytes!(concat!("../assets/", $name, ".png"))
-            }
-        };
-    }
-    match key {
-        "relay" => picture!("relay"),
-        "starlight" => picture!("starlight"),
-        "sky" => picture!("sky"),
-        "blossom" => picture!("blossom"),
-        "aurora" => picture!("aurora"),
-        "mesa" => picture!("mesa"),
-        "windmill" => picture!("windmill"),
-        _ => picture!("valley"),
-    }
-}
-
 /// 选服与游戏窗口比例预览共用小图，不挤占正文两张大图的缓存位。离开页面后随普通图标一起回收。
 pub(crate) fn scenery_preview(ui: &Ui, key: &str) -> TextureHandle {
     texture(ui.ctx(), &format!("scene-preview-{key}"), || {
-        panorama_pixels(scene_bytes(key, true), false)
+        panorama_pixels(Location::cover_bytes(key, true), false)
     })
 }
 
@@ -751,7 +914,7 @@ pub(crate) fn scenery_preview(ui: &Ui, key: &str) -> TextureHandle {
 fn panorama_pixels(data: &[u8], small: bool) -> ColorImage {
     let mut reader = png::Decoder::new(std::io::Cursor::new(data))
         .read_info()
-        .expect("无法读取内置插画");
+        .expect("无法读取内置风景");
     let info = reader.info();
     assert!(
         !info.interlaced
@@ -765,8 +928,8 @@ fn panorama_pixels(data: &[u8], small: bool) -> ColorImage {
     for y in (0..height).step_by(step) {
         let row = reader
             .next_row()
-            .expect("解码插画失败")
-            .expect("插画缺少像素行");
+            .expect("解码内置风景失败")
+            .expect("内置风景缺少像素行");
         if !small {
             pixels.extend(
                 row.data()
@@ -778,11 +941,11 @@ fn panorama_pixels(data: &[u8], small: bool) -> ColorImage {
         // 仅保留上一条扫描线。原图宽高为奇数时复制最后一个像素，避免右下角访问越界。
         first.clear();
         first.extend_from_slice(row.data());
-        let second = reader.next_row().expect("解码插画失败");
+        let second = reader.next_row().expect("解码内置风景失败");
         let second = if y + 1 == height {
             &first[..]
         } else {
-            second.as_ref().expect("插画缺少像素行").data()
+            second.as_ref().expect("内置风景缺少像素行").data()
         };
         for (a, b) in first.chunks(6).zip(second.chunks(6)) {
             let next = a.len() - 3;
@@ -852,6 +1015,19 @@ pub fn paint_switch(ui: &Ui, id: Id, track: Rect, on: bool, enabled: bool) {
     let origin = (track.center() - vec2(width, side) * 0.5).round_to_pixels(scale);
     let t = liquid::switch_progress(ui.ctx(), id.with("switch"), on);
     let alpha = if enabled { 1. } else { 0.5 };
+
+    if scene::active() {
+        // 浮层里的开关采用平整的胶囊和圆形滑钮，跟随原有弹性动画，禁用和点击区域不变。
+        let bounds = Rect::from_min_size(origin, vec2(width, side));
+        let radius = side * 0.5;
+        let surface = liquid::mix(OUTLINE, MINT, t);
+        ui.painter().rect_filled(bounds, radius, surface.gamma_multiply(alpha));
+        let thumb = pos2(origin.x + radius + (width - side) * t, bounds.center().y);
+        // 暖金轨道用深色滑钮，浅色主题的靛蓝轨道用白色滑钮，开关位置也提供独立的状态信息。
+        let ink = if ui.visuals().dark_mode { liquid::mix(TEXT, BG, t) } else { Color32::WHITE };
+        ui.painter().circle_filled(thumb, (radius - 2.).max(1.), ink.gamma_multiply(alpha));
+        return;
+    }
 
     // 用滑钮中心确定轨道中线，避免连续多行或不同缩放下轨道高度相差一个像素。
     let margin = (side * 0.10).round_to_pixels(scale);
@@ -929,6 +1105,12 @@ fn render_button(ui: &Ui, r: &Response, key: &str, text: &str, tone: Tone) {
             Color32::from_rgb(26, 31, 54),
             true,
         ),
+        // 照片上的次操作保持深色玻璃，浅色工作区也不让背景高光穿透白字。
+        Tone::Glass if scene::active() => (
+            tint(Color32::from_rgba_unmultiplied(8, 24, 46, 193), Color32::from_rgb(38, 64, 94)),
+            scene::INK,
+            true,
+        ),
         Tone::Glass => (
             tint(
                 Color32::from_rgba_unmultiplied(17, 18, 37, 186),
@@ -937,6 +1119,8 @@ fn render_button(ui: &Ui, r: &Response, key: &str, text: &str, tone: Tone) {
             Color32::WHITE,
             true,
         ),
+        // 表单仅让次操作略微透光，悬停时加深底色；菜单、下拉列表等遮挡层仍然是实色。
+        Tone::Plain if scene::active() => (tint(PANEL, HOVER).gamma_multiply(0.70 + heat * 0.25), TEXT, true),
         Tone::Plain => (tint(PANEL, HOVER), TEXT, true),
         Tone::Tool => (tint(SURFACE, SELECTED), tint(TEXT, MINT), false),
         Tone::Active | Tone::Selected | Tone::Tab => {
@@ -944,9 +1128,12 @@ fn render_button(ui: &Ui, r: &Response, key: &str, text: &str, tone: Tone) {
             let selected = liquid::ease(ui.ctx(), r.id.with("tab"), tone != Tone::Tab);
             let active = liquid::ease(ui.ctx(), r.id.with("active"), tone == Tone::Active);
             let base = soft.gamma_multiply(1. - selected);
+            // 自带滑动底板的分段用主题强调色，与衣柜、设置和来源选择器一致。
+            // 独立的启用按钮保留实色底和对应前景，不能把普通操作也误画成分段。
+            let ink = if scene::active() && tone != Tone::Active { MINT } else { ACCENT_TEXT };
             (
                 liquid::mix(base, ACCENT_FILL, active),
-                liquid::mix(TEXT, ACCENT_TEXT, selected),
+                liquid::mix(TEXT, ink, selected),
                 false,
             )
         }
@@ -965,6 +1152,9 @@ fn render_button(ui: &Ui, r: &Response, key: &str, text: &str, tone: Tone) {
             1.0_f32,
             if tone == Tone::Glass {
                 Color32::from_rgba_unmultiplied(235, 249, 255, (70. + heat * 56.) as u8)
+            } else if tone == Tone::Plain && scene::active() {
+                let edge = if ui.visuals().dark_mode { scene::edge(ui) } else { OUTLINE.gamma_multiply(0.65) };
+                tint(edge, OUTLINE)
             } else {
                 if ui.visuals().dark_mode { tint(DIVIDER, OUTLINE) } else { tint(OUTLINE, MINT) }
             },

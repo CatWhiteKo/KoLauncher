@@ -10,6 +10,22 @@ mod review;
 mod template;
 mod world;
 
+/// 只记录实际显示的创建步骤，不把实例、世界、目录、文件勾选或搜索内容用作动画键。
+#[derive(Hash)]
+enum CreateStep {
+    Picker,
+    Scanning,
+    Review,
+    Installing,
+    Unavailable,
+}
+
+impl CreateStep {
+    fn enter(self, ui: &mut Ui) {
+        liquid::page(ui, "server-create-step", self);
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Creator {
     // 本地核心授权绑定库和完整实例身份。复核会临时取走清单，不能依赖清单辨认同名替换。
@@ -95,7 +111,7 @@ fn server_regression_creator_cancelled_recheck() -> Result<()> {
 
 /// 候选、已选实例和任务进度沿用同一处风景。画面缓存由场景模块负责，搜索、滚动均不读取实例文件。
 fn landscape(ui: &Ui, area: Rect, index: usize, item: &Instance, tools: bool) {
-    scene::thumbnail(ui, area, index);
+    scene::thumbnail(ui, area, index, true);
     // 封面底部已有暗部遮罩，沿用封面专属前景色，初雪主题下也不反转成深色字。
     let small = area.width() < 235. || area.height() < 110.;
     let inset = if small { 10. } else { 15. };
@@ -516,14 +532,15 @@ impl Creator {
             let side = if narrow { 38. } else { 50. };
             let center = area.center().y;
             let socket = centered(pos2(area.left() + inset + side * 0.5, center), side);
-            ui.painter().rect_filled(socket, CORNER_RADIUS, PANEL);
+            // 安装器标志仍用于识别加载器，玻璃中只保留薄底，不再加一个实心色块。
+            ui.painter().rect_filled(socket, CORNER_RADIUS, group_fill(PANEL));
             // 使用程序内嵌的像素铁砧或 NeoForge 标识，沿用图标缓存，不读取本地 JAR。
             let loader = if item.loader == "forge" {
                 "loader-forge"
             } else {
                 "loader-neoforge"
             };
-            glyph(ui, loader, socket.shrink(5.), Color32::WHITE);
+            glyph(ui, loader, socket.shrink(5.), if glass::active() { TEXT } else { Color32::WHITE });
             // 只按实际字高分配行框，防止宽屏时两行被拉到安装区的上下两端。
             let x = socket.right() + if narrow { 8. } else { 13. };
             let width = area.right() - inset - x;
@@ -612,7 +629,10 @@ impl Creator {
                 WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), current, label)
             });
             let hover = response.hovered() || response.has_focus();
-            if current {
+            if current && glass::active() {
+                // 来源按钮沿用玻璃选中态，标题、说明和实际点击范围保持在原来的格子内。
+                glass::selected(ui, bounds, 1.);
+            } else if current {
                 liquid::selection(ui, ui.id().with("core-selection"), bounds, SELECTED);
             } else {
                 row_highlight(ui, response.id, bounds, hover, HOVER);
@@ -620,12 +640,15 @@ impl Creator {
             // 有标题时用世界、箱子和书区分来源，极窄时切回含义更直接的操作图标。
             let named = !compact && slot >= 84.;
             let center = bounds.center() - vec2(0., if named { 11. } else { 0. });
-            let icon_size = if named {
+            let icon_size = if glass::active() {
+                // 线图无需像素插画的放大空间，矮窗也要留出完整的标签高度。
+                if named { 25. } else { 20. }
+            } else if named {
                 (bounds.height() - 29.).clamp(26., 46.)
             } else {
                 23.
             };
-            let object = if named {
+            let object = if named && !glass::active() {
                 ["world", "chest", "book"][i]
             } else {
                 key
@@ -820,6 +843,9 @@ impl Creator {
     ) -> Result<()> {
         // 外层只负责标题和返回。先占用完整工作区，让滚动区和底部操作区拥有各自的剪裁边界。
         let (area, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+        // 提前返回的进度和空状态也使用这块正文面板，避免不同 UI 身份把一次切换拆成两个槽位。
+        let mut pane = widgets::pane(ui, area, "create-server");
+        let ui = &mut pane;
         // 每帧只定位一次当前来源，画廊、审核和安装进度都使用筛选之前的同一序号。
         let current = self.origin.as_ref().and_then(|(_, source)| {
             lib.instances
@@ -828,15 +854,18 @@ impl Creator {
                 .find(|(_, item)| item.id == source.id && !item.sleeping())
         });
         if let Some(task) = &self.scanning {
+            CreateStep::Scanning.enter(ui);
             progress(ui, area, current, task);
             return Ok(());
         }
         if let Some(task) = &self.creating {
+            CreateStep::Installing.enter(ui);
             progress(ui, area, current, task);
             return Ok(());
         }
         // 即使同名实例已经补回，也要求用户从新的世界列表重新选择，不能悄悄变成无存档创建。
         if self.world.is_some() && current.is_none_or(|(_, item)| self.source_changed(&lib.root, item)) {
+            CreateStep::Unavailable.enter(ui);
             line(ui, area, t("实例已变化，请重新选择世界", "Instance changed. Select the world again."),
                 14., false, AMBER, Align::Center);
             return Ok(());
@@ -851,6 +880,7 @@ impl Creator {
             self.choosing = false;
         }
         if lib.instances.iter().all(Instance::sleeping) {
+            CreateStep::Unavailable.enter(ui);
             self.instance_filter.clear();
             glyph(
                 ui,
@@ -869,14 +899,13 @@ impl Creator {
             );
             return Ok(());
         }
-        let mut pane = widgets::pane(ui, area, "create-server");
         // 回收已移走文件但配置写回失败时，设置页的后台任务可能已经结束，仍须等待事务收尾。
         let busy = busy || lib.java_removal_pending();
         if busy {
-            pane.disable();
+            ui.disable();
         }
-        let ui = &mut pane;
         if current.is_none() || self.choosing {
+            CreateStep::Picker.enter(ui);
             // 只有明确改选其它实例才触发后台扫描；点回当前封面或关闭选择器保持原有审核结果。
             let selected = current.map_or("", |(_, item)| item.id.as_str());
             if let Some(id) = picker(ui, area, lib, selected, &mut self.instance_filter) {
@@ -895,6 +924,8 @@ impl Creator {
         // 同名目录被替换时废弃旧审核结果与本地文件授权；只改模组则保留核心和目标目录。
         let switched = self.source_changed(&lib.root, item);
         if switched || (self.recheck && self.plan.is_some()) {
+            // 等待源实例、重新核对和后台扫描属于同一步，任务接管时不重复淡入。
+            CreateStep::Scanning.enter(ui);
             // 其他文件任务占用工作区时等到解除互斥再扫描，也不允许继续使用过期清单。
             if busy {
                 line(
@@ -921,6 +952,8 @@ impl Creator {
             }
             return Ok(());
         }
+        // 来源选择、审核清单和底栏是同一页；重试提示、分组和布局变化均不另起过渡。
+        CreateStep::Review.enter(ui);
         let review = self.plan.as_ref().is_some_and(|plan| !plan.is_empty());
         let bar = if area.height() < 340. { 48. } else { 62. };
         let body = area.with_max_y(area.bottom() - bar - 6.);
@@ -958,9 +991,9 @@ impl Creator {
                 .with_max_y(cover.bottom() + core_height);
             (cover, choices)
         };
-        // 风景压在整片底板上，圆角内侧透出同色的来源区；不把宽窗下方的剩余空白扩成一张长卡片。
+        // 保留能识别源实例的缩略图，来源区只轻微区分层次，不覆盖外层玻璃的光影。
         ui.painter()
-            .rect_filled(cover.union(choices), CORNER_RADIUS, SURFACE);
+            .rect_filled(cover.union(choices), CORNER_RADIUS, group_fill(SURFACE));
         if self.instance(ui, cover, lib, index, item) {
             return Ok(());
         }

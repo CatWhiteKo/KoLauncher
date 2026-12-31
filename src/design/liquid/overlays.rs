@@ -54,6 +54,26 @@ fn fade(shape: &mut Shape, alpha: f32, textures: &TextureManager) {
     }
 }
 
+/// 共享元素转场只重绘不可交互的旧控件。沿用弹层的纹理检查，避免重放已释放的图标。
+pub(crate) fn replay(ui: &Ui, items: &[ClippedShape], opacity: f32) {
+    let alpha = opacity * ui.opacity();
+    if items.is_empty() || alpha <= 0. {
+        return;
+    }
+    let layer = ui.layer_id();
+    let clip = ui.clip_rect();
+    let manager = ui.ctx().tex_manager();
+    ui.ctx().graphics_mut(|graphics| {
+        let list = graphics.entry(layer);
+        let textures = manager.read();
+        // 批量写入同一图层，无需为每个图标重新加锁。文字仍共用已经排版好的字形。
+        for mut item in items.iter().cloned() {
+            fade(&mut item.shape, alpha, &textures);
+            list.add(item.clip_rect.intersect(clip), item.shape);
+        }
+    });
+}
+
 /// 遮罩铺满视口，只变明暗。对话框与其内部裁剪区同步移动，避免文字被输入框裁掉。
 fn offset(item: &mut ClippedShape, dy: f32, screen: Rect) {
     if dy != 0. && !matches!(&item.shape, Shape::Rect(r) if r.rect.contains_rect(screen)) {
@@ -68,8 +88,14 @@ impl Overlays {
             return;
         }
         // 外部移走实例时，丢弃这一帧失效的退场快照。仍在绘制的浮层继续保留。
-        let (now, still, invalidated) =
-            state(ctx, |s| (s.now, s.still, std::mem::take(&mut s.invalid_instance)));
+        let (now, still, current_only, invalidated) = state(ctx, |s| {
+            (
+                s.now,
+                s.still,
+                s.current_only,
+                std::mem::take(&mut s.invalid_instance),
+            )
+        });
         let screen = ctx.content_rect();
         let viewport = (screen, ctx.pixels_per_point());
         let resized = self
@@ -124,7 +150,8 @@ impl Overlays {
                 }
                 // 复用图元数组，极长列表跳过退场缓存，限制额外开销。
                 layer.last.clear();
-                if list.next_idx().0 <= 4096 {
+                // 含临时凭证的界面仍有正常入场反馈，但离开时不再保留任何旧字形和图像。
+                if !current_only && list.next_idx().0 <= 4096 {
                     layer.last.extend(
                         list.all_entries()
                             .filter(|item| !matches!(item.shape, Shape::Noop | Shape::Callback(_)))
@@ -138,7 +165,7 @@ impl Overlays {
                 if graphics.get(*id).is_some_and(|list| !list.is_empty()) {
                     return true;
                 }
-                if invalidated || opened || resized || layer.last.is_empty() {
+                if current_only || invalidated || opened || resized || layer.last.is_empty() {
                     return false;
                 }
                 let start = *layer.closed.get_or_insert(now);

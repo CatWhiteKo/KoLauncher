@@ -453,7 +453,13 @@ impl Palette {
             if accept {
                 chosen = self.selected_row;
             }
-            let height = (screen.height() - 175.).clamp(95., 350.);
+            let mut height = (screen.height() - 175.).clamp(95., 350.);
+            if scene::active() {
+                // 首次展开时只展示完整的命令行，避免下一条的图标从底部分隔线上方露出一截。
+                let gap = ui.spacing().item_spacing.y;
+                let step = 40. + gap;
+                height = ((height + gap) / step).floor() * step - gap;
+            }
             let mut scroll = ScrollArea::vertical()
                 .max_height(height)
                 .auto_shrink([false, false]);
@@ -489,13 +495,20 @@ impl Palette {
                         &tip,
                     );
                     let selected = pos == cursor;
-                    row_highlight(
-                        ui,
-                        r.id,
-                        area,
-                        r.hovered() || selected,
-                        if selected { SELECTED } else { HOVER },
-                    );
+                    // 键盘选中和实例索引使用同一根短线；鼠标只悬停时不抢走键盘游标。
+                    if scene::active() {
+                        let amount = liquid::ease(ui.ctx(), r.id.with("command-selected"), selected);
+                        row_highlight(ui, r.id, area, r.hovered() && !selected, HOVER);
+                        scene::selected(ui, area, amount);
+                    } else {
+                        row_highlight(
+                            ui,
+                            r.id,
+                            area,
+                            r.hovered() || selected,
+                            if selected { SELECTED } else { HOVER },
+                        );
+                    }
                     glyph(
                         ui,
                         row.icon,

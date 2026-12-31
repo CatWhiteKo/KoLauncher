@@ -1,4 +1,4 @@
-//! 衣柜仅保存玩家收藏的公开外观与最近一次验证过的头像。不在此处缓存身份凭据或许可状态。
+//! 本机衣柜保存收藏、首页外观与最近一次验证过的头像，不保存身份凭据或许可状态。
 use super::*;
 use crate::io;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -137,6 +137,11 @@ impl Look {
         })
     }
 
+    /// 贴图相同但手臂宽度不同也是两种外观；名称只用于衣架展示。
+    pub(super) fn same_style(&self, other: &Self) -> bool {
+        self.id == other.id && self.slim == other.slim
+    }
+
     fn head(&self) -> RgbaImage {
         // 正面 8 × 8 上叠加头饰，最近邻放大后保留清晰的像素边缘。
         let mut head = imageops::crop_imm(&self.pixels, 8, 8, 8, 8).to_image();
@@ -148,17 +153,40 @@ impl Look {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Favorite {
+struct StoredLook {
     name: String,
     slim: bool,
     png: String,
 }
 
+impl StoredLook {
+    // 收藏和离线首页各自保存完整副本，移动原图、修改或取消收藏都不影响首页。
+    fn from_look(look: &Look) -> Self {
+        Self {
+            name: look.name.clone(),
+            slim: look.slim,
+            png: STANDARD.encode(&look.png),
+        }
+    }
+
+    // 恢复时仍走原有的 PNG 校验，但不再根据像素推测用户已选定的手臂模型。
+    fn decode(&self) -> Result<Look> {
+        Look::read(
+            &STANDARD.decode(&self.png)?,
+            self.name.clone(),
+            Some(self.slim),
+        )
+    }
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Storage {
-    favorites: Vec<Favorite>,
+    favorites: Vec<StoredLook>,
     portraits: HashMap<String, String>,
+    // 只在离线角色明确选择非默认外观时写入，已有衣柜无需改写即可打开。
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    offline_home: HashMap<String, StoredLook>,
 }
 
 /// 将本机外观单独存放，避免影响启动器设置。错误文件保留原样，禁止使用空集合将其覆盖。
@@ -169,6 +197,8 @@ pub(super) struct Shelf {
     digest: Option<[u8; 32]>,
     blocked: bool,
     pub looks: Vec<Look>,
+    // 每个离线 UUID 对应一份已提交的像素，首页逐帧借用，不反复解码。
+    offline_home: HashMap<String, Look>,
     heads: HashMap<String, TextureHandle>,
 }
 
@@ -203,13 +233,11 @@ impl Shelf {
         }
         let bytes = io::read_limited(&path, io::MAX_CONFIG)?;
         let storage: Storage = serde_json::from_slice(&bytes)?;
-        let mut looks = Vec::new();
-        for entry in &storage.favorites {
-            looks.push(Look::read(
-                &STANDARD.decode(&entry.png)?,
-                entry.name.clone(),
-                Some(entry.slim),
-            )?);
+        let looks = storage.favorites.iter().map(StoredLook::decode).collect::<Result<_>>()?;
+        // 所有副本均通过校验才发布整份衣柜，异常时沿用只读保护，不覆盖原文件。
+        let mut offline_home = HashMap::new();
+        for (uuid, entry) in &storage.offline_home {
+            offline_home.insert(uuid.clone(), entry.decode()?);
         }
         let mut heads = HashMap::new();
         for (uuid, data) in &storage.portraits {
@@ -221,15 +249,22 @@ impl Shelf {
             storage,
             digest: Some(Sha256::digest(bytes).into()),
             looks,
+            offline_home,
             heads,
             blocked: false,
         })
     }
 
     fn save(&mut self, root: &Path, next: Storage) -> Result<()> {
+        // 首页选择与收藏共用同一组失败原因，交给启动器统一提示，不再另弹一层说明。
+        let english = crate::locale::english();
         ensure!(
             !self.blocked,
-            "本机衣柜读取失败，请检查数据目录中的 wardrobe.json。"
+            if english {
+                "Could not read the local wardrobe. Check wardrobe.json in the data folder."
+            } else {
+                "本机衣柜读取失败，请检查数据目录中的 wardrobe.json。"
+            }
         );
         let path = Self::path(root)?;
         let current = if path.try_exists()? {
@@ -239,15 +274,27 @@ impl Shelf {
         };
         ensure!(
             self.digest == current,
-            "本机衣柜已在其他地方修改，请重启启动器后再试。"
+            if english {
+                "The local wardrobe changed elsewhere. Restart the launcher and try again."
+            } else {
+                "本机衣柜已在其他地方修改，请重启启动器后再试。"
+            }
         );
         let bytes = serde_json::to_vec(&next)?;
         ensure!(
             bytes.len() as u64 <= io::MAX_CONFIG,
-            "本机衣柜已满，请先取消部分收藏。"
+            if english {
+                "The local wardrobe is full. Remove some favorites first."
+            } else {
+                "本机衣柜已满，请先取消部分收藏。"
+            }
         );
         // 磁盘提交成功后再替换内存快照，避免写入失败时出现已经收藏或已移除的错觉。
-        io::write_atomic(&path, &bytes).context("无法保存本机衣柜，请检查数据目录和可用空间。")?;
+        io::write_atomic(&path, &bytes).context(if english {
+            "Could not save the local wardrobe. Check the data folder and available disk space."
+        } else {
+            "无法保存本机衣柜，请检查数据目录和可用空间。"
+        })?;
         self.digest = Some(Sha256::digest(bytes).into());
         self.storage = next;
         Ok(())
@@ -260,14 +307,7 @@ impl Shelf {
             next.favorites.remove(index);
         }
         if keep {
-            next.favorites.insert(
-                0,
-                Favorite {
-                    name: look.name.clone(),
-                    slim: look.slim,
-                    png: STANDARD.encode(&look.png),
-                },
-            );
+            next.favorites.insert(0, StoredLook::from_look(look));
         }
         self.save(root, next)?;
         if let Some(index) = position {
@@ -275,6 +315,46 @@ impl Shelf {
         }
         if keep {
             self.looks.insert(0, look.clone());
+        }
+        Ok(())
+    }
+
+    pub(super) fn offline_home(&self, account: &Account) -> Option<&Look> {
+        // 即使 UUID 恰好一致，正版账号也不能读取离线选择。
+        if !account.offline() {
+            return None;
+        }
+        self.offline_home.get(&account.uuid)
+    }
+
+    pub(super) fn set_offline_home(
+        &mut self,
+        root: &Path,
+        account: &Account,
+        look: &Look,
+        courier: &Look,
+    ) -> Result<()> {
+        // 只有离线角色能写入首页副本，正版穿戴仍只从资料同步取得。
+        ensure!(
+            account.offline(),
+            if crate::locale::english() {
+                "Only offline profiles can set a local Home skin."
+            } else {
+                "仅离线角色可设置本机首页皮肤。"
+            }
+        );
+        let uuid = &account.uuid;
+        let mut next = self.storage.clone();
+        // 点回经典山谷信使即删除覆盖项；纤细版仍是用户明确选择的独立模型。
+        if look.same_style(courier) {
+            next.offline_home.remove(uuid);
+            self.save(root, next)?;
+            self.offline_home.remove(uuid);
+        } else {
+            next.offline_home.insert(uuid.clone(), StoredLook::from_look(look));
+            // 复用摘要检查和原子写入，失败时保留上一份首页像素以及当前试穿。
+            self.save(root, next)?;
+            self.offline_home.insert(uuid.clone(), look.clone());
         }
         Ok(())
     }
@@ -316,12 +396,46 @@ impl Shelf {
         self.save(root, next)
     }
 
-    pub fn portrait(&self, ui: &Ui, area: Rect, uuid: &str) {
-        if let Some(head) = self.heads.get(uuid) {
-            ui.painter()
-                .image(head.id(), area, rect(0., 0., 1., 1.), Color32::WHITE);
+    pub(super) fn forget_account(&mut self, root: &Path, account: &Account) -> Result<()> {
+        // 离线账号可能只有首页皮肤而没有头像，不能因为头像缺失而跳过清理。
+        let uuid = &account.uuid;
+        if !self.blocked
+            && !self.storage.portraits.contains_key(uuid)
+            && self.offline_home(account).is_none()
+        {
+            return Ok(());
+        }
+        let mut next = self.storage.clone();
+        next.portraits.remove(uuid);
+        if account.offline() {
+            next.offline_home.remove(uuid);
+        }
+        // 两项在同一笔事务内移除；成功后才释放对应内存，其他角色和公共收藏不变。
+        self.save(root, next)?;
+        self.heads.remove(uuid);
+        if account.offline() {
+            self.offline_home.remove(uuid);
+        }
+        Ok(())
+    }
+
+    pub fn portrait(&self, ui: &Ui, area: Rect, account: &Account) {
+        // 离线外观只从该账号已提交的副本派生头像，不向已验证的正版头像表中写入本地图像。
+        let head = if account.offline() {
+            self.offline_home(account).map(|look| {
+                let key = format!("offline-head-{}", look.id);
+                texture(ui.ctx(), &key, || {
+                    let face = imageops::resize(&look.head(), 64, 64, imageops::FilterType::Nearest);
+                    ColorImage::from_rgba_unmultiplied([64, 64], face.as_raw())
+                })
+            })
         } else {
-            portrait(ui, area, uuid);
+            self.heads.get(&account.uuid).cloned()
+        };
+        if let Some(head) = head {
+            ui.painter().image(head.id(), area, rect(0., 0., 1., 1.), Color32::WHITE);
+        } else {
+            portrait(ui, area, &account.uuid);
         }
     }
 

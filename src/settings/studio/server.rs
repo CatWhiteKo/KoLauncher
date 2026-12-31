@@ -16,6 +16,8 @@ mod rule_state;
 mod scene;
 mod tree;
 use super::*;
+// 本地 scene 仍负责经典封面和缩略图；全屏角色场景只借用共享玻璃接口，避免两套取景互相覆盖。
+use crate::design::scene as glass;
 use crate::library::servers::Server;
 use detect::GameVersion;
 use std::collections::HashMap;
@@ -27,6 +29,15 @@ use std::{
     time::Instant,
 };
 use zip::{ZipWriter, write::SimpleFileOptions};
+
+/// 工作区外层已经提供可读的玻璃底，内部只用同一主题的薄色层区分日志、表单和其他分组。
+fn group_fill(classic: Color32) -> Color32 {
+    if glass::active() {
+        classic.gamma_multiply(0.36)
+    } else {
+        classic
+    }
+}
 
 /// 列表和上次选择持久化到启动器配置。这里仅保留界面、进程与临时工作，绝不在恢复列表时开服。
 #[derive(Default)]

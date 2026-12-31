@@ -91,9 +91,9 @@ egui-winit = { version = "0.33.3", default-features = false, features = ["clipbo
 # RtlGetVersion 提供内核构建号，用于清单中的 os.version 和 os.versionRange。
 windows-sys = { version = "0.61", features = ["Wdk_System_SystemServices", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Memory", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_System_Pipes", "Win32_System_ProcessStatus", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_WindowsProgramming", "Win32_System_Diagnostics_ToolHelp", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_System_LibraryLoader"] }
 
-# 构建时用程序已有的图片库缩小内置插画，首屏不必同时解码多张原尺寸全景。
+# 构建时由游戏原片生成缩略图和角色机位的高质量压缩副本，运行时不需要额外资源目录。
 [build-dependencies]
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

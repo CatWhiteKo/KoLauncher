@@ -2,6 +2,7 @@
 //! 游戏进程、后台任务与关闭前的保存流程仍由 Launcher 统一管理。
 pub(crate) mod explorer;
 mod painter;
+pub(crate) use painter::scenery::Plate;
 mod tray;
 pub(crate) use tray::{balloon, wake};
 pub(crate) mod video;
@@ -264,7 +265,8 @@ impl View {
         let retain = app.allow_transition()
             && painter::Painter::can_retain(&self.window)
             && ctx.style().animation_time > 0.;
-        design::liquid::begin_frame(ctx, retain);
+        // 能保存新帧不代表已经有旧帧。首次恢复缓存时由当前前景自行淡入，下一次再使用原位交叠。
+        design::liquid::begin_frame(ctx, retain && self.painter.has_frame(&self.window));
         let mut output = ctx.run(raw, |ctx| {
             // 布局调整可能让 egui 在同一帧内重新计算多次，只使用最后一次的播放区域。
             video::begin(ctx);
@@ -347,7 +349,11 @@ impl View {
             Vec::new()
         };
         // 切页时仅重绘目标页的脏区，随后在画笔里合成每个显示帧。结束后自动恢复按需刷新。
-        let retain = retain && app.allow_transition() && ctx.style().animation_time > 0.;
+        // 处理输入后才知道本次提交是否包含临时短码；此类画面不保留为下一次切页的起点。
+        let retain = retain
+            && app.allow_transition()
+            && design::liquid::can_replay(ctx)
+            && ctx.style().animation_time > 0.;
         if self.painter.paint(
             &self.window,
             &shapes,

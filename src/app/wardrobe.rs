@@ -1,7 +1,7 @@
 //! 账号中心拥有独立的试穿状态。只有收到 Minecraft 验证过的资料才会更新启动身份和头像。
 mod dialog;
 mod local;
-mod model;
+pub(super) mod model;
 mod stage;
 mod view;
 
@@ -57,17 +57,39 @@ impl Person {
         }
     }
 
-    fn selected<'a>(&'a self, courier: &'a Look) -> &'a Look {
+    // 仅衣柜试穿区允许草稿优先；离线角色没有线上穿戴，回到其本机首页外观。
+    fn selected<'a>(&'a self, fallback: &'a Look) -> &'a Look {
         self.draft
             .as_ref()
             .or(self.worn.as_ref())
-            .unwrap_or(courier)
+            .unwrap_or(fallback)
+    }
+
+    /// 返程终点和日常首页共用同一份穿戴规则，不能把刚预览的草稿当成已确认的外观。
+    fn home<'a>(&'a self, shelf: &'a Shelf, account: &Account) -> (Option<&'a Look>, Option<&'a RgbaImage>) {
+        if account.offline() {
+            // 离线选择按 UUID 独立存放，重启后无需先打开衣柜，也绝不继承线上披风。
+            (shelf.offline_home(account), None)
+        } else if self.owner.as_ref() == Some(account) {
+            // 仅复用该账号最近一次同步确认的穿戴；换人到资料到达之间不能借用上一位玩家。
+            (self.worn.as_ref(), self.cape_pixels(self.active_cape.as_deref()))
+        } else {
+            (None, None)
+        }
     }
 
     fn equipped(&self, look: &Look) -> bool {
-        self.worn
+        self.worn.as_ref().is_some_and(|worn| worn.same_style(look))
+    }
+
+    // 调用方明确传入已穿戴或试穿的披风编号；无图时不借用其他披风。
+    fn cape_pixels(&self, id: Option<&str>) -> Option<&RgbaImage> {
+        let id = id?;
+        self.capes
+            .iter()
+            .find(|cape| cape.id == id)?
+            .pixels
             .as_ref()
-            .is_some_and(|w| w.id == look.id && w.slim == look.slim)
     }
 
     /// 已穿戴的图片仍排在首格，但点回这一格应试穿玩家收藏的模型，不能改写服务器确认的穿戴记录。
@@ -103,8 +125,22 @@ impl Wardrobe {
     }
 
     /// 顶栏与账号列表读同一份头像，不向导航组件暴露本机收藏的存储细节。
-    pub fn portrait(&self, ui: &Ui, area: Rect, uuid: &str) {
-        self.shelf.portrait(ui, area, uuid);
+    pub fn portrait(&self, ui: &Ui, area: Rect, account: &Account) {
+        self.shelf.portrait(ui, area, account);
+    }
+
+    /// 首页只借用已确认的外观，不触发同步，也不读取试穿皮肤或试穿披风。
+    pub(super) fn home_skin<'a>(
+        &'a mut self,
+        account: &Account,
+    ) -> (&'a RgbaImage, bool, Option<&'a RgbaImage>) {
+        let (skin, cape) = self.person.home(&self.shelf, account);
+        // 无可用贴图时才解码内置皮肤，保留该账号独立确认且可用的披风。
+        let look = match skin {
+            Some(look) => look,
+            None => self.courier.get_or_insert_with(Look::courier),
+        };
+        (&look.pixels, look.slim, cape)
     }
 
     pub fn writing(&self) -> bool {
@@ -218,6 +254,47 @@ impl Launcher {
             self.profile_request(Action::Refresh);
         }
         self.ctx.request_repaint();
+    }
+
+    /// 只响应用户主动返回。移除账号、快捷启动和命令面板切页仍然直接关闭，不绕道角色首页。
+    pub(super) fn back_from_wardrobe(&mut self, ui: &Ui, body: Rect) {
+        if self.wardrobe.writing() || self.wardrobe.confirming() {
+            return;
+        }
+        if self.page == Page::Library
+            && self.lib.activity().look.home == theme::HomeLayout::Character
+            && !self.lib.accounts.is_empty()
+            && ui.style().animation_time > 0.
+        {
+            // 暂不清空试衣台，保留真实的走跑相位、暂停状态以及玩家手动调整的镜头。
+            self.sidebar.expedition.return_home(ui, body);
+        } else {
+            self.close_wardrobe();
+        }
+    }
+
+    /// 在锁定本帧页面之前处理返回。抵达首页的这一帧也由共享转场接管，避免再叠一次整页动画。
+    pub(super) fn wardrobe_motion(&mut self, ui: &mut Ui, body: Rect, active: bool) -> bool {
+        if active && self.palette.is_none() && accepts_shortcuts(ui)
+            && !self.wardrobe.writing() && !self.wardrobe.confirming()
+            && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            self.back_from_wardrobe(ui, body);
+        }
+        let returning = self.sidebar.expedition.returning();
+        let active = active && self.wardrobe.open && !self.lib.accounts.is_empty();
+        if self.sidebar.expedition.advance_arrival(ui, body, active) {
+            if returning {
+                self.prepare_home_return(ui, body);
+            }
+            return true;
+        }
+        // 到达终点、失焦或临时关闭动效，都要完成用户已经请求的返回，不能留在衣柜。
+        if returning && self.wardrobe.open {
+            self.close_wardrobe();
+            return active;
+        }
+        false
     }
 
     pub(super) fn close_wardrobe(&mut self) {
@@ -379,10 +456,14 @@ impl Launcher {
         } else {
             self.sync_person();
         }
-        self.wardrobe
-            .shelf
-            .cache_face(&self.ctx, &self.lib.root, &user.uuid, None)
-            .context("账号已移除，但本机头像缓存清理失败。")
+        // 账号移除成功后才清理它的头像与离线首页副本，公共收藏始终保留。
+        self.wardrobe.shelf.forget_account(&self.lib.root, user).context(
+            if crate::locale::english() {
+                "Account removed, but its local appearance data could not be cleared."
+            } else {
+                "账号已移除，但本机外观数据清理失败。"
+            },
+        )
     }
 
     pub(super) fn wardrobe_drop(&mut self, paths: &[PathBuf]) {
@@ -535,12 +616,85 @@ fn account_removal_recovers_from_config_and_keyring_failures() -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+fn test_look(slim: bool) -> Result<Look> {
+    // 在内存生成与内置示例不同的合法皮肤，不读取玩家文件。
+    let mut png = std::io::Cursor::new(Vec::new());
+    RgbaImage::new(64, 64).write_to(&mut png, image::ImageFormat::Png)?;
+    Look::read(png.get_ref(), "测试皮肤".into(), Some(slim))
+}
+
+#[test]
+fn home_skin_ignores_previews_and_other_owners() -> Result<()> {
+    // 模拟已确认的正版穿戴，同时试穿山谷信使和隐藏披风，首页仍应显示原外观。
+    let temp = tempfile::tempdir()?;
+    let mut wardrobe = Wardrobe::new(&Context::default(), temp.path());
+    let owner = Account {
+        name: "Player".into(),
+        uuid: uuid::Uuid::new_v4().simple().to_string(),
+        client_id: account::client_id().to_owned(),
+    };
+    let worn = test_look(true)?;
+    let courier = Look::courier();
+    let cape = RgbaImage::new(64, 32);
+    wardrobe.change_owner(&owner);
+    wardrobe.person.verified = true;
+    wardrobe.person.worn = Some(worn.clone());
+    wardrobe.person.draft = Some(courier.clone());
+    wardrobe.person.active_cape = Some("active".into());
+    wardrobe.person.capes.push(Cloak {
+        id: "active".into(),
+        name: "已穿戴披风".into(),
+        pixels: Some(cape.clone()),
+    });
+    assert_eq!(wardrobe.home_skin(&owner), (&worn.pixels, true, Some(&cape)));
+
+    // 换到同名的另一账号，资料尚未同步时皮肤与披风都不能沿用。
+    let other = Account { uuid: uuid::Uuid::new_v4().simple().to_string(), ..owner };
+    assert_eq!(wardrobe.home_skin(&other), (&courier.pixels, false, None));
+    Ok(())
+}
+
+#[test]
+fn offline_home_is_independent_of_favorites_and_other_accounts() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let ctx = Context::default();
+    let mut wardrobe = Wardrobe::new(&ctx, root);
+    let first = Account::local("Local_A")?;
+    let second = Account::local("Local_B")?;
+    let courier = Look::courier();
+    let imported = test_look(true)?;
+    let favorite = Look { slim: false, ..imported.clone() };
+
+    // 第一位直接使用导入图，第二位使用同图的经典收藏；取消收藏不能丢失任何选择。
+    wardrobe.shelf.set_offline_home(root, &first, &imported, &courier)?;
+    wardrobe.shelf.favorite(root, &favorite, true)?;
+    wardrobe.shelf.set_offline_home(root, &second, &favorite, &courier)?;
+    wardrobe.shelf.favorite(root, &favorite, false)?;
+    let mut reopened = Wardrobe::new(&ctx, root);
+    assert_eq!(reopened.home_skin(&first), (&imported.pixels, true, None));
+    assert_eq!(reopened.home_skin(&second), (&imported.pixels, false, None));
+
+    // 新窗口恢复默认后，旧窗口的写入应因摘要冲突失败，不能提前替换内存中的外观。
+    reopened.shelf.set_offline_home(root, &first, &courier, &courier)?;
+    assert_eq!(reopened.home_skin(&first), (&courier.pixels, false, None));
+    assert!(wardrobe.shelf.set_offline_home(root, &second, &courier, &courier).is_err());
+    assert_eq!(wardrobe.home_skin(&second), (&imported.pixels, false, None));
+
+    // 没有头像的账号也要清掉首页副本，重启后两位都不再有覆盖项。
+    assert_eq!(reopened.home_skin(&second), (&imported.pixels, false, None));
+    reopened.shelf.forget_account(root, &second)?;
+    let shelf = Shelf::open(&ctx, root);
+    assert!(!shelf.unavailable() && shelf.offline_home(&first).is_none());
+    assert!(shelf.offline_home(&second).is_none());
+    Ok(())
+}
+
 #[test]
 fn worn_skin_keeps_favorite_model_for_try_on() -> Result<()> {
     // 同一张非内置图片，线上是经典模型，本机收藏的是纤细模型。
-    let mut png = std::io::Cursor::new(Vec::new());
-    RgbaImage::new(64, 64).write_to(&mut png, image::ImageFormat::Png)?;
-    let worn = Look::read(png.get_ref(), "测试皮肤".into(), Some(false))?;
+    let worn = test_look(false)?;
     let mut shelf = Shelf::default();
     shelf.looks.push(Look { slim: true, ..worn.clone() });
     let mut person = Person { worn: Some(worn), ..Person::default() };

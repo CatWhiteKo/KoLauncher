@@ -282,7 +282,8 @@ impl Draft {
                 )
             }
         };
-        liquid::page(ui, "mod-first-step", (page, self.task.is_some()));
+        // 只在实际步骤改变时切页；同一步的检查、取消、进度更新和复核重试都不重播。
+        liquid::page(ui, "mod-first-step", page);
         let head = area.with_max_y(area.top() + 38.);
         let back = centered(head.left_center() + vec2(17., 0.), 34.);
         let (icon, tip) = if self.task.is_some() {
@@ -295,6 +296,8 @@ impl Draft {
                 && !ui.ctx().wants_keyboard_input()
                 && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)))
         {
+            // 返回会提前结束本轮界面，先让父级收妥草稿，再在同一次提交里完整绘制目标步骤。
+            ui.ctx().request_discard("返回创建向导的上一步");
             return self.back(ui.ctx());
         }
         let mut caption = head.with_min_x(back.right() + 8.);
@@ -347,6 +350,9 @@ impl Draft {
             .clicked()
             {
                 self.go(Step::Selected, ui.ctx());
+                // 标题和清单必须来自同一步，不能让新清单先显示在旧标题下。
+                ui.ctx().request_discard("进入已选模组清单");
+                return Action::Stay;
             }
         } else if matches!(current, Step::Pairs(_) | Step::Review(..)) {
             let refresh = centered(head.right_center() - vec2(17., 0.), 34.);
@@ -363,6 +369,8 @@ impl Draft {
             {
                 packs::refresh();
                 self.compare(app);
+                // 这轮没有再画匹配表，从完整旧页直接交给检查进度。
+                ui.ctx().request_discard("重排模组匹配进度");
                 return Action::Stay;
             }
         }
@@ -385,7 +393,9 @@ impl Draft {
         let mut panel = area;
         if split {
             panel.min.x = area.right() - (area.width() * 0.39).clamp(302., 434.);
-            ui.painter().rect_filled(panel, CORNER_RADIUS, SURFACE);
+            // 角色页外层已有完整玻璃，已选区只加一层轻薄的明度差。
+            let fill = if scene::active() { PANEL.gamma_multiply(0.48) } else { SURFACE };
+            ui.painter().rect_filled(panel, CORNER_RADIUS, fill);
             panel = panel.shrink2(INSET);
         }
         let next = panel.with_min_y(panel.bottom() - 38.);

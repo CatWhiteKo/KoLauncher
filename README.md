@@ -9,6 +9,13 @@
   <img src="docs/screenshots/library-dark.png" alt="KoLauncher 实例库，左侧切换游戏实例，右侧查看运行配置并启动游戏" width="100%">
 </picture>
 
+<details>
+<summary>查看另一种首页布局：角色场景</summary>
+
+[![KoLauncher 角色场景，左侧选择实例，点击雪道上的人物切换账号，右下角启动游戏](docs/screenshots/character-home.png)](docs/screenshots/character-home.png)
+
+</details>
+
 ## 快速上手
 
 | 系统 | 安装版 | 便携版（解压到可写目录） |
@@ -43,7 +50,7 @@
 - **世界与建筑**　在[世界地图](docs/guide.md#查看世界与加入局域网)查找物品、收藏坐标、比较两个备份，或用[建筑蓝图](docs/guide.md#建筑蓝图)跨世界复用建筑。
 - **排查故障**　使用临时启动对比 Java 和内存，或从日志中查看[崩溃历史与脱敏诊断包](docs/guide.md#崩溃排查)。
 - **全局设置 → 下载**　点击「[测速并自动选源](docs/guide.md#下载源与文件校验)」，分别为版本清单、客户端、Maven 依赖和游戏资源选择下载源。也可以手动调整[并发数和限速](docs/guide.md#下载设置)。
-- **全局设置 → 启动器**　在「常规」调整主题、背景和界面缩放。
+- **全局设置 → 启动器**　在「常规 → 首页布局」切换「实例封面」和「角色场景」。角色页右上角的山景图标可切换十处 Minecraft 实机光影场景、调整人物大小。人物使用当前账号的皮肤，姿势与受光随场景变化。手持物从本机已安装的游戏客户端读取，缺少对应资源时显示空手。
 - **全局设置 → 关于**　检查正式版后点[安装更新](docs/guide.md#更新启动器)。Windows 在原目录更新，Arch 使用 pacman，Debian / Ubuntu 使用 dpkg，macOS 在 Finder 中拖入「应用程序」替换。
 
 <details>

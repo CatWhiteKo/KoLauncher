@@ -188,6 +188,8 @@ impl Panel {
                 22. + ui.spacing().item_spacing.y
             };
             let height = (screen.y - 180. - error_height).clamp(24., 440.);
+            // 仅让格式切换后的预览文本显现，不带动复制、另存和关闭操作。
+            liquid::page(ui, "mod-share-preview", self.format);
             self.preview(ui, height);
         });
         // 与外层约定一致，关闭按钮、遮罩和 Esc 均返回 false，取消另存仍然打开。

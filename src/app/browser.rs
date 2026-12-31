@@ -1421,8 +1421,9 @@ impl Browser {
         } else if pack {
             let panel = create::workspace(area, !pack_list);
             // 项目目录和本地版本清单都贴合画布；进入详情时再托起阅读区。
-            if !pack_list {
-                ui.painter().rect_filled(panel, CORNER_RADIUS, SURFACE);
+            if scene::active() || !pack_list {
+                // 在线目录、项目说明与本地版本清单共享外框，嵌入设置时则继续服从父面板。
+                scene::surface(ui, panel);
             }
             let inner = panel.shrink2(create::INSET);
             if self.versions_folded {

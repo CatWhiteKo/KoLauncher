@@ -59,13 +59,24 @@ impl Damage {
         self.next.resize(cols * rows, 0);
         self.spans.clear();
         for primitive in primitives {
+            let clip = primitive.clip_rect;
+            let coordinates = |point: egui::Pos2| (point.x.to_bits(), point.y.to_bits());
+            // 原生底片覆盖整窗，按底片版本和实际颜色权重记一次摘要，不用每帧重复遍历边缘光区网格。
+            if let Primitive::Callback(callback) = &primitive.primitive
+                && let Some(scene) = super::scenery::stamp(callback)
+            {
+                let stamp = hash((scene, coordinates(clip.min), coordinates(clip.max)));
+                for cell in &mut self.next {
+                    *cell = cell.wrapping_mul(0x9e3779b185ebca87).wrapping_add(stamp);
+                }
+                self.spans.push(0..height);
+                continue;
+            }
             // egui 每次可以合并不同数量的形状，逐个三角形标记能让光标闪烁只更新输入框附近。
             let Primitive::Mesh(mesh) = &primitive.primitive else {
                 self.patches.push(full);
                 return Some(full);
             };
-            let clip = primitive.clip_rect;
-            let coordinates = |p: egui::Pos2| (p.x.to_bits(), p.y.to_bits());
             let group = hash((
                 mesh.texture_id,
                 textures.get(&mesh.texture_id).map(|t| t.revision),

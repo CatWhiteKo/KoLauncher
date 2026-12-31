@@ -1,6 +1,15 @@
 //! 待机时将开服操作和工具放进世界，运行时收起场景，把高度让给实时日志。切换视图不改变进程。
 use super::*;
 
+// 经典大图始终铺有暗色遮罩；角色模式的标题直接位于玻璃上，正文与工具都要跟随明暗主题。
+fn header_muted() -> Color32 {
+    if glass::active() { MUTED } else { COVER_MUTED }
+}
+
+fn header_tool() -> Tone {
+    if glass::active() { Tone::Plain } else { Tone::Glass }
+}
+
 /// 列表指示灯和工作区文字只读同一份进程状态，不把子进程存在当作已经对外开放端口。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Status {
@@ -29,7 +38,16 @@ impl Status {
     }
 
     /// 停止用空心灯，工作时点亮，异常使用独立的警告图形，状态不只靠颜色区分。
-    fn ink(self) -> Color32 {
+    fn ink(self, on_art: bool) -> Color32 {
+        // 玻璃上的状态文字和指示灯用同一色阶，避免浅色主题沿用为深色照片准备的高亮色。
+        if !on_art {
+            return match self {
+                Self::Idle | Self::Stopped => MUTED,
+                Self::Running | Self::BackingUp | Self::Restoring => MINT,
+                Self::Stopping | Self::Missing => AMBER,
+                Self::Failed => ERROR,
+            };
+        }
         // 图像上的字色固定为浅色，浅色主题也不将状态灯反转成深色。
         match self {
             Self::Idle | Self::Stopped => COVER_MUTED,
@@ -41,7 +59,11 @@ impl Status {
     }
 
     pub(super) fn indicator_on_art(self, ui: &Ui, at: Pos2) {
-        let color = self.ink();
+        self.indicator(ui, at, self.ink(true));
+    }
+
+    /// 缩略图与工作区共用状态形状，只有承托它的底色不同。
+    fn indicator(self, ui: &Ui, at: Pos2, color: Color32) {
         match self {
             Self::Idle | Self::Stopped => {
                 glyph(ui, "choice", centered(at, 11.), color);
@@ -62,6 +84,25 @@ struct Header {
     locked: bool,
     valid: bool,
     busy: bool,
+}
+
+/// 视图与运行状态分开：实时日志和上次输出共用控制台，停服、计时和日志追加都不重播。
+#[derive(Hash)]
+enum SessionPage {
+    Overview,
+    Console,
+    Tool(usize),
+    Missing,
+    MissingBackups,
+    Backup,
+    Restore,
+}
+
+impl SessionPage {
+    fn enter(self, ui: &mut Ui) {
+        // 外层 push_id 已按登记 ID 隔离会话；在标题栏和对应导航之后只淡入本页正文。
+        liquid::page(ui, "server-view", self);
+    }
 }
 
 impl Session {
@@ -130,12 +171,13 @@ impl Session {
             return Ok(());
         }
         // 点击区域到铅笔为止，标题与操作区之间的空白不会误触重命名。
+        let ink = if glass::active() { TEXT } else { Color32::WHITE };
         let span = list::server_name(
             ui,
             area.with_max_x(area.right() - 26.),
             &server.name,
             size,
-            Color32::WHITE,
+            ink,
             Align::Min,
         );
         let target = area.with_max_x((area.left() + span + 26.).min(area.right()));
@@ -150,7 +192,7 @@ impl Session {
             ui,
             "edit",
             centered(target.right_center() - vec2(11., 0.), 15.),
-            if hover { Color32::WHITE } else { COVER_MUTED },
+            if hover { ink } else { header_muted() },
         );
         if response.clicked()
             || (accepts_shortcuts(ui)
@@ -167,9 +209,10 @@ impl Session {
     /// 状态和运行时长优先。窄窗收起进程号，完整计时信息可悬停查看。目录路径只在文件夹按钮上显示。
     fn status_line(&self, ui: &Ui, area: Rect) {
         let state = self.status();
-        state.indicator_on_art(ui, area.left_center() + vec2(8., 0.));
+        let color = state.ink(!glass::active());
+        state.indicator(ui, area.left_center() + vec2(8., 0.), color);
         let first = area.with_min_x(area.left() + 21.);
-        let span = line(ui, first, state.label(), 15., true, state.ink(), Align::Min);
+        let span = line(ui, first, state.label(), 15., true, color, Align::Min);
         let mut rest = first.with_min_x(first.left() + span + 16.);
         if let Some(process) = &self.process {
             // 使用当前进程的单调时钟，系统时间调整也不会引发负数或跳变。
@@ -186,13 +229,13 @@ impl Session {
                     ui,
                     "clock",
                     centered(rest.left_center() + vec2(8., 0.), 15.),
-                    COVER_MUTED,
+                    header_muted(),
                 );
                 rest.min.x += 21.;
-                let used = line(ui, rest, &clock, 14., false, COVER_MUTED, Align::Min);
+                let used = line(ui, rest, &clock, 14., false, header_muted(), Align::Min);
                 rest.min.x += used + 15.;
                 if rest.width() >= 96. {
-                    line(ui, rest, &pid, 14., false, COVER_MUTED, Align::Min);
+                    line(ui, rest, &pid, 14., false, header_muted(), Align::Min);
                 }
             }
             ui.interact(area, ui.id().with("process-status"), Sense::hover())
@@ -215,7 +258,7 @@ impl Session {
             "more",
             "",
             t("更多服务端操作", "More server actions"),
-            Tone::Glass,
+            header_tool(),
         );
         Popup::menu(&menu).show(|ui| {
             ui.set_width(if english() { 192. } else { 164. });
@@ -289,7 +332,12 @@ impl Session {
         let tight = area.height() < 260.;
         let margin = (area.width() * 0.047).clamp(16., 52.);
         let x = area.left() + margin;
-        let width = area.width() * 0.49;
+        // 场景右侧保留清晰的景窗。长服名限制在文字保护区，不能侵入右上角的三个热区。
+        let width = if glass::active() {
+            (area.width() - margin - 150.).min(area.width() * 0.56)
+        } else {
+            area.width() * 0.49
+        };
         let size = (area.width() * 0.05)
             .min(area.height() * 0.139)
             .clamp(23., 43.);
@@ -325,7 +373,7 @@ impl Session {
                 &coordinate,
                 if tight { 14. } else { 16. },
                 false,
-                COVER_MUTED,
+                header_muted(),
             );
             ui.interact(meta, ui.id().with("server-version"), Sense::hover())
                 .on_hover_text(coordinate);
@@ -351,14 +399,16 @@ impl Session {
                 && area.width() >= if english() { 735. } else { 602. }
             {
                 let hint = rect(x, main.bottom() + 11., area.width() * 0.57, 24.);
-                line(ui, hint, text, 13., false, COVER_MUTED, Align::Min);
+                line(ui, hint, text, 13., false, header_muted(), Align::Min);
                 ui.interact(hint, ui.id().with("eula-note"), Sense::hover())
                     .on_hover_text(text);
             } else {
                 let at = main.right_center() + vec2(21., 0.);
-                ui.painter()
-                    .circle_filled(at, 12., Color32::from_black_alpha(122));
-                glyph(ui, "notice", centered(at, 17.), COVER_MUTED);
+                // 玻璃已有足够对比度，只有直接覆盖照片时才需要局部黑底。
+                if !glass::active() {
+                    ui.painter().circle_filled(at, 12., Color32::from_black_alpha(122));
+                }
+                glyph(ui, "notice", centered(at, 17.), header_muted());
                 ui.interact(centered(at, 31.), ui.id().with("eula-note"), Sense::hover())
                     .on_hover_text(text);
             }
@@ -373,9 +423,12 @@ impl Session {
         area: Rect,
         lib: &mut Library,
         server: &Server,
+        output_button: bool,
     ) -> Result<Rect> {
         let running = self.process.is_some();
-        let compact = area.width() < if english() { 500. } else { 454. };
+        // 矮窗在同一条横幅里保留上次输出入口，主操作先收成图标，避免挤掉重命名热区。
+        let extra = if output_button { 42. } else { 0. };
+        let compact = area.width() - extra < if english() { 500. } else { 454. };
         let width = if compact {
             42.
         } else if english() {
@@ -388,7 +441,7 @@ impl Session {
             vec2(width, 42.),
         );
         let left = area.left() + if compact { 12. } else { 19. };
-        let room = main.left() - left - if running { 60. } else { 102. };
+        let room = main.left() - left - extra - if running { 60. } else { 102. };
         let title = rect(left, area.center().y - 28., room, 32.);
         self.name(ui, title, lib, server, if room < 226. { 20. } else { 23. })?;
         self.status_line(ui, rect(left, title.bottom(), room, 23.));
@@ -410,15 +463,24 @@ impl Session {
             valid,
             busy,
         } = layout;
-        // 用完整登记顺序匹配左侧封面。搜索结果中的相对位置不参与取景。
-        let index = lib.servers().iter().position(|item| item.id == server.id);
-        scene::world(ui, area, !expanded, index);
-        let main = if expanded {
+        // 待机时揭开玻璃里的同机位风景，打开控制台或编辑器后让出整段高度给正文。
+        // 经典模式仍按完整登记顺序展开左侧同款封面，两个模式不共用图片选择逻辑。
+        let framed = glass::active();
+        if framed && expanded && area.height() >= 126. {
+            glass::outlook(ui, area);
+        } else if !framed {
+            let index = lib.servers().iter().position(|item| item.id == server.id);
+            scene::world(ui, area, !expanded, index);
+        }
+        // 备份结果和确认栏会压缩待机区。只切换标题排版，不改变当前工具、日志或进程状态。
+        let large = expanded && (!framed || area.height() >= 126.);
+        let output = expanded && self.exit_ok.is_some();
+        let main = if large {
             self.world_title(ui, area, lib, server)?
         } else {
-            self.banner_title(ui, area, lib, server)?
+            self.banner_title(ui, area, lib, server, output)?
         };
-        let open = if expanded {
+        let open = if large {
             let pad = if area.height() < 260. { 27. } else { 35. };
             centered(area.right_top() + vec2(-pad - 43., pad), 36.)
         } else {
@@ -430,7 +492,7 @@ impl Session {
             |_| folder_tip.to_owned(),
             |path| format!("{folder_tip}\n{}", path.display()),
         );
-        if widgets::tool(ui, open, "folder", &tip, Tone::Glass, folder.is_ok()) {
+        if widgets::tool(ui, open, "folder", &tip, header_tool(), folder.is_ok()) {
             let folder = folder?;
             packs::check_local(folder)?;
             let _guard = identify_directory(folder)?;
@@ -438,15 +500,14 @@ impl Session {
         }
 
         // 停服后可从场景查看同一会话的最后一次输出。仅切换视图，不重置过滤或日志缓冲区。
-        if expanded
-            && self.exit_ok.is_some()
+        if output
             && btn(
                 ui,
-                open.translate(vec2(-43., 0.)),
+                open.translate(vec2(if large { -43. } else { -84. }, 0.)),
                 "terminal",
                 "",
                 t("查看上次输出", "View last console output"),
-                Tone::Glass,
+                header_tool(),
             )
             .clicked()
         {
@@ -455,7 +516,7 @@ impl Session {
         }
         let mut action = None;
         if self.process.is_none() {
-            let more = open.translate(vec2(if expanded { 43. } else { -42. }, 0.));
+            let more = open.translate(vec2(if large { 43. } else { -42. }, 0.));
             action = self.more(ui, more, valid && !busy, !locked && !self.forgetting);
         }
         Ok(self
@@ -598,12 +659,19 @@ impl Session {
     fn missing(&mut self, ui: &mut Ui, entry: &Path) {
         let area = ui.available_rect_before_wrap();
         // 失效入口仍提供原路径给用户核对。重试只重新校验此条记录，不改写登记信息。
-        ui.painter().rect_filled(area, CORNER_RADIUS, SURFACE);
+        if !glass::active() {
+            ui.painter().rect_filled(area, CORNER_RADIUS, SURFACE);
+        }
         let roomy = area.height() > 176.;
         let mid = area.center();
         if roomy {
-            // 使用工作区同款工具图案提示修复入口，图案与下方的错误提示无重叠。
-            items::draw(ui, centered(mid - vec2(0., 63.), 47.), 1);
+            // 修复入口在角色模式使用通用线图，不再叠放像素工具插画。
+            let center = mid - vec2(0., 63.);
+            if glass::active() {
+                glyph(ui, "repair", centered(center, 32.), MINT);
+            } else {
+                items::draw(ui, centered(center, 47.), 1);
+            }
         }
         if let Some(Err(error)) = &self.checked {
             let pos = if roomy { mid.y - 34. } else { mid.y - 44. };
@@ -722,9 +790,16 @@ impl Session {
         let editable = !locked && !running && !self.forgetting;
         let space = ui.available_rect_before_wrap();
         let (area, deck) = if expanded {
+            // 总览的场景和工具盘一起进入；普通工具页则只过渡固定标题与导航下方的正文。
+            SessionPage::Overview.enter(ui);
             // 下缘固定两个实际启动参数。物件栏与场景按窗口高度分配余量，保证最小窗口可正常启动。
             let stage = self.environment(ui, lib, server, editable, &mut action);
-            let dock_height = (stage.height() * 0.264).clamp(69., 153.);
+            // 确认提示和备份路径同时出现时，给紧凑标题留出完整的 64 点，下面仍保留整排工具热区。
+            let dock_height = if glass::active() {
+                (stage.height() * 0.264).clamp(69., 132.).min((stage.height() - 70.).max(40.))
+            } else {
+                (stage.height() * 0.264).clamp(69., 153.)
+            };
             let deck = stage.with_min_y((stage.bottom() - dock_height).max(stage.top()));
             let gap = (stage.height() * 0.026).clamp(5., 18.);
             (stage.with_max_y((deck.top() - gap).max(stage.top())), deck)
@@ -745,10 +820,14 @@ impl Session {
         action = self.header(ui, lib, server, header)?.or(action);
         // 任务先于失效入口页展示，原服丢失的情况下回档仍然可以查看进度和取消。
         if let Some(task) = &self.backup {
+            let page = if self.restoring { SessionPage::Restore } else { SessionPage::Backup };
+            page.enter(ui);
             working(ui, task);
             return Ok(action);
         }
         if let Some(pending) = &self.pending {
+            // 自动备份从排队转入执行仍是同一页，不按任务阶段或进度重新入场。
+            SessionPage::Backup.enter(ui);
             ui.horizontal(|ui| {
                 if pending.job.can_cancel() && icon(ui, "close", t("取消备份", "Cancel backup")).clicked() {
                     pending.job.cancel();
@@ -761,11 +840,13 @@ impl Session {
             if icon(ui, "back", t("返回工作区", "Back to workspace")).clicked() {
                 self.tab = 0;
             }
+            SessionPage::MissingBackups.enter(ui);
             return Ok(self.history.show(ui, lib, server, false, editable && !busy, false)?.or(action));
         }
         if !valid {
             // 失效入口保留实际路径与重试，允许重新选择完整目录或单独更换启动文件。
             let available = self.environment(ui, lib, server, editable, &mut action);
+            SessionPage::Missing.enter(ui);
             self.missing(
                 &mut widgets::pane(ui, available, "missing-entry"),
                 &server.entry,
@@ -783,7 +864,9 @@ impl Session {
         // 运行中首项是控制台，停服后首项返回世界。使用原页画完点击帧，保证失焦写回原文件。
         let tab = self.tab;
         let next = deck::navigation(ui, tab, running);
-        liquid::page(ui, "server-view", (&server.id, tab));
+        // 按本帧正在绘制的页签入场，不提前消费 next，确保旧输入框先完成失焦写回。
+        let page = if tab == 0 { SessionPage::Console } else { SessionPage::Tool(tab) };
+        page.enter(ui);
         if tab == 0 {
             self.terminal.show(
                 ui,

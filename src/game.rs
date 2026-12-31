@@ -218,7 +218,7 @@ pub(crate) fn checked_path(base: &Path, relative: &str, directory: bool) -> Resu
 }
 
 /// 与下载阶段使用同一 MMC 分块校验器。大小吻合只是预检，修复和启动均核对真实内容。
-fn matches_file(path: &Path, size: u64, sha1: &str, job: &Job) -> Result<bool> {
+pub(crate) fn matches_file(path: &Path, size: u64, sha1: &str, job: &Job) -> Result<bool> {
     Ok(valid_sha1(sha1) && file_sha1(path, size, job)?.as_deref() == Some(sha1))
 }
 

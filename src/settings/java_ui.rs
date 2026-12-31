@@ -86,6 +86,8 @@ impl Settings {
             Stroke::new(1.0_f32, DIVIDER),
         );
         area.min.y = header.bottom() + 1.;
+        // 工具栏会在点击当帧直接改变列表模式。等它处理完再交接这里的正文，不回放搜索栏和返回键。
+        liquid::page_in(ui, "java-list", dialog.downloads, area);
         if dialog.downloads {
             area.min.y += 8.;
             return self.downloads(ui, area, app, dialog, requirement);
@@ -681,7 +683,7 @@ impl Settings {
             };
             let compact = tab_width < 70.0;
             let tabs = rect(start, area.top(), tab_width * count + padding, 40.0);
-            ui.painter().rect_filled(tabs, CORNER_RADIUS, BG);
+            design::scene::track(ui, tabs, BG);
             // 先绘制整组唯一的滑动底色，再画所有标题，选中块经过相邻按钮时不会遮挡文字。
             let slot_at = |index: usize| {
                 rect(

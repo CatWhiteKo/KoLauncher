@@ -1,15 +1,34 @@
 //! 主题在矢量绘制提交时转换既有色板，照片、皮肤和外部图标不做滤色。
+mod wallpaper;
+
 use super::*;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+pub(crate) use wallpaper::{Wallpaper, WallpaperLight};
 
 // 默认窗口在 100% 下沿用原有设计基准，系统 DPI 由 egui 另行叠加。
 const BASE_UI_SCALE: f32 = 0.90;
+
+/// 首页布局是全局外观偏好，不随当前实例或账号切换。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+pub(crate) enum HomeLayout {
+    // 新配置、旧配置缺少该字段和还原默认外观时，都使用实例封面。
+    #[default]
+    Cover,
+    // 角色场景以当前账号的角色为画面中心。
+    Character,
+}
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Look {
     pub palette: u8,
+    // 与其他外观项一同读写，缺失时由结构体的 serde(default) 补齐。
+    pub home: HomeLayout,
+    // 未锁定机位时以全局背景为准；「随页面」下按当前实例切换到同世界的近景。
+    pub scene: Option<Location>,
+    // 人物比例相对机位的建议值微调，零表示跟随原始构图，不与界面缩放混用。
+    pub player_scale: i8,
     pub backdrop: u8,
     pub image: Option<PathBuf>,
     // 只保存相对设计基准的百分比偏移，默认 0 对应设置页的 100%。
@@ -82,11 +101,39 @@ fn palette(index: u8) -> Colors {
     colors
 }
 
+/// 工作区沿用用户选中的主题。只给默认星夜接上人物页的月光白和灯笼金，不替换其它主题的强调色。
+fn workspace_colors(index: u8, character: bool) -> Colors {
+    let mut colors = palette(index);
+    if character {
+        if index == 0 {
+            // 背景、表单、列表逐级提亮。静态面板保留不透明色，只有明确的场景玻璃层才会引入透明度。
+            colors[..7].copy_from_slice(&[
+                rgb(0x09172d), rgb(0x12243e), rgb(0x223957), rgb(0x344b67),
+                rgb(0x29496e), rgb(0x34577f), scene::GOLD,
+            ]);
+            colors[8] = rgb(0x293f5c);
+            colors[9] = rgb(0x56718f);
+            colors[10] = scene::INK;
+            colors[11] = scene::INK;
+            colors[12] = scene::QUIET;
+        }
+        if index == 0 || index == SNOW {
+            // 浅色系也使用相同的主操作，按钮前景独立于表单文字，不把白字叠到亮金色上。
+            colors[14] = scene::SUN;
+            colors[15] = rgb(0xffd795);
+            colors[16] = rgb(0xf1ad5b);
+            colors[17] = scene::HONEY;
+        }
+    }
+    colors
+}
+
 /// 将真实主题的侧栏、选中态、内容和启动按钮画成微缩窗口，选择前就能看出各色板的对比度。
 pub(crate) fn swatch(ui: &Ui, area: Rect, index: u8) {
     // 色样只随内置色板变化，缓存为小纹理，避免整帧换色时把其他主题再染成当前主题。
-    let preview = texture(ui.ctx(), &format!("theme-sample-{index}"), || {
-        let colors = palette(index);
+    let character = scene::active();
+    let preview = texture(ui.ctx(), &format!("theme-sample-{index}-{character}"), || {
+        let colors = workspace_colors(index, character);
         let mut sample = ColorImage::filled([144, 72], colors[0]);
         let mut fill = |x, y, w, h, color: usize| {
             for row in y..y + h {
@@ -182,6 +229,8 @@ struct Palette {
     to: Colors,
     start: Option<f64>,
     initialized: bool,
+    // 作为同一份外观快照的一部分，在下一次开始绘制时才改变所有控件的外形。
+    character: bool,
     body_floor: f32,
 }
 
@@ -193,6 +242,7 @@ impl Default for Palette {
             to: BASE,
             start: None,
             initialized: false,
+            character: false,
             body_floor: 0.,
         }
     }
@@ -201,7 +251,8 @@ impl Default for Palette {
 impl Palette {
     fn select(&mut self, look: &Look, now: f64) {
         // 首帧直接应用已保存的颜色。调节缩放或背景亮度时不重播主题动画。
-        let target = palette(look.palette);
+        self.character = look.home == HomeLayout::Character;
+        let target = workspace_colors(look.palette, self.character);
         if !self.initialized || look.still {
             self.current = target;
             self.start = None;
@@ -224,6 +275,7 @@ impl Plugin for Palette {
         // 已由系统 DPI 放大的文字无需补偿，输入框与自绘区使用相同的字号映射。
         let floor = 12. / ctx.pixels_per_point();
         let floor = if floor > 14. { floor } else { 0. };
+        scene::begin_pass(self.character);
         BODY_FLOOR.set(floor);
         if self.body_floor != floor {
             self.body_floor = floor;
@@ -262,41 +314,54 @@ impl Plugin for Palette {
     fn on_end_pass(&mut self, _: &Context) {
         FRAME.with(|frame| frame.set(None));
         BODY_FLOOR.set(0.);
+        // 离开本轮绘制时立即撤销相机引用，不让另一窗口使用刚才的视口和纹理编号。
+        scene::begin_pass(false);
     }
 
     fn output_hook(&mut self, output: &mut FullOutput) {
-        // 主题在提交前统一映射，默认星夜不访问任何图元。
-        let colors = self.current;
-        if colors == BASE {
-            return;
-        }
-        let apply = move |c: &mut Color32| *c = remap(*c, &colors);
-        for clip in &mut output.shapes {
-            match &mut clip.shape {
-                // 单色文本只覆写画笔，避免每帧复制字体网格。读取实际顶点保留控件与页面的透明度。
-                Shape::Text(text)
-                    if text.galley.job.sections.len() == 1
-                        && text.galley.job.sections[0].format.background
-                            == Color32::TRANSPARENT =>
-                {
-                    apply(&mut text.underline.color);
-                    apply(&mut text.fallback_color);
-                    if let Some(color) = &mut text.override_text_color {
-                        apply(color);
-                    } else if let Some(vertex) = text.galley.rows.iter().find_map(|row| {
-                        let visuals = &row.visuals;
-                        visuals.mesh.vertices.get(visuals.glyph_vertex_range.start)
-                    }) {
-                        let mapped = remap(vertex.color, &colors);
-                        if mapped != vertex.color {
-                            text.override_text_color = Some(mapped);
-                        }
-                    }
-                }
-                // 网格包括照片、人物、纯色 SVG 与渐变。单色图标已在 glyph 中设置了着色值。
-                Shape::Mesh(_) => (),
-                _ => epaint::shape_transform::adjust_colors(&mut clip.shape, apply),
+        // 默认封面配色无需映射。场景的图元即使封装在转场组合中，也只处理界面颜色。
+        if self.current != BASE {
+            for clip in &mut output.shapes {
+                map_shape(&mut clip.shape, &self.current);
             }
+        }
+    }
+}
+
+/// 单独遍历组合图元。照片、受光角色和已着色图标都是共享网格，不能为映射主题复制全部顶点。
+fn map_shape(shape: &mut Shape, colors: &Colors) {
+    let apply = |color: &mut Color32| *color = remap(*color, colors);
+    match shape {
+        Shape::Vec(children) => {
+            for child in children {
+                map_shape(child, colors);
+            }
+        }
+        Shape::Mesh(_) => (),
+        // 单色文本只覆写画笔，避免每帧复制字体网格。读取实际顶点保留控件与页面的透明度。
+        Shape::Text(text)
+            if text.galley.job.sections.len() == 1
+                && text.galley.job.sections[0].format.background
+                    == Color32::TRANSPARENT =>
+        {
+            apply(&mut text.underline.color);
+            apply(&mut text.fallback_color);
+            if let Some(color) = &mut text.override_text_color {
+                apply(color);
+            } else if let Some(vertex) = text.galley.rows.iter().find_map(|row| {
+                let visuals = &row.visuals;
+                visuals.mesh.vertices.get(visuals.glyph_vertex_range.start)
+            }) {
+                let mapped = remap(vertex.color, colors);
+                if mapped != vertex.color {
+                    text.override_text_color = Some(mapped);
+                }
+            }
+        }
+        _ => {
+            // 通用变换要求闭包拥有颜色数据，只在确实需要改色的基础图元上复制本帧色板。
+            let palette = *colors;
+            epaint::shape_transform::adjust_colors(shape, move |color| *color = remap(*color, &palette));
         }
     }
 }
@@ -304,8 +369,24 @@ impl Plugin for Palette {
 struct Background {
     mode: u8,
     light: bool,
-    image: Option<TextureHandle>,
+    // 读压暗值或绘制实例封面时只共享这一组资源，不额外复制或持有柔焦纹理。
+    image: Option<Arc<Wallpaper>>,
     dim: u8,
+}
+
+fn current_background(ui: &Ui) -> Background {
+    ui.ctx()
+        .data(|data| data.get_temp::<Background>(Id::new("ko-background")))
+        .unwrap_or_default()
+}
+
+/// 角色场景只取得已加载的本机背景；内置风景和恢复图片期间都不提供受光素材。
+pub(crate) fn wallpaper(ui: &Ui) -> Option<Wallpaper> {
+    let background = current_background(ui);
+    if background.mode != 3 {
+        return None;
+    }
+    background.image.as_deref().cloned()
 }
 
 /// 分栏按连续倍率下的净宽判断，绘制仍使用有限的字体档位。展开前多留 8 点，
@@ -390,7 +471,7 @@ impl Look {
         }
     }
 
-    pub(crate) fn apply(&self, ctx: &Context, image: Option<TextureHandle>) {
+    pub(crate) fn apply(&self, ctx: &Context, image: Option<Wallpaper>) {
         // 纹理由启动器后台解码后单次上传。主题插件不持有窗口上下文，避免引用循环。
         let now = ctx.input(|i| i.time);
         ctx.plugin_or_default::<Palette>().lock().select(self, now);
@@ -400,7 +481,8 @@ impl Look {
                 Background {
                     mode: self.backdrop,
                     light: self.palette == SNOW,
-                    image,
+                    // 只有本机模式能持有图片；切换背景时原图、柔焦图和受光数据一起退出缓存。
+                    image: image.filter(|_| self.backdrop == 3).map(Arc::new),
                     dim: self.dim.min(80),
                 },
             );
@@ -420,6 +502,11 @@ impl Look {
             // 原生弹出层的阴影在白色画布上要更轻，文字、边线与交互色仍由统一色板接管。
             let visuals = &mut style.visuals;
             visuals.dark_mode = !light;
+            // 弹层仍完整遮挡下面的文字。只对齐工作台圆角与轮廓，不给菜单再叠一张壁纸。
+            let floating = self.home == HomeLayout::Character;
+            visuals.window_corner_radius = if floating { scene::RADIUS } else { CORNER_RADIUS };
+            let edge = if floating { OUTLINE.gamma_multiply(0.64) } else { OUTLINE };
+            visuals.window_stroke = Stroke::new(1_f32, edge);
             // 小字号的笔画间隙往往不足一像素。浅色主题按真实覆盖度绘制深色文字，
             // 深色主题仅轻微提亮边缘，避免默认的强增亮把相邻横竖笔画连成一片。
             visuals.text_alpha_from_coverage = if light {
@@ -444,31 +531,29 @@ pub(crate) fn background(ui: &Ui, key: &str) -> TextureHandle {
 
 /// 实例封面和设置页已经选好浅色、深色下的具体世界。手动设置的全景或自选图片仍具有更高优先级。
 pub(crate) fn background_for(ui: &Ui, key: &str, light: &str) -> TextureHandle {
-    let bg = ui
-        .ctx()
-        .data(|d| d.get_temp::<Background>(Id::new("ko-background")))
-        .unwrap_or_default();
+    let bg = current_background(ui);
     match bg.mode {
         1 => scenery(ui, "valley"),
         2 => scenery(ui, "sky"),
-        3 => bg.image.unwrap_or_else(|| scenery(ui, key)),
+        3 => bg
+            .image
+            .map(|image| image.picture.clone())
+            .unwrap_or_else(|| scenery(ui, key)),
         // 仅在自动背景下跟随主题，用户指定的全景和图片始终优先。
         _ if bg.light => scenery(ui, light),
         _ => scenery(ui, key),
     }
 }
+/// 主画布的遮罩与玻璃层的纹理乘色使用同一档亮度，避免打开设置时重复压暗。
+pub(super) fn dimming(ui: &Ui) -> u8 {
+    (u16::from(current_background(ui).dim) * 255 / 100) as u8
+}
+
 pub(crate) fn shade(ui: &Ui, area: Rect, radius: CornerRadius) {
     // 额外遮罩叠在固定的标题保护层之前，亮色照片也能看清启动入口。
-    if let Some(bg) = ui
-        .ctx()
-        .data(|d| d.get_temp::<Background>(Id::new("ko-background")))
-        && bg.dim > 0
-    {
-        ui.painter().rect_filled(
-            area,
-            radius,
-            Color32::from_black_alpha((u16::from(bg.dim) * 255 / 100) as u8),
-        );
+    let alpha = dimming(ui);
+    if alpha > 0 {
+        ui.painter().rect_filled(area, radius, Color32::from_black_alpha(alpha));
     }
 }
 

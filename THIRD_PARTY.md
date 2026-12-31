@@ -25,7 +25,8 @@ KoLauncher 自身的软件、品牌和原创素材授权见[项目许可](LICENS
 ## 字体、图形与平台资源
 
 - `epaint_default_fonts` 含 Hack、Noto Emoji、Ubuntu Light 和 emoji-icon-font。清单收录 `Hack-Regular.txt`、`OFL.txt`、`UFL.txt` 和图标字体 MIT 声明。系统字体遵循系统及字体提供方条款。
-- KoLauncher 标志、像素图标和「山谷信使」皮肤由项目制作。山谷、飞艇、信标小屋、樱花桥、极光灯塔、麦田风车和峡谷列车插画由 AI 生成。微软标志、游戏名、加载器及平台名称等权利归相应所有者。KoLauncher 独立开发，未获 Mojang 或 Microsoft 官方背书。
+- KoLauncher 标志、像素图标和「山谷信使」皮肤由项目制作。微软标志、游戏名、加载器及平台名称等权利归相应所有者。KoLauncher 独立开发，未获 Mojang 或 Microsoft 官方背书。
+- 十张实例封面和十张角色场景底图均在项目自建的 Minecraft: Java Edition 1.20.1 世界中拍摄，使用 Iris Shaders 加载 Complementary Unbound r5.10.1 光影包。启动器内嵌截图的显示、缩略与柔焦版本，不附带游戏客户端、游戏模型与材质文件、拍摄模组或光影包。角色的原版手持物在运行时读取本机 Java 版客户端中的模型和材质，在内存中构建。游戏内容及第三方作品归各自权利人所有。
 - Windows 嵌入视频使用 Microsoft Edge WebView2。Rust 绑定的 MIT 声明与 Microsoft 的 [WebView2 SDK 和运行时分发条款](https://learn.microsoft.com/microsoft-edge/webview2/concepts/distribution) 分开适用。如包含 Visual C++ 运行库，还须遵守 [Microsoft 的再分发条款](https://learn.microsoft.com/cpp/windows/redistributing-visual-cpp-files)。macOS 的系统框架与 SDK 绑定另见 [objc2 的许可说明](https://github.com/madsmtm/objc2/blob/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md)。
 
 ## 数据来源与游戏内容

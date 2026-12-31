@@ -7,9 +7,11 @@ mod overlays;
 // 悬停先有反馈，开关的位移略长。标题、侧栏和原生封面交叠共用同一段节拍。
 pub(super) const OPEN_TIME: f32 = 0.18;
 pub(super) const INSTANCE_TIME: f32 = 0.23;
+pub(crate) use motion::{Passage, page_in};
 #[cfg(windows)]
 pub(crate) use motion::{Transition, begin_frame, take_transition};
 pub use motion::{blending_instance, content, page, rail, rail_item};
+pub(crate) use overlays::replay;
 
 // 导航留出完整的伸长、挤压和回弹时间。
 const SLIDE_TIME: f64 = 0.32;
@@ -39,6 +41,10 @@ struct State {
     pressures: HashMap<Id, Pressure>,
     slides: HashMap<Id, Slide>,
     pages: HashMap<Id, motion::Page>,
+    // 一次窗口提交可能包含多轮布局。只让这次切换最外层的页面参与动画，子级同步到最终身份。
+    page_priority: u8,
+    // 有短码或临时凭证的画面仅允许绘制当帧前景，不能留给下一页或浮层退场回放。
+    current_only: bool,
     // 实例失效时仅到下一次实际提交为止，不回放已关闭的旧确认框和详情。
     invalid_instance: bool,
     // 只有原生绘制器能提供上一帧时才接管整页过渡。其他平台和测试继续使用图元动画。
@@ -49,6 +55,28 @@ struct State {
 
 fn state<T>(ctx: &Context, f: impl FnOnce(&mut State) -> T) -> T {
     ctx.data_mut(|d| f(d.get_temp_mut_or_default(Id::new("ko-liquid"))))
+}
+
+/// 页签可在同一帧的第二轮排版中进入授权或联机状态，及时撤回第一轮的合成请求。
+pub(crate) fn prevent_replay(ctx: &Context) {
+    state(ctx, |motion| {
+        motion.current_only = true;
+        motion.composite = false;
+        #[cfg(windows)]
+        {
+            motion.pending = None;
+        }
+    });
+}
+
+/// 仅原生画笔保留完整画面时，才让静止机位也复用不含人物的底片。
+pub(crate) fn compositing(ctx: &Context) -> bool {
+    state(ctx, |motion| motion.composite)
+}
+
+#[cfg(windows)]
+pub(crate) fn can_replay(ctx: &Context) -> bool {
+    state(ctx, |motion| !motion.current_only)
 }
 
 /// 目录已被移走或替换，旧弹窗和大封面不再代表可操作的对象。
@@ -86,6 +114,8 @@ pub(super) fn install(ctx: &Context) {
                         }
                     }
                     s.frame = frame;
+                    s.page_priority = 0;
+                    s.current_only = false;
                     s.moving = false;
                     s.waiting = false;
                     // 回收滚出可见区域的条目。数千条版本列表只跟踪当前视口及刚离开的控件。
@@ -383,7 +413,7 @@ impl Slide {
     }
 }
 
-/// 导航始终绘制单个实色圆角块。横向分组和细下划线共用弹簧，不需要额外图层和纹理。
+/// 导航只绘制一个滑动块。横向分组和细下划线共用弹簧，不需要额外图层和纹理。
 pub fn selection(ui: &Ui, id: Id, area: Rect, color: Color32) {
     if !area.is_positive() {
         return;
@@ -412,7 +442,8 @@ pub fn selection(ui: &Ui, id: Id, area: Rect, color: Color32) {
         s.moving |= s.now - step.start < SLIDE_TIME;
         step.sample(s.now).0
     });
-    ui.painter().rect_filled(body, CORNER_RADIUS, color);
+    // 只变更分段滑块的材质，标题导航的金色短线与进度条不参与换色。
+    ui.painter().rect_filled(body, CORNER_RADIUS, scene::segment(color));
 }
 
 /// 同一条进度轨道既支持可测量的下载，也支持无总量的等待。只有等待状态持续刷新。
@@ -558,7 +589,8 @@ pub fn field(ui: &Ui, id: Id, area: Rect, focused: bool) -> f32 {
     ui.painter().rect(
         area,
         CORNER_RADIUS,
-        mix(BG, PANEL, 0.28 * heat.max(t)),
+        // 风景上的输入框比普通玻璃更深，键盘焦点仍由独立描边表达。
+        mix(BG, PANEL, 0.28 * heat.max(t)).gamma_multiply(if scene::active() { 0.72 } else { 1. }),
         Stroke::new(1.0_f32 + 0.5 * t, mix(OUTLINE, MINT, t.max(0.32 * heat))),
         StrokeKind::Inside,
     );

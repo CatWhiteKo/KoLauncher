@@ -1,5 +1,6 @@
 //! 左栏只管身份，中央试穿，右栏只管外观。以明确的操作值延后提交，避免同一帧混用两个角色。
 use super::*;
+use crate::design::scene;
 use crate::locale::tr;
 use dialog::Prompt;
 
@@ -9,9 +10,64 @@ enum Command {
     Reauthorize,
     Import,
     Favorite,
+    UseOnHome,
     Submit(Action),
     Confirm(Prompt),
     Explain(String),
+}
+
+/// 一次确定两个浮栏和试衣台的边界，普通预览与往返动画始终使用同一个目的地。
+fn columns(area: Rect) -> (Rect, Rect, Rect) {
+    if !scene::active() {
+        // 经典布局仍然贴边，保留原来的栏宽、星夜取景和角色中心。
+        let left = (area.width() * 0.219).round().clamp(166., 272.);
+        let right = (area.width() * 0.335).round().clamp(224., 430.);
+        let sidebar = rect(area.left(), area.top(), left, area.height());
+        let rack = rect(area.right() - right, area.top(), right, area.height());
+        let preview = Rect::from_min_max(sidebar.right_top(), rack.left_bottom());
+        return (sidebar, rack, preview);
+    }
+
+    // 下载与提示同时展开时只压缩上下留白，仍给账号行、资料操作和衣柜底栏留足高度。
+    let gutter = scene::gutter(area);
+    let vertical = gutter.min(((area.height() - 288.) * 0.5).max(6.));
+    let frame = area.shrink2(vec2(gutter, vertical));
+    let gap = (gutter * 0.6).clamp(8., 16.);
+    // 以较宽的衣柜为准对称预留舞台。左栏剩余的空间露出风景，不把人物推离首页中轴。
+    let limit = (frame.width() - 208.) * 0.5 - gap;
+    let right = (area.width() * 0.285).round().clamp(220., 386.).min(limit);
+    let left = (area.width() * 0.228).round().clamp(184., 304.).min(right);
+    let sidebar = frame.with_max_x(frame.left() + left);
+    let rack = frame.with_min_x(frame.right() - right);
+    let preview = frame.shrink2(vec2(right + gap, 0.));
+    (sidebar, rack, preview)
+}
+
+/// 账号标题与首行共用一对纵坐标。浮动衣柜也从这里起排，让分段按钮对齐第一条账号。
+fn account_header(area: Rect) -> (f32, f32) {
+    if scene::active() && area.height() < 460. {
+        (area.top() + 7., area.top() + 47.)
+    } else {
+        (area.top() + 13., area.top() + 56.)
+    }
+}
+
+/// 仅在预览上方有状态时单独垫一小块玻璃；英文按实际字宽留白，不把深色字直接印在雪面上。
+fn stage_label(ui: &Ui, preview: Rect, label: &str, writing: bool) {
+    let size = if writing { 14. } else { 13. };
+    let span = ui.painter().layout_no_wrap(label.to_owned(), face(size, writing), TEXT).size().x;
+    let width = (span.ceil() + 26.).min(preview.width() - 12.);
+    let tag = Rect::from_center_size(preview.center_top() + vec2(0., 20.), vec2(width, 30.));
+    scene::panel(ui, tag);
+    line(
+        ui,
+        tag.shrink2(vec2(10., 0.)),
+        label,
+        size,
+        writing,
+        if writing { MINT } else { TEXT },
+        Align::Center,
+    );
 }
 
 impl Launcher {
@@ -19,20 +75,13 @@ impl Launcher {
         let Some(user) = self.lib.accounts.first() else {
             return;
         };
-        // 窄窗口仍给模型和网格各自保留宽度。较宽的窗口把多余空间分配给场景。
-        // 最窄布局也要让六个场景工具有足够的命中宽度。左右栏按比例收缩，
-        // 进入常规宽度后优先把多余空间留给角色，衣柜自身按内容决定列数。
-        let left = (area.width() * 0.219).round().clamp(166., 272.);
-        let right = (area.width() * 0.335).round().clamp(224., 430.);
-        let sidebar = rect(area.left(), area.top(), left, area.height());
-        let rack = rect(area.right() - right, area.top(), right, area.height());
-        let preview = Rect::from_min_max(sidebar.right_top(), rack.left_bottom());
+        let (sidebar, rack, preview) = columns(area);
+        // 背景由父画布持续呈现；只有浮栏、地台和提示跟随转场显隐，不能给共享人物乘上这层透明度。
+        let opacity = ui.opacity();
+        ui.multiply_opacity(self.sidebar.expedition.stage_opacity());
         let w = &mut self.wardrobe;
-        let shortcuts = accepts_shortcuts(ui) && !w.confirming() && !w.writing();
-        if shortcuts && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            self.close_wardrobe();
-            return;
-        }
+        // Esc 已由工作区优先处理。转场中不让尚未接管输入的面板消费 F5 等业务快捷键。
+        let shortcuts = ui.is_enabled() && accepts_shortcuts(ui) && !w.confirming() && !w.writing();
         let mut sidebar_ui = pane(ui, sidebar, "wardrobe-accounts", SURFACE);
         // 账号列表保留选中反馈，换人时同步过渡中间的模型和右侧衣架。
         liquid::page(ui, "wardrobe-account", &user.uuid);
@@ -58,39 +107,71 @@ impl Launcher {
         {
             action = Some(Command::Submit(Action::Refresh));
         }
-        let clothes = w.outfits(&mut rack_ui, rack, offline);
+        let clothes = w.outfits(&mut rack_ui, rack, user);
         let courier = w.courier.as_ref().expect("进入衣柜时装入示例皮肤");
         let p = &w.person;
-        let cape = p
-            .capes
-            .iter()
-            .find(|c| Some(&c.id) == p.cloak.as_ref())
-            .and_then(|c| c.pixels.as_ref());
-        w.stage.show(ui, preview, p.selected(courier), cape);
+        // 返回衣柜时直接展示该离线账号的首页选择，不把它伪装成草稿或正版穿戴。
+        let selected = p.selected(w.shelf.offline_home(user).unwrap_or(courier));
+        let cape = p.cape_pixels(p.cloak.as_deref());
+        // 使用衣柜真正选中的外观校对交接。换人或刚同步到新皮肤时直接显示新模型。
+        let journey = &mut self.sidebar.expedition;
+        let arriving = journey.approaching(ui, &selected.pixels, selected.slim, cape);
+        let (destination, controls) = w.stage.show(ui, preview, selected, cape, arriving);
         // 在已选角色获取到纹理之前，标明示例来源，不能把内置角色误作玩家的正版外观。
         if p.worn.is_none() && p.draft.is_none() && !offline && !p.writing {
-            let tip = rect(preview.left() + 14., preview.top() + 14., 82., 26.);
-            ui.painter()
-                .rect_filled(tip, CORNER_RADIUS, Color32::from_black_alpha(115));
-            line(ui, tip, tr("示例皮肤"), 13., false, Color32::WHITE, Align::Center);
+            if scene::active() {
+                stage_label(ui, preview, tr("示例皮肤"), false);
+            } else {
+                let tip = rect(preview.left() + 14., preview.top() + 14., 82., 26.);
+                ui.painter()
+                    .rect_filled(tip, CORNER_RADIUS, Color32::from_black_alpha(115));
+                line(ui, tip, tr("示例皮肤"), 13., false, Color32::WHITE, Align::Center);
+            }
         }
         if let Some(task) = &p.request {
+            // 资料同步只占用账号标题下的间隙，避免在全屏场景上横切一条进度轨道。
+            let track = if scene::active() {
+                let (_, first) = account_header(sidebar);
+                rect(sidebar.left() + 14., first - 5., sidebar.width() - 28., 2.)
+            } else {
+                rect(area.left(), area.top(), area.width(), 2.)
+            };
             liquid::progress(
                 ui,
                 ui.id().with("profile-sync"),
-                rect(area.left(), area.top(), area.width(), 2.),
+                track,
                 None,
                 MINT,
             );
             // 正在提交时把动作直接放在顶端，不覆盖玩家手里的预览或表单。
             if p.writing {
                 let status = task.job.snapshot().phase;
-                let tag =
-                    Rect::from_center_size(preview.center_top() + vec2(0., 30.), vec2(166., 31.));
-                ui.painter().rect_filled(tag, CORNER_RADIUS, SURFACE);
-                line(ui, tag, &status, 14., true, MINT, Align::Center);
+                if scene::active() {
+                    stage_label(ui, preview, &status, true);
+                } else {
+                    let tag =
+                        Rect::from_center_size(preview.center_top() + vec2(0., 30.), vec2(166., 31.));
+                    ui.painter().rect_filled(tag, CORNER_RADIUS, SURFACE);
+                    line(ui, tag, &status, 14., true, MINT, Align::Center);
+                }
             }
         }
+        if let Some(destination) = destination {
+            // 未应用的试穿从当前样子起步，随转身换回首页外观。已确认的穿戴只需采样一次。
+            let (home, equipped) = p.home(&w.shelf, user);
+            let home = home.unwrap_or(courier);
+            let trial = journey.returning() && (!home.same_style(selected) || p.cloak != p.active_cape);
+            let fitting = trial.then(|| w.stage.model.fitting(selected, cape));
+            ui.set_opacity(opacity);
+            journey.arrive(ui, ui.max_rect(), destination, home, equipped, fitting);
+            // 工具条始终在预览最前方；离开舞台时与台座一起淡去，不阻挡首页的手持物。
+            ui.multiply_opacity(journey.stage_opacity());
+            w.stage.tools(ui, controls);
+            ui.set_opacity(opacity);
+            return;
+        }
+        ui.set_opacity(opacity);
+        w.stage.tools(ui, controls);
         match action.or(clothes) {
             Some(Command::Switch(user)) => self.switch_user(user),
             Some(Command::Login) => self.login = Some(Login::default()),
@@ -120,9 +201,19 @@ impl Launcher {
             }
             Some(Command::Favorite) => {
                 // 收藏的是眼前的模型和图片，原文件始终只读。
-                let look = p.selected(courier).clone();
+                let look = selected.clone();
                 let result = w.shelf.favorite(&self.lib.root, &look, true);
                 self.report(result);
+            }
+            Some(Command::UseOnHome) => {
+                // 只提交当前角色主动试穿的版本，切换账号的同一帧不转交旧草稿。
+                if p.owner.as_ref() == Some(user) && let Some(look) = &p.draft {
+                    let result = w.shelf.set_offline_home(&self.lib.root, user, look, courier);
+                    // 保存失败由原有提示展示；成功只更新本机显示，不提交任何资料请求。
+                    if self.report(result).is_some() {
+                        ui.ctx().request_repaint();
+                    }
+                }
             }
             None => {}
         }
@@ -132,19 +223,27 @@ impl Launcher {
 fn pane(ui: &mut Ui, area: Rect, key: &str, fill: Color32) -> Ui {
     let mut pane = ui.new_child(UiBuilder::new().id_salt(key).max_rect(area));
     pane.shrink_clip_rect(area);
-    pane.painter().rect_filled(area, 0, fill);
+    // 两栏取同一幅全屏画面对应位置的柔焦层；不要再在玻璃下面铺满不透明底色。
+    if scene::active() {
+        scene::panel(&pane, area);
+    } else {
+        pane.painter().rect_filled(area, 0, fill);
+    }
     pane
 }
 
 /// 所有标识都可以直接点击复制。缩略显示时悬浮仍可看到完整内容。
 fn identifier(ui: &Ui, area: Rect, label: &str, value: &str) {
-    let response = hit(
-        ui,
-        area,
-        ("copy-id", label),
-        &format!("{value}\n点击复制 {label}"),
-    );
-    row_highlight(ui, response.id, area, response.hovered(), HOVER);
+    let tip = if crate::locale::english() {
+        format!("{value}\nClick to copy {label}")
+    } else {
+        format!("{value}\n点击复制 {label}")
+    };
+    let response = hit(ui, area, ("copy-id", label), &tip);
+    // 复制仍命中整行。玻璃上只叠一层轻微明暗变化，键盘焦点与鼠标指向同样可见。
+    let hot = response.hovered() || response.has_focus();
+    let tint = if scene::active() { TEXT.gamma_multiply(0.07) } else { HOVER };
+    row_highlight(ui, response.id, area, hot, tint);
     line(
         ui,
         rect(area.left() + 5., area.top(), 36., area.height()),
@@ -167,7 +266,7 @@ fn identifier(ui: &Ui, area: Rect, label: &str, value: &str) {
         ui,
         "copy",
         centered(area.right_center() - vec2(12., 0.), 15.),
-        if response.hovered() { MINT } else { MUTED },
+        if hot { MINT } else { MUTED },
     );
     if response.clicked() {
         ui.ctx().copy_text(value.to_owned());
@@ -186,16 +285,19 @@ impl Wardrobe {
         let mut out = None;
         let user = &accounts[0];
         let p = &self.person;
+        let floating = scene::active();
+        let short = floating && area.height() < 460.;
+        let dense = floating && area.height() < 340.;
         let compact = area.width() < 190.;
-        let pad = if compact { 8. } else { 12. };
+        let pad = if compact { 8. } else if floating { 14. } else { 12. };
         let x = area.left() + pad;
-        let y = area.top() + 13.;
+        let (y, top) = account_header(area);
         let width = area.width() - 2. * pad;
         line(
             ui,
             rect(x + 6., y, width - 44., 32.),
             tr("我的账号"),
-            17.,
+            if floating { 19. } else { 17. },
             true,
             TEXT,
             Align::Min,
@@ -212,40 +314,78 @@ impl Wardrobe {
         {
             out = Some(Command::Login);
         }
-        // 资料钉在底边，列表独立滚动，账号数量增加不会挤走改名和重新登录入口。
+        // 最矮窗口同时显示下载和提示时，收紧资料区行距，保证上方至少能完整点按一个账号。
+        // 资料区仍钉在底部，滚动账号不会把改名、重新授权或重试移除入口卷出视口。
         let offline = user.offline();
-        let details = if offline { 98. } else { 220. };
+        let details = match (offline, dense) {
+            (true, true) => 76.,
+            (true, false) => 98.,
+            (false, true) => 180.,
+            (false, false) => 220.,
+        };
         let split = area.bottom() - details;
-        let list = rect(x, y + 43., width, split - y - 52.);
+        let list = rect(x, top, width, split - top - if dense { 6. } else { 9. });
+        // 与首页实例条共用高窗舒展、矮窗收紧的比例；行内文字围绕头像中心排布。
+        let height = if dense {
+            54.
+        } else if floating {
+            (area.height() * 0.10).round().clamp(58., 68.)
+        } else {
+            58.
+        };
         let mut child = ui.new_child(UiBuilder::new().id_salt("users").max_rect(list));
         child.shrink_clip_rect(list);
-        ScrollArea::vertical()
+        // 仅在最矮的账号列表放开默认滚动高度下限，确保最后一行也能完整滚入裁剪区。
+        let scroll = ScrollArea::vertical();
+        let scroll = if dense { scroll.min_scrolled_height(1.) } else { scroll };
+        scroll
             .id_salt(&user.uuid)
             .auto_shrink([false, false])
             .show(&mut child, |ui| {
-                ui.spacing_mut().item_spacing.y = 4.;
+                ui.spacing_mut().item_spacing.y = if floating && !short { 7. } else { 4. };
                 for (index, account) in accounts.iter().enumerate() {
-                    let (_, row) = ui.allocate_space(vec2(ui.available_width(), 58.));
+                    let (_, row) = ui.allocate_space(vec2(ui.available_width(), height));
                     let active = index == 0;
                     let r = hit(ui, row, ("switch", &account.uuid), &account.name);
-                    liquid::rail_item(ui, &r, row, active);
-                    // 窄栏用选中底色表示当前账号，收回末尾勾选图标占据的名字空间。
-                    let offset = if compact { 44. } else { 51. };
-                    self.shelf.portrait(
-                        ui,
-                        centered(row.left_center() + vec2(offset * 0.5, 0.), 30.),
-                        &account.uuid,
+                    r.widget_info(|| WidgetInfo::selected(
+                        WidgetType::SelectableLabel, ui.is_enabled(), active, &account.name,
+                    ));
+                    if !active && r.clicked() {
+                        out = Some(Command::Switch(account.clone()));
+                    }
+                    // 保留滚动区中的真实命中和焦点顺序，屏幕外的行无需读取头像或绘制玻璃。
+                    if !ui.is_rect_visible(row) {
+                        continue;
+                    }
+                    let narrow = if floating { row.width() < 196. } else { compact };
+                    let (offset, side, end) = if floating {
+                        // 仅压缩表面，不改变点击区域。选中条、细边与左侧短线复用首页的同一套绘制。
+                        let surface = row.shrink2(vec2(2., 1.5) * liquid::feedback(ui, &r));
+                        let hot = r.hovered() || r.has_focus();
+                        liquid::hover(ui, r.id, surface, hot && !active, TEXT.gamma_multiply(0.08));
+                        let amount = liquid::ease(ui.ctx(), r.id.with("selected"), active);
+                        scene::selected(ui, surface, amount);
+                        if narrow { (50., 31., 8.) } else { (61., 38., 31.) }
+                    } else {
+                        liquid::rail_item(ui, &r, row, active);
+                        if compact { (44., 30., 6.) } else { (51., 30., 23.) }
+                    };
+                    let face = centered(row.left_center() + vec2(offset * 0.5, 0.), side);
+                    self.shelf.portrait(ui, face, account);
+                    let name = rect(
+                        row.left() + offset,
+                        row.center().y - 22.,
+                        row.width() - offset - end,
+                        23.,
                     );
-                    let end = if compact { 6. } else { 23. };
-                    let name = rect(row.left() + offset, row.top() + 7., row.width() - offset - end, 23.);
                     // 相同前缀的角色名常通过末尾数字区分，与实例列表使用同一种截断策略。
                     middle_line(
                         ui,
                         name,
                         &account.name,
-                        15.,
+                        if floating { 17. } else { 15. },
                         true,
-                        if active { MINT } else { TEXT },
+                        if active && !floating { MINT } else { TEXT },
                     );
                     let sub = name.translate(vec2(0., 21.));
                     let (key, kind) = if account.offline() {
@@ -263,29 +403,35 @@ impl Wardrobe {
                         ui,
                         sub.with_min_x(sub.left() + 18.),
                         kind,
-                        12.,
+                        if floating { 13. } else { 12. },
                         false,
                         MUTED,
                         Align::Min,
                     );
-                    if active && !compact {
+                    // 窄栏由左侧指示条标明选中状态，把勾号的空间让给长名称和英文账号类型。
+                    if active && !narrow {
+                        let inset = if floating { 20. } else { 15. };
                         glyph(
                             ui,
                             "check",
-                            centered(row.right_center() - vec2(15., 0.), 15.),
+                            centered(row.right_center() - vec2(inset, 0.), 15.),
                             MINT,
                         );
-                    } else if !active && r.clicked() {
-                        out = Some(Command::Switch(account.clone()));
                     }
                 }
             });
-        ui.painter()
-            .hline(x..=x + width, split, Stroke::new(1.0_f32, DIVIDER));
-        let head = rect(x, split + 11., width, 32.);
+        // 分隔线在两侧留出与列表相同的缩进。紧凑模式保留 30 点操作热区，只缩减行间留白。
+        let divider = if floating { TEXT.gamma_multiply(0.14) } else { DIVIDER };
+        ui.painter().hline(x..=x + width, split, Stroke::new(1_f32, divider));
+        let head = rect(
+            x,
+            split + if dense { 5. } else { 11. },
+            width,
+            if dense { 30. } else { 32. },
+        );
         line(
             ui,
-            rect(x + 5., head.top(), width - 68., 32.),
+            rect(x + 5., head.top(), width - 68., head.height()),
             tr("角色资料"),
             15.,
             true,
@@ -311,12 +457,13 @@ impl Wardrobe {
         {
             out = Some(Command::Submit(Action::Refresh));
         }
-        let mut row = rect(x, head.bottom() + 5., width, 32.);
+        let step = if dense { 27. } else { 32. };
+        let mut row = rect(x, head.bottom() + if dense { 2. } else { 5. }, width, step);
         identifier(ui, row, "UUID", &user.uuid);
         if offline {
             return out;
         }
-        row = row.translate(vec2(0., 32.));
+        row = row.translate(vec2(0., step));
         if pending {
             // 只显示可核对的 UUID 和一次明确的重试操作。重启后也不把半完成的移除显示成已验证或待授权。
             let message = if crate::locale::english() {
@@ -324,10 +471,10 @@ impl Wardrobe {
             } else {
                 "账号移除未完成"
             };
-            wrap_note(ui, row.with_max_y(row.bottom() + 24.), message);
+            wrap_note(ui, row.with_max_y(row.bottom() + 24.), message, MUTED);
             if btn(
                 ui,
-                row.translate(vec2(0., 64.)),
+                rect(x, row.top() + 64., width, 32.),
                 "signout",
                 tr("重试"),
                 tr("从本机移除此账号"),
@@ -342,7 +489,7 @@ impl Wardrobe {
         if let Some(player) = player.filter(|v| v.account.uuid == user.uuid) {
             identifier(ui, row, "XUID", &player.xuid);
         }
-        row = row.translate(vec2(0., 32.));
+        row = row.translate(vec2(0., step));
         if let Some(detail) = &p.error {
             // 资料或网络错误只重试同步。仅缺少有效授权时才提供手动授权入口。
             let r = hit(ui, row, "sync-error", detail);
@@ -354,7 +501,7 @@ impl Wardrobe {
             );
             line(
                 ui,
-                rect(x + 28., row.top(), width - 30., 32.),
+                rect(x + 28., row.top(), width - 30., step),
                 detail,
                 13.,
                 false,
@@ -366,7 +513,7 @@ impl Wardrobe {
             }
             if btn(
                 ui,
-                row.translate(vec2(0., 41.)),
+                rect(x, row.bottom() + if dense { 4. } else { 9. }, width, 32.),
                 if p.needs_authorization { "microsoft" } else { "refresh" },
                 if p.needs_authorization { tr("授权账号") } else { tr("重试") },
                 "",
@@ -401,14 +548,15 @@ impl Wardrobe {
             );
             line(
                 ui,
-                rect(x + 29., row.top(), width - 34., 32.),
+                rect(x + 29., row.top(), width - 34., step),
                 tr("Java 版许可已验证"),
-                14.,
+                if floating && compact { 13. } else { 14. },
                 false,
                 MINT,
                 Align::Min,
             );
-            row = row.translate(vec2(0., 34.));
+            // 改名按钮和下面可点击的警告各占一行，不与上方的验证标识共享命中范围。
+            row = rect(x, row.bottom() + 2., width, 32.);
             match p.change {
                 Some(change) if change.allowed => {
                     if btn(ui, row, "edit", tr("更改玩家名"), "", Tone::Plain).clicked() {
@@ -423,9 +571,19 @@ impl Wardrobe {
                             if seconds <= 0 {
                                 tr("请刷新改名资格").into()
                             } else if seconds < 86400 {
-                                format!("约 {} 小时后可改名", (seconds + 3599) / 3600)
+                                let hours = (seconds + 3599) / 3600;
+                                if crate::locale::english() {
+                                    format!("Rename in ~{hours} h")
+                                } else {
+                                    format!("约 {hours} 小时后可改名")
+                                }
                             } else {
-                                format!("约 {} 天后可改名", (seconds + 86399) / 86400)
+                                let days = (seconds + 86399) / 86400;
+                                if crate::locale::english() {
+                                    format!("Rename in ~{days} d")
+                                } else {
+                                    format!("约 {days} 天后可改名")
+                                }
                             }
                         })
                         .unwrap_or_else(|| tr("暂不可改名").into());
@@ -445,8 +603,13 @@ impl Wardrobe {
                         Align::Min,
                     );
                     if let Some(next) = change.next {
+                        let format = if crate::locale::english() {
+                            "Estimated %Y-%m-%d %H:%M UTC"
+                        } else {
+                            "预计 %Y-%m-%d %H:%M UTC"
+                        };
                         ui.interact(row, ui.id().with("next-rename"), Sense::hover())
-                            .on_hover_text(next.strftime("预计 %Y-%m-%d %H:%M UTC").to_string());
+                            .on_hover_text(next.strftime(format).to_string());
                     }
                 }
                 None => {}
@@ -464,14 +627,14 @@ impl Wardrobe {
 }
 
 /// 为长提示按实际字体宽度分行，行与行共用中心轴，防止翻译吞掉最后几个单词。
-fn wrap_note(ui: &Ui, area: Rect, message: &str) {
+fn wrap_note(ui: &Ui, area: Rect, message: &str, color: Color32) {
     let mut job = egui::epaint::text::LayoutJob::simple(
-        message.to_owned(), face(14., false), MUTED, area.width(),
+        message.to_owned(), face(14., false), color, area.width(),
     );
     job.halign = Align::Center;
     let galley = ui.painter().layout_job(job);
     let pos = area.center() - vec2(0., galley.size().y * 0.5);
-    ui.painter().with_clip_rect(ui.clip_rect().intersect(area)).galley(pos, galley, MUTED);
+    ui.painter().with_clip_rect(ui.clip_rect().intersect(area)).galley(pos, galley, color);
 }
 
 /// 分段控件保留同一个点击区域，动画只移动背景。两组选择分别使用独立标识。
@@ -482,7 +645,8 @@ fn pair(
     choices: [(&str, &str, &str); 2],
     value: bool,
 ) -> Option<bool> {
-    ui.painter().rect_filled(area, CORNER_RADIUS, PANEL);
+    // 面板已经提供柔焦衬底，分段轨道只加一层薄边。两种主题均由文字色派生明暗层次。
+    scene::track(ui, area, PANEL);
     let slot = |index: usize| {
         let width = (area.width() - 6.) * 0.5;
         rect(
@@ -492,21 +656,13 @@ fn pair(
             area.height() - 6.,
         )
     };
+    // 保留滑块原有的位移和反向切换反馈，前景按钮只负责图标、文字和键盘焦点。
     liquid::selection(ui, ui.id().with(key), slot(value as usize), ACCENT_FILL);
     let mut result = None;
     for (i, (icon, title, tip)) in choices.into_iter().enumerate() {
         let active = i == value as usize;
-        if btn(
-            ui,
-            slot(i),
-            icon,
-            title,
-            tip,
-            if active { Tone::Selected } else { Tone::Tab },
-        )
-        .clicked()
-            && !active
-        {
+        let tone = if active { Tone::Selected } else { Tone::Tab };
+        if btn(ui, slot(i), icon, title, tip, tone).clicked() && !active {
             result = Some(i == 1);
         }
     }
@@ -514,18 +670,28 @@ fn pair(
 }
 
 impl Wardrobe {
-    fn outfits(&mut self, ui: &mut Ui, area: Rect, offline: bool) -> Option<Command> {
+    fn outfits(&mut self, ui: &mut Ui, area: Rect, user: &Account) -> Option<Command> {
         let mut out = None;
+        let offline = user.offline();
+        let floating = scene::active();
         let short = area.height() < 460.;
         let pad = if area.width() < 260. { 10. } else if area.width() < 310. { 14. } else { 20. };
         let x = area.left() + pad;
         let width = area.width() - 2. * pad;
-        let y = area.top() + if short { 8. } else { 16. };
+        // 浮栏标题与左侧账号标题共用基线；紧凑时保留右上角重置按钮的完整点击范围。
+        let (y, tabs_top) = if floating {
+            account_header(area)
+        } else if short {
+            (area.top() + 8., area.top() + 44.)
+        } else {
+            (area.top() + 16., area.top() + 62.)
+        };
+        let inset = if floating { 4. } else { 0. };
         line(
             ui,
-            rect(x, y, width - 38., 32.),
+            rect(x + inset, y, width - 38. - inset, 32.),
             tr("角色衣柜"),
-            21.,
+            if floating { 19. } else { 21. },
             true,
             TEXT,
             Align::Min,
@@ -546,7 +712,7 @@ impl Wardrobe {
         {
             out = Some(Command::Confirm(Prompt::Reset));
         }
-        let tabs = rect(x, y + if short { 36. } else { 46. }, width, 38.);
+        let tabs = rect(x, tabs_top, width, 38.);
         if let Some(cape) = pair(
             ui,
             tabs,
@@ -556,9 +722,12 @@ impl Wardrobe {
         ) {
             p.set_cape_tab(&mut self.stage, cape);
         }
-        // 在衣架的固定容器上记录分类，皮肤和披风继续各自保留网格滚动位置。
-        liquid::page(ui, "wardrobe-outfits", p.cape_tab);
+        // 衣架只交接分段按钮下方的网格和操作区，角色、标题和皮肤／披风滑块均不参与。
+        liquid::page_in(ui, "wardrobe-outfits", p.cape_tab, area.with_min_y(tabs.bottom()));
         let courier = self.courier.as_ref().expect("衣柜已装入示例皮肤");
+        // 衣架、模型宽度和舞台共用同一份离线选择，切换试穿仍只修改草稿。
+        let home = self.shelf.offline_home(user);
+        let fallback = home.unwrap_or(courier);
         // 低高度仅减少分隔留白，手臂模型、收藏和提交仍然固定在底部。
         let footer = area.bottom() - match (p.cape_tab, short) {
             (true, true) => 56.,
@@ -566,18 +735,18 @@ impl Wardrobe {
             (false, true) => 102.,
             (false, false) => 138.,
         };
-        // 读取错误时为提示单独预留一行，不能遮住末行皮肤和滚动条。
-        let warning = if self.shelf.unavailable() && !p.cape_tab {
+        // 读取错误时不能写入离线首页，直接借用空闲的提交区显示提示，矮窗也能看全首行皮肤。
+        // 正版上传仍然可用，警告在网格下方单独占一行，不遮住滚动条或按钮。
+        let warning_in_footer = floating && (offline || !p.can_write());
+        let warning = if self.shelf.unavailable() && !p.cape_tab && !warning_in_footer {
             29.
         } else {
             0.
         };
-        let list = rect(
-            x,
-            tabs.bottom() + 15.,
-            width,
-            footer - tabs.bottom() - 25. - warning,
-        );
+        let tight = floating && short;
+        let grid_top = tabs.bottom() + if tight { 8. } else { 15. };
+        let grid_bottom = footer - warning - if tight { 8. } else { 10. };
+        let list = rect(x, grid_top, width, grid_bottom - grid_top);
         let mut grid = ui.new_child(
             UiBuilder::new()
                 .id_salt(("looks", p.cape_tab))
@@ -602,7 +771,7 @@ impl Wardrobe {
                     OUTLINE,
                 );
                 // 英文披风说明允许换行；以场景图标为中心对齐，窄栏不再截掉操作提示。
-                wrap_note(&grid, rect(x, list.center().y + 6., width, 44.), msg);
+                wrap_note(&grid, rect(x, list.center().y + 6., width, 44.), msg, MUTED);
                 return out;
             }
             std::iter::once(Tile::Hidden)
@@ -620,7 +789,8 @@ impl Wardrobe {
             }
             // 常用入口固定在第一行，不随收藏数量变化。相同图片以玩家收藏的模型为准。
             items.push(Tile::Import);
-            for look in self.shelf.looks.iter().chain(&p.extra).chain(&p.draft) {
+            // 未收藏的首页皮肤也能重新点回；同图已有收藏时保留原有的收藏试穿模型。
+            for look in self.shelf.looks.iter().chain(home).chain(&p.extra).chain(&p.draft) {
                 if known.insert(&look.id) {
                     items.push(Tile::Skin(look));
                 }
@@ -635,8 +805,11 @@ impl Wardrobe {
         let cols = capacity.min(items.len());
         let gap = 9.;
         let cell = (width - (cols - 1) as f32 * gap) / cols as f32;
-        let height = (cell * 1.42).clamp(122., 198.).min(list.height().max(100.));
+        // 低高度优先完整露出一行，保留图案与名称各自的空间；过多收藏依旧按可见行取图。
+        let minimum = if tight { 84. } else { 100. };
+        let height = (cell * 1.42).clamp(122., 198.).min(list.height().max(minimum));
         let mut picked = None;
+        let selected = p.selected(fallback);
         grid.spacing_mut().item_spacing.y = gap;
         ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -653,7 +826,7 @@ impl Wardrobe {
                             cell,
                             height,
                         );
-                        if tile.draw(ui, slot, p, courier, &mut self.tiles) {
+                        if tile.draw(ui, slot, p, selected, courier, &mut self.tiles) {
                             picked = Some(index);
                         }
                     }
@@ -696,11 +869,16 @@ impl Wardrobe {
             }
             return out;
         }
-        ui.painter()
-            .hline(x..=x + width, footer, Stroke::new(1.0_f32, DIVIDER));
-        let selection = p.selected(courier);
+        let divider = if floating { TEXT.gamma_multiply(0.14) } else { DIVIDER };
+        ui.painter().hline(x..=x + width, footer, Stroke::new(1_f32, divider));
+        let selection = p.selected(fallback);
         let builtin = selection.id == courier.id;
-        let settings = rect(x, footer + if short { 8. } else { 17. }, width - if builtin { 0. } else { 48. }, 38.);
+        let settings = rect(
+            x,
+            footer + if short { 8. } else { 17. },
+            width - if builtin { 0. } else { 48. },
+            38.,
+        );
         if let Some(slim) = pair(
             ui,
             settings,
@@ -715,7 +893,7 @@ impl Wardrobe {
             next.slim = slim;
             p.draft = Some(next);
         }
-        let look = p.selected(courier);
+        let look = p.selected(fallback);
         let favorite = self.shelf.looks.iter().find(|v| v.id == look.id);
         if !builtin {
             let (key, tip) = match favorite {
@@ -725,21 +903,16 @@ impl Wardrobe {
                 Some(_) => ("favorited", tr("取消收藏")),
                 None => ("favorite", tr("收藏到本机")),
             };
-            let star = centered(pos2(x + width - 18., settings.center().y), 36.);
-            if btn(
-                ui,
-                star,
-                key,
-                "",
-                tip,
-                if key == "favorited" {
-                    Tone::Active
-                } else {
-                    Tone::Plain
-                },
-            )
-            .clicked()
-            {
+            // 收藏与手臂宽度平齐，已收藏用实心强调色图标，不再多铺一块不透明选中底。
+            let side = if floating { settings.height() } else { 36. };
+            let star = centered(pos2(x + width - side * 0.5, settings.center().y), side);
+            let tone = match (floating, key == "favorited") {
+                (true, true) => Tone::Link,
+                (true, false) => Tone::Tab,
+                (false, true) => Tone::Active,
+                (false, false) => Tone::Plain,
+            };
+            if btn(ui, star, key, "", tip, tone).clicked() {
                 out = Some(if key == "favorited" {
                     Command::Confirm(Prompt::Unstar(look.clone()))
                 } else {
@@ -748,21 +921,47 @@ impl Wardrobe {
             }
         }
         if self.shelf.unavailable() {
-            let warning = rect(x, footer - 27., width, 25.);
-            ui.painter().rect_filled(warning, CORNER_RADIUS, PANEL);
-            line(
-                ui,
-                warning,
-                tr("本机衣柜读取失败，原文件已保留"),
-                13.,
-                false,
-                ERROR,
-                Align::Center,
-            );
+            let warning = if warning_in_footer { apply } else { rect(x, footer - 27., width, 25.) };
+            let message = tr("本机衣柜读取失败，原文件已保留");
+            if floating {
+                // 窄栏的英文提示可能截断，悬停始终可以核对完整说明。
+                ui.interact(warning, ui.id().with("shelf-warning"), Sense::hover())
+                    .on_hover_text(message);
+            } else {
+                ui.painter().rect_filled(warning, CORNER_RADIUS, PANEL);
+            }
+            if warning_in_footer {
+                wrap_note(ui, warning, message, ERROR);
+            } else {
+                line(ui, warning, message, 13., false, ERROR, Align::Center);
+            }
+            // 读取失败时不能断言兜底皮肤就是用户的选择，保留试穿，不影响正版上传。
+            if offline {
+                return out;
+            }
         }
         if offline {
-            // 允许离线收藏和试穿，不把外观写进游戏或伪造正版授权。
-            wrap_note(ui, apply, tr("离线角色仅可试穿和收藏"));
+            // 当前选择只显示状态，换图或切换手臂模型后才提供本机动作，避免重复写盘。
+            let english = crate::locale::english();
+            if look.same_style(fallback) {
+                let label = if english { "Shown on Home" } else { "已用于首页" };
+                line(ui, apply, label, 14., true, MINT, Align::Center);
+            } else if btn(
+                ui,
+                apply,
+                "screen",
+                if english { "Use on Home" } else { "用于首页" },
+                if english {
+                    "Only changes this launcher's Home screen, not your in-game skin."
+                } else {
+                    "仅在本机启动器首页显示，不改变游戏内皮肤。"
+                },
+                Tone::Primary,
+            )
+            .clicked()
+            {
+                out = Some(Command::UseOnHome);
+            }
         } else if p.can_write()
             && (p.worn.is_some() || p.draft.is_some())
             && !p.equipped(look)
@@ -799,11 +998,11 @@ impl Tile<'_> {
         ui: &Ui,
         area: Rect,
         p: &Person,
+        selected: &Look,
         courier: &Look,
         tiles: &mut HashMap<String, TextureHandle>,
     ) -> bool {
         // 描边表示试穿目标，小盾牌只标记服务端正在使用的外观。
-        let selected = p.selected(courier);
         let (id, name, active, worn) = match self {
             Self::Skin(look) => (
                 look.id.as_str(),
@@ -837,6 +1036,15 @@ impl Tile<'_> {
             _ => name,
         };
         let r = hit(ui, area, ("tile", id), tip);
+        // 导入是一次操作而非可穿戴的外观，键盘和读屏沿用整格的同一份响应。
+        let import = matches!(self, Self::Import);
+        r.widget_info(|| {
+            if import {
+                WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), name)
+            } else {
+                WidgetInfo::selected(WidgetType::SelectableLabel, ui.is_enabled(), active, name)
+            }
+        });
         let r = if worn {
             r.on_hover_text(tr("当前穿戴"))
         } else {
@@ -848,10 +1056,23 @@ impl Tile<'_> {
         let chosen = liquid::ease(ui.ctx(), r.id.with("chosen"), active);
         let press = liquid::feedback(ui, &r);
         let area = area.shrink(1.6 * press);
-        // 导入槽使用空心轮廓，收藏缩略图使用实底，试穿与已穿戴状态仍可同时辨识。
-        let base = if matches!(self, Self::Import) { BG } else { SURFACE };
-        let fill = liquid::mix(liquid::mix(base, HOVER, heat), SELECTED, chosen);
-        let stroke = liquid::mix(liquid::mix(DIVIDER, OUTLINE, heat), MINT, if r.has_focus() { 1. } else { chosen });
+        // 直接在衣柜玻璃上叠薄色，不为每个格子重新采样场景。导入槽留空，避免被当成空白皮肤。
+        let floating = scene::active();
+        let (base, over, picked, edge, lit) = if floating {
+            (
+                if import { Color32::TRANSPARENT } else { TEXT.gamma_multiply(0.055) },
+                TEXT.gamma_multiply(0.11),
+                MINT.gamma_multiply(0.10),
+                TEXT.gamma_multiply(if import { 0.24 } else { 0.14 }),
+                MUTED.gamma_multiply(0.58),
+            )
+        } else {
+            (if import { BG } else { SURFACE }, HOVER, SELECTED, DIVIDER, OUTLINE)
+        };
+        // 整圈轮廓标记试穿，左上角仍只留给已穿戴的盾牌，二者可以落在不同卡片上。
+        let fill = liquid::mix(liquid::mix(base, over, heat), picked, chosen);
+        let focus = if r.has_focus() { 1. } else { chosen };
+        let stroke = liquid::mix(liquid::mix(edge, lit, heat), MINT, focus);
         ui.painter().rect(
             area,
             CORNER_RADIUS,
@@ -859,11 +1080,13 @@ impl Tile<'_> {
             Stroke::new(1. + 0.5 * chosen, stroke),
             StrokeKind::Inside,
         );
+        // 矮窗减少缩略图与标签之间的空白，不挤压最后一行名称，也不改变原图宽高比。
+        let small = floating && area.height() < 110.;
         let thumb = rect(
             area.left() + 5.,
-            area.top() + 7.,
+            area.top() + if small { 5. } else { 7. },
             area.width() - 10.,
-            area.height() - 40.,
+            area.height() - if small { 34. } else { 40. },
         );
         // 角色比例随可用宽度等比收缩。悬停只轻抬缩略图，名称和点击区域保持不动。
         let h = thumb.height().min(thumb.width() / 0.6);
@@ -911,12 +1134,19 @@ impl Tile<'_> {
                     Self::Import => "add",
                     _ => "cape",
                 };
-                glyph(
-                    ui,
-                    key,
-                    centered(thumb.center(), 30. + heat * 3. - press * 2.),
-                    if hover || active { MINT } else { MUTED },
-                );
+                // 加号只给轻微圆形衬底。悬停时图标与卡片一起响应，拖入和单击仍共用整格。
+                let side = if floating && import {
+                    ui.painter().circle_filled(
+                        thumb.center(),
+                        19. + heat,
+                        TEXT.gamma_multiply(0.08),
+                    );
+                    23.
+                } else {
+                    30.
+                };
+                let color = if hover || active { MINT } else { MUTED };
+                glyph(ui, key, centered(thumb.center(), side + heat * 3. - press * 2.), color);
             }
         }
         if worn {
@@ -926,7 +1156,7 @@ impl Tile<'_> {
             ui,
             rect(
                 area.left() + 5.,
-                area.bottom() - 31.,
+                area.bottom() - if small { 28. } else { 31. },
                 area.width() - 10.,
                 24.,
             ),
@@ -935,7 +1165,7 @@ impl Tile<'_> {
             active,
             if active {
                 MINT
-            } else if hover {
+            } else if hover || (floating && !import) {
                 TEXT
             } else {
                 MUTED

@@ -1,6 +1,6 @@
 //! 游戏偏好的常规页。显示器、输入框和开关都来自同一份生效值，实例仅保存明确覆盖的字段。
 use super::*;
-use crate::design::{self, SURFACE};
+use crate::design::{self, scene};
 use egui::emath::GuiRounding;
 
 /// 窗口示意图只表示宽高比例，无需读取桌面像素或识别当前显示器。最大化时铺满整块屏幕。
@@ -42,17 +42,14 @@ fn monitor(ui: &Ui, area: Rect, value: &Global, maximized: bool) {
         let size = vec2(limit.x.min(limit.y * ratio), limit.y.min(limit.x / ratio));
         Rect::from_center_size(screen.center(), size.max(Vec2::splat(2.)))
     };
-    let landscape = design::scenery_preview(
-        ui,
-        if ui.visuals().dark_mode {
-            "starlight"
-        } else {
-            "blossom"
-        },
-    );
-    let span = preview.size() / landscape.size_vec2();
-    let uv = Rect::from_center_size(pos2(0.5, 0.5), span / span.max_elem());
-    painter.image(landscape.id(), preview, uv, Color32::WHITE);
+    // 角色模式直接取本帧的游戏原片；只有经典封面模式才读取原来的主题插画。
+    if !scene::preview(ui, preview) {
+        let key = if ui.visuals().dark_mode { "starlight" } else { "blossom" };
+        let landscape = design::scenery_preview(ui, key);
+        let span = preview.size() / landscape.size_vec2();
+        let uv = Rect::from_center_size(pos2(0.5, 0.5), span / span.max_elem());
+        painter.image(landscape.id(), preview, uv, Color32::WHITE);
+    }
     // 最大化时不再出现窗口外边框；恢复为窗口模式时仍保留上次输入的宽高。
     if !maximized {
         painter.rect_stroke(preview, 1, Stroke::new(1_f32, edge), StrokeKind::Outside);
@@ -99,7 +96,8 @@ fn window(ui: &mut Ui, value: &mut Global, mut local: Option<&mut Overrides>, h:
     let stacked = room < required;
     let header = if stacked { 32. } else { 0. };
     let frame = widgets::slot(ui, h * 4. + 16. + header);
-    ui.painter().rect_filled(frame, CORNER_RADIUS, SURFACE);
+    // 显示器和开关已处在同一张工作台上，分组只铺一层轻薄底色。
+    ui.painter().rect_filled(frame, CORNER_RADIUS, scene::inset(ui));
     let mut fields = frame.shrink2(vec2(inset, 8.));
     let preview = if preview_width >= 116. {
         let monitor = fields.with_max_x(fields.left() + preview_width);
@@ -205,7 +203,7 @@ fn window(ui: &mut Ui, value: &mut Global, mut local: Option<&mut Overrides>, h:
 
 /// 每组只占一块底板。宽窗左右等高；每行独立定位，继承标志与开关始终留在自己的组内。
 fn section(ui: &Ui, area: Rect, title: &str, count: usize) -> impl Fn(usize) -> Rect + use<> {
-    ui.painter().rect_filled(area, CORNER_RADIUS, SURFACE);
+    ui.painter().rect_filled(area, CORNER_RADIUS, scene::inset(ui));
     // 行内开关的标题距命中区左侧 10 像素，组名与隔线沿用同一文字起点。
     let bounds = area.shrink2(vec2(8., 0.));
     let head = bounds.shrink2(vec2(10., 0.)).with_max_y(area.top() + 44.);
@@ -466,7 +464,7 @@ fn gpu_options(ui: &mut Ui, preference: Field<'_, crate::global::GpuPreference>,
     } else {
         row.top()
     });
-    ui.painter().rect_filled(area, CORNER_RADIUS, PANEL);
+    scene::track(ui, area, PANEL);
     preference.edit(ui, area, title, |ui, field, current| {
         // 每个选项使用稳定标识，重排后焦点和悬浮提示仍对应原来的偏好。
         for ((mode, label, tip), slot) in choices.into_iter().zip(slots) {

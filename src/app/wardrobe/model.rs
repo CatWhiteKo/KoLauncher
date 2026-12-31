@@ -1,20 +1,91 @@
 //! 正交三维预览。角色单独做像素覆盖采样，舞台背景和工具栏仍使用原来的窗口分辨率。
 //! 同一份关节姿态用于网格、足底阴影和相机投影，暂停或静止查看细节时复用上一帧。
+mod expedition;
 mod floor;
 mod gait;
 mod mesh;
 mod sampling;
+
+pub(in crate::app) use expedition::{Expedition, SceneStep};
 
 use egui::{
     Color32, ColorImage, CursorIcon, PointerButton, Pos2, Rect, Sense, TextureHandle,
     TextureOptions, Ui, Vec2, pos2, vec2,
 };
 use image::RgbaImage;
-use rayon::{ThreadPool, ThreadPoolBuilder};
 use std::{
     f32::consts::{FRAC_PI_2, PI, TAU},
     time::Duration,
 };
+
+/// 首页和衣柜共用待机节拍。只限制没有交互的呼吸和摆臂，不限制转头、行走或转场。
+#[derive(Default)]
+struct Cadence {
+    last: Option<f64>,
+    next: f64,
+}
+
+impl Cadence {
+    fn sample(&mut self, now: f64, interactive: bool) -> Option<f64> {
+        const STEP: f64 = 1. / 60.;
+        let elapsed = now - self.last.unwrap_or(now);
+        // 暂停后只重建时间基准。不能在切回窗口时把离开的几秒钟一起算进步态。
+        if self.last.is_none() || !(0.0..=0.25).contains(&elapsed) {
+            self.last = Some(now);
+            self.next = now + STEP;
+            return None;
+        }
+        // 同一帧可能重排多次。只有交互动画才在下个待机时刻之前主动采样。
+        if elapsed == 0. || (!interactive && now + 0.00025 < self.next) {
+            return None;
+        }
+        self.last = Some(now);
+        // 按原定节拍排下一帧，保留早晚几毫秒的余量，避免 144 Hz 连续绘制把待机锁在每三帧一次。
+        // 超过整个采样周期就从现在重新计时，不追帧；动作仍以两次真正采样之间的秒数积分。
+        self.next = if interactive || now >= self.next + STEP {
+            now + STEP
+        } else {
+            self.next + STEP
+        };
+        Some(elapsed)
+    }
+
+    fn advance(&mut self, ui: &Ui, interactive: bool) -> Option<f64> {
+        let (now, predicted) = ui.input(|input| (input.time, input.predicted_dt));
+        let elapsed = self.sample(now, interactive);
+        if interactive {
+            ui.ctx().request_repaint();
+        } else {
+            // egui 会从重绘延时里扣除一帧预测耗时。补回这部分，不让额外的菜单帧推迟人物更新。
+            let remaining = Duration::from_secs_f64((self.next - now).max(0.));
+            ui.ctx()
+                .request_repaint_after(remaining + Duration::from_secs_f32(predicted));
+        }
+        elapsed
+    }
+}
+
+#[test]
+fn idle_keeps_time_on_high_refresh_displays() {
+    // 模拟每帧都在重绘的页面。待机保持 60 次采样，开始转头后使用全部显示帧，重排不能增加次数。
+    for rate in [60, 144, 180] {
+        let mut cadence = Cadence::default();
+        assert_eq!(cadence.sample(0., false), None);
+        let mut idle = 0;
+        for frame in 1..=rate {
+            let now = f64::from(frame) / f64::from(rate);
+            idle += usize::from(cadence.sample(now, false).is_some());
+            assert_eq!(cadence.sample(now, false), None);
+        }
+        assert_eq!(idle, 60);
+        for frame in 1..=rate {
+            let now = 1. + f64::from(frame) / f64::from(rate);
+            assert!(cadence.sample(now, true).is_some());
+            assert_eq!(cadence.sample(now, true), None);
+        }
+        assert_eq!(cadence.sample(5., true), None);
+    }
+}
 
 /// 相机保留玩家的视角。水平角为零时正对角色，俯角为正时可见头顶。
 #[derive(Clone, Copy)]
@@ -103,7 +174,7 @@ pub(super) enum Pace {
 /// 呼吸按实际秒数计时，脚步单独保存左右脚的周期，变速时不会把已经走过的时间重新换算。
 #[derive(Default)]
 struct Motion {
-    previous: Option<f64>,
+    cadence: Cadence,
     time: f32,
     phase: f32,
     // 两个独立的过渡量让角色能从站立直接起跑，也能在跑动中减速到行走。
@@ -131,15 +202,16 @@ impl Motion {
     }
 
     fn advance(&mut self, ui: &Ui, pace: Pace, animated: bool) {
-        if !animated {
+        if !animated || ui.input(|input| !input.focused || input.viewport().minimized == Some(true))
+        {
             // 取消计时基准，恢复第一帧停在原姿势，不把暂停期间的时间补进步态。
-            self.previous = None;
+            self.cadence = Cadence::default();
             return;
         }
-        let now = ui.input(|i| i.time);
-        if let Some(last) = self.previous.replace(now) {
-            // 恢复窗口或切回衣柜时避免一次跨过好几步。起步和停步共用进度，途中切换也不会跳帧。
-            let dt = (now - last).clamp(0., 0.05) as f32;
+        // 走跑和收步按显示器节拍更新，待机时不为其他界面控件的动画反复生成模型。
+        let moving = pace != Pace::Idle || self.amount > 0.;
+        if let Some(elapsed) = self.cadence.advance(ui, moving) {
+            let dt = elapsed.min(0.05) as f32;
             self.time += dt;
             let change = if pace == Pace::Idle {
                 -dt / 0.56
@@ -159,14 +231,6 @@ impl Motion {
             let frequency = (1. - speed) / 1.23 + speed / 0.74;
             self.phase = (self.phase + dt * frequency).fract();
         }
-        // 待机只有呼吸与轻微摆臂，走跑和收步期间提高更新频率。
-        let interval = if pace != Pace::Idle || self.amount > 0. {
-            16
-        } else {
-            33
-        };
-        ui.ctx()
-            .request_repaint_after(Duration::from_millis(interval));
     }
 }
 
@@ -177,16 +241,102 @@ struct Frame {
     texture: TextureHandle,
 }
 
+/// 衣柜决定这一帧的动作和取景。往返都读取同一组结果，不另抄一套栏宽、底座或镜头参数。
+pub(super) struct Destination {
+    camera: Camera,
+    rect: Rect,
+    // 放大后的预览可以超出构图框，但仍然只能显示左右栏之间的部分。
+    clip: Rect,
+    pose: gait::Pose,
+}
+
+/// 仅当用户尚未应用试穿外观时借用试衣台图集。姿势、相机和落点仍只有一份。
+pub(super) struct Fitting<'a> {
+    look: &'a super::Look,
+    cape: Option<&'a RgbaImage>,
+    atlas: &'a ColorImage,
+}
+
+/// 过渡和正常试穿共用物理像素对齐与同一组采样点。落到地台后不用再切一次清晰度。
+fn sample_frame(
+    ui: &Ui,
+    geometry: &egui::Mesh,
+    atlas: &ColorImage,
+    unit: f32,
+    clip: Rect,
+    fitting: Option<(&egui::Mesh, &ColorImage, f32)>,
+) -> Option<(Rect, ColorImage, f32)> {
+    // 放大时只光栅化可见的像素，移动中的角色使用整个工作区，正常试穿时则只用舞台区。
+    let mut bounds = geometry.calc_bounds();
+    if let Some((preview, _, _)) = fitting {
+        // 纤细臂和经典臂的外沿不同，披风也可能超出身体。必须先对齐两套材质的像素原点。
+        bounds = bounds.union(preview.calc_bounds());
+    }
+    let bounds = bounds.intersect(clip);
+    if !bounds.is_positive() {
+        return None;
+    }
+    let limit = ui.input(|input| input.max_texture_side) as f32 - 2.;
+    let scale = ui
+        .pixels_per_point()
+        .min(limit / bounds.width().max(bounds.height()));
+    let start = (bounds.min.to_vec2() * scale).floor();
+    let end = (bounds.max.to_vec2() * scale).ceil();
+    let size = [(end.x - start.x) as usize, (end.y - start.y) as usize];
+    if size.contains(&0) {
+        return None;
+    }
+    let target = Rect::from_min_max((start / scale).to_pos2(), (end / scale).to_pos2());
+    // 以固定构图判断采样开销，避免手臂每次经过临界位置时反复切换精度。
+    let extent = (vec2(20., 34.) * unit).min(clip.size()) * scale;
+    let large = extent.x * extent.y > 400_000.;
+    let pool = crate::design::paint_pool();
+    let render = |model: &egui::Mesh, material: &ColorImage| {
+        sampling::render(model, material, target.min, scale, size, large, Some(pool))
+    };
+    let mut image = render(geometry, atlas);
+    if let Some((preview, material, weight)) = fitting {
+        // 两种外观共用本帧姿势。换装沿肩膀向靴子扫过，只在交界处柔和混色，不把两张脸叠在一起。
+        let trial = render(preview, material);
+        let seam = 0.16;
+        let edge = (1. - weight) * (1. + seam);
+        let rows = image.pixels.chunks_exact_mut(size[0]);
+        for (index, (row, cloth)) in rows.zip(trial.pixels.chunks_exact(size[0])).enumerate() {
+            let height = (index as f32 + 0.5) / size[1] as f32;
+            if height >= edge {
+                row.copy_from_slice(cloth);
+            } else if height > edge - seam {
+                // 过渡带两端速度归零，未经过和已还原的区域均保留原始像素与透明边缘。
+                let mix = Motion::ease(1. + (height - edge) / seam);
+                for (pixel, color) in row.iter_mut().zip(cloth) {
+                    *pixel = pixel.lerp_to_gamma(*color, mix);
+                }
+            }
+        }
+    }
+    Some((target, image, scale))
+}
+
 #[derive(Default)]
 pub(super) struct Model {
     camera: Camera,
     motion: Motion,
     atlas: Option<(u64, ColorImage)>,
     frame: Option<Frame>,
-    pool: Option<ThreadPool>,
 }
 
 impl Model {
+    /// 保留返程开始时正试穿的材质；复用已经上传过的同一套像素，不为每帧复制高清披风。
+    pub(super) fn fitting<'a>(
+        &'a mut self,
+        look: &'a super::Look,
+        cape: Option<&'a RgbaImage>,
+    ) -> Fitting<'a> {
+        self.update_atlas(&look.pixels, cape);
+        let (_, atlas) = self.atlas.as_ref().expect("试穿图集已准备");
+        Fitting { look, cape, atlas }
+    }
+
     /// 手动旋转和双击复位也会改变朝向，工具栏直接依据相机判断下次要转向哪一面。
     pub(super) fn showing_back(&self) -> bool {
         self.camera.yaw.cos() < 0.
@@ -211,8 +361,14 @@ impl Model {
         if self.atlas.as_ref().is_some_and(|(last, _)| *last == key) {
             return key;
         }
+        self.atlas = Some((key, Self::atlas_pixels(skin, cape)));
+        key
+    }
+
+    /// 衣柜与首页使用相同图集布局，动画帧共用已经合并的皮肤和披风。
+    fn atlas_pixels(skin: &RgbaImage, cape: Option<&RgbaImage>) -> ColorImage {
         // 皮肤占据图集左上 64×64，披风保留原始分辨率放在下方。合并后两种材质可以交错绘制。
-        let image = if let Some(cape) = cape {
+        if let Some(cape) = cape {
             let mut atlas = RgbaImage::new(cape.width(), 64 + cape.height());
             image::imageops::replace(&mut atlas, skin, 0, 0);
             image::imageops::replace(&mut atlas, cape, 0, 64);
@@ -220,9 +376,7 @@ impl Model {
             ColorImage::from_rgba_unmultiplied(size, atlas.as_raw())
         } else {
             ColorImage::from_rgba_unmultiplied([64, 64], skin.as_raw())
-        };
-        self.atlas = Some((key, image));
-        key
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -235,16 +389,29 @@ impl Model {
         cape: Option<&RgbaImage>,
         pace: Pace,
         animated: bool,
-    ) {
+        arriving: bool,
+    ) -> Option<Destination> {
         if !viewport.is_positive() || !ui.is_rect_visible(viewport) {
-            return;
+            return None;
         }
         // 先更新步幅与构图，再按相同的物理比例处理输入，地台、阴影和角色共用这一帧的姿态。
         self.motion.advance(ui, pace, animated);
         let rect = self.motion.framing(viewport, cape.is_some());
-        self.camera.control(ui, viewport, rect);
+        // 转场期间保留衣柜的真实步态相位，不让本次点击或滚轮改变目的镜头。
+        if !arriving {
+            self.camera.control(ui, viewport, rect);
+        }
         let pose = gait::pose(&self.motion, skin);
         floor::draw(ui, self.camera, rect, pose.feet);
+        if arriving {
+            // 地台已经就位。只在跨栏的上层绘制一个人，不在终点预先画出第二个静止角色。
+            return Some(Destination {
+                camera: self.camera,
+                rect,
+                clip: ui.clip_rect(),
+                pose,
+            });
+        }
 
         // 复用已暂停的姿态。窗口位置、裁剪边界、缩放百分比都会影响物理像素对齐。
         let atlas_key = self.update_atlas(skin, cape);
@@ -277,38 +444,10 @@ impl Model {
         ));
         if self.frame.as_ref().is_none_or(|frame| frame.key != key) {
             // rect 决定人物的构图，放大后的实际显示范围是整个舞台，仅光栅化仍可见的像素。
-            let geometry = mesh::build(self.camera, rect, &pose, skin, slim, cape);
-            let bounds = geometry.calc_bounds().intersect(clip);
-            if !bounds.is_positive() {
-                return;
-            }
-            // 向外取整使每个采样像素与屏幕物理像素一一对齐，避免拖动时再次取整导致细节跳动。
-            let limit = ui.input(|i| i.max_texture_side) as f32 - 2.;
-            let scale = ppp.min(limit / bounds.width().max(bounds.height()));
-            let start = (bounds.min.to_vec2() * scale).floor();
-            let end = (bounds.max.to_vec2() * scale).ceil();
-            let size = [(end.x - start.x) as usize, (end.y - start.y) as usize];
-            if size.contains(&0) {
-                return;
-            }
-            let target = Rect::from_min_max((start / scale).to_pos2(), (end / scale).to_pos2());
+            let geometry = mesh::build(self.camera, rect, &pose, skin, slim, cape, None);
             let (_, atlas) = self.atlas.as_ref().expect("角色图集已准备");
-            // 首次进入预览才启动绘制线程。限制并行数，避免后台实例扫描占满全局工作队列时卡住动画。
-            let pool = self.pool.get_or_insert_with(|| {
-                let threads = std::thread::available_parallelism()
-                    .map_or(1, usize::from)
-                    .min(6);
-                ThreadPoolBuilder::new()
-                    .num_threads(threads)
-                    .thread_name(|i| format!("wardrobe-{i}"))
-                    .build()
-                    .expect("无法初始化角色绘制线程")
-            });
-            // 用固定构图估计开销。按每帧的实际外接矩形选采样数，会在摆臂经过临界宽度时反复切换。
-            let extent = (vec2(20., 34.) * self.camera.unit(rect)).min(clip.size()) * scale;
-            let large = extent.x * extent.y > 400_000.;
-            let image =
-                sampling::render(&geometry, atlas, target.min, scale, size, large, Some(pool));
+            let (target, image, _) =
+                sample_frame(ui, &geometry, atlas, self.camera.unit(rect), clip, None)?;
             // 连续动画沿用同一个纹理句柄，窗口只重绘角色所在的区域。
             if let Some(frame) = &mut self.frame {
                 frame.texture.set(image, TextureOptions::NEAREST);
@@ -329,6 +468,7 @@ impl Model {
         let uv = Rect::from_min_max(Pos2::ZERO, pos2(1., 1.));
         ui.painter()
             .image(frame.texture.id(), frame.target, uv, Color32::WHITE);
+        None
     }
 }
 
@@ -347,6 +487,7 @@ pub(super) fn thumbnail(skin: &RgbaImage, slim: bool) -> ColorImage {
         &gait::pose(&Motion::default(), skin),
         skin,
         slim,
+        None,
         None,
     );
     let texture = ColorImage::from_rgba_unmultiplied([64, 64], skin.as_raw());

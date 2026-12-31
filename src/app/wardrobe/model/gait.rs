@@ -19,7 +19,7 @@ pub(super) struct Part {
 
 impl Part {
     /// 肩、颈、披风都固定在躯干上，同一次转身里不能分别绕世界原点旋转。
-    fn anchor(self, local: V) -> V {
+    pub(super) fn anchor(self, local: V) -> V {
         self.joint.plus(local.rotate(self.rotation))
     }
 }
@@ -34,7 +34,7 @@ pub(super) struct Limb {
 
 impl Limb {
     /// 只让实际绘制的鞋底参与接地。基础层为完整方形，外层可能只画了鞋尖或鞋跟。
-    fn contact(self, skin: &RgbaImage, row: u32) -> (V, f32) {
+    pub(super) fn contact(self, skin: &RgbaImage, row: u32) -> (V, f32) {
         // 从膝盖旋转到鞋底，求出横向、前后和沿小腿三个方向在竖直轴上的分量。
         let turn = |v: V| v.rotate(V(self.bend, 0., 0.)).rotate(self.rotation);
         let sole = self
@@ -75,6 +75,8 @@ impl Limb {
     }
 }
 
+// 首页逐帧从同一个基准姿态出发，关节角度不随运行时间累积误差。
+#[derive(Clone, Copy)]
 pub(super) struct Pose {
     pub(super) torso: Part,
     pub(super) head: Part,
@@ -82,6 +84,135 @@ pub(super) struct Pose {
     pub(super) legs: [Limb; 2],
     pub(super) feet: [V; 2],
     pub(super) cape: Part,
+}
+
+/// 试衣台有固定肩高和地面；换景两端则都可能处在呼吸、举手或腾空的瞬间。
+enum Blend {
+    Wardrobe,
+    Scene,
+}
+
+impl Pose {
+    /// 从点击时定格的首页姿态收势，每帧都向试衣台此刻的步态靠拢，不累积上一帧的插值。
+    pub(super) fn settle(self, target: Self, progress: f32, skin: &RgbaImage) -> Self {
+        self.blend(target, progress, skin, Blend::Wardrobe)
+    }
+
+    /// 换景两端已包含各自的待机动作。中途再次换景时，直接以当前画出的完整姿态为新起点。
+    pub(super) fn transition(self, target: Self, progress: f32, skin: &RgbaImage) -> Self {
+        self.blend(target, progress, skin, Blend::Scene)
+    }
+
+    /// 接收未经缓动的时间进度，由同一条曲线驱动躯干与各关节的先后次序。
+    fn blend(self, target: Self, progress: f32, skin: &RgbaImage, mode: Blend) -> Self {
+        // 两端直接交还原姿态，保留呼吸时的肩高和步态已经算好的鞋底接触点。
+        if progress <= 0. {
+            return self;
+        }
+        if progress >= 1. {
+            return target;
+        }
+
+        // 视线略先回正，前臂和披风稍后跟上。错开的时间差在两端自然消失，不额外回弹。
+        let body = Motion::ease(progress).clamp(0., 1.);
+        let offset = 0.5 * body * (1. - body);
+        let lead = body + offset;
+        let follow = body - offset;
+        let mix = |from: V, to: V, weight: f32| from.plus(to.minus(from).scale(weight));
+
+        // 先定腰和胸腔，再从当前躯干重建颈根。只有头部朝向领先，颈根不能提前离开肩线。
+        let torso = Part {
+            joint: mix(self.torso.joint, target.torso.joint, body),
+            rotation: mix(self.torso.rotation, target.torso.rotation, body),
+        };
+        let head = Part {
+            joint: torso.anchor(V(0., -12., 0.)),
+            rotation: mix(self.head.rotation, target.head.rotation, lead),
+        };
+        // 领口始终贴着当前肩背。先扣除各自躯干的转角，只让披风相对背部的摆动滞后。
+        let back = |torso: Part| V(torso.rotation.0, PI + torso.rotation.1, -torso.rotation.2);
+        let from_cape = self.cape.rotation.minus(back(self.torso));
+        let to_cape = target.cape.rotation.minus(back(target.torso));
+        let cape = Part {
+            joint: torso.anchor(V(0., -12., -2.35)),
+            rotation: back(torso).plus(match mode {
+                // 试衣台沿用原有收势，只延迟扬起角；换景还保留两端的侧摆和扭转。
+                Blend::Wardrobe => V(lerp(from_cape.0..=to_cape.0, follow), 0., 0.),
+                Blend::Scene => mix(from_cape, to_cape, follow),
+            }),
+        };
+
+        // 将左右肩点投回各自的躯干纵轴，保留呼吸带来的抬肩量，再从当前胸腔重建肩点。
+        let heights = |pose: &Self| {
+            let down = V(0., 1., 0.).rotate(pose.torso.rotation);
+            pose.arms
+                .map(|arm| arm.joint.minus(pose.torso.joint).dot(down))
+        };
+        let from_height = heights(&self);
+        let to_height = match mode {
+            Blend::Wardrobe => [-10.; 2],
+            Blend::Scene => heights(&target),
+        };
+        let arms = std::array::from_fn(|index| {
+            let side = [-1., 1.][index];
+            let from = self.arms[index];
+            let to = target.arms[index];
+            let height = lerp(from_height[index]..=to_height[index], body);
+            let mut rotation = mix(from.rotation, to.rotation, body);
+            // 提灯、遮阳等向前高举的手需要绕开脸。试衣台仍沿用原来的单向收手弧线。
+            let raised = |pitch: f32| ease((pitch - 1.) / 1.3);
+            let arc = match mode {
+                Blend::Wardrobe => raised(from.rotation.0) * lead * (1. - lead),
+                Blend::Scene => {
+                    // 抬手和放手对称处理。举手程度越接近，额外绕行越小，相同姿态不再外推。
+                    let change = raised(from.rotation.0) - raised(to.rotation.0);
+                    // 只用当前外展到半弧度之间的余量，挥手或上次换景已经让开的手臂不再叠加。
+                    let room = (0.5 + side * rotation.2).clamp(0., 0.5);
+                    2. * room * change.powi(2) * body * (1. - body)
+                }
+            };
+            rotation.2 -= side * arc;
+            Limb {
+                joint: torso.anchor(V(side * 5., height, 0.)),
+                rotation,
+                bend: lerp(from.bend..=to.bend, follow),
+            }
+        });
+
+        // 髋部与腰同步收步，膝角相对大腿插值。鞋底随屈伸走弧线，不能直接混合两端的脚印。
+        let mut legs = std::array::from_fn(|index| {
+            let from = self.legs[index];
+            let to = target.legs[index];
+            Limb {
+                joint: mix(from.joint, to.joint, body),
+                rotation: mix(from.rotation, to.rotation, body),
+                bend: lerp(from.bend..=to.bend, body),
+            }
+        });
+        let feet = std::array::from_fn(|index| {
+            let leg = &mut legs[index];
+            let mut foot = leg.contact(skin, [32, 48][index]).0;
+            // 换景只认当前髋膝姿态和实际鞋底，不用试衣台高度修正髋点或压低腾空脚。
+            if let Blend::Scene = mode {
+                return foot;
+            }
+            // 首页地面与台面不一定等高，逐渐消化原有高差。只抬起穿过台面的那条腿，
+            // 不将腾空脚拉回地面，也不让鞋尖与鞋跟换边时带动整个上身起伏。
+            let limit = lerp(self.feet[index].1.max(FLOOR)..=FLOOR, body);
+            let lift = (foot.1 - limit).max(0.);
+            leg.joint.1 -= lift;
+            foot.1 -= lift;
+            foot
+        });
+        Self {
+            torso,
+            head,
+            arms,
+            legs,
+            feet,
+            cape,
+        }
+    }
 }
 
 /// 一整轮步态的控制点分别是大腿和小腿相对竖直方向的角度。

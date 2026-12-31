@@ -213,28 +213,45 @@ impl Launcher {
     pub(super) fn login_view(&mut self, ui: &mut Ui, area: Rect) {
         // 登录页按内容分栏，窄窗压缩外边距，保留昵称输入和设备码的可用宽度。
         let content = area.with_min_y(area.top() + 52.);
-        let width = (area.width() * 0.43).clamp(350., 508.);
-        let split = content.right() - width;
-        let panel = content.with_min_x(split);
         let inset = (area.width() * 0.019).clamp(12., 24.);
-        let art = content.with_max_x(split).shrink2(vec2(inset, inset));
-        ui.painter().rect_filled(content, 0, BG);
-        // 竖幅以飞船和小屋为中心裁剪，超宽比例恢复居中取景。外部图片保持用户原始中心。
-        let texture = crate::design::theme::background(ui, "starlight");
-        let ratio = art.size() / texture.size_vec2();
-        let span = ratio / ratio.max_elem();
-        let focus = match texture.name().as_str() {
-            "sky" => 0.78,
-            "starlight" => 0.79,
-            "valley" => 0.73,
-            _ => 0.5,
+        let panel = if scene::active() {
+            // 登录、添加和重验证使用同一块独立玻璃。按内容约束高度，给左侧世界和右侧输入都留足空间。
+            let gutter = scene::gutter(content);
+            let size = vec2(
+                (area.width() * 0.37).clamp(350., 448.),
+                (content.height() - 2. * gutter).min(496.),
+            );
+            let edge = (content.width() - size.x) * 0.12;
+            let center = content.right_center() - vec2(size.x * 0.5 + edge, 0.);
+            let panel = Rect::from_center_size(center, size);
+            scene::panel(ui, panel);
+            panel
+        } else {
+            let width = (area.width() * 0.43).clamp(350., 508.);
+            content.with_min_x(content.right() - width)
         };
-        let left = (focus - span.x * 0.5).clamp(0., (1. - span.x).max(0.));
-        Image::new((texture.id(), art.size()))
-            .uv(rect(left, (1. - span.y) * 0.5, span.x, span.y))
-            .corner_radius(CORNER_RADIUS)
-            .paint_at(ui, art);
-        crate::design::theme::shade(ui, art, CORNER_RADIUS);
+        let split = panel.left();
+        let width = panel.width();
+        let art = content.with_max_x(split).shrink2(vec2(inset, inset));
+        if !scene::active() {
+            ui.painter().rect_filled(content, 0, BG);
+            // 竖幅以飞船和小屋为中心裁剪，超宽比例恢复居中取景。外部图片保持用户原始中心。
+            let texture = crate::design::theme::background(ui, "starlight");
+            let ratio = art.size() / texture.size_vec2();
+            let span = ratio / ratio.max_elem();
+            let focus = match texture.name().as_str() {
+                "sky" => 0.78,
+                "starlight" => 0.79,
+                "valley" => 0.73,
+                _ => 0.5,
+            };
+            let left = (focus - span.x * 0.5).clamp(0., (1. - span.x).max(0.));
+            Image::new((texture.id(), art.size()))
+                .uv(rect(left, (1. - span.y) * 0.5, span.x, span.y))
+                .corner_radius(CORNER_RADIUS)
+                .paint_at(ui, art);
+            crate::design::theme::shade(ui, art, CORNER_RADIUS);
+        }
         self.drag_region(ui, art, "cover");
         let Some(login) = &mut self.login else { return };
         let verifying = login.expected.is_some();
@@ -295,7 +312,8 @@ impl Launcher {
         // 两种账号入口始终在相同位置，切换时保留尚未提交的离线昵称。
         if !verifying && !busy {
             let tabs = rect(x, y, w, 36.);
-            ui.painter().rect_filled(tabs, CORNER_RADIUS, BG);
+            // 选项轨道压低一层，当前登录方式继续由原有滑块表示。
+            scene::track(ui, tabs, BG);
             let slot = |index: usize| {
                 rect(
                     x + 3. + (w - 6.) * 0.5 * index as f32,
