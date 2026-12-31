@@ -168,20 +168,29 @@ impl Wardrobe {
         self.tiles.clear();
     }
 
+    pub(super) fn signed_in(&mut self, ctx: &Context, auth: account::Authorized) {
+        // 使用登录任务已取得的档案，替代切换角色时的自动恢复任务，两者不能同时发起。
+        self.change_owner(&auth.player.account);
+        self.person.refresh_pending = false;
+        self.person.request = Some(Task::start(ctx, "同步角色资料", move |job| {
+            profile::from_login(auth, job)
+        }));
+    }
+
     /// 同一账号的照片、改名资料和披风在同一帧发布，杜绝加载到一半混用不同的在线档案。
     fn accept(&mut self, ctx: &Context, root: &Path, data: Profile) -> Player {
         let p = &mut self.person;
-        let mut warnings = data.warning.into_iter().collect::<Vec<_>>();
+        let mut warnings = data.warning.clone().into_iter().collect::<Vec<_>>();
         let mut worn = None;
         p.extra.clear();
-        for (i, skin) in data.skins.into_iter().enumerate() {
-            let Some(bytes) = skin.png else { continue };
+        for (i, skin) in data.skins.iter().enumerate() {
+            let Some(bytes) = &skin.png else { continue };
             let name = if skin.active {
                 format!("{} 的皮肤", data.player.account.name)
             } else {
                 format!("在线皮肤 {}", i + 1)
             };
-            match Look::read(&bytes, name, Some(skin.slim)) {
+            match Look::read(bytes, name, Some(skin.slim)) {
                 Ok(mut look) if skin.active => {
                     // 优先使用本地已有的皮肤名称，收藏后不把“当前穿戴”误当成永久名称。
                     if let Some(saved) = self
@@ -202,14 +211,10 @@ impl Wardrobe {
                 }
             }
         }
-        // 下载失败时保留上次的头像缓存，绝不把示例角色当作玩家的真实头像。
-        if let Some(look) = &worn
-            && let Err(e) = self
-                .shelf
-                .cache_face(ctx, root, &data.player.account.uuid, Some(look))
-        {
-            eprintln!("无法更新本机头像，{e:#}");
-            warnings.push("本机头像缓存写入失败。".into());
+        // 没有自定义皮肤也要记录档案，避免把默认皮肤误当成尚未同步。
+        if let Err(error) = self.shelf.cache_profile(ctx, root, &data, worn.as_ref()) {
+            eprintln!("无法缓存本机角色资料，{error:#}");
+            warnings.push("本机角色资料缓存写入失败。".into());
         }
         p.worn = worn;
         p.capes.clear();
@@ -248,11 +253,8 @@ impl Launcher {
         self.leave_transfer();
         self.wardrobe.open = true;
         self.wardrobe.courier.get_or_insert_with(Look::courier);
-        // 保留原页面、滚动位置与下载任务。每次进入均刷新线上状态，避免显示过时的改名资格。
+        // 打开页面只同步当前身份，不能把导航当成用户主动刷新。
         self.sync_person();
-        if self.wardrobe.person.request.is_none() {
-            self.profile_request(Action::Refresh);
-        }
         self.ctx.request_repaint();
     }
 
@@ -319,10 +321,27 @@ impl Launcher {
         if self.wardrobe.person.owner.as_ref() != Some(active) {
             self.wardrobe.change_owner(active);
         }
-        // 即使账号字段完全相同，续权后也必须使用新会话刷新一次，不能因 owner 未变而跳过。
-        if std::mem::take(&mut self.wardrobe.person.refresh_pending) {
-            // 已登记的正版角色静默更新头像。凭据失效只在账号中心展示重登入口，不打断首页。
+        let person = &mut self.wardrobe.person;
+        if active.offline() || self.lib.account_removal_pending(active) || person.request.is_some() {
+            return;
+        }
+        // 只在首次恢复、换人、登录返回或当前票据临期时发起一项任务。
+        // 失败后不在每帧或反复进页时重试，保留 F5 和手动重新授权入口。
+        if std::mem::take(&mut person.refresh_pending) {
+            self.profile_request(self.wardrobe.shelf.restore(active));
+            return;
+        }
+        if !person.verified || person.error.is_some() {
+            return;
+        }
+        let Some(player) = self.sessions.get(active) else { return };
+        let delay = player.refresh_in();
+        if delay.is_zero() {
+            // 已进入续期窗口的会话无需复制旧快照，直接在后台检查是否已有其他任务完成续期。
             self.profile_request(Action::Refresh);
+        } else {
+            // 界面事件可能提前唤醒并消耗原定时器，每帧只声明剩余等待时间，不轮询服务器。
+            self.ctx.request_repaint_after(delay);
         }
     }
 
@@ -339,7 +358,7 @@ impl Launcher {
         {
             return;
         }
-        let writing = !matches!(action, Action::Refresh);
+        let writing = action.writing();
         if writing && !p.can_write() {
             return;
         }
@@ -386,6 +405,8 @@ impl Launcher {
                         self.warn(format!("云端角色已更新，本机资料无法写入。{e:#}"));
                         self.wardrobe.person.owner = self.lib.accounts.first().cloned();
                     }
+                    // 首帧接收任务后即使没有新的界面事件，也要在临期时唤醒。
+                    self.ctx.request_repaint_after(player.refresh_in());
                     self.sessions.remember(player);
                 }
                 Ok(_) => self.warn("返回的角色与当前账号不一致，未更新本机资料。"),
@@ -442,7 +463,7 @@ impl Launcher {
                 self.wardrobe.change_owner(user);
             } else if interrupted {
                 // 密钥环拒绝移除且配置已回退时，继续此前被打断的读取，原有可用会话不受影响。
-                self.profile_request(Action::Refresh);
+                self.wardrobe.person.refresh_pending = true;
             }
             return Err(error);
         }
@@ -520,6 +541,44 @@ fn reauthorization_keeps_only_same_player_draft() -> Result<()> {
 }
 
 #[test]
+fn reopening_account_page_does_not_start_a_sync() -> Result<()> {
+    // 用临时账号和本地模拟的登录结果打开页面，测试过程不登录真实账号。
+    let temp = tempfile::tempdir()?;
+    let mut lib = Library::open_portable(temp.path())?;
+    let user = Account {
+        name: "Test_Player".into(),
+        uuid: uuid::Uuid::new_v4().simple().to_string(),
+        client_id: account::client_id().into(),
+    };
+    lib.choose(user.clone())?;
+    let mut app = Launcher::new(Context::default(), lib, None);
+    let validity = account::Validity::from_login(
+        &json!({"expires_in": 3600}),
+        jiff::Timestamp::now().as_second(),
+    )?;
+    app.sessions.remember(Player {
+        account: user.clone(),
+        access_token: "test-only-access".into(),
+        xuid: "123".into(),
+        validity: Some(validity),
+    });
+    app.wardrobe.change_owner(&user);
+    app.wardrobe.person.refresh_pending = false;
+    app.wardrobe.person.verified = true;
+    // 已同步的账号反复打开不查服务器；上次同步失败也不能把每次导航变成自动重试。
+    for _ in 0..2 {
+        app.open_wardrobe();
+        assert!(app.wardrobe.person.request.is_none());
+        app.close_wardrobe();
+    }
+    app.wardrobe.person.verified = false;
+    app.wardrobe.person.error = Some("模拟断网".into());
+    app.open_wardrobe();
+    assert!(app.wardrobe.person.request.is_none());
+    Ok(())
+}
+
+#[test]
 fn switch_accounts_reuses_each_session() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let mut lib = Library::open_portable(temp.path())?;
@@ -540,6 +599,7 @@ fn switch_accounts_reuses_each_session() -> Result<()> {
             account: user.clone(),
             access_token: format!("test-session-{xuid}"),
             xuid: xuid.to_owned(),
+            validity: None,
         });
     }
 
@@ -577,6 +637,7 @@ fn account_removal_recovers_from_config_and_keyring_failures() -> Result<()> {
         account: user.clone(),
         access_token: "test-session".into(),
         xuid: "123".into(),
+        validity: None,
     });
 
     // 标记写入前发现配置冲突，绝不能提前清除凭据或让已验证会话失效。

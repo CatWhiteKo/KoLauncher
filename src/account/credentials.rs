@@ -1,7 +1,8 @@
-//! 微软刷新凭据只交给系统密钥环。写入失败时暂存于进程内，供下次验证重试。
-use super::{Account, Job};
+//! 微软刷新凭据和 Minecraft 会话仅交给系统密钥环。写入失败时暂存于进程内，供下次验证重试。
+use super::{Account, Job, Player, Validity};
 use anyhow::{Result, anyhow, ensure};
 use keyring::{Entry, Error};
+use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Mutex};
 
 const SERVICE: &str = "KoLauncher";
@@ -12,6 +13,35 @@ static PENDING: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
 
 fn key(account: &Account) -> String {
     format!("{}/{}", account.client_id, account.uuid).to_ascii_lowercase()
+}
+
+// Windows 单条凭据容量有限，两种令牌分开保存。该结构只在密钥环边界使用，绝不写入配置。
+#[derive(Serialize, Deserialize)]
+struct GameSecret {
+    owner: String,
+    access_token: String,
+    xuid: String,
+    validity: Validity,
+}
+
+impl GameSecret {
+    fn restore(self, account: &Account) -> Option<Player> {
+        // 校验条目归属和字段后才允许交给网络层。昵称沿用当前账号，避免覆盖已完成的改名。
+        if self.owner != key(account)
+            || self.access_token.is_empty()
+            || self.access_token == "0"
+            || self.access_token.contains(char::is_control)
+            || !self.xuid.parse::<u64>().is_ok_and(|id| id != 0)
+        {
+            return None;
+        }
+        Some(Player {
+            account: account.clone(),
+            access_token: self.access_token,
+            xuid: self.xuid,
+            validity: Some(self.validity),
+        })
+    }
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -82,12 +112,25 @@ fn read(result: keyring::Result<Vec<u8>>) -> Result<Option<String>> {
     Ok(token.filter(|s| !s.is_empty() && !s.contains(char::is_control)))
 }
 
-pub(super) fn load(account: &Account) -> Result<Option<String>> {
-    let key = key(account);
-    if let Some(secret) = PENDING.lock().expect("凭据写入锁异常").get(&key) {
+fn load_key(key: &str) -> Result<Option<String>> {
+    if let Some(secret) = PENDING.lock().expect("凭据写入锁异常").get(key) {
         return Ok(Some(secret.clone()));
     }
-    read(entry(&key).and_then(|e| e.get_secret()))
+    read(entry(key).and_then(|e| e.get_secret()))
+}
+
+pub(super) fn load(account: &Account) -> Result<Option<String>> {
+    load_key(&key(account))
+}
+
+pub(super) fn game(account: &Account) -> Result<Option<Player>> {
+    // 缺失或损坏的游戏票据不能作为登录依据，仍可用独立保存的微软凭据重新换取。
+    let Some(secret) = load_key(&format!("game/{}", key(account)))? else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_str::<GameSecret>(&secret)
+        .ok()
+        .and_then(|stored| stored.restore(account)))
 }
 
 fn flush(
@@ -105,16 +148,28 @@ fn flush(
     true
 }
 
-pub(super) fn save(account: &Account, refresh: Option<&str>, job: &Job) -> Result<bool> {
+pub(super) fn save(player: &Player, refresh: Option<&str>, job: &Job) -> Result<bool> {
     let mut pending = PENDING.lock().expect("凭据写入锁异常");
     job.check()?;
-    let key = key(account);
+    let key = key(&player.account);
+    let game_key = format!("game/{key}");
     if let Some(secret) = refresh {
+        // 只有成功换票才替换两份凭据。普通复用只重试上一次未能保存的条目。
+        let game = GameSecret {
+            owner: key.clone(),
+            access_token: player.access_token.clone(),
+            xuid: player.xuid.clone(),
+            validity: player.validity.expect("在线游戏会话缺少有效期"),
+        };
+        pending.insert(game_key.clone(), serde_json::to_string(&game)?);
         pending.insert(key.clone(), secret.to_owned());
     }
-    Ok(flush(&mut pending, &key, |bytes| {
-        entry(&key)?.set_secret(bytes)
-    }))
+    // 两次独立尝试，不能因其中一个条目写入失败而丢弃另一个。
+    let saved_refresh = flush(&mut pending, &key, |bytes| entry(&key)?.set_secret(bytes));
+    let saved_game = flush(&mut pending, &game_key, |bytes| {
+        entry(&game_key)?.set_secret(bytes)
+    });
+    Ok(saved_refresh && saved_game)
 }
 
 pub fn forget(account: &Account) -> Result<()> {
@@ -124,21 +179,88 @@ pub fn forget(account: &Account) -> Result<()> {
     ensure!(account.valid(), "账号资料无效，无法确定要移除的凭据。");
     let mut pending = PENDING.lock().expect("凭据写入锁异常");
     let key = key(account);
-    match entry(&key).and_then(|e| e.delete_credential()) {
-        Ok(()) | Err(Error::NoEntry) => {
-            pending.remove(&key);
-            Ok(())
+    // 先移除短期会话，再移除刷新凭据。中途失败允许按原流程重试，不影响其他账号。
+    for target in [format!("game/{key}"), key] {
+        match entry(&target).and_then(|entry| entry.delete_credential()) {
+            Ok(()) | Err(Error::NoEntry) => {
+                pending.remove(&target);
+            }
+            Err(_) => {
+                return Err(anyhow!(
+                    "无法从系统密钥环移除微软凭据，请解锁密钥环后重试。"
+                ));
+            }
         }
-        Err(_) => Err(anyhow!(
-            "无法从系统密钥环移除微软凭据，请解锁密钥环后重试。"
-        )),
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use keyring::mock::MockCredential;
+
+    #[test]
+    fn game_session_restores_matching_profile_without_network() -> Result<()> {
+        use super::super::{
+            Method, authenticate,
+            profile::{self, Action, Profile, Snapshot},
+        };
+        // 仅使用模拟密钥环和随机账号。模拟重启后没有进程会话，只有两份独立保存的数据。
+        let account = Account {
+            name: "Test_Player".into(),
+            uuid: uuid::Uuid::new_v4().simple().to_string(),
+            client_id: super::super::client_id().into(),
+        };
+        let secret = GameSecret {
+            owner: key(&account),
+            access_token: "test-only-access".into(),
+            xuid: "12345".into(),
+            validity: Validity::from_login(
+                &serde_json::json!({"expires_in": 3600}),
+                jiff::Timestamp::now().as_second(),
+            )?,
+        };
+        let store = Entry::new_with_credential(Box::<MockCredential>::default());
+        store.set_secret(&serde_json::to_vec(&secret)?)?;
+        let mut other = account.clone();
+        other.uuid = uuid::Uuid::new_v4().simple().to_string();
+        assert!(secret.restore(&other).is_none());
+        let saved = read(store.get_secret())?.unwrap();
+        let player = serde_json::from_str::<GameSecret>(&saved)?
+            .restore(&account)
+            .unwrap();
+        let snapshot = Snapshot::capture(&Profile {
+            player,
+            skins: Vec::new(),
+            capes: Vec::new(),
+            change: None,
+            warning: None,
+        });
+        let json = serde_json::to_string(&snapshot)?;
+        assert!(!json.contains("test-only-access") && !json.contains("xuid"));
+
+        // 用待写入区代替系统密钥环；恢复不需要微软刷新令牌，也不发起许可、档案或纹理请求。
+        let target = format!("game/{}", key(&account));
+        PENDING.lock().unwrap().insert(target.clone(), saved);
+        let job = Job::new(&egui::Context::default(), "恢复账号");
+        // 模拟重启后直接启动绑定账号的实例。没有内存会话和微软刷新凭据，也应能复用游戏令牌。
+        let launched = authenticate(
+            Method::Resume,
+            Some(account.clone()),
+            None,
+            |_| panic!("有效会话不应触发交互授权"),
+            &job,
+        );
+        let action = Action::Restore(Some(serde_json::from_str(&json)?));
+        let restored = profile::run(account, None, action, &job);
+        PENDING.lock().unwrap().remove(&target);
+        let launched = launched?;
+        assert!(!launched.has_profile());
+        assert_eq!(launched.player.access_token, "test-only-access");
+        assert_eq!(restored?.player.access_token, "test-only-access");
+        Ok(())
+    }
 
     #[test]
     fn read_distinguishes_missing_locked_and_legacy() -> Result<()> {

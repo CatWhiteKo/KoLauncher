@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 64" shape-rendering="crispEdges">
+  <!-- 主枝从左上斜落，转折时逐渐加粗；手掌盖住 (34,53)，右下仍留一段新切的枝尾。 -->
+  <g id="branch">
+    <path fill="#422339" d="M7 9h2v1h1v1h1v1h1v2h1v1h1v2h1v1h1v1h1v2h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v2h1v2h1v2h1v3h1v4h1v3h1v1h1v2h1v2h1v1h1v2h1v2h1v1h1v1h1v1h1v1h1v3h-1v1h-1v1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-2h-1v-1h-1v-2h-1v-1h-1v-1h-1v-2h-1v-3h-1v-2h-1v-3h-1v-4h-1v-3h-1v-2h-1v-1h-1v-2h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-3h-1v-3h-1v-3h-1v-2h-1v-1h-1v-1h-1v-1h-1z"/>
+    <path fill="#7e3d39" d="M13 16v1h1v1h1v1h1v1h1v2h1v1h1v1h1v1h1v1h1v1h1v1h1v2h1v2h1v3h1v3h1v4h1v3h1v2h1v1h1v2h1v2h1v2h1v1h1v1h1v1h1v1h1v1h1v1h-1v1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-2h-1v-1h-1v-1h-1v-1h-1v-2h-1v-3h-1v-2h-1v-3h-1v-4h-1v-3h-1v-2h-1v-2h-1v-2h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-2h-1v-3h-1z"/>
+    <path fill="#c06a41" d="M23 29v1h1v1h1v1h1v3h1v3h1v2h-1v-2h-1v-3h-1v-2h-1v-3h-1zM28 42h1v1h1v2h1v3h1v1h-1v-1h-1v-1h-1v-3h-1zM31 48h1v1h1v1h1v1h1v1h1v2h1v1h1v2h1v1h1v2h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-2h-1v-1h-1v-1h-1z"/>
+    <path fill="#ffb15e" d="M37 61h1v-1h1v-1h2v1h-1v1h-1v1h-1v-1zM28 43h1v2h-1z"/>
+    <!-- 深紫褐色勾出背光面，分叉从下往上收细，花与花之间露出透景的空隙。 -->
+    <path fill="#49243a" d="M25 38h1v-1h1v-1h1v-1h1v-1h1v-1h1v-3h1v-2h1v-3h1v-4h1v-4h1v-1h1v-1h1v-2h1v-1h1v-1h1v2h-1v2h-1v1h-1v2h-1v5h-1v5h-1v2h-1v2h-1v2h-1v2h-1v1h-1v2h-1v1h-1v1h-2v-2h-1zM26 39h-1v-1h-1v-1h-2v-1h-4v1h-4v1h-1v1h-1v1h-1v-2h1v-1h1v-1h1v-1h3v-1h5v1h3v1h1zM15 22v-4h-1v-4h1v-2h1v-1h1v-2h1v-1h1v2h-1v3h-1v2h-1v2h1v3h1v2zM23 30v-10h1v-1h1v-1h1v-2h1v-1h1v-1h1v2h-1v2h-1v1h-1v2h-1v9zM29 47v-1h1v-2h1v-1h1v-1h1v-1h1v3h-1v1h-1v1h-1v1z"/>
+    <path fill="#945037" d="M27 37h1v-1h1v-1h1v-1h1v-2h1v-2h1v-2h1v3h-1v2h-1v1h-1v2h-1v1h-1v1h-1v1h-1zM13 37h1v-1h1v-1h3v-1h4v1h2v1h1v1h-2v-1h-2v-1h-3v1h-3v1zM35 19v-1h1v-1h1v-2h1v-1h1v2h-1v2h-1v1zM23 28v-7h1v-1h1v-2h1v-1h1v2h-1v2h-1v1h-1v6z"/>
+    <path fill="#ef9853" d="M29 35h2v1h-2zM21 35h2v1h-2zM33 41h1v1h-1zM36 17h1v1h-1zM14 35h2v1h-2zM26 34h1v3h-1zM32 49h1v2h-1zM34 52h1v2h-1zM9 11h1v2h-1z"/>
+  </g>
+
+  <!-- 嫩叶用橄榄绿和冷青绿分出折面；浅黄叶脉朝向落日，叶尖保持一格宽。 -->
+  <g id="spring-leaves">
+    <path fill="#334e42" d="M24 19v-3h1v-4h1v-1h1v-1h1v-1h2v-1h1v-1h1v-1h1v-1h1v6h-1v2h-1v1h-1v1h-1v1h-1v1h-2v1h-2v1zM36 20v-1h1v-1h1v-1h1v-1h2v-1h3v-1h2v-1h1v3h-1v3h-1v1h-1v1h-3v1h-3v-1h-1v-1zM32 43v-1h1v-3h1v-1h1v-1h3v-1h6v1h-1v2h-1v1h-1v1h-1v1h-2v1z"/>
+    <path fill="#76a64e" d="M25 17v-2h1v-2h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v3h-1v3h-1v1h-1v1h-2v1h-2v1zM37 20h1v-1h1v-1h1v-1h2v-1h3v-1h1v1h-1v2h-1v1h-1v1zM33 42v-1h1v-1h1v-1h1v-1h2v-1h5v1h-1v1h-1v1h-2v1h-1v1z"/>
+    <path fill="#bfd65b" d="M26 15v-2h1v-2h1v-1h1v-1h2v-1h1v-1h1v1h-1v1h-1v1h-1v1h-1v2h-1v1h-1v1zM38 19h1v-1h1v-1h1v-1h3v-1h1v1h-1v1h-1v1h-3v1zM33 41v-1h1v-1h1v-1h1v-1h2v-1h5v1h-1v1h-3v1h-3v1h-2v1z"/>
+    <path fill="#f5e977" d="M27 11h2v1h-2zM41 16h2v1h-2zM38 37h3v1h-3zM30 9h2v1h-2zM44 15h2v1h-2z"/>
+    <path fill="#5b8b43" d="M26 17v-1h1v-1h1v-1h1v-1h1v-1h1v1h-1v1h-1v1h-1v1h-1v1zM39 20h1v-1h2v-1h1v-1h1v1h-1v1h-1v1zM34 42h1v-1h1v-1h2v-1h1v-1h1v1h-1v1h-1v1h-3v1z"/>
+    <path fill="#aed255" d="M35 40h2v1h-2zM38 38h2v1h-2zM27 14h1v2h-1z"/>
+  </g>
+
+  <!-- 两枚未开的花苞沿枝梢错开；酒红萼片托住深粉花瓣，顶部仅保留小块奶白反光。 -->
+  <g id="buds">
+    <path fill="#79324a" d="M36 16v-6h1v-1h1v-1h1v-1h4v1h1v3h-1v2h-1v1h-1v1h-3v1zM11 14h-1v-1h-3v-1h-2v-1h-1v-1h-1v-1h-1v-4h2v-1h3v1h1v1h1v2h1v3h1z"/>
+    <path fill="#d83c6c" d="M37 14v-5h1v-1h1v-1h4v1h1v2h-1v1h-1v1h-1v1h-1v1zM3 8v-2h-1v-1h2v-1h3v1h1v2h1v3h-4v-1h-1v-1z"/>
+    <path fill="#ff80a1" d="M37 12v-1h1v-2h1v-1h1v-1h3v1h-1v2h-1v2h-1v1h-2v-1zM3 7v-2h2v-1h2v1h1v4h-3v-1h-1v-1z"/>
+    <path fill="#ffddd7" d="M38 10v-1h1v-2h3v1h-1v1h-1v1zM4 5h3v2h-3zM7 7h1v1h-1z"/>
+    <path fill="#f15c82" d="M42 10h1v2h-1zM4 9h2v1h-2z"/>
+  </g>
+
+  <!-- 上方花朵微微侧转，右下瓣压进冷粉色投影，左上几处缺口区分五瓣。 -->
+  <g id="upper-bloom">
+    <path fill="#ae3b63" d="M15 6V3H17V2H19V1H21V3H23V2H25V4H26V7H28V9H27V10H29V13H27V15H24V16H21V15H16V14H14V12H12V9H11V7H13V6z"/>
+    <path fill="#fa7095" d="M12 7h2v-1h2v1h1v1h1v-1h-1v-1h-1v-3h2v-1h2v1h1v1h1v-1h2v1h1v4h-1v1h1v-1h1v1h1v1h1v2h-1v1h-2v1h-3v-1h-1v-1h-2v1h-1v1h-2v-1h-1v-1h-1v-1h-1v-3h-1z"/>
+    <path fill="#ffafbc" d="M12 7h2v-1h2v1h1v1h1v1h1v1h-1v1h-3v-1h-2v-2h-1zM16 5v-2h2v-1h2v1h1v5h-2v-1h-1v-1h-1v-1zM21 8v-1h1v-3h1v-1h1v1h1v3h-1v1h-1v1h-1v-1zM22 11h1v-1h1v-1h1v-1h1v1h1v2h-1v1h-1v1h-2v-1h-1z"/>
+    <path fill="#ffe1d9" d="M11 7h1v-1h4v1h1v1h1v1h-4v-1h-2v-1zM16 4v-1h1v-1h3v1h1v3h-1v1h-1v-1h-1v-1h-1v-1zM22 6v-1h1v-2h2v1h1v2h-1v1h-2v-1zM24 10h1v-1h1v-1h1v2z"/>
+    <path fill="#fff8dc" d="M17 2h3v2h-3zM19 1h2v2h-2zM23 2h2v1h-2zM21 3h1v1h-1zM12 6h3v1h-3zM23 3h2v1h-2z"/>
+    <path fill="#cd465d" d="M16 11h1v-1h1v-1h4v1h1v2h-1v1h-5v-1h-1z"/>
+    <path fill="#ffab3d" d="M18 9h3v3h-3zM21 10h2v1h-2z"/>
+    <path fill="#fff18c" d="M17 9h2v1h-2zM20 8h1v2h-1zM21 11h1v1h-1z"/>
+  </g>
+
+  <!-- 侧枝上的花迎着夕阳露出奶白花尖，花瓣下缘用莓红与暖粉表现卷曲。 -->
+  <g id="right-bloom">
+    <path fill="#a33359" d="M28 24H29V22H32V19H33V18H35V19H37V18H39V20H40V23H43V24H44V26H43V27H44V29H42V30H40V33H38V34H36V33H35V34H33V33H31V31H30V29H28V27H27V25H28z"/>
+    <path fill="#fa7393" d="M28 24h1v-1h1v-1h2v-2h1v-1h5v1h1v3h-1v2h1v-1h1v-1h2v1h1v2h-1v2h-1v1h-2v3h-1v1h-2v-1h-1v-1h-2v1h-1v-2h-1v-1h-1v-1h-1v-2h-1z"/>
+    <path fill="#ffb6bf" d="M28 24h1v-1h1v-1h2v1h1v1h1v1h1v1h-2v1h-3v-1h-2zM32 21v-1h1v-1h5v1h1v2h-1v2h-1v1h-1v-1h-1v-1h-1v-1h-1v-1zM38 26h1v-1h1v-1h1v-1h1v1h1v2h-1v1h-1v1h-2v-1h-1zM36 28h2v1h1v2h-1v1h-2v-1h-1v-2h1zM33 27v1h1v3h-1v1h-1v-1h-1v-2h1v-1h1z"/>
+    <path fill="#ffe6dc" d="M28 24h1v-1h1v-1h1v1h1v1h1v1h-3v1h-1v-1h-1zM32 21v-1h1v-2h2v1h2v-1h1v1h1v3h-1v1h-1v1h-2v-1h-1v-1h-1v-1zM39 25h1v-1h1v-1h2v1h1v1h-1v1h-2v-1zM37 29h1v1h1v1h-1v1h-1zM32 28h1v2h-2v-1h1z"/>
+    <path fill="#fffded" d="M33 19h2v2h-2zM37 19h2v1h-2zM29 23h2v1h-2zM41 23h2v1h-2z"/>
+    <path fill="#e05268" d="M32 26h1v-1h1v-1h3v1h1v1h1v1h-1v1h-1v1h-3v-1h-1v-1h-1z"/>
+    <path fill="#f99628" d="M34 25h3v3h-3z"/>
+    <path fill="#ffdf54" d="M33 25h2v2h-2zM36 24h1v2h-1zM37 26h2v1h-2zM35 27h1v2h-1z"/>
+    <path fill="#fffbb1" d="M33 25h1v1h-1zM36 24h1v1h-1zM37 26h1v1h-1z"/>
+  </g>
+
+  <!-- 下垂的小花采用更深的绯粉色，明暗交界沿着花瓣向内收拢。 -->
+  <g id="lower-bloom">
+    <path fill="#9e365a" d="M5 40H6V38H9V36H13V37H15V38H18V39H19V41H18V42H19V44H17V45H15V47H13V48H11V47H9V48H7V46H5V44H4V42H6V41H5z"/>
+    <path fill="#ef608a" d="M5 40h1v-1h1v-1h3v-1h1v-1h2v1h1v1h1v1h3v2h-1v1h1v2h-4v2h-1v1h-1v-1h-2v1h-2v-1h-1v-2h-1v-2h1v-1h-1v-1z"/>
+    <path fill="#ff9bb2" d="M6 40h1v-1h1v-1h2v1h1v2h-1v1h-2v-1h-1v-1zM10 38h1v-1h1v-1h1v1h1v3h-1v1h-1v-1h-1v-1h-1zM13 41h1v-1h1v-1h1v-1h1v1h1v1h-1v1h-1v1h-2v-1zM13 42h4v1h-1v1h-1v1h-2zM11 43h1v1h1v1h-1v1h-3v-1h1v-1h1zM5 43h2v-1h3v2h-1v1h-3v-1h-1z"/>
+    <path fill="#ffd3cc" d="M5 40h1v-1h1v-1h3v1h-1v1h-1v1h-2v-1zM10 38h1v-1h2v1h1v1h-1v1h-1v-1h-1v-1zM14 40h1v-1h1v-1h1v1h1v1h-1v1h-2v-1zM6 43h2v-1h1v1h-1v1h-2zM11 45h1v2h-1z"/>
+    <path fill="#fff4d7" d="M6 39h2v1h-2zM11 37h2v1h-2zM15 39h1v1h-1z"/>
+    <path fill="#c2365d" d="M9 41h5v2h-5zM10 40h3v4h-3z"/>
+    <path fill="#ffaf33" d="M10 41h3v2h-3z"/>
+    <path fill="#fff294" d="M9 41h2v1h-2zM12 40h1v2h-1zM11 43h1v1h-1z"/>
+  </g>
+
+  <!-- 前景主花以 (13,24) 为心。外轮廓先铺暗玫瑰色，花瓣顶端各用一级凹口留出樱花特征。 -->
+  <g id="main-bloom">
+    <path fill="#a13757" d="M8 18V15H9V14H10V13H13V14H14V13H17V14H19V17H18V19H20V17H23V18H25V21H24V22H26V25H24V26H22V27H24V30H23V32H21V31H20V34H17V33H15V31H14V33H12V35H10V34H9V35H7V34H5V32H4V29H6V28H3V27H2V26H1V24H3V23H1V20H2V19H4V18H7V19H8z"/>
+    <!-- 五片花瓣分别铺出嫩粉中间面，瓣根露出的红色楔形是花瓣叠压的阴影。 -->
+    <path fill="#f2668d" d="M8 16v-1h1v-1h1v-1h3v1h1v1h1v-1h1v-1h1v1h1v1h1v2h-1v3h-1v2h-1v1h-1v1h-2v-1h-1v-1h-1v-1h-1v-1h-1v-3h-1zM2 20h1v-1h1v-1h4v1h1v1h1v1h1v1h1v1h1v1h-1v1h-1v1h-2v1h-5v-1h-1v-2h1v-1h-1v-1h-2v-1h1zM5 30h1v-1h1v-1h1v-1h1v-1h3v-1h1v2h1v4h-1v1h-1v1h-1v-1h-1v1h-1v1h-2v-1h-1v-1h-1zM14 25h3v-1h3v1h1v1h1v1h1v3h-3v2h-1v1h-1v-1h-2v-1h-1v-1h-1zM15 23h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h2v1h1v3h-1v1h1v1h1v1h-1v1h-3v1h-3v-1h-1v-1h-1v-1z"/>
+    <path fill="#ff9eb3" d="M8 17v-1h1v-2h2v-1h2v1h1v1h1v-1h1v-1h2v1h1v2h-1v2h-1v2h-1v1h-1v1h-2v-1h-1v-1h-1v-1h-1v-1h-1v-1zM1 21h1v-1h1v-1h1v-1h4v1h1v1h1v2h1v2h-1v1h-2v1h-5v-1h-1v-1h1v-1h-1v-1h-1zM5 29h1v-1h1v-1h1v-1h4v6h-1v1h-1v-1h-2v1h-1v-1h-1v-1h-1zM15 26h2v-1h2v1h2v1h1v1h1v1h-3v1h-1v1h-2v-1h-1v-2h-1zM16 23v-1h1v-1h1v-1h1v-1h1v-1h4v2h-1v1h1v1h1v1h-1v1h-2v1h-2v-1h-3v-1z"/>
+    <!-- 大块象牙白受光面和顺着瓣脉收尖的桃粉色块，在缩小时仍能读成独立花瓣。 -->
+    <path fill="#ffc9c9" d="M8 16v-1h1v-1h1v-1h3v1h1v1h1v-1h1v-1h1v1h1v4h-1v1h-1v1h-2v1h-2v-1h-1v-1h-1v-1h-1v-1h-1zM1 20h1v-1h1v-1h5v1h1v2h1v2h-1v1h-1v1h-3v1h-2v-1h-1v-1h2v-1h-1v-1h-2zM5 29h1v-1h1v-1h1v-1h3v2h-1v3h-1v1h-2v-1h-2zM16 26h5v1h1v2h-2v1h-1v1h-1v-1h-1v-1h-1zM17 22v-1h1v-1h1v-1h1v-1h2v-1h1v1h1v2h-1v3h-1v1h-2v-1h-2v-1z"/>
+    <path fill="#ffe8dc" d="M8 15h1v-1h1v-1h3v1h1v1h1v-1h1v-1h1v1h1v2h-1v2h-1v1h-1v1h-1v-1h-1v-1h-1v1h-1v-1h-1v-1h-1v-1h-1zM1 20h1v-1h1v-1h4v1h1v1h1v1h-1v1h-1v1h1v1h-1v1h-3v-2h-1v-1h-2zM5 29h1v-1h1v-1h3v2h-1v1h-1v1h-3zM17 27h4v1h-1v1h-1v1h-1v-2h-1zM18 21v-1h1v-1h1v-1h2v-1h1v1h1v1h-1v1h-1v2h-1v1h-2v-1h-1z"/>
+    <path fill="#fffef0" d="M9 15H10V13H13V15H12V17H10V16H9zM15 14H16V13H18V15H17V16H15zM1 20H3V18H6V19H7V21H4V22H1zM5 29h1v-1h1v-1h2v2h-1v1h-3zM20 17h3v2h-3zM21 19h2v1h-2zM18 27h2v1h-2zM3 24h2v1h-2z"/>
+    <!-- 朱红花心托住琥珀花药；最亮的浅黄只用于花丝末端，避免与白色花瓣连片。 -->
+    <path fill="#df4962" d="M9 24v-1h1v-1h1v-1h4v1h1v1h1v1h1v1h-1v1h-1v1h-2v-1h-3v1h-1v-2h-1z"/>
+    <path fill="#fb843e" d="M11 23h5v3h-5zM12 22h3v5h-3z"/>
+    <path fill="#ffbf27" d="M10 23h7v1h-7zM12 21h1v4h-1zM14 22h1v4h-1zM11 25h2v1h-2zM14 26h2v1h-2z"/>
+    <path fill="#ffe961" d="M9 22h2v2h-2zM11 20h2v2h-2zM15 21h2v2h-2zM16 24h2v1h-2zM11 25h1v2h-1zM13 23h2v2h-2zM14 26h2v1h-2z"/>
+    <path fill="#fffee0" d="M9 22h1v1h-1zM11 20h1v1h-1zM15 21h1v1h-1zM13 23h1v1h-1zM16 24h1v1h-1z"/>
+  </g>
+</svg>

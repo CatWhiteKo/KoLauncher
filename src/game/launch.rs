@@ -6,7 +6,7 @@ use super::{
     tweaks,
 };
 use crate::{
-    account::{Player, client_id},
+    account::Player,
     global::Global,
     java::{Requirement, Runtime},
     job::Job,
@@ -313,12 +313,9 @@ fn check_session(player: &Player) -> Result<()> {
             "离线角色资料不一致，请重新添加离线账号。"
         );
     } else {
+        // 资源准备可能耗时较长，交给游戏前再次按本机时钟检查，不能把已经过期的令牌传给 Java。
         ensure!(
-            account.valid()
-                && account.client_id == client_id()
-                && player.xuid.parse::<u64>().is_ok_and(|id| id > 0)
-                && !player.access_token.is_empty()
-                && player.access_token != "0",
+            player.can_launch(),
             "启动游戏前需要通过微软登录并验证 Minecraft Java 版许可。"
         );
     }
@@ -505,7 +502,7 @@ pub fn launch<'a, Session>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::account::Account;
+    use crate::account::{Account, Validity, client_id};
     use serde_json::json;
 
     #[test]
@@ -587,6 +584,7 @@ mod tests {
             account: Account::local("Test_Player")?,
             access_token: String::new(),
             xuid: String::new(),
+            validity: None,
         };
         check_session(&player)?;
         let offline = game_arguments(&version, root, &game, &player, false)?;
@@ -603,6 +601,13 @@ mod tests {
         assert!(check_session(&player).is_err());
         player.account.client_id = client_id().to_owned();
         player.xuid = "1".into();
+        // 进入提前续期窗口不等同于令牌过期。验证本地检查拒绝过期票据但接受仍有效的临期票据。
+        let now = jiff::Timestamp::now().as_second();
+        let login = json!({"expires_in": 3600});
+        player.validity = Some(Validity::from_login(&login, now - 3600)?);
+        assert!(check_session(&player).is_err());
+        player.validity = Some(Validity::from_login(&login, now - 3480)?);
+        assert!(player.refresh_in().is_zero());
         check_session(&player)?;
         let online = game_arguments(&version, root, &game, &player, false)?;
         assert_eq!(

@@ -2,6 +2,7 @@
 use crate::{callback::Listener, io, job::Job, locale::tr};
 use anyhow::{Context, Result, anyhow, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use jiff::Timestamp;
 use md5::Md5;
 use rand::{RngCore, rngs::OsRng};
 use reqwest::blocking::{Client, RequestBuilder};
@@ -43,9 +44,66 @@ pub struct Player {
     pub account: Account,
     pub access_token: String,
     pub xuid: String,
+    // 离线角色没有令牌；在线角色的有效期只来自 Minecraft 登录响应。
+    pub(crate) validity: Option<Validity>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Validity {
+    issued_at: i64,
+    expires_at: i64,
+}
+
+impl Validity {
+    pub(crate) fn from_login(login: &Value, issued_at: i64) -> Result<Self> {
+        // 微软和 Xbox 票据仅用于换票，不能把它们的寿命当成游戏会话的寿命。
+        let expires_at = login["expires_in"]
+            .as_i64()
+            .filter(|seconds| *seconds > 0)
+            .and_then(|seconds| issued_at.checked_add(seconds))
+            .filter(|seconds| Timestamp::from_second(*seconds).is_ok())
+            .context(tr("Minecraft 登录令牌无效。"))?;
+        Ok(Self {
+            issued_at,
+            expires_at,
+        })
+    }
+
+    // 提前续期只影响账号页的调度，不缩短游戏凭证的实际有效期。时钟倒退到签发前也不能复用。
+    fn active(self, now: i64) -> bool {
+        self.issued_at <= now && now < self.expires_at
+    }
+
+    fn remaining(self, now: i64) -> Duration {
+        if !self.active(now) {
+            return Duration::ZERO;
+        }
+        // 最多提前五分钟；短会话只预留寿命的十分之一，避免刚换到票就再次续期。
+        let lead = (self.expires_at.saturating_sub(self.issued_at) / 10).min(300);
+        Duration::from_secs((self.expires_at - lead - now).max(0) as u64)
+    }
 }
 
 impl Player {
+    /// 启动只检查已核验会话的本地字段与真实到期时间，不把提前续期窗口当成过期。
+    pub(crate) fn can_launch(&self) -> bool {
+        self.account.valid()
+            && self.account.client_id == client_id()
+            && self.xuid.parse::<u64>().is_ok_and(|id| id > 0)
+            && !self.access_token.is_empty()
+            && self.access_token != "0"
+            && !self.access_token.contains(char::is_control)
+            && self
+                .validity
+                .is_some_and(|validity| validity.active(Timestamp::now().as_second()))
+    }
+
+    pub(crate) fn refresh_in(&self) -> Duration {
+        self.validity
+            .map(|validity| validity.remaining(Timestamp::now().as_second()))
+            .unwrap_or_default()
+    }
+
     /// 昵称可以变更，登录身份由当前应用注册和玩家 UUID 共同确定。
     pub(crate) fn belongs_to(&self, account: &Account) -> bool {
         self.account.client_id == client_id()
@@ -372,7 +430,7 @@ impl Session<'_> {
     }
 
     fn license(&self, access: &str) -> Result<bool> {
-        // 每次在线启动重新核验，只有过期的访问令牌才触发续期，断网或无许可均直接阻止启动。
+        // 新登录、换票及在线同步资料时核验许可。启动游戏复用有效会话，不重复调用此接口。
         ensure!(
             !access.is_empty() && access != "0" && !access.contains(char::is_control),
             tr("Minecraft 登录令牌无效。")
@@ -438,11 +496,14 @@ impl Session<'_> {
             tr("Xbox 未返回有效的玩家 ID。")
         );
         let game = xsts("rp://api.minecraftservices.com/")?;
+        // 以发出请求的时间为起点，不把网络、许可检查和资料读取耗时计入剩余寿命。
+        let issued_at = Timestamp::now().as_second();
         let login=self.send(self.client.post(format!("{MC}/launcher/login")).json(&json!({
             "xtoken":format!("XBL3.0 x={hash};{}",field(&game,"Token")?),"platform":"PC_LAUNCHER"
         })),"登录 Minecraft")?;
         // 许可和玩家资料必须来自同一个游戏令牌，只有两者都通过才向主窗口交付会话。
         let access = field(&login, "access_token")?;
+        let validity = Validity::from_login(&login, issued_at)?;
         ensure!(self.license(access)?, tr("游戏令牌已过期，请重新登录。"));
         let profile = self.send(
             self.client
@@ -456,12 +517,17 @@ impl Session<'_> {
             client_id: client_id().into(),
         };
         ensure!(account.valid(), tr("Minecraft 返回的玩家档案不完整。"));
+        ensure!(
+            !validity.remaining(Timestamp::now().as_second()).is_zero(),
+            tr("游戏令牌已过期，请重新登录。")
+        );
         // 换票时已经读取了最新正版资料，衣柜可以直接使用，避免重复发送一次档案请求。
         Ok((
             Player {
                 account,
                 access_token: access.to_owned(),
                 xuid: xuid.to_owned(),
+                validity: Some(validity),
             },
             profile,
         ))
@@ -474,13 +540,20 @@ pub struct Authorized {
     profile: Option<Value>,
 }
 
+impl Authorized {
+    /// 登录成功时档案已由同一枚游戏令牌核实，复用会话启动游戏则没有新档案。
+    pub(crate) fn has_profile(&self) -> bool {
+        self.profile.is_some()
+    }
+}
+
 fn authorized(
     player: Player,
     profile: Option<Value>,
     refresh: Option<&str>,
     job: &Job,
 ) -> Result<Authorized> {
-    let persisted = credentials::save(&player.account, refresh, job)?;
+    let persisted = credentials::save(&player, refresh, job)?;
     Ok(Authorized {
         player,
         warning: (!persisted).then_some(credentials::WARNING),
@@ -495,61 +568,94 @@ pub fn authenticate(
     notify: impl Fn(AuthEvent),
     job: &Job,
 ) -> Result<Authorized> {
+    job.check()?;
+    // 启动和重试自动登录先读本地凭据。命中时无需构造网络客户端，也不依赖代理配置。
+    if matches!(method, Method::Resume) {
+        let selected = expected.as_ref().context(tr("启动时未指定微软玩家。"))?;
+        return resume(selected, cached, job, None);
+    }
     let session = Session {
         client: io::client()?,
         job,
         notify: Some(&notify),
     };
-    authorize(&session, method, expected, cached)
-}
-
-/// 登录界面与账号中心复用同一个凭据续期入口，只有实际换票时才附带刚读取的角色资料。
-fn authorize(
-    session: &Session<'_>,
-    method: Method,
-    expected: Option<Account>,
-    cached: Option<Player>,
-) -> Result<Authorized> {
-    session.job.check()?;
-    if matches!(method, Method::Resume) {
-        let selected = expected.as_ref().context(tr("启动时未指定微软玩家。"))?;
-        ensure!(
-            selected.valid() && !selected.offline(),
-            tr("微软玩家资料无效。")
-        );
-        if let Some(player) = cached.filter(|p| p.belongs_to(selected))
-            && session.license(&player.access_token)?
-        {
-            // 许可仍有效时也重试之前未能持久化的刷新凭据。
-            return authorized(player, None, None, session.job);
-        }
-        if selected.client_id.eq_ignore_ascii_case(client_id()) {
-            // 启动与账号中心的续期串行，后到的任务读取最新凭据。等待浏览器时释放锁。
-            static REFRESH: Mutex<()> = Mutex::new(());
-            let _guard = REFRESH.lock().expect("微软续期锁异常");
-            session.job.check()?;
-            if let Some(secret) = credentials::load(selected)? {
-                let (status, data) = session.request(
-                    session.client.post(format!("{OAUTH}token")).form(&[
-                        ("client_id", client_id()),
-                        ("scope", SCOPES),
-                        ("grant_type", "refresh_token"),
-                        ("refresh_token", &secret),
-                    ]),
-                    "刷新微软授权",
-                )?;
-                if let Some(token) = refresh_response(status, data)? {
-                    return finish(session, Some(selected), &token, Some(&secret));
-                }
-            }
-        }
-    }
     let token = match method {
         Method::Device => session.device()?,
         Method::Browser => session.browser()?,
-        Method::Resume => return Err(AuthorizationRequired.into()),
+        Method::Resume => unreachable!("自动登录已在创建网络客户端前处理"),
     };
-    finish(session, expected.as_ref(), &token, None)
+    finish(&session, expected.as_ref(), &token, None)
+}
+
+/// 内存会话和密钥环必须遵循同一套身份与时间检查，不能用其他账号或其他应用的令牌。
+fn reusable(
+    selected: &Account,
+    cached: Option<Player>,
+    usable: impl Fn(&Player) -> bool,
+) -> Result<Option<Player>> {
+    if let Some(player) = cached.filter(|player| player.belongs_to(selected) && usable(player)) {
+        return Ok(Some(player));
+    }
+    Ok(credentials::game(selected)?.filter(usable))
+}
+
+/// 启动游戏和资料同步共用串行续期入口，只有在线同步才传入资料请求会话。
+fn resume(
+    selected: &Account,
+    cached: Option<Player>,
+    job: &Job,
+    profile: Option<&Session<'_>>,
+) -> Result<Authorized> {
+    ensure!(
+        selected.valid() && !selected.offline(),
+        tr("微软玩家资料无效。")
+    );
+    if selected.client_id != client_id() {
+        return Err(AuthorizationRequired.into());
+    }
+    // 拿到锁后重新检查密钥环，复用其他任务刚换回的票据，避免并发启动时重复续期。
+    static REFRESH: Mutex<()> = Mutex::new(());
+    let _guard = REFRESH.lock().expect("微软续期锁异常");
+    job.check()?;
+    let launch_session;
+    let session = if let Some(session) = profile {
+        // 资料同步继续按提前续期时间执行，并保留服务端明确返回 401 时的换票逻辑。
+        if let Some(player) = reusable(selected, cached, |player| !player.refresh_in().is_zero())?
+            && session.license(&player.access_token)?
+        {
+            return authorized(player, None, None, job);
+        }
+        session
+    } else {
+        // 游戏会话只在换票且许可核验成功后保存，有效期内直接使用，不重复查询许可或资料。
+        if let Some(player) = reusable(selected, cached, Player::can_launch)? {
+            job.check()?;
+            return Ok(Authorized {
+                player,
+                warning: None,
+                profile: None,
+            });
+        }
+        launch_session = Session {
+            client: io::client()?,
+            job,
+            notify: None,
+        };
+        &launch_session
+    };
+    // 只有本地没有可用会话时，启动流程才需要微软刷新凭据，换票后重新核验许可和 UUID。
+    let secret = credentials::load(selected)?.ok_or(AuthorizationRequired)?;
+    let (status, data) = session.request(
+        session.client.post(format!("{OAUTH}token")).form(&[
+            ("client_id", client_id()),
+            ("scope", SCOPES),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", &secret),
+        ]),
+        "刷新微软授权",
+    )?;
+    let token = refresh_response(status, data)?.ok_or(AuthorizationRequired)?;
+    finish(session, Some(selected), &token, Some(&secret))
 }
 
 fn refresh_response(status: u16, data: Value) -> Result<Option<Value>> {
@@ -582,6 +688,28 @@ fn refresh_token<'a>(token: &'a Value, previous: Option<&'a str>) -> Result<&'a 
         .filter(|s| !s.is_empty() && !s.contains(char::is_control))
         .or(previous)
         .context(tr("微软未返回完整授权，请重新登录。"))
+}
+
+#[test]
+fn game_session_uses_server_expiry_and_a_single_refresh_window() -> Result<()> {
+    // 使用固定时钟覆盖临界秒、时钟倒退、短期票据及无效响应，不等待真实时间。
+    let validity = Validity::from_login(&json!({"expires_in": 3600}), 1000)?;
+    // 进入续期窗口后仍可直接启动，只有真正到期或时钟早于签发时间时才拒绝。
+    assert!(!validity.active(999));
+    assert!(validity.active(4300));
+    assert!(validity.active(4599));
+    assert!(!validity.active(4600));
+    assert_eq!(validity.remaining(4299), Duration::from_secs(1));
+    for now in [999, 4300, 4600, 4700] {
+        assert!(validity.remaining(now).is_zero());
+    }
+    let short = Validity::from_login(&json!({"expires_in": 60}), 4300)?;
+    assert_eq!(short.remaining(4300), Duration::from_secs(54));
+    assert!(short.remaining(4354).is_zero());
+    for invalid in [json!(null), json!(0), json!(-1), json!(i64::MAX)] {
+        assert!(Validity::from_login(&json!({"expires_in": invalid}), 1000).is_err());
+    }
+    Ok(())
 }
 
 #[test]

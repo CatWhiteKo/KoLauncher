@@ -808,11 +808,15 @@ impl Launcher {
                 account,
                 access_token: String::new(),
                 xuid: String::new(),
+                validity: None,
             });
+        } else if let Some(player) = self.sessions.get(&account).filter(|player| player.can_launch()) {
+            // 当前账号和实例绑定的副账号都按 UUID 与应用标识取票。内存命中直接启动，不打断后台续期。
+            self.launch_verified(player.clone());
         } else {
-            let cached = self.sessions.get(&account).cloned();
+            // 内存未命中时由后台读取系统密钥环，只有票据缺失或过期才需要在线换票。
             let mut login = Login::for_account(account);
-            login.begin(&self.ctx, Method::Resume, cached);
+            login.begin(&self.ctx, Method::Resume, None);
             self.login = Some(login);
         }
         Ok(())

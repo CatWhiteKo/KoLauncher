@@ -1,4 +1,4 @@
-//! 本机衣柜保存收藏、首页外观与最近一次验证过的头像，不保存身份凭据或许可状态。
+//! 本机衣柜保存收藏、首页外观与角色展示快照，不保存身份凭据或许可状态。
 use super::*;
 use crate::io;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -184,6 +184,9 @@ impl StoredLook {
 struct Storage {
     favorites: Vec<StoredLook>,
     portraits: HashMap<String, String>,
+    // 按玩家隔离展示资料。密钥环中没有对应的有效会话时，不能仅凭这份快照恢复账号。
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    profiles: HashMap<String, profile::Snapshot>,
     // 只在离线角色明确选择非默认外观时写入，已有衣柜无需改写即可打开。
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     offline_home: HashMap<String, StoredLook>,
@@ -367,33 +370,38 @@ impl Shelf {
         )
     }
 
-    pub fn cache_face(
+    pub fn restore(&self, user: &Account) -> Action {
+        // 切换账号和重新启动时传给后台核验，刷新按钮不走此入口。
+        Action::Restore(self.storage.profiles.get(&user.uuid).cloned().map(Box::new))
+    }
+
+    pub fn cache_profile(
         &mut self,
         ctx: &Context,
         root: &Path,
-        uuid: &str,
+        profile: &Profile,
         look: Option<&Look>,
     ) -> Result<()> {
-        // 仅从服务端确认的穿戴状态更新，试穿及未提交的修改不会改变顶栏头像。
-        let mut next;
-        if let Some(look) = look {
-            let head = look.head();
-            let data = STANDARD.encode(encode(&head)?);
-            // 常规刷新时同一个头像无需复制整份收藏或重写文件。
-            if self.storage.portraits.get(uuid) == Some(&data) && self.heads.contains_key(uuid) {
-                return Ok(());
-            }
-            next = self.storage.clone();
-            self.heads.insert(uuid.into(), Self::texture(ctx, &head));
-            next.portraits.insert(uuid.into(), data);
-        } else {
-            self.heads.remove(uuid);
-            next = self.storage.clone();
-            if next.portraits.remove(uuid).is_none() {
-                return Ok(());
-            }
+        // 头像与展示快照一次写入，试穿内容不参与缓存。图片暂不可用时保留原头像。
+        let uuid = &profile.player.account.uuid;
+        let snapshot = profile::Snapshot::capture(profile);
+        let head = look.map(Look::head);
+        let data = head.as_ref().map(encode).transpose()?.map(|png| STANDARD.encode(png));
+        if self.storage.profiles.get(uuid) == Some(&snapshot)
+            && data.as_ref().is_none_or(|png| self.storage.portraits.get(uuid) == Some(png))
+        {
+            return Ok(());
         }
-        self.save(root, next)
+        let mut next = self.storage.clone();
+        next.profiles.insert(uuid.clone(), snapshot);
+        if let Some(data) = data {
+            next.portraits.insert(uuid.clone(), data);
+        }
+        self.save(root, next)?;
+        if let Some(head) = head {
+            self.heads.insert(uuid.clone(), Self::texture(ctx, &head));
+        }
+        Ok(())
     }
 
     pub(super) fn forget_account(&mut self, root: &Path, account: &Account) -> Result<()> {
@@ -401,12 +409,14 @@ impl Shelf {
         let uuid = &account.uuid;
         if !self.blocked
             && !self.storage.portraits.contains_key(uuid)
+            && !self.storage.profiles.contains_key(uuid)
             && self.offline_home(account).is_none()
         {
             return Ok(());
         }
         let mut next = self.storage.clone();
         next.portraits.remove(uuid);
+        next.profiles.remove(uuid);
         if account.offline() {
             next.offline_home.remove(uuid);
         }

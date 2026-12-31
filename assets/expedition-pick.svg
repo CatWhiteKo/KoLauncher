@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" shape-rendering="crispEdges">
+  <!-- 木柄沿画布对角线穿过 (45,46)。左下的深褐侧面和右上的蜂蜜色棱面表现方木厚度。 -->
+  <g id="oak-shaft">
+    <path fill="#352132" d="M6 13h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h3v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v2h1v3h-1v1h-1v1h-1v1h-1v1h-5v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1z"/>
+    <path fill="#6c3430" d="M7 13h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v2h1v2h-1v1h-1v1h-1v1h-1v1h-3v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1z"/>
+    <path fill="#a8572e" d="M9 11h1v-1h1v-1h1v-1h1v-1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v5h-1v1h-1v1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1z"/>
+    <path fill="#de8644" d="M11 10h1v-1h1v-1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v3h-2v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1z"/>
+    <path fill="#ffbf68" d="M13 8h2v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1z"/>
+    <!-- 木纹顺受力方向断开，靠近金属套筒处压暗，并留一小段青色的环境反射。 -->
+    <path fill="#84412d" d="M23 25h1v1h2v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1zM31 35h1v1h1v1h1v1h1v1h1v1h1v1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1zM32 30h1v1h1v1h1v1h1v1h1v1h1v1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1z"/>
+    <path fill="#f6ab50" d="M26 27h1v1h1v1h1v1h1v1h1v1h1v1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1zM33 34h1v1h1v1h1v1h1v1h1v1h1v1h1v1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1z"/>
+    <path fill="#ffda82" d="M29 25h1v1h1v1h1v1h1v1h1v1h-1v-1h-1v-1h-1v-1h-1v-1h-1zM37 33h2v1h-2z"/>
+    <path fill="#b75c30" d="M26 31h1v1h2v1h1v1h1v1h1v1h1v1h-1v-1h-2v-1h-1v-1h-1v-1h-1v-1h-1z"/>
+    <path fill="#ee9346" d="M28 32h1v2h-1zM31 35h1v1h-1z"/>
+    <path fill="#562c30" d="M20 26h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v1h1v1h1v1h1v1h1v3h-1v2h-1v1h-1v1h-1v1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1z"/>
+    <path fill="#70a39a" d="M27 25h1v-1h1v-1h1v1h1v2h-2v-1z"/>
+  </g>
+
+  <!-- 握区绕上几匝栗色旧皮革；各圈接缝斜切，与木纹错向，露在指缝外的棱角磨成亮棕。 -->
+  <g id="leather">
+    <path fill="#321e2b" d="M31 37h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h2v1h2v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v6h-1v1h-1v1h-1v1h-1v1h-1v1h-5v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1z"/>
+    <path fill="#633236" d="M32 38h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v5h-1v1h-1v1h-1v1h-1v1h-4v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1z"/>
+    <path fill="#92463a" d="M34 38v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v4h-1v1h-1v1h-2v-1h-1v-1h-1v-1h-1v-1h-1v-1h-2v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-2v-1h-1v-1h-1v-1h-1v-1h-1v-1z"/>
+    <path fill="#bb6745" d="M37 35v-1h1v-1h1v-1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v1h1v2h-1v1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-2v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1z"/>
+    <!-- 每圈皮革在背光一侧加深，顶面用细窄的夕照边提示卷起的厚度。 -->
+    <path fill="#412432" d="M32 39h3v-1h1v-1h1v-1h1v-1h1v-1h1v-1h2v2h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-3v-1h-1zM36 43h2v-1h2v-1h1v-1h1v-1h1v-1h1v-1h2v2h-1v1h-1v1h-1v1h-1v1h-1v1h-2v1h-1v-1h-1v-1zM40 47h2v-1h2v-1h1v-1h1v-1h1v-1h1v-1h2v2h-1v1h-1v1h-1v1h-1v1h-1v1h-2v1h-1v-1h-1v-1zM44 51h2v-1h2v-1h1v-1h1v-1h1v-1h1v-1h2v2h-1v1h-1v1h-1v1h-1v1h-1v1h-2v1h-1v-1h-1v-1zM48 55h2v-1h2v-1h1v-1h1v-1h1v-1h1v-1h1v2h-1v1h-1v1h-1v1h-1v1h-1v1h-3v-1z"/>
+    <path fill="#ec955a" d="M37 35v-1h1v-1h1v-1h1v1h1v1h-1v1h-1v1h-1v-1zM41 39v-1h1v-1h1v-1h1v1h1v1h-1v1h-1v1h-1v-1zM45 43v-1h1v-1h1v-1h1v1h1v1h-1v1h-1v1h-1v-1zM49 47v-1h1v-1h1v-1h1v1h1v1h-1v1h-1v1h-1v-1zM53 51v-1h1v-1h1v-1h1v3h-1v1h-1v-1z"/>
+    <path fill="#ffbf6c" d="M39 32h2v1h-2zM43 36h2v1h-2zM47 40h2v1h-2zM51 44h2v1h-2zM55 48h1v1h-1z"/>
+    <path fill="#aa6050" d="M34 41h2v-1h1v1h-1v1h-1v-1zM39 45h2v-1h1v1h-1v1h-1v-1zM43 49h2v-1h1v1h-1v1h-1v-1zM47 53h2v-1h1v1h-1v1h-1v-1z"/>
+  </g>
+
+  <!-- 尾端的黄铜箍压住皮革。末端切面用紫褐色，最外两格接住暖色夕照。 -->
+  <g id="butt">
+    <path fill="#492638" d="M49 57h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v1h1v1h1v4h-1v1h-1v1h-1v1h-1v1h-1v1h-4v-1h-1v-1h-1z"/>
+    <path fill="#af5c2c" d="M50 57h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v1h1v2h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v-1h-1v-1z"/>
+    <path fill="#fdad41" d="M52 56v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v1h1v2h-1v1h-1v1h-1v1h-1v1h-2v-1z"/>
+    <path fill="#ffe492" d="M55 53v-1h1v-1h1v-1h1v1h1v2h-1v1h-2v-1zM53 55h1v2h-1z"/>
+    <path fill="#3c2430" d="M53 61h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v1h1v6h-1v1h-1v1h-1v1h-5v-1h-1v-1z"/>
+    <path fill="#83412d" d="M54 61h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h2v2h-1v1h-1v1h-1v1h-1v1h-1v1h-2v-1z"/>
+    <path fill="#d27d3d" d="M57 59v-1h1v-1h1v-1h1v-1h2v2h-1v1h-1v1z"/>
+    <path fill="#ffba60" d="M60 56v-1h2v2h-1v-1z"/>
+  </g>
+
+  <!-- 方榫穿出镐背，黄铜套箍沿柄轴分成受光、正面和背光三段。 -->
+  <g id="socket-bands">
+    <path fill="#392433" d="M5 12h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h4v1h1v1h1v1h1v2h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v-1h-1v-1h-1v-1h-1v-1h-1zM18 26h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v1h1v1h1v1h1v1h1v5h-1v1h-1v1h-1v1h-1v1h-1v1h-4v-1h-1v-1h-1v-1h-1v-1h-1z"/>
+    <path fill="#95502b" d="M6 12h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h4v1h1v1h1v2h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v-1h-1v-1h-1v-1h-1zM19 26h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v1h1v1h1v1h1v5h-1v1h-1v1h-1v1h-1v1h-4v-1h-1v-2h-1v-1h-1z"/>
+    <path fill="#e89031" d="M6 12h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h3v1h1v1h1v2h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v-1h-1v-1h-1v-1h-1zM21 26h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v1h1v1h1v4h-1v1h-1v1h-1v1h-1v1h-1v-1h-1v-1h-1v-1h-1v-1z"/>
+    <path fill="#ffcb59" d="M6 12h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h2v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v-1zM24 24h1v-1h1v-1h1v-1h2v1h1v4h-1v1h-1v1h-1v-1h-1v-1h-1v-1h-1z"/>
+    <path fill="#fff2ad" d="M6 12h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v1h-1v1h-1v1h-1v1h-1v1h-1v1zM27 23h3v2h-3zM25 26h2v1h-2z"/>
+    <path fill="#79402f" d="M8 13h1v-1h1v-1h1v-1h1v-1h1v-1h2v1h1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v-1h-1v-1zM20 28h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v1h1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-2v-1z"/>
+    <path fill="#482631" d="M9 14h1v-1h1v-1h1v-1h1v-1h1v-1h1v2h-1v1h-1v1h-1v1h-1v1h-1v-1z"/>
+  </g>
+
+  <!-- 镐头外弧由左下凿刃向右上尖喙收拢。先铺藏蓝底，再画下沉一层的靛青背板。 -->
+  <g id="steel-depth">
+    <path fill="#11263d" d="M1 48v-13h1v-3h1v-3h1v-2h1v-2h1v-2h1v-1h1v-2h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h2v-1h1v-1h2v-1h2v-1h3v-1h2v-1h3v-1h4v-1h7v-1h4v3h-1v1h-1v1h-2v1h-2v1h-1v1h-2v1h-2v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v3h-1v2h-1v1h-1v1h-2v1h-3v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v2h-1v2h-1v1h-1v2h-1v3h-1v2h-1v1h-2v-1h-1z"/>
+    <path fill="#254466" d="M2 47v-11h1v-3h1v-3h1v-3h1v-2h1v-1h1v-1h1v-2h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h2v-1h2v-1h2v-1h2v-1h2v-1h3v-1h3v-1h3v-1h6v-1h3v2h-1v1h-2v1h-1v1h-2v1h-2v1h-2v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v2h-1v2h-1v1h-1v1h-3v1h-2v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v2h-1v1h-1v1h-1v2h-1v2h-1v2h-1v3h-1v1h-1v-1z"/>
+    <path fill="#315e80" d="M3 42v-2h1v-3h1v-3h1v-3h1v-3h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h2v-1h2v-1h1v-1h2v-1h2v-1h3v-1h2v-1h2v-1h2v1h-1v1h-1v1h-2v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v2h-1v1h-1v1h-1v1h-1v1h-1v1h-3v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v2h-1v1h-1v2h-1v2h-1v1h-1v2h-1v3h-1v-1h-1z"/>
+    <!-- 凹弧下沿接住峡谷的橙色反射；中间断开，避免暖边连成一条实心描线。 -->
+    <path fill="#b56142" d="M4 44v-1h1v-2h1v-1h1v-2h1v-2h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h2v-1h1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v2h-1v1h-1v2h-1v2h-1v2h-1v2h-1v-1h-1zM28 18v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h2v-1h1v-1h1v-1h2v-1h2v-1h1v1h-1v1h-1v1h-2v1h-1v1h-2v1h-1v1h-1v1h-1v1h-1v1h-1v1h-2v1h-1v1z"/>
+    <path fill="#ffae54" d="M5 43v-1h1v-2h1v-2h1v-1h1v-1h1v-1h1v1h-1v1h-1v2h-1v2h-1v2h-1v2h-1zM32 14h1v-1h1v-1h1v-1h1v-1h1v-1h2v-1h1v1h-1v1h-1v1h-1v1h-1v1h-2v1z"/>
+    <path fill="#ffe099" d="M5 43h1v2h-1zM39 8h2v1h-2zM34 12h1v1h-1z"/>
+    <path fill="#172f48" d="M12 35h1v1h-1v1h-1v2h-1v1H9v2H8v2H7v1H6v2H5v-3h1v-2h1v-2h1v-2h1v-1h1v-1h1v-1zM30 17v-1h1v-1h1v-1h1v-1h2v-1h1v-1h1v-1h2V9h2V8h2V7h1V6h1V5h1V4h1v2h-1v1h-2v1h-1v1h-2v1h-2v1h-1v1h-1v1h-2v1h-1v1h-1v1h-1v1z"/>
+    <path fill="#365377" d="M30 16h1v1h-1zM31 15h1v1h-1zM32 14h1v1h-1zM42 7h2v1h-2zM44 6h1v1h-1zM9 38h1v1h-1zM7 41h1v1h-1z"/>
+  </g>
+
+  <!-- 钢面由大块孔雀蓝过渡到亮青。凿刃宽而厚，另一端削出更窄的尖喙。 -->
+  <g id="steel-face">
+    <path fill="#096686" d="M1 47v-12h1v-3h1v-3h1v-2h1v-2h1v-2h1v-1h1v-2h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h2v-1h1v-1h2v-1h2v-1h3v-1h2v-1h3v-1h4v-1h7v-1h4v1h-1v1h-1v1h-2v1h-2v1h-2v1h-2v1h-2v1h-1v1h-1v1h-2v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v2h-1v1h-1v1h-1v1h-2v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v2h-1v2h-1v2h-1v3h-1v2h-1v1z"/>
+    <path fill="#099cb3" d="M1 44v-5h1v-6h1v-3h1v-3h1v-2h1v-1h1v-1h1v-2h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h2v-1h1v-1h2v-1h2v-1h2v-1h3v-1h2v-1h3v-1h5v-1h5v-1h1v1h-1v1h-2v1h-1v1h-2v1h-2v1h-1v1h-2v1h-2v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v2h-1v1h-1v1h-1v2h-1v3h-1v2h-1v1h-1v-1z"/>
+    <path fill="#14cede" d="M2 38v-4h1v-5h1v-2h1v-2h1v-2h1v-1h1v-1h1v-2h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h2v-1h1v-1h2v-1h2v-1h3v-1h2v-1h3v-1h4v-1h6v-1h3v1h-1v1h-2v1h-2v1h-3v1h-2v1h-3v1h-2v1h-1v1h-1v1h-2v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v2h-1v1h-1v1h-1v2h-1v3h-1v2h-1v2h-1v2h-1z"/>
+    <!-- 冷白高光贴外弧，内侧故意保留大块深色切面。小段金色返光把刃尖从天空中分离出来。 -->
+    <path fill="#55f6eb" d="M1 44v-9h1v-3h1v-3h1v-2h1v-2h1v-2h1v-1h1v-2h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h2v-1h1v-1h2v-1h2v-1h3v-1h2v-1h3v-1h4v-1h7v-1h3v1h-3v1h-3v1h-5v1h-3v1h-2v1h-2v1h-2v1h-2v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v2h-1v1h-1v1h-1v2h-1v2h-1v2h-1v3h-1v3h-1v3h-1zM7 32v-1h1v-3h1v-3h1v-1h1v-1h2v-1h1v1h-1v2h-1v2h-1v2h-1v2h-1v1h-1v2h-1v1h-1v-1h1z"/>
+    <path fill="#affff5" d="M1 45v-10h1v-3h1v-3h1v-2h1v-2h1v-2h1v-1h1v-2h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h2v-1h1v-1h2v-1h3v-1h2v-1h3v-1h5v-1h6v-1h3v1h-3v1h-5v1h-5v1h-2v1h-2v1h-2v1h-2v1h-2v1h-1v1h-2v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v2h-1v1h-1v2h-1v2h-1v2h-1v3h-1v5h-1v4h-1zM3 40v-2h1v-3h1v-2h1v-1h1v-1h1v1h-1v2h-1v2h-1v2h-1v1h-1z"/>
+    <path fill="#f2ffff" d="M1 45v-7h1v-2h1v3h-1v5h-1zM4 29v-1h1v-3h1v-2h1v-1h1v-2h1v-1h1v-1h1v-1h1v-1h1v1h-1v3h-1v1h-1v1h-1v1h-1v2h-1v1h-1v1h-1v1h-1zM20 10h1v-1h1v-1h1v-1h1v-1h3v-1h3v-1h1v1h-1v1h-2v1h-2v1h-2v1h-2v1zM38 2h5v-1h3v1h-2v1h-3v-1z"/>
+    <path fill="#ffdb8b" d="M1 45h1v-1h2v3h-1v1h-1v-2h-1zM44 2h2v-1h2v1h-1v1h-1v1h-2z"/>
+    <path fill="#fff5c8" d="M1 45h2v2h-2zM46 1h2v1h-2z"/>
+    <!-- 斜向硬切反射横穿青钢主面，短小亮点仅落在棱角和磨损处。 -->
+    <path fill="#41eee2" d="M25 11h1v-1h2v-1h1v-1h2v-1h3v1h-1v1h-1v1h-2v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v-2h1zM7 30v-1h1v-1h1v-1h1v-1h1v1h-1v3h-1v2h-1v1h-1v1h-1v-2h1z"/>
+    <path fill="#9efff1" d="M26 11h1v-1h1v-1h1v-1h2v1h-1v1h-1v1h-1v1h-1v-1zM5 31h2v2h-2zM8 27h1v3h-1zM36 5h3v1h-3z"/>
+    <path fill="#eaffff" d="M5 29h2v2h-2zM27 8h3v1h-3zM11 20h2v1h-2z"/>
+    <path fill="#ffffff" d="M23 9h5v1h-5zM25 7h1v5h-1zM6 24h2v2h-2zM8 22h1v2h-1z"/>
+  </g>
+
+  <!-- 镐眼包在两段镐刃之间；偏移的深色底面表现钢套厚度，青绿正面托住黄铜铆钉。 -->
+  <g id="steel-eye">
+    <path fill="#12293e" d="M8 19v-1h1v-2h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h2v-1h3v1h1v1h1v1h1v1h1v1h1v1h1v8h-1v1h-1v1h-1v1h-1v1h-1v1h-6v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1z"/>
+    <path fill="#1d506e" d="M9 19v-1h1v-2h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h4v1h1v1h1v1h1v1h1v1h1v8h-1v1h-1v1h-1v1h-1v1h-6v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1z"/>
+    <path fill="#0d839a" d="M9 18h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h3v1h1v1h1v1h1v1h1v6h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-3v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1z"/>
+    <path fill="#15bfca" d="M9 18h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h3v1h1v1h1v1h1v2h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v-1h-1v-1h-1v-1h-1v-1h-1v-1z"/>
+    <path fill="#75fbec" d="M9 18h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h3v2h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v-1h-1v-1z"/>
+    <path fill="#dbfff4" d="M9 18h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h2v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v-1z"/>
+    <path fill="#195076" d="M12 21h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v2h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-1v-1zM16 25h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v3h-1v1h-1v1h-1v1h-1v1h-1v1h-1v1h-2v-1z"/>
+    <path fill="#4cede5" d="M18 24h1v-1h1v-1h1v-1h1v-1h1v-1h1v-1h1v2h-1v1h-1v1h-1v1h-1v1zM11 18h2v1h-2z"/>
+    <path fill="#13405b" d="M13 18h1v-1h1v-1h1v-1h1v-1h4v1h1v1h1v5h-1v1h-1v1h-1v1h-4v-1h-1v-1h-1v-1h-1z"/>
+    <path fill="#482c30" d="M14 18h1v-1h1v-1h1v-1h4v1h1v5h-1v1h-1v1h-4v-1h-1v-1h-1z"/>
+    <path fill="#c4712b" d="M14 18h1v-1h1v-1h1v-1h4v1h1v4h-1v1h-1v1h-4v-1h-1v-1h-1z"/>
+    <path fill="#ffbe40" d="M14 18h1v-1h1v-1h1v-1h3v1h1v2h-1v1h-1v1h-1v1h-1v-1h-2v-1h-1z"/>
+    <path fill="#ffe682" d="M15 17h1v-1h1v-1h3v2h-1v1h-1v1h-2v-1h-1z"/>
+    <path fill="#fff9c2" d="M16 16h3v1h-3zM15 17h2v1h-2zM20 19h1v1h-1z"/>
+    <!-- 皮革两端各补一颗小铆钉，钉帽只点一格亮面。 -->
+    <path fill="#4a2422" d="M36 36h4v4h-4zM49 49h4v4h-4z"/>
+    <path fill="#e69532" d="M36 36h3v3h-3zM49 49h3v3h-3z"/>
+    <path fill="#ffe58d" d="M36 36h2v2h-2zM49 49h2v2h-2z"/>
+    <path fill="#fffee2" d="M36 36h1v1h-1zM49 49h1v1h-1z"/>
+  </g>
+</svg>

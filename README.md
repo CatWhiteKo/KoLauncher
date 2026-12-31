@@ -24,7 +24,7 @@
 | Linux x86_64 | Debian / Ubuntu 安装 `.deb`，Arch 执行 `sudo pacman -U ./kolauncher-*.pkg.tar.zst` | tar.gz 中的 `./kolauncher` |
 | macOS（Apple 芯片） | 打开 DMG，将 KoLauncher 拖入「应用程序」 | ZIP 中的 `KoLauncher.app` |
 
-1. 登录微软账号，或创建离线角色。微软账号每次启动游戏都需联网验证许可。
+1. 登录微软账号，或创建离线角色。微软账号在游戏凭证有效期内可直接启动，无需重复联网验证许可。
 2. 在「添加实例 → 游戏下载」选择版本和加载器，或点「导入实例」导入[整合包](docs/guide.md#整合包与模组)。
 3. 双击实例启动游戏，按提示选择或下载 Java。游戏运行时再次双击可查看日志。
 

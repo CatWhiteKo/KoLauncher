@@ -1080,7 +1080,7 @@ pub(crate) fn english_text(source: &'static str) -> &'static str {
         "可用于单人游戏和支持离线登录的服务器。" => {
             "For singleplayer and offline-mode servers."
         }
-        "正在验证游戏许可…" => "Checking license…",
+        "正在准备游戏会话…" => "Preparing game session…",
         "设备码已复制，请在微软验证页粘贴。" => {
             "Code copied. Paste it on the Microsoft page."
         }

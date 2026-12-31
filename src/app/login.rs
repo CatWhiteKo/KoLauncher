@@ -2,14 +2,16 @@
 use crate::locale::tr;
 use super::*;
 
-/// 每个已登录的微软账号独立保留游戏会话。只在本次启动器进程中使用。
+/// 各微软账号的进程内会话索引。重启后由后台任务从系统密钥环按需恢复。
 #[derive(Default)]
 pub(super) struct Sessions(HashMap<String, Player>);
 
 impl Sessions {
     pub(super) fn get(&self, account: &Account) -> Option<&Player> {
+        // 官方档案已规范化为小写。日常逐帧检查续期时间时直接借用 UUID，避免分配临时字符串。
         self.0
-            .get(&account.uuid.to_ascii_lowercase())
+            .get(&account.uuid)
+            .or_else(|| self.0.get(&account.uuid.to_ascii_lowercase()))
             .filter(|player| player.belongs_to(account))
     }
 
@@ -174,8 +176,9 @@ impl Launcher {
             login.stop();
             let launching = login.expected.is_some() && self.authorizing.is_some();
             let warning = result.as_ref().ok().and_then(|auth| auth.warning);
-            match result.map(|auth| auth.player) {
-                Ok(player) => {
+            match result {
+                Ok(mut auth) => {
+                    let player = &auth.player;
                     // 实例绑定的副账号也缓存自己的会话，但不改变全局账号顺序。
                     let bound = launching && self.lib.accounts.first().is_some_and(|a| {
                         !a.uuid.eq_ignore_ascii_case(&player.account.uuid)
@@ -189,11 +192,15 @@ impl Launcher {
                         Ok(()) => {
                             self.login = None;
                             self.sessions.remember(player.clone());
-                            if launching {
+                            // 只有当前账号的新登录档案才交给衣柜；启动绑定副账号的实例不改首页角色。
+                            let launch = launching.then(|| player.clone());
+                            if !bound && auth.has_profile() {
+                                // 凭据写入警告由本登录页统一提示，不在衣柜重复展示。
+                                auth.warning = None;
+                                self.wardrobe.signed_in(&self.ctx, auth);
+                            }
+                            if let Some(player) = launch {
                                 self.launch_verified(player);
-                            } else {
-                                // 使用本次已成功保存的角色身份区分同账号续权与切换账号。
-                                self.wardrobe.change_owner(&player.account);
                             }
                         }
                         Err(e) => login.error = format!("{e:#}"),
@@ -358,7 +365,7 @@ impl Launcher {
             let detail = if login.offline {
                 tr("可用于单人游戏和支持离线登录的服务器。")
             } else if login.checking {
-                tr("正在验证游戏许可…")
+                tr("正在准备游戏会话…")
             } else if login.link.is_some() && login.device {
                 if login.copied.is_some() {
                     tr("设备码已复制，请在微软验证页粘贴。")
